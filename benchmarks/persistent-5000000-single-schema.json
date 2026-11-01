@@ -1,0 +1,1424 @@
+{
+  "rows": 5000000,
+  "repeats": 9,
+  "results": [
+    {
+      "query": "full_aggregate",
+      "sql": "SELECT sum(amount) AS total FROM events",
+      "medians_ms": {
+        "pg_analytics": 8.950999999999999,
+        "timescaledb": 20.599,
+        "clickhouse": 10.296
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 9.279,
+            "client_ms": 9.507999995548744,
+            "planning_ms": 0.025,
+            "execution_ms": 9.254
+          },
+          {
+            "server_ms": 8.991,
+            "client_ms": 9.223250002833083,
+            "planning_ms": 0.024,
+            "execution_ms": 8.967
+          },
+          {
+            "server_ms": 8.789000000000001,
+            "client_ms": 8.991082999273203,
+            "planning_ms": 0.021,
+            "execution_ms": 8.768
+          },
+          {
+            "server_ms": 8.964,
+            "client_ms": 9.140125002886634,
+            "planning_ms": 0.019,
+            "execution_ms": 8.945
+          },
+          {
+            "server_ms": 8.950999999999999,
+            "client_ms": 9.168000004137866,
+            "planning_ms": 0.024,
+            "execution_ms": 8.927
+          },
+          {
+            "server_ms": 9.181,
+            "client_ms": 9.37720799993258,
+            "planning_ms": 0.016,
+            "execution_ms": 9.165
+          },
+          {
+            "server_ms": 8.774,
+            "client_ms": 8.95041599869728,
+            "planning_ms": 0.02,
+            "execution_ms": 8.754
+          },
+          {
+            "server_ms": 8.944,
+            "client_ms": 9.16937500005588,
+            "planning_ms": 0.025,
+            "execution_ms": 8.919
+          },
+          {
+            "server_ms": 8.878,
+            "client_ms": 9.084917001018766,
+            "planning_ms": 0.015,
+            "execution_ms": 8.863
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 20.479999999999997,
+            "client_ms": 20.90966700052377,
+            "planning_ms": 0.182,
+            "execution_ms": 20.298
+          },
+          {
+            "server_ms": 20.470999999999997,
+            "client_ms": 20.94408300035866,
+            "planning_ms": 0.205,
+            "execution_ms": 20.266
+          },
+          {
+            "server_ms": 20.885,
+            "client_ms": 21.319667001080234,
+            "planning_ms": 0.195,
+            "execution_ms": 20.69
+          },
+          {
+            "server_ms": 20.548,
+            "client_ms": 20.990334000089206,
+            "planning_ms": 0.177,
+            "execution_ms": 20.371
+          },
+          {
+            "server_ms": 20.720000000000002,
+            "client_ms": 21.181333002459724,
+            "planning_ms": 0.213,
+            "execution_ms": 20.507
+          },
+          {
+            "server_ms": 20.597,
+            "client_ms": 21.03170799819054,
+            "planning_ms": 0.192,
+            "execution_ms": 20.405
+          },
+          {
+            "server_ms": 20.599,
+            "client_ms": 21.037040998635348,
+            "planning_ms": 0.191,
+            "execution_ms": 20.408
+          },
+          {
+            "server_ms": 20.648,
+            "client_ms": 21.157791001314763,
+            "planning_ms": 0.222,
+            "execution_ms": 20.426
+          },
+          {
+            "server_ms": 20.89,
+            "client_ms": 21.32033400266664,
+            "planning_ms": 0.193,
+            "execution_ms": 20.697
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 10.305,
+            "client_ms": 10.881166999752168,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.19,
+            "client_ms": 10.717124998336658,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.316,
+            "client_ms": 10.791959000926,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.304,
+            "client_ms": 10.869165998883545,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.296,
+            "client_ms": 10.89191699429648,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.128,
+            "client_ms": 10.638457999448292,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.248,
+            "client_ms": 10.796791000757366,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.33,
+            "client_ms": 10.858749999897555,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          },
+          {
+            "server_ms": 10.285,
+            "client_ms": 10.774000002129469,
+            "read_rows": 5000000,
+            "read_bytes": 40000000
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.223167,
+          "catalog": 0.44608400000000004,
+          "execute": 5.32775,
+          "serialize": 0.010332999999999998,
+          "logical_plan": 0.160167,
+          "physical_plan": 2.354208
+        },
+        "elapsed_ms": 8.773459,
+        "read_bytes": 5217100,
+        "read_requests": 39
+      }
+    },
+    {
+      "query": "filtered_group",
+      "sql": "SELECT region, sum(amount) AS total, count(*) AS n FROM events WHERE tenant < 100 GROUP BY region ORDER BY region",
+      "medians_ms": {
+        "pg_analytics": 14.715,
+        "timescaledb": 21.057,
+        "clickhouse": 16.240000000000002
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 14.715,
+            "client_ms": 14.964000001782551,
+            "planning_ms": 0.028,
+            "execution_ms": 14.687
+          },
+          {
+            "server_ms": 14.893,
+            "client_ms": 15.138916998694185,
+            "planning_ms": 0.026,
+            "execution_ms": 14.867
+          },
+          {
+            "server_ms": 14.422,
+            "client_ms": 14.65262500278186,
+            "planning_ms": 0.022,
+            "execution_ms": 14.4
+          },
+          {
+            "server_ms": 14.548,
+            "client_ms": 14.752041999599896,
+            "planning_ms": 0.019,
+            "execution_ms": 14.529
+          },
+          {
+            "server_ms": 14.773,
+            "client_ms": 14.997375001257751,
+            "planning_ms": 0.024,
+            "execution_ms": 14.749
+          },
+          {
+            "server_ms": 14.675,
+            "client_ms": 14.900249996571802,
+            "planning_ms": 0.025,
+            "execution_ms": 14.65
+          },
+          {
+            "server_ms": 14.658,
+            "client_ms": 14.835374997346662,
+            "planning_ms": 0.019,
+            "execution_ms": 14.639
+          },
+          {
+            "server_ms": 15.027999999999999,
+            "client_ms": 15.241000000969507,
+            "planning_ms": 0.024,
+            "execution_ms": 15.004
+          },
+          {
+            "server_ms": 14.761,
+            "client_ms": 14.986541995313019,
+            "planning_ms": 0.023,
+            "execution_ms": 14.738
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 21.05,
+            "client_ms": 21.531958002015017,
+            "planning_ms": 0.297,
+            "execution_ms": 20.753
+          },
+          {
+            "server_ms": 21.274,
+            "client_ms": 21.8777920017601,
+            "planning_ms": 0.303,
+            "execution_ms": 20.971
+          },
+          {
+            "server_ms": 21.057,
+            "client_ms": 21.557749998464715,
+            "planning_ms": 0.282,
+            "execution_ms": 20.775
+          },
+          {
+            "server_ms": 20.990000000000002,
+            "client_ms": 21.484582997800317,
+            "planning_ms": 0.283,
+            "execution_ms": 20.707
+          },
+          {
+            "server_ms": 20.936999999999998,
+            "client_ms": 21.466666999913286,
+            "planning_ms": 0.296,
+            "execution_ms": 20.641
+          },
+          {
+            "server_ms": 21.086,
+            "client_ms": 21.580833003099542,
+            "planning_ms": 0.282,
+            "execution_ms": 20.804
+          },
+          {
+            "server_ms": 20.958000000000002,
+            "client_ms": 21.434874994156417,
+            "planning_ms": 0.283,
+            "execution_ms": 20.675
+          },
+          {
+            "server_ms": 21.269000000000002,
+            "client_ms": 21.8063330030418,
+            "planning_ms": 0.291,
+            "execution_ms": 20.978
+          },
+          {
+            "server_ms": 21.079,
+            "client_ms": 21.588167001027614,
+            "planning_ms": 0.291,
+            "execution_ms": 20.788
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 16.223000000000003,
+            "client_ms": 16.79662500100676,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.336,
+            "client_ms": 16.911042002902832,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.284,
+            "client_ms": 16.884500000742264,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.201,
+            "client_ms": 16.77091699821176,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.324,
+            "client_ms": 16.85975000145845,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.273,
+            "client_ms": 16.853916000400204,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.208,
+            "client_ms": 16.76791700447211,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.240000000000002,
+            "client_ms": 16.786125001090113,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          },
+          {
+            "server_ms": 16.204,
+            "client_ms": 16.760874997999053,
+            "read_rows": 5000000,
+            "read_bytes": 117500000
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.235916,
+          "catalog": 0.501208,
+          "execute": 10.611875,
+          "serialize": 0.015917,
+          "logical_plan": 0.24075,
+          "physical_plan": 2.8177499999999998
+        },
+        "elapsed_ms": 14.682917,
+        "read_bytes": 5772331,
+        "read_requests": 78
+      }
+    },
+    {
+      "query": "range_filter",
+      "sql": "SELECT sum(amount) AS total FROM events WHERE id BETWEEN 2500000 AND 2501000",
+      "medians_ms": {
+        "pg_analytics": 6.643,
+        "timescaledb": 4.367,
+        "clickhouse": 1.555
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 6.843999999999999,
+            "client_ms": 7.0504579998669215,
+            "planning_ms": 0.02,
+            "execution_ms": 6.824
+          },
+          {
+            "server_ms": 6.902,
+            "client_ms": 7.077290996676311,
+            "planning_ms": 0.017,
+            "execution_ms": 6.885
+          },
+          {
+            "server_ms": 6.218,
+            "client_ms": 6.397416997060645,
+            "planning_ms": 0.016,
+            "execution_ms": 6.202
+          },
+          {
+            "server_ms": 6.369,
+            "client_ms": 6.512416999612469,
+            "planning_ms": 0.007,
+            "execution_ms": 6.362
+          },
+          {
+            "server_ms": 6.787,
+            "client_ms": 6.981416001508478,
+            "planning_ms": 0.016,
+            "execution_ms": 6.771
+          },
+          {
+            "server_ms": 6.643,
+            "client_ms": 6.826500000897795,
+            "planning_ms": 0.016,
+            "execution_ms": 6.627
+          },
+          {
+            "server_ms": 6.316,
+            "client_ms": 6.489250001322944,
+            "planning_ms": 0.015,
+            "execution_ms": 6.301
+          },
+          {
+            "server_ms": 6.727,
+            "client_ms": 6.901042004756164,
+            "planning_ms": 0.016,
+            "execution_ms": 6.711
+          },
+          {
+            "server_ms": 6.5729999999999995,
+            "client_ms": 6.761165997886565,
+            "planning_ms": 0.018,
+            "execution_ms": 6.555
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 4.421,
+            "client_ms": 4.662125000322703,
+            "planning_ms": 0.128,
+            "execution_ms": 4.293
+          },
+          {
+            "server_ms": 4.188,
+            "client_ms": 4.4355830032145604,
+            "planning_ms": 0.132,
+            "execution_ms": 4.056
+          },
+          {
+            "server_ms": 4.362,
+            "client_ms": 4.5402090036077425,
+            "planning_ms": 0.124,
+            "execution_ms": 4.238
+          },
+          {
+            "server_ms": 4.392,
+            "client_ms": 4.615332996763755,
+            "planning_ms": 0.117,
+            "execution_ms": 4.275
+          },
+          {
+            "server_ms": 4.3149999999999995,
+            "client_ms": 4.57345799804898,
+            "planning_ms": 0.167,
+            "execution_ms": 4.148
+          },
+          {
+            "server_ms": 4.435,
+            "client_ms": 4.633292002836242,
+            "planning_ms": 0.13,
+            "execution_ms": 4.305
+          },
+          {
+            "server_ms": 4.135,
+            "client_ms": 4.333874996518716,
+            "planning_ms": 0.137,
+            "execution_ms": 3.998
+          },
+          {
+            "server_ms": 4.736,
+            "client_ms": 4.9733749983715825,
+            "planning_ms": 0.125,
+            "execution_ms": 4.611
+          },
+          {
+            "server_ms": 4.367,
+            "client_ms": 4.541333997622132,
+            "planning_ms": 0.146,
+            "execution_ms": 4.221
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 1.79,
+            "client_ms": 2.2919999973964877,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.49,
+            "client_ms": 1.9478749964036979,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.4480000000000002,
+            "client_ms": 1.9170000014128163,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.858,
+            "client_ms": 2.4223750006058253,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.381,
+            "client_ms": 1.8283750032423995,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.631,
+            "client_ms": 2.1191659980104305,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.81,
+            "client_ms": 2.4124170013237745,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.415,
+            "client_ms": 1.8939170040539466,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          },
+          {
+            "server_ms": 1.555,
+            "client_ms": 2.0545000006677583,
+            "read_rows": 8192,
+            "read_bytes": 85056
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.16525,
+          "catalog": 0.3665,
+          "execute": 2.871375,
+          "serialize": 0.002,
+          "logical_plan": 0.13816699999999998,
+          "physical_plan": 2.593041
+        },
+        "elapsed_ms": 6.391458,
+        "read_bytes": 518191,
+        "read_requests": 2
+      }
+    },
+    {
+      "query": "group_1000_keys",
+      "sql": "SELECT tenant, sum(amount) AS total FROM events GROUP BY tenant ORDER BY tenant",
+      "medians_ms": {
+        "pg_analytics": 18.613,
+        "timescaledb": 21.078,
+        "clickhouse": 13.793
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 18.543999999999997,
+            "client_ms": 18.795249998220243,
+            "planning_ms": 0.025,
+            "execution_ms": 18.519
+          },
+          {
+            "server_ms": 18.279,
+            "client_ms": 18.530540997744538,
+            "planning_ms": 0.025,
+            "execution_ms": 18.254
+          },
+          {
+            "server_ms": 18.653,
+            "client_ms": 18.881875002989545,
+            "planning_ms": 0.02,
+            "execution_ms": 18.633
+          },
+          {
+            "server_ms": 18.629,
+            "client_ms": 18.812791000527795,
+            "planning_ms": 0.02,
+            "execution_ms": 18.609
+          },
+          {
+            "server_ms": 18.613,
+            "client_ms": 18.849708001653198,
+            "planning_ms": 0.023,
+            "execution_ms": 18.59
+          },
+          {
+            "server_ms": 18.741999999999997,
+            "client_ms": 18.976999999722466,
+            "planning_ms": 0.016,
+            "execution_ms": 18.726
+          },
+          {
+            "server_ms": 18.25,
+            "client_ms": 18.439999999827705,
+            "planning_ms": 0.019,
+            "execution_ms": 18.231
+          },
+          {
+            "server_ms": 18.483,
+            "client_ms": 18.7232500029495,
+            "planning_ms": 0.024,
+            "execution_ms": 18.459
+          },
+          {
+            "server_ms": 18.651,
+            "client_ms": 18.901417002780363,
+            "planning_ms": 0.022,
+            "execution_ms": 18.629
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 21.083000000000002,
+            "client_ms": 21.630999995977618,
+            "planning_ms": 0.236,
+            "execution_ms": 20.847
+          },
+          {
+            "server_ms": 21.078,
+            "client_ms": 21.66600000055041,
+            "planning_ms": 0.244,
+            "execution_ms": 20.834
+          },
+          {
+            "server_ms": 20.93,
+            "client_ms": 21.524208998016547,
+            "planning_ms": 0.243,
+            "execution_ms": 20.687
+          },
+          {
+            "server_ms": 21.071,
+            "client_ms": 21.608291994198225,
+            "planning_ms": 0.224,
+            "execution_ms": 20.847
+          },
+          {
+            "server_ms": 21.296000000000003,
+            "client_ms": 21.86391699797241,
+            "planning_ms": 0.254,
+            "execution_ms": 21.042
+          },
+          {
+            "server_ms": 21.093,
+            "client_ms": 21.659416997863445,
+            "planning_ms": 0.25,
+            "execution_ms": 20.843
+          },
+          {
+            "server_ms": 21.082,
+            "client_ms": 21.606999995128717,
+            "planning_ms": 0.242,
+            "execution_ms": 20.84
+          },
+          {
+            "server_ms": 20.839000000000002,
+            "client_ms": 21.42604200344067,
+            "planning_ms": 0.245,
+            "execution_ms": 20.594
+          },
+          {
+            "server_ms": 20.898,
+            "client_ms": 21.435374997963663,
+            "planning_ms": 0.247,
+            "execution_ms": 20.651
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 13.799000000000001,
+            "client_ms": 14.67620799667202,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.649,
+            "client_ms": 14.453041003434919,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.763,
+            "client_ms": 14.643875001638662,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.84,
+            "client_ms": 14.670999997179024,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.929,
+            "client_ms": 14.678709005238488,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.888,
+            "client_ms": 14.723332998983096,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.754000000000001,
+            "client_ms": 14.6337920014048,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.578,
+            "client_ms": 14.391291995707434,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          },
+          {
+            "server_ms": 13.793,
+            "client_ms": 14.614833002269734,
+            "read_rows": 5000000,
+            "read_bytes": 60000000
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.22020800000000001,
+          "catalog": 0.45,
+          "execute": 13.676041,
+          "serialize": 0.21312499999999998,
+          "logical_plan": 0.187333,
+          "physical_plan": 2.5357499999999997
+        },
+        "elapsed_ms": 17.557790999999998,
+        "read_bytes": 5727037,
+        "read_requests": 39
+      }
+    },
+    {
+      "query": "nullable_aggregate",
+      "sql": "SELECT count(nullable) AS n, sum(nullable) AS total FROM events",
+      "medians_ms": {
+        "pg_analytics": 10.710999999999999,
+        "timescaledb": 20.967,
+        "clickhouse": 2.296
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 10.865,
+            "client_ms": 11.088541999924928,
+            "planning_ms": 0.025,
+            "execution_ms": 10.84
+          },
+          {
+            "server_ms": 11.02,
+            "client_ms": 11.235000005399343,
+            "planning_ms": 0.026,
+            "execution_ms": 10.994
+          },
+          {
+            "server_ms": 10.819,
+            "client_ms": 11.051000001316424,
+            "planning_ms": 0.019,
+            "execution_ms": 10.8
+          },
+          {
+            "server_ms": 10.34,
+            "client_ms": 10.516083995753434,
+            "planning_ms": 0.024,
+            "execution_ms": 10.316
+          },
+          {
+            "server_ms": 10.629,
+            "client_ms": 10.845958000572864,
+            "planning_ms": 0.025,
+            "execution_ms": 10.604
+          },
+          {
+            "server_ms": 10.519,
+            "client_ms": 10.755041002994403,
+            "planning_ms": 0.026,
+            "execution_ms": 10.493
+          },
+          {
+            "server_ms": 10.732999999999999,
+            "client_ms": 10.905291004746687,
+            "planning_ms": 0.024,
+            "execution_ms": 10.709
+          },
+          {
+            "server_ms": 10.710999999999999,
+            "client_ms": 10.909542004810646,
+            "planning_ms": 0.024,
+            "execution_ms": 10.687
+          },
+          {
+            "server_ms": 10.254,
+            "client_ms": 10.460208002768923,
+            "planning_ms": 0.019,
+            "execution_ms": 10.235
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 21.343,
+            "client_ms": 21.80854199832538,
+            "planning_ms": 0.201,
+            "execution_ms": 21.142
+          },
+          {
+            "server_ms": 20.821,
+            "client_ms": 21.348709000449162,
+            "planning_ms": 0.207,
+            "execution_ms": 20.614
+          },
+          {
+            "server_ms": 20.967,
+            "client_ms": 21.421124998596497,
+            "planning_ms": 0.229,
+            "execution_ms": 20.738
+          },
+          {
+            "server_ms": 21.160999999999998,
+            "client_ms": 21.641041996190324,
+            "planning_ms": 0.208,
+            "execution_ms": 20.953
+          },
+          {
+            "server_ms": 21.159,
+            "client_ms": 21.600209001917392,
+            "planning_ms": 0.215,
+            "execution_ms": 20.944
+          },
+          {
+            "server_ms": 20.88,
+            "client_ms": 21.339291997719556,
+            "planning_ms": 0.2,
+            "execution_ms": 20.68
+          },
+          {
+            "server_ms": 20.553,
+            "client_ms": 21.005292001063935,
+            "planning_ms": 0.194,
+            "execution_ms": 20.359
+          },
+          {
+            "server_ms": 20.791,
+            "client_ms": 21.273167003528215,
+            "planning_ms": 0.201,
+            "execution_ms": 20.59
+          },
+          {
+            "server_ms": 21.124,
+            "client_ms": 21.57204199465923,
+            "planning_ms": 0.208,
+            "execution_ms": 20.916
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 2.4,
+            "client_ms": 2.892832999350503,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.391,
+            "client_ms": 2.913041003921535,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.261,
+            "client_ms": 2.7344999980414286,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.363,
+            "client_ms": 2.938332996563986,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.296,
+            "client_ms": 2.821708003466483,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.269,
+            "client_ms": 2.759499999228865,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.4099999999999997,
+            "client_ms": 2.9267499994602986,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.209,
+            "client_ms": 2.714499998546671,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          },
+          {
+            "server_ms": 2.081,
+            "client_ms": 2.5185829945257865,
+            "read_rows": 5000000,
+            "read_bytes": 25000000
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.210166,
+          "catalog": 0.484375,
+          "execute": 6.768625,
+          "serialize": 0.007917,
+          "logical_plan": 0.177292,
+          "physical_plan": 2.456125
+        },
+        "elapsed_ms": 10.381,
+        "read_bytes": 319488,
+        "read_requests": 0
+      }
+    },
+    {
+      "query": "text_filter",
+      "sql": "SELECT count(*) AS n FROM events WHERE payload LIKE '%abc%'",
+      "medians_ms": {
+        "pg_analytics": 71.095,
+        "timescaledb": 152.555,
+        "clickhouse": 60.735
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 71.75999999999999,
+            "client_ms": 72.0426249972661,
+            "planning_ms": 0.026,
+            "execution_ms": 71.734
+          },
+          {
+            "server_ms": 71.095,
+            "client_ms": 71.3839169984567,
+            "planning_ms": 0.028,
+            "execution_ms": 71.067
+          },
+          {
+            "server_ms": 59.061,
+            "client_ms": 59.34579099994153,
+            "planning_ms": 0.026,
+            "execution_ms": 59.035
+          },
+          {
+            "server_ms": 69.28,
+            "client_ms": 69.52133300364949,
+            "planning_ms": 0.027,
+            "execution_ms": 69.253
+          },
+          {
+            "server_ms": 71.33500000000001,
+            "client_ms": 71.6157499991823,
+            "planning_ms": 0.025,
+            "execution_ms": 71.31
+          },
+          {
+            "server_ms": 60.032000000000004,
+            "client_ms": 60.31049999728566,
+            "planning_ms": 0.024,
+            "execution_ms": 60.008
+          },
+          {
+            "server_ms": 72.467,
+            "client_ms": 72.69633400574094,
+            "planning_ms": 0.026,
+            "execution_ms": 72.441
+          },
+          {
+            "server_ms": 71.868,
+            "client_ms": 72.15720800013514,
+            "planning_ms": 0.027,
+            "execution_ms": 71.841
+          },
+          {
+            "server_ms": 57.970000000000006,
+            "client_ms": 58.26120900019305,
+            "planning_ms": 0.026,
+            "execution_ms": 57.944
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 152.238,
+            "client_ms": 152.80308300134493,
+            "planning_ms": 0.299,
+            "execution_ms": 151.939
+          },
+          {
+            "server_ms": 143.993,
+            "client_ms": 144.54254200245487,
+            "planning_ms": 0.286,
+            "execution_ms": 143.707
+          },
+          {
+            "server_ms": 152.555,
+            "client_ms": 153.10199999657925,
+            "planning_ms": 0.275,
+            "execution_ms": 152.28
+          },
+          {
+            "server_ms": 153.563,
+            "client_ms": 154.07924999453826,
+            "planning_ms": 0.295,
+            "execution_ms": 153.268
+          },
+          {
+            "server_ms": 143.434,
+            "client_ms": 144.0095409998321,
+            "planning_ms": 0.271,
+            "execution_ms": 143.163
+          },
+          {
+            "server_ms": 153.967,
+            "client_ms": 154.4837080000434,
+            "planning_ms": 0.298,
+            "execution_ms": 153.669
+          },
+          {
+            "server_ms": 153.802,
+            "client_ms": 154.32404100283748,
+            "planning_ms": 0.31,
+            "execution_ms": 153.492
+          },
+          {
+            "server_ms": 135.59,
+            "client_ms": 136.16295799874933,
+            "planning_ms": 0.299,
+            "execution_ms": 135.291
+          },
+          {
+            "server_ms": 154.523,
+            "client_ms": 155.00845899805427,
+            "planning_ms": 0.281,
+            "execution_ms": 154.242
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 60.842,
+            "client_ms": 61.42149999504909,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.754000000000005,
+            "client_ms": 61.32262499886565,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.735,
+            "client_ms": 61.33100000442937,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 59.763,
+            "client_ms": 60.35445800080197,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.220000000000006,
+            "client_ms": 60.80354099685792,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.862,
+            "client_ms": 61.47475000034319,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.558,
+            "client_ms": 61.14154199894983,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.54,
+            "client_ms": 61.13966599514242,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          },
+          {
+            "server_ms": 60.812,
+            "client_ms": 61.466749997634906,
+            "read_rows": 5000000,
+            "read_bytes": 11161664
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.22425,
+          "catalog": 0.758834,
+          "execute": 68.741208,
+          "serialize": 0.013166,
+          "logical_plan": 0.184,
+          "physical_plan": 2.499
+        },
+        "elapsed_ms": 72.725584,
+        "read_bytes": 89595513,
+        "read_requests": 39
+      }
+    },
+    {
+      "query": "group_100k_keys",
+      "sql": "SELECT id % 100000 AS k, sum(amount) AS total FROM events GROUP BY k ORDER BY total DESC,k LIMIT 100",
+      "medians_ms": {
+        "pg_analytics": 42.5,
+        "timescaledb": 200.52200000000002,
+        "clickhouse": 30.827
+      },
+      "samples": {
+        "pg_analytics": [
+          {
+            "server_ms": 40.639,
+            "client_ms": 40.91720799624454,
+            "planning_ms": 0.03,
+            "execution_ms": 40.609
+          },
+          {
+            "server_ms": 43.083000000000006,
+            "client_ms": 43.3463750014198,
+            "planning_ms": 0.029,
+            "execution_ms": 43.054
+          },
+          {
+            "server_ms": 41.129000000000005,
+            "client_ms": 41.40187500161119,
+            "planning_ms": 0.026,
+            "execution_ms": 41.103
+          },
+          {
+            "server_ms": 42.918,
+            "client_ms": 43.15662499720929,
+            "planning_ms": 0.028,
+            "execution_ms": 42.89
+          },
+          {
+            "server_ms": 41.162,
+            "client_ms": 41.475874997559,
+            "planning_ms": 0.028,
+            "execution_ms": 41.134
+          },
+          {
+            "server_ms": 42.5,
+            "client_ms": 42.78766599600203,
+            "planning_ms": 0.028,
+            "execution_ms": 42.472
+          },
+          {
+            "server_ms": 42.095000000000006,
+            "client_ms": 42.336083999543916,
+            "planning_ms": 0.026,
+            "execution_ms": 42.069
+          },
+          {
+            "server_ms": 43.493,
+            "client_ms": 43.782749999081716,
+            "planning_ms": 0.028,
+            "execution_ms": 43.465
+          },
+          {
+            "server_ms": 42.6,
+            "client_ms": 42.89020799478749,
+            "planning_ms": 0.027,
+            "execution_ms": 42.573
+          }
+        ],
+        "timescaledb": [
+          {
+            "server_ms": 200.52200000000002,
+            "client_ms": 201.06412500172155,
+            "planning_ms": 0.246,
+            "execution_ms": 200.276
+          },
+          {
+            "server_ms": 199.201,
+            "client_ms": 199.79916600277647,
+            "planning_ms": 0.248,
+            "execution_ms": 198.953
+          },
+          {
+            "server_ms": 203.719,
+            "client_ms": 204.24183399882168,
+            "planning_ms": 0.238,
+            "execution_ms": 203.481
+          },
+          {
+            "server_ms": 199.595,
+            "client_ms": 200.16470799600938,
+            "planning_ms": 0.249,
+            "execution_ms": 199.346
+          },
+          {
+            "server_ms": 202.18,
+            "client_ms": 202.7808749990072,
+            "planning_ms": 0.257,
+            "execution_ms": 201.923
+          },
+          {
+            "server_ms": 200.291,
+            "client_ms": 200.8616249950137,
+            "planning_ms": 0.266,
+            "execution_ms": 200.025
+          },
+          {
+            "server_ms": 206.595,
+            "client_ms": 207.1581670024898,
+            "planning_ms": 0.272,
+            "execution_ms": 206.323
+          },
+          {
+            "server_ms": 206.26600000000002,
+            "client_ms": 206.8217909982195,
+            "planning_ms": 0.264,
+            "execution_ms": 206.002
+          },
+          {
+            "server_ms": 198.925,
+            "client_ms": 199.5113329976448,
+            "planning_ms": 0.251,
+            "execution_ms": 198.674
+          }
+        ],
+        "clickhouse": [
+          {
+            "server_ms": 31.017,
+            "client_ms": 31.619166999007575,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 28.976,
+            "client_ms": 29.60341599828098,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 30.861,
+            "client_ms": 31.451582995941862,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 31.033,
+            "client_ms": 31.647959003748838,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 30.8,
+            "client_ms": 31.452458002604544,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 30.541,
+            "client_ms": 31.16487499937648,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 30.827,
+            "client_ms": 31.499832999543287,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 30.805,
+            "client_ms": 31.393667006341275,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          },
+          {
+            "server_ms": 30.932000000000002,
+            "client_ms": 31.542541000817437,
+            "read_rows": 5000000,
+            "read_bytes": 80000000
+          }
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "phases_ms": {
+          "setup": 0.23316699999999999,
+          "catalog": 0.472791,
+          "execute": 37.772459,
+          "serialize": 0.035417000000000004,
+          "logical_plan": 0.23879199999999998,
+          "physical_plan": 2.6358750000000004
+        },
+        "elapsed_ms": 41.69575,
+        "read_bytes": 20584240,
+        "read_requests": 39
+      }
+    }
+  ],
+  "postgres": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+  "timescaledb": "2.31.0",
+  "clickhouse": "26.11.1.1001",
+  "clickhouse_settings": [
+    {
+      "name": "max_threads",
+      "value": "4"
+    },
+    {
+      "name": "max_threads_min_free_memory_per_thread",
+      "value": "0"
+    },
+    {
+      "name": "max_memory_usage",
+      "value": "268435456"
+    },
+    {
+      "name": "use_query_cache",
+      "value": "0"
+    }
+  ],
+  "clickhouse_scan_pipeline": [
+    {
+      "explain": "(Expression)"
+    },
+    {
+      "explain": "ExpressionTransform"
+    },
+    {
+      "explain": "  (Aggregating)"
+    },
+    {
+      "explain": "  Resize 4 \u2192 1"
+    },
+    {
+      "explain": "    AggregatingTransform \u00d7 4"
+    },
+    {
+      "explain": "      (Expression)"
+    },
+    {
+      "explain": "      ExpressionTransform \u00d7 4"
+    },
+    {
+      "explain": "        (ReadFromMergeTree)"
+    },
+    {
+      "explain": "        MergeTreeSelect(pool: ReadPool, algorithm: Thread) \u00d7 4 0 \u2192 1"
+    }
+  ],
+  "extension_settings": {
+    "batch_size": "32768",
+    "pushdown": "on"
+  },
+  "source_sha256": {
+    "src/convert.rs": "4f8148c7147d8c8fec8c0823c31515bc3ad0db147006ea2d8fda8d33bf371fe6",
+    "src/engine.rs": "e3281d33e3c56459b6274f23ebfa277a196da2d7e41bc30f7825489df5cd17c5",
+    "src/lib.rs": "e47421995dded1657aa8dddd8d49fe1651dd116534344d5aa6378f2352669dcd",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "limitations": [
+    "Persistent psql and HTTP connection, both servers already running",
+    "PG planning plus execution vs ClickHouse elapsed; client samples use EXPLAIN output on PG so not equivalent end-to-end result latency",
+    "No query result cache; OS and database caches warm",
+    "Synthetic 5M dataset smaller than RAM, different documented physical layouts",
+    "Native macOS ClickHouse master build; no stable Linux or concurrency claim"
+  ]
+}

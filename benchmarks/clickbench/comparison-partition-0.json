@@ -1,0 +1,6300 @@
+{
+  "scope": "Official partition zero only, 1M rows; not full ClickBench",
+  "timing": "Fresh PG backend planning+execution vs persistent CH HTTP elapsed, 1 warmup then measured repetitions; warm OS caches",
+  "validation": "Ordered rows by position, exact integers/strings, float tolerance 1e-9; tie-order mismatches require investigation",
+  "repeats": 3,
+  "source_sha256": {
+    "src/convert.rs": "695ba88ccdb988bb9c61d3dd7015961f2a518390e9db8fd8712e55d9aef22e8e",
+    "src/engine.rs": "02612411ef1d0b1711f95d38c57c4dd2072c51b6ad5e9a9c2f959533a53318b9",
+    "src/lib.rs": "e47421995dded1657aa8dddd8d49fe1651dd116534344d5aa6378f2352669dcd",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "results": [
+    {
+      "number": 1,
+      "pg_sql": "SELECT COUNT(*) FROM hits;",
+      "clickhouse_sql": "SELECT COUNT(*) FROM hits;",
+      "expected": [
+        [
+          1000000
+        ]
+      ],
+      "actual": [
+        [
+          1000000
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          12.021,
+          12.408,
+          12.371
+        ],
+        "clickhouse": [
+          0.891,
+          0.504,
+          0.892
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 12.371,
+        "clickhouse": 0.891
+      }
+    },
+    {
+      "number": 2,
+      "pg_sql": "SELECT COUNT(*) FROM hits WHERE \"advengineid\" <> 0;",
+      "clickhouse_sql": "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0;",
+      "expected": [
+        [
+          14174
+        ]
+      ],
+      "actual": [
+        [
+          14174
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          13.942,
+          14.848,
+          14.166
+        ],
+        "clickhouse": [
+          0.98,
+          0.756,
+          0.929
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 14.166,
+        "clickhouse": 0.929
+      }
+    },
+    {
+      "number": 3,
+      "pg_sql": "SELECT SUM(\"advengineid\"), COUNT(*), AVG(\"resolutionwidth\") FROM hits;",
+      "clickhouse_sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits;",
+      "expected": [
+        [
+          80778,
+          1000000,
+          1604.08959
+        ]
+      ],
+      "actual": [
+        [
+          80778,
+          1000000,
+          1604.08959
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          14.975000000000001,
+          15.434000000000001,
+          14.957
+        ],
+        "clickhouse": [
+          1.721,
+          10.923,
+          1.8370000000000002
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 14.975000000000001,
+        "clickhouse": 1.8370000000000002
+      }
+    },
+    {
+      "number": 4,
+      "pg_sql": "SELECT AVG(\"userid\") FROM hits;",
+      "clickhouse_sql": "SELECT AVG(UserID) FROM hits;",
+      "expected": [
+        [
+          -2657217693603.6587
+        ]
+      ],
+      "actual": [
+        [
+          1948194877894923000
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          14.093,
+          14.264,
+          14.152
+        ],
+        "clickhouse": [
+          1.645,
+          11.946,
+          1.641
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 14.152,
+        "clickhouse": 1.645
+      }
+    },
+    {
+      "number": 5,
+      "pg_sql": "SELECT COUNT(DISTINCT \"userid\") FROM hits;",
+      "clickhouse_sql": "SELECT COUNT(DISTINCT UserID) FROM hits;",
+      "expected": [
+        [
+          79842
+        ]
+      ],
+      "actual": [
+        [
+          79842
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          17.119,
+          17.48,
+          17.162
+        ],
+        "clickhouse": [
+          2.85,
+          2.4650000000000003,
+          2.7929999999999997
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 17.162,
+        "clickhouse": 2.7929999999999997
+      }
+    },
+    {
+      "number": 6,
+      "pg_sql": "SELECT COUNT(DISTINCT \"searchphrase\") FROM hits;",
+      "clickhouse_sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM hits;",
+      "expected": [
+        [
+          18316
+        ]
+      ],
+      "actual": [
+        [
+          18316
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          20.682000000000002,
+          20.647000000000002,
+          20.689999999999998
+        ],
+        "clickhouse": [
+          3.368,
+          2.954,
+          3.3
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 20.682000000000002,
+        "clickhouse": 3.3
+      }
+    },
+    {
+      "number": 7,
+      "pg_sql": "SELECT MIN(\"eventdate\"), MAX(\"eventdate\") FROM hits;",
+      "clickhouse_sql": "SELECT MIN(EventDate), MAX(EventDate) FROM hits;",
+      "expected": [
+        [
+          "2013-07-15",
+          "2013-07-15"
+        ]
+      ],
+      "actual": [
+        [
+          "2013-07-15",
+          "2013-07-15"
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          11.356,
+          11.515,
+          11.897
+        ],
+        "clickhouse": [
+          1.613,
+          10.966,
+          1.657
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 11.515,
+        "clickhouse": 1.657
+      }
+    },
+    {
+      "number": 8,
+      "pg_sql": "SELECT \"advengineid\", COUNT(*) FROM hits WHERE \"advengineid\" <> 0 GROUP BY \"advengineid\" ORDER BY COUNT(*) DESC;",
+      "clickhouse_sql": "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC;",
+      "expected": [
+        [
+          2,
+          9543
+        ],
+        [
+          13,
+          4592
+        ],
+        [
+          52,
+          34
+        ],
+        [
+          50,
+          4
+        ],
+        [
+          28,
+          1
+        ]
+      ],
+      "actual": [
+        [
+          52,
+          34
+        ],
+        [
+          50,
+          4
+        ],
+        [
+          13,
+          4592
+        ],
+        [
+          28,
+          1
+        ],
+        [
+          2,
+          9543
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          15.832999999999998,
+          15.753,
+          15.248
+        ],
+        "clickhouse": [
+          2.176,
+          1.585,
+          2.191
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 15.753,
+        "clickhouse": 2.176
+      }
+    },
+    {
+      "number": 9,
+      "pg_sql": "SELECT \"regionid\", COUNT(DISTINCT \"userid\") AS u FROM hits GROUP BY \"regionid\" ORDER BY u DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC LIMIT 10;",
+      "expected": [
+        [
+          229,
+          27961
+        ],
+        [
+          2,
+          10413
+        ],
+        [
+          208,
+          3073
+        ],
+        [
+          1,
+          1720
+        ],
+        [
+          34,
+          1428
+        ],
+        [
+          158,
+          1110
+        ],
+        [
+          184,
+          987
+        ],
+        [
+          107,
+          966
+        ],
+        [
+          42,
+          956
+        ],
+        [
+          47,
+          943
+        ]
+      ],
+      "actual": [
+        [
+          229,
+          27961
+        ],
+        [
+          2,
+          10413
+        ],
+        [
+          208,
+          3073
+        ],
+        [
+          1,
+          1720
+        ],
+        [
+          34,
+          1428
+        ],
+        [
+          158,
+          1110
+        ],
+        [
+          184,
+          987
+        ],
+        [
+          107,
+          966
+        ],
+        [
+          42,
+          956
+        ],
+        [
+          47,
+          943
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          22.175,
+          21.935000000000002,
+          22.128
+        ],
+        "clickhouse": [
+          4.064,
+          4.005,
+          4.078
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 22.128,
+        "clickhouse": 4.064
+      }
+    },
+    {
+      "number": 10,
+      "pg_sql": "SELECT \"regionid\", SUM(\"advengineid\"), COUNT(*) AS c, AVG(\"resolutionwidth\"), COUNT(DISTINCT \"userid\") FROM hits GROUP BY \"regionid\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          229,
+          38044,
+          426435,
+          1612.7871867928288,
+          27961
+        ],
+        [
+          2,
+          12801,
+          148193,
+          1593.8708913376474,
+          10413
+        ],
+        [
+          208,
+          2673,
+          30614,
+          1490.6151107336514,
+          3073
+        ],
+        [
+          1,
+          1802,
+          28577,
+          1623.8516989187108,
+          1720
+        ],
+        [
+          34,
+          508,
+          14329,
+          1592.897201479517,
+          1428
+        ],
+        [
+          47,
+          1041,
+          13661,
+          1637.8519142083303,
+          943
+        ],
+        [
+          158,
+          78,
+          13294,
+          1576.340604784113,
+          1110
+        ],
+        [
+          7,
+          1166,
+          11679,
+          1627.319034163884,
+          647
+        ],
+        [
+          42,
+          642,
+          11547,
+          1625.601021910453,
+          956
+        ],
+        [
+          184,
+          30,
+          10157,
+          1614.6938072265432,
+          987
+        ]
+      ],
+      "actual": [
+        [
+          229,
+          38044,
+          426435,
+          1612.7871867928288,
+          27961
+        ],
+        [
+          2,
+          12801,
+          148193,
+          1593.8708913376474,
+          10413
+        ],
+        [
+          208,
+          2673,
+          30614,
+          1490.6151107336514,
+          3073
+        ],
+        [
+          1,
+          1802,
+          28577,
+          1623.8516989187108,
+          1720
+        ],
+        [
+          34,
+          508,
+          14329,
+          1592.897201479517,
+          1428
+        ],
+        [
+          47,
+          1041,
+          13661,
+          1637.8519142083303,
+          943
+        ],
+        [
+          158,
+          78,
+          13294,
+          1576.340604784113,
+          1110
+        ],
+        [
+          7,
+          1166,
+          11679,
+          1627.319034163884,
+          647
+        ],
+        [
+          42,
+          642,
+          11547,
+          1625.601021910453,
+          956
+        ],
+        [
+          184,
+          30,
+          10157,
+          1614.6938072265432,
+          987
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          29.282,
+          28.228,
+          30.558999999999997
+        ],
+        "clickhouse": [
+          6.069,
+          5.834,
+          6.908
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 29.282,
+        "clickhouse": 6.069
+      }
+    },
+    {
+      "number": 11,
+      "pg_sql": "SELECT \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+      "expected": [
+        [
+          "iPad",
+          2303
+        ],
+        [
+          "iPhone",
+          107
+        ],
+        [
+          "A500",
+          34
+        ],
+        [
+          "N8-00",
+          12
+        ],
+        [
+          "GT-P7300B",
+          12
+        ],
+        [
+          "iPho",
+          11
+        ],
+        [
+          "3110000",
+          6
+        ],
+        [
+          "IQ245Plus",
+          5
+        ],
+        [
+          "eagle75",
+          4
+        ],
+        [
+          "GT-S5830",
+          3
+        ]
+      ],
+      "actual": [
+        [
+          "iPad",
+          2303
+        ],
+        [
+          "iPhone",
+          107
+        ],
+        [
+          "A500",
+          34
+        ],
+        [
+          "GT-P7300B",
+          12
+        ],
+        [
+          "N8-00",
+          12
+        ],
+        [
+          "iPho",
+          11
+        ],
+        [
+          "3110000",
+          6
+        ],
+        [
+          "IQ245Plus",
+          5
+        ],
+        [
+          "eagle75",
+          4
+        ],
+        [
+          "GT-S5830",
+          3
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          18.448,
+          18.405,
+          18.796
+        ],
+        "clickhouse": [
+          2.815,
+          2.299,
+          2.803
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 18.448,
+        "clickhouse": 2.803
+      }
+    },
+    {
+      "number": 12,
+      "pg_sql": "SELECT \"mobilephone\", \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephone\", \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+      "expected": [
+        [
+          1,
+          "iPad",
+          1967
+        ],
+        [
+          5,
+          "iPad",
+          97
+        ],
+        [
+          7,
+          "iPad",
+          79
+        ],
+        [
+          6,
+          "iPad",
+          55
+        ],
+        [
+          6,
+          "iPhone",
+          37
+        ],
+        [
+          26,
+          "iPhone",
+          36
+        ],
+        [
+          118,
+          "A500",
+          34
+        ],
+        [
+          32,
+          "iPad",
+          29
+        ],
+        [
+          60,
+          "iPad",
+          22
+        ],
+        [
+          13,
+          "iPad",
+          12
+        ]
+      ],
+      "actual": [
+        [
+          1,
+          "iPad",
+          1967
+        ],
+        [
+          5,
+          "iPad",
+          97
+        ],
+        [
+          7,
+          "iPad",
+          79
+        ],
+        [
+          6,
+          "iPad",
+          55
+        ],
+        [
+          6,
+          "iPhone",
+          37
+        ],
+        [
+          26,
+          "iPhone",
+          36
+        ],
+        [
+          118,
+          "A500",
+          34
+        ],
+        [
+          32,
+          "iPad",
+          29
+        ],
+        [
+          60,
+          "iPad",
+          22
+        ],
+        [
+          5,
+          "N8-00",
+          12
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          19.456,
+          18.882,
+          18.791
+        ],
+        "clickhouse": [
+          3.248,
+          2.786,
+          3.16
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 18.882,
+        "clickhouse": 3.16
+      }
+    },
+    {
+      "number": 13,
+      "pg_sql": "SELECT \"searchphrase\", COUNT(*) AS c FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          4943
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+          2471
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          2026
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+          1686
+        ],
+        [
+          "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+          961
+        ],
+        [
+          "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+          788
+        ],
+        [
+          "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+          705
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0430",
+          446
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u043e\u0432\u044b\u0435 \u0432\u043e\u0434\u0438\u0442\u0435\u043b\u044c\u043d\u0430\u044f \u0431\u043e\u043b\u0433\u0430\u0440\u0438\u043d",
+          411
+        ],
+        [
+          "\u0438\u043d\u0441\u0442\u0430\u043d\u0435\u0446 \u0436\u0438\u0437\u043d\u044c",
+          391
+        ]
+      ],
+      "actual": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          4943
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+          2471
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          2026
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+          1686
+        ],
+        [
+          "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+          961
+        ],
+        [
+          "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+          788
+        ],
+        [
+          "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+          705
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0430",
+          446
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u043e\u0432\u044b\u0435 \u0432\u043e\u0434\u0438\u0442\u0435\u043b\u044c\u043d\u0430\u044f \u0431\u043e\u043b\u0433\u0430\u0440\u0438\u043d",
+          411
+        ],
+        [
+          "\u0438\u043d\u0441\u0442\u0430\u043d\u0435\u0446 \u0436\u0438\u0437\u043d\u044c",
+          391
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          22.387999999999998,
+          22.607000000000003,
+          22.294999999999998
+        ],
+        "clickhouse": [
+          5.401000000000001,
+          5.0920000000000005,
+          5.482
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 22.387999999999998,
+        "clickhouse": 5.401000000000001
+      }
+    },
+    {
+      "number": 14,
+      "pg_sql": "SELECT \"searchphrase\", COUNT(DISTINCT \"userid\") AS u FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY u DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10;",
+      "expected": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          1381
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+          678
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          658
+        ],
+        [
+          "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+          594
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+          407
+        ],
+        [
+          "\u0438\u043d\u0441\u0442\u0430\u043d\u0435\u0446 \u0436\u0438\u0437\u043d\u044c",
+          292
+        ],
+        [
+          "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+          281
+        ],
+        [
+          "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+          196
+        ],
+        [
+          "\u0440\u0435\u0446\u0435\u043f\u0442 \u0431\u043b\u0438\u043d\u043e\u043b\u0435\u043d\u0441\u043a\u0438\u0435",
+          135
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0430",
+          129
+        ]
+      ],
+      "actual": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          1381
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+          678
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          658
+        ],
+        [
+          "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+          594
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+          407
+        ],
+        [
+          "\u0438\u043d\u0441\u0442\u0430\u043d\u0435\u0446 \u0436\u0438\u0437\u043d\u044c",
+          292
+        ],
+        [
+          "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+          281
+        ],
+        [
+          "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+          196
+        ],
+        [
+          "\u0440\u0435\u0446\u0435\u043f\u0442 \u0431\u043b\u0438\u043d\u043e\u043b\u0435\u043d\u0441\u043a\u0438\u0435",
+          135
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0430",
+          129
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          27.026999999999997,
+          27.339000000000002,
+          27.745
+        ],
+        "clickhouse": [
+          6.766,
+          6.472,
+          6.54
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 27.339000000000002,
+        "clickhouse": 6.54
+      }
+    },
+    {
+      "number": 15,
+      "pg_sql": "SELECT \"searchengineid\", \"searchphrase\", COUNT(*) AS c FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          3478
+        ],
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+          1857
+        ],
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+          1682
+        ],
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          1434
+        ],
+        [
+          4,
+          "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+          959
+        ],
+        [
+          2,
+          "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+          737
+        ],
+        [
+          3,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          660
+        ],
+        [
+          2,
+          "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+          576
+        ],
+        [
+          3,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          494
+        ],
+        [
+          4,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          442
+        ]
+      ],
+      "actual": [
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          3478
+        ],
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+          1857
+        ],
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+          1682
+        ],
+        [
+          2,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          1434
+        ],
+        [
+          4,
+          "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+          959
+        ],
+        [
+          2,
+          "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+          737
+        ],
+        [
+          3,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          660
+        ],
+        [
+          2,
+          "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+          576
+        ],
+        [
+          3,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          494
+        ],
+        [
+          4,
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          442
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          24.447,
+          24.748,
+          27.152
+        ],
+        "clickhouse": [
+          6.411,
+          6.181,
+          6.702
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 24.748,
+        "clickhouse": 6.411
+      }
+    },
+    {
+      "number": 16,
+      "pg_sql": "SELECT \"userid\", COUNT(*) FROM hits GROUP BY \"userid\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10;",
+      "expected": [
+        [
+          1508127196834704092,
+          1303
+        ],
+        [
+          3205616454965152970,
+          949
+        ],
+        [
+          502693359570399458,
+          893
+        ],
+        [
+          873022393995828557,
+          876
+        ],
+        [
+          2256536417172705921,
+          695
+        ],
+        [
+          340634745528635910,
+          610
+        ],
+        [
+          72709437341035504,
+          560
+        ],
+        [
+          5705194083846317709,
+          532
+        ],
+        [
+          1257144732630861346,
+          524
+        ],
+        [
+          4885305169967046117,
+          516
+        ]
+      ],
+      "actual": [
+        [
+          1508127196834704092,
+          1303
+        ],
+        [
+          3205616454965152970,
+          949
+        ],
+        [
+          502693359570399458,
+          893
+        ],
+        [
+          873022393995828557,
+          876
+        ],
+        [
+          2256536417172705921,
+          695
+        ],
+        [
+          340634745528635910,
+          610
+        ],
+        [
+          72709437341035504,
+          560
+        ],
+        [
+          5705194083846317709,
+          532
+        ],
+        [
+          1257144732630861346,
+          524
+        ],
+        [
+          4885305169967046117,
+          516
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          20.232,
+          19.337999999999997,
+          19.495
+        ],
+        "clickhouse": [
+          4.874,
+          4.341,
+          4.621
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 19.495,
+        "clickhouse": 4.621
+      }
+    },
+    {
+      "number": 17,
+      "pg_sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits GROUP BY \"userid\", \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+      "expected": [
+        [
+          1508127196834704092,
+          "",
+          1303
+        ],
+        [
+          3205616454965152970,
+          "",
+          949
+        ],
+        [
+          502693359570399458,
+          "",
+          893
+        ],
+        [
+          873022393995828557,
+          "",
+          876
+        ],
+        [
+          2256536417172705921,
+          "",
+          695
+        ],
+        [
+          340634745528635910,
+          "",
+          610
+        ],
+        [
+          72709437341035504,
+          "",
+          560
+        ],
+        [
+          5705194083846317709,
+          "",
+          532
+        ],
+        [
+          614605011960296602,
+          "",
+          506
+        ],
+        [
+          775643969820522877,
+          "",
+          483
+        ]
+      ],
+      "actual": [
+        [
+          1508127196834704092,
+          "",
+          1303
+        ],
+        [
+          3205616454965152970,
+          "",
+          949
+        ],
+        [
+          502693359570399458,
+          "",
+          893
+        ],
+        [
+          873022393995828557,
+          "",
+          876
+        ],
+        [
+          2256536417172705921,
+          "",
+          695
+        ],
+        [
+          340634745528635910,
+          "",
+          610
+        ],
+        [
+          72709437341035504,
+          "",
+          560
+        ],
+        [
+          5705194083846317709,
+          "",
+          532
+        ],
+        [
+          614605011960296602,
+          "",
+          506
+        ],
+        [
+          775643969820522877,
+          "",
+          483
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          30.099,
+          29.578,
+          30.141000000000002
+        ],
+        "clickhouse": [
+          10.769,
+          10.673,
+          10.624
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 30.099,
+        "clickhouse": 10.673
+      }
+    },
+    {
+      "number": 18,
+      "pg_sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits GROUP BY \"userid\", \"searchphrase\" LIMIT 10;",
+      "clickhouse_sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 10;",
+      "expected": [
+        [
+          -9219796849203399214,
+          "",
+          3
+        ],
+        [
+          -9219054275930888834,
+          "",
+          1
+        ],
+        [
+          -9218024831767047585,
+          "\u0436\u0435\u043d\u0430 \u0434\u0430\u0442\u0430 \u043a\u0438\u043d\u043e\u0430\u0444\u0438\u0448\u0430 \u0430\u043d\u043a\u0435",
+          1
+        ],
+        [
+          -9214794650081452866,
+          "",
+          4
+        ],
+        [
+          -9214751021948998350,
+          "\u0430\u0432\u043e\u043c\u043e\u0441\u043a\u0432\u0430 \u0432\u0435\u0431 \u043a\u0430\u043c\u0435\u043d\u0438\u0441\u043d\u044b\u0439",
+          2
+        ],
+        [
+          -9213728704863893851,
+          "",
+          2
+        ],
+        [
+          -9213728704863893851,
+          "\u0447\u0430\u0433\u0438\u043d \u0432\u044b\u043f\u0443\u0441\u043a\u0430 \u043d\u0430 \u0432\u043e\u043b\u043d\u0430 2 \u0441\u0435\u0437\u043e\u043d 24 \u0440\u0435\u0437\u044e\u043c\u0435 \u043e\u043d\u043b\u0430\u0439\u043d",
+          2
+        ],
+        [
+          -9213106781151947221,
+          "",
+          9
+        ],
+        [
+          -9208956738506700293,
+          "",
+          2
+        ],
+        [
+          -9206351631809765116,
+          "",
+          5
+        ]
+      ],
+      "actual": [
+        [
+          191787748367597183,
+          "\u0441\u0438\u0434\u0440 \u044f\u0440\u043e\u0441\u0442\u043e\u043f\u044b \u043d\u043e\u0432\u0433\u043e\u0440\u043e\u0434",
+          1
+        ],
+        [
+          192074487396208354,
+          "",
+          42
+        ],
+        [
+          192585176794554818,
+          "",
+          13
+        ],
+        [
+          193214030932346725,
+          "",
+          71
+        ],
+        [
+          193587026584600911,
+          "",
+          2
+        ],
+        [
+          194252111193310194,
+          "\u0433\u0440\u0435\u0448\u0438\u0442",
+          1
+        ],
+        [
+          194339648823899049,
+          "",
+          1
+        ],
+        [
+          194368399724858356,
+          "",
+          166
+        ],
+        [
+          195076603504606545,
+          "",
+          2
+        ],
+        [
+          195410434381329660,
+          "",
+          1
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          28.630000000000003,
+          28.808,
+          28.797
+        ],
+        "clickhouse": [
+          2.545,
+          2.057,
+          2.555
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 28.797,
+        "clickhouse": 2.545
+      }
+    },
+    {
+      "number": 19,
+      "pg_sql": "SELECT \"userid\", extract(minute FROM \"eventtime\") AS m, \"searchphrase\", COUNT(*) FROM hits GROUP BY \"userid\", m, \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+      "expected": [
+        [
+          5216851095034646002,
+          51,
+          "",
+          80
+        ],
+        [
+          5216851095034646002,
+          52,
+          "",
+          67
+        ],
+        [
+          1074353211169645510,
+          8,
+          "",
+          37
+        ],
+        [
+          1220910554975721402,
+          13,
+          "",
+          35
+        ],
+        [
+          1074353211169645510,
+          19,
+          "",
+          34
+        ],
+        [
+          4673379180966332110,
+          0,
+          "",
+          34
+        ],
+        [
+          614605011960296602,
+          18,
+          "",
+          34
+        ],
+        [
+          502693359570399458,
+          53,
+          "",
+          33
+        ],
+        [
+          502693359570399458,
+          59,
+          "",
+          33
+        ],
+        [
+          1508127196834704092,
+          14,
+          "",
+          33
+        ]
+      ],
+      "actual": [
+        [
+          5216851095034646002,
+          51,
+          "",
+          80
+        ],
+        [
+          5216851095034646002,
+          52,
+          "",
+          67
+        ],
+        [
+          1074353211169645510,
+          8,
+          "",
+          37
+        ],
+        [
+          1220910554975721402,
+          13,
+          "",
+          35
+        ],
+        [
+          4673379180966332110,
+          0,
+          "",
+          34
+        ],
+        [
+          1074353211169645510,
+          19,
+          "",
+          34
+        ],
+        [
+          614605011960296602,
+          18,
+          "",
+          34
+        ],
+        [
+          1074353211169645510,
+          9,
+          "",
+          33
+        ],
+        [
+          502693359570399458,
+          53,
+          "",
+          33
+        ],
+        [
+          1508127196834704092,
+          14,
+          "",
+          33
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          45.058,
+          45.525,
+          44.85
+        ],
+        "clickhouse": [
+          14.49,
+          13.838,
+          14.938999999999998
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 45.058,
+        "clickhouse": 14.49
+      }
+    },
+    {
+      "number": 20,
+      "pg_sql": "SELECT \"userid\" FROM hits WHERE \"userid\" = 435090932899640449;",
+      "clickhouse_sql": "SELECT UserID FROM hits WHERE UserID = 435090932899640449;",
+      "expected": [],
+      "actual": [],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          14.501,
+          14.778,
+          14.540000000000001
+        ],
+        "clickhouse": [
+          1.161,
+          0.886,
+          1.2260000000000002
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 14.540000000000001,
+        "clickhouse": 1.161
+      }
+    },
+    {
+      "number": 21,
+      "pg_sql": "SELECT COUNT(*) FROM hits WHERE \"url\" LIKE '%google%';",
+      "clickhouse_sql": "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%';",
+      "expected": [
+        [
+          95
+        ]
+      ],
+      "actual": [
+        [
+          95
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          36.619,
+          36.845,
+          37.44
+        ],
+        "clickhouse": [
+          4.557,
+          4.401999999999999,
+          4.634
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 36.845,
+        "clickhouse": 4.557
+      }
+    },
+    {
+      "number": 22,
+      "pg_sql": "SELECT \"searchphrase\", MIN(\"url\"), COUNT(*) AS c FROM hits WHERE \"url\" LIKE '%google%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          "\u043e\u0434\u0438\u043d \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0442\u0443\u0440\u0430 \u043f\u0442\u0430\u0445\u0430\u043d\u0438 \u043d\u044e\u0448\u0438 \u0441\u043c\u043e\u0442\u0440\u0435\u0442\u044c \u043a\u0440\u0430\u0441\u0438",
+          "http://bdsm_position/2624217,2013-07-01:2013/frl-4/transport.ru/google%2F",
+          2
+        ]
+      ],
+      "actual": [
+        [
+          "\u043e\u0434\u0438\u043d \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0442\u0443\u0440\u0430 \u043f\u0442\u0430\u0445\u0430\u043d\u0438 \u043d\u044e\u0448\u0438 \u0441\u043c\u043e\u0442\u0440\u0435\u0442\u044c \u043a\u0440\u0430\u0441\u0438",
+          "http://bdsm_position/2624217,2013-07-01:2013/frl-4/transport.ru/google%2F",
+          2
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          39.266,
+          38.653,
+          39.076
+        ],
+        "clickhouse": [
+          2.6380000000000003,
+          11.024000000000001,
+          2.5460000000000003
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 39.076,
+        "clickhouse": 2.6380000000000003
+      }
+    },
+    {
+      "number": 23,
+      "pg_sql": "SELECT \"searchphrase\", MIN(\"url\"), MIN(\"title\"), COUNT(*) AS c, COUNT(DISTINCT \"userid\") FROM hits WHERE \"title\" LIKE '%Google%' AND \"url\" NOT LIKE '%.google.%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0441\u0442\u0430 \u0441 \u0440\u043e\u0443\u0437 \u0440\u0430\u044f",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          45,
+          12
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0439 \u0436\u0434 \u0432\u043e\u0440\u043e\u0436\u043d\u044b\u0435 \u043c\u043e\u0435\u043c",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          16,
+          6
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "Convent-\u043c\u0435\u043d\u0435\u043d\u0446\u0438\u0438: \u0411\u0438\u0437\u043d\u0435\u0441 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430 \u043a\u043e\u0442\u0442\u0435\u043a\u0441\u0442) \u0421\u043a\u0435\u0439\u0442\u0448\u043e\u043f Proskater.ru - \u0414\u0438\u0437\u0430\u0439\u043d\u0435\u0440) 1992 \u0433.\u0432. \u0426\u0435\u043d\u0430 \u0434\u0430\u0447\u043d\u043e\u0433\u043e \u0432\u0435\u043a\u0430 \u041a\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u0430\u043b\u0435 \u0430\u043a\u0442\u0435\u0440\u044b Google (La Charm Boxer \u0433\u0440\u0443\u043f\u043f\u0430\u0442\u0438\u0438, \u043e\u0444\u043e\u0440\u043c\u0430\u0446\u0438\u043e\u043d\u043a\u0430 NIKE TRADE-IN 6750$, (\u0433. \u0414\u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u0438\u0438 \u043e\u043d\u043b\u0430\u0439\u043d\u0438\u043a\u0438 \u2014 \u0418\u0437\u0431\u0440\u0430\u043d\u043d\u043e\u0435 \u0443\u043f\u0440\u0430\u0436\u043d\u0435\u043d\u0438\u044f - \u0438\u0433\u0440\u0430\u0442\u044c \u0438 \u0446\u0435\u043d\u0435, \u0432\u044b\u043f\u043e\u043b\u043d\u0430\u044f",
+          15,
+          9
+        ],
+        [
+          "\u0432\u0441\u043f\u043e\u043c\u0438\u0434\u043e\u0440\u044b,\u043e\u0442\u0435\u043a\u0430 \u043e\u0431\u0443\u0447\u0435\u043d\u0438\u0435 \u0441\u0442\u0435\u043a\u0430",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          10,
+          1
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          8,
+          3
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u0437\u0430\u043d\u043e\u0441\u0442\u0438\u043d\u0438\u0446\u044b",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9404194,962453/foto-904263/fotokonkurs",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          8,
+          2
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0430\u0448\u0435\u0432\u0441\u043a \u043d\u043e \u0432 \u0445\u043e\u0440\u043e\u0448\u0435\u043c \u043a\u0430\u0447\u0435\u0441\u0442\u0432\u0435",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          6,
+          3
+        ],
+        [
+          "\u0432\u0441\u043f\u043e\u043c\u0438\u0434\u043e\u0440\u044b,\u043e\u0442\u0437\u044b\u0432\u044b \u043b\u0443\u0438 \u0432\u0438\u0434\u0430\u0446\u0438\u044f",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          5,
+          2
+        ],
+        [
+          "\u043f\u043e\u0442\u0442\u0435\u043a \u043a\u0438\u0441\u043b\u043e\u0432\u0430\u044f \u043a\u043e\u043d\u044c\u044e\u043a\u0442\u0438\u0432\u043d\u043e\u0435",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          5,
+          1
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0441\u0442\u043e\u0440\u044b \u043e\u043d\u043b\u0430\u0439\u043d",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-958D-462313922.html%3Fhtml?1=1&cid=7365207260&pvno",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          5,
+          1
+        ]
+      ],
+      "actual": [
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0441\u0442\u0430 \u0441 \u0440\u043e\u0443\u0437 \u0440\u0430\u044f",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          45,
+          12
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0439 \u0436\u0434 \u0432\u043e\u0440\u043e\u0436\u043d\u044b\u0435 \u043c\u043e\u0435\u043c",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          16,
+          6
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "Convent-\u043c\u0435\u043d\u0435\u043d\u0446\u0438\u0438: \u0411\u0438\u0437\u043d\u0435\u0441 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430 \u043a\u043e\u0442\u0442\u0435\u043a\u0441\u0442) \u0421\u043a\u0435\u0439\u0442\u0448\u043e\u043f Proskater.ru - \u0414\u0438\u0437\u0430\u0439\u043d\u0435\u0440) 1992 \u0433.\u0432. \u0426\u0435\u043d\u0430 \u0434\u0430\u0447\u043d\u043e\u0433\u043e \u0432\u0435\u043a\u0430 \u041a\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u0430\u043b\u0435 \u0430\u043a\u0442\u0435\u0440\u044b Google (La Charm Boxer \u0433\u0440\u0443\u043f\u043f\u0430\u0442\u0438\u0438, \u043e\u0444\u043e\u0440\u043c\u0430\u0446\u0438\u043e\u043d\u043a\u0430 NIKE TRADE-IN 6750$, (\u0433. \u0414\u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u0438\u0438 \u043e\u043d\u043b\u0430\u0439\u043d\u0438\u043a\u0438 \u2014 \u0418\u0437\u0431\u0440\u0430\u043d\u043d\u043e\u0435 \u0443\u043f\u0440\u0430\u0436\u043d\u0435\u043d\u0438\u044f - \u0438\u0433\u0440\u0430\u0442\u044c \u0438 \u0446\u0435\u043d\u0435, \u0432\u044b\u043f\u043e\u043b\u043d\u0430\u044f",
+          15,
+          9
+        ],
+        [
+          "\u0432\u0441\u043f\u043e\u043c\u0438\u0434\u043e\u0440\u044b,\u043e\u0442\u0435\u043a\u0430 \u043e\u0431\u0443\u0447\u0435\u043d\u0438\u0435 \u0441\u0442\u0435\u043a\u0430",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          10,
+          1
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          8,
+          3
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u0437\u0430\u043d\u043e\u0441\u0442\u0438\u043d\u0438\u0446\u044b",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9404194,962453/foto-904263/fotokonkurs",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          8,
+          2
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0430\u0448\u0435\u0432\u0441\u043a \u043d\u043e \u0432 \u0445\u043e\u0440\u043e\u0448\u0435\u043c \u043a\u0430\u0447\u0435\u0441\u0442\u0432\u0435",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          6,
+          3
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0441\u0442\u043e\u0440\u044b \u043e\u043d\u043b\u0430\u0439\u043d",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-958D-462313922.html%3Fhtml?1=1&cid=7365207260&pvno",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          5,
+          1
+        ],
+        [
+          "\u0432\u0441\u043f\u043e\u043c\u0438\u0434\u043e\u0440\u044b,\u043e\u0442\u0437\u044b\u0432\u044b \u043b\u0443\u0438 \u0432\u0438\u0434\u0430\u0446\u0438\u044f",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          5,
+          2
+        ],
+        [
+          "\u043f\u043e\u0442\u0442\u0435\u043a \u043a\u0438\u0441\u043b\u043e\u0432\u0430\u044f \u043a\u043e\u043d\u044c\u044e\u043a\u0442\u0438\u0432\u043d\u043e\u0435",
+          "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+          "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+          5,
+          1
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          83.762,
+          83.205,
+          84.381
+        ],
+        "clickhouse": [
+          12.458,
+          20.802999999999997,
+          12.136
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 83.762,
+        "clickhouse": 12.458
+      }
+    },
+    {
+      "number": 24,
+      "pg_sql": "SELECT * FROM hits WHERE \"url\" LIKE '%google%' ORDER BY \"eventtime\" LIMIT 10;",
+      "clickhouse_sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10;",
+      "expected": [
+        [
+          5856761623345613087,
+          1,
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+          1,
+          "2013-07-14 20:03:13",
+          "2013-07-15",
+          62,
+          1662956071,
+          33,
+          737388493531663261,
+          0,
+          44,
+          5,
+          "http://irr.ru/index.php?showalbum/login-maris?sle=1297/?itemsg/d78072,95742.122918/hormor.kiev.ua/all/resident%2F5.0 (company/calculate.google.ru/search=1&target_0=yestered/main/news.ru/forum/top/resident%2F537.36 (KHTML, like Gecko) Chrome%2F27.0.1453.116 Safari%2F&sr=http://afisha.mail/16979/detail.ru/1.5199f9/bd54a6acf5-863323167&op_category_id=9640891%26ad%3D839322%26width%3D278885%26bid%3D2788840&pvno=2&evlg=VC,1;VL,541;IC,192356435/women.aspx#locale=ru&cE=trudnyj",
+          "http://state=19945206/foto-4/login-2006/makumiroshoowbiz/photo4533&order",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1368,
+          554,
+          37,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          22,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          1781923,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1035,
+          987,
+          135,
+          "2013-07-15 08:20:23",
+          4,
+          1,
+          16561,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          9123146090114127052,
+          "http%25253Dad.adriver.ru/chev/view/%D0%B5%20-%20bonprix.ru/search?text=%D1%8C%D0%B8%D0%BB%D0%BC%D0%BB%D1%8C%D0%B0%D0%BD%D0%B8%D1%82%D0%BC%20%D1%83%D1%81%D1%88%D0%B9%D0%BC%D0%BD%20%D1%83%D0%B0%D0%B8&where=all&filmId=4&sq=%25&submit_btn=%D0%B0%D0%B0%D1%80%D0%94%D0%B5%D1%80%D0%B5%D0%BE%20%D0%BE%D1%80%D0%BE%D0%9F%D0%B3%D0%B8%D0%B5%D0%BD%D1%80%D1%80%D1%82%D0%BB%D0%BD%D0%9A%D1%8B%D1%80%D0%BA%D0%9C%D0%BE%D0%BB%D0%BD%D0%B8%D0%B8%D0%B0%D1%8B%D0",
+          300338745,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15 02:49:26",
+          31,
+          1,
+          2,
+          0,
+          9,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          621,
+          1,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2679795232796104122,
+          -5495771028051340248,
+          0
+        ],
+        [
+          5642186719302103400,
+          1,
+          "Wildberries.ru \u2013 \u0418\u043d\u0442\u0435\u0440\u043d\u0435\u0442-\u043c\u0430\u0433\u0430\u0437\u0438\u043d\u0435 \u0410\u0432\u0442\u043e\u043f\u043e\u0438\u0441\u043a \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 (Mad Wax, The Like Feature \u0412\u0438\u0432\u0430\u0440\u043a\u0430 \u0441",
+          1,
+          "2013-07-14 20:08:25",
+          "2013-07-15",
+          38,
+          693678962,
+          7,
+          832672783979993999,
+          0,
+          2,
+          5,
+          "https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic",
+          "http://tambov.irr.ru/kategory_id=19420501pa405O4/",
+          0,
+          10282,
+          995,
+          15014,
+          519,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          1975756,
+          -1,
+          0,
+          "",
+          0,
+          1,
+          1369,
+          936,
+          135,
+          "2013-07-15 11:26:26",
+          0,
+          0,
+          0,
+          0,
+          "windows-1251;charset",
+          1601,
+          0,
+          0,
+          0,
+          6790921537755634610,
+          "",
+          532061222,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-14 21:08:47",
+          31,
+          2,
+          2,
+          15983,
+          47,
+          928483209,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2736134842390696647,
+          -5144962513904770511,
+          0
+        ],
+        [
+          5816099920965546798,
+          1,
+          "Wildberries.ru \u2013 \u0418\u043d\u0442\u0435\u0440\u043d\u0435\u0442-\u043c\u0430\u0433\u0430\u0437\u0438\u043d\u0435 \u0410\u0432\u0442\u043e\u043f\u043e\u0438\u0441\u043a \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 (Mad Wax, The Like Feature \u0412\u0438\u0432\u0430\u0440\u043a\u0430 \u0441",
+          1,
+          "2013-07-14 20:08:25",
+          "2013-07-15",
+          38,
+          693678962,
+          7,
+          832672783979993999,
+          0,
+          2,
+          5,
+          "https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic",
+          "http://tambov.irr.ru/kategory_id=19420501pa405O4/",
+          1,
+          10282,
+          995,
+          15014,
+          519,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          1975756,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1369,
+          936,
+          135,
+          "2013-07-15 11:26:26",
+          0,
+          0,
+          0,
+          0,
+          "windows-1251;charset",
+          1601,
+          0,
+          0,
+          0,
+          6790921537755634610,
+          "",
+          532061222,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-14 21:08:47",
+          31,
+          2,
+          2,
+          15983,
+          52,
+          928483209,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          228,
+          76,
+          166,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2736134842390696647,
+          -5144962513904770511,
+          0
+        ],
+        [
+          7685648394301400768,
+          1,
+          "\u041c\u043e\u0438 \u043a\u0430\u043c\u043f\u0430\u043d\u0438\u0438 \u0432 \u043c\u0430\u0433\u0430\u0437\u0438\u043d",
+          1,
+          "2013-07-14 20:18:55",
+          "2013-07-15",
+          62,
+          1700560340,
+          229,
+          973901199298668253,
+          0,
+          2,
+          5,
+          "http://svetlants/4369363/26/3/page_type=canalog285_1.html#msg12912219/page.googleBR",
+          "http://state=19945206/foto-4/login-2006/makumirostova.ru/GameMain.aspx?letter=Newsling_me_my_value_many",
+          0,
+          10813,
+          952,
+          0,
+          216,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2164656,
+          5,
+          0,
+          "",
+          0,
+          0,
+          1654,
+          936,
+          135,
+          "2013-07-15 16:51:53",
+          0,
+          0,
+          0,
+          0,
+          "windows",
+          1601,
+          1,
+          0,
+          0,
+          8956753423705230965,
+          "",
+          414668497,
+          0,
+          0,
+          0,
+          1,
+          0,
+          "5",
+          "2013-07-14 20:54:35",
+          31,
+          1,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          3900,
+          17,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -1743817035504669092,
+          6171603152480032341,
+          0
+        ],
+        [
+          4649371611520026744,
+          1,
+          "\u041c\u043e\u0438 \u043a\u0430\u043c\u043f\u0430\u043d\u0438\u0438 \u0432 \u043c\u0430\u0433\u0430\u0437\u0438\u043d",
+          1,
+          "2013-07-14 20:19:01",
+          "2013-07-15",
+          62,
+          1700560340,
+          229,
+          973901199298668253,
+          0,
+          2,
+          5,
+          "http://svetlants/4369363/26/3/page_type=canalog285_1.html#msg12912219/page.googleBR",
+          "http://state=19945206/foto-4/login-2006/makumirostova.ru/GameMain.aspx?letter=Newsling_me_my_value_many",
+          0,
+          10813,
+          952,
+          0,
+          216,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2164656,
+          5,
+          0,
+          "",
+          0,
+          0,
+          1654,
+          936,
+          135,
+          "2013-07-15 16:51:58",
+          0,
+          0,
+          0,
+          0,
+          "windows",
+          1601,
+          1,
+          0,
+          0,
+          8956753423705230965,
+          "",
+          414668497,
+          0,
+          0,
+          0,
+          1,
+          0,
+          "5",
+          "2013-07-14 20:54:41",
+          31,
+          1,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          3900,
+          17,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -1743817035504669092,
+          6171603152480032341,
+          0
+        ],
+        [
+          6556965995079484770,
+          1,
+          "\u0431\u0430\u0441\u0441\u0435\u00bb \u203a MR7.ru#photoedro. \u0426\u0432\u0435\u0442 \u0441\u0438\u043d\u0438\u0439. \u0415\u0441\u0442\u044c \u0438\u043b\u0438 \u0431/\u0443, \u0446\u0432\u0435\u0442 \u0447\u0435\u0440\u043d\u044b\u0435",
+          1,
+          "2013-07-14 21:51:03",
+          "2013-07-15",
+          62,
+          1607652597,
+          229,
+          1548560678646906842,
+          0,
+          44,
+          3,
+          "http://irr.ru/index.php?showalbum/login-siezona-prinimu-na-brietielkakh-2%2F%2Fwwwww.googleuser=lera-polnija/3464128192/1/?cat=0&auth=0&user/63898.jpg.html?items_perryjpottelfoto.kurortmag.ru/search?text=windroid",
+          "http://state=19945206/foto-4/login-marka=89&model=0&s_yers=200&brandsearch?filmId=6i05206/1.html?1=1&cid=577&oki=1&option=base.ru/combarovskaya-obl/talker-pub-46e9-400d22adf2976&text=\u0431\u0438\u043e\u043f\u0430\u0442\u044b&sll=10641_blank",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1750,
+          938,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          3994967,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1115,
+          970,
+          135,
+          "2013-07-14 22:50:43",
+          0,
+          0,
+          0,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8608490788370705490,
+          "",
+          42603055,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-14 23:11:45",
+          0,
+          0,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          1455,
+          59,
+          181,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          525137449274760863,
+          549315316365573634,
+          0
+        ],
+        [
+          7121853442383447326,
+          0,
+          "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+          1,
+          "2013-07-14 22:11:22",
+          "2013-07-15",
+          62,
+          1983786426,
+          211,
+          715003537659978536,
+          0,
+          44,
+          3,
+          "http://irr.ru/index.php?showalbum/login-jekrjuch_21_21019463#nav_state.google.ru/start=235431964&num=s57140736132382108416",
+          "http://state=19945206/foto-4/login-dress/sell/retail.ru/yandex.php/board/search",
+          1,
+          10813,
+          952,
+          9500,
+          520,
+          1996,
+          1781,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2917201,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1261,
+          921,
+          135,
+          "2013-07-15 09:01:50",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8341779966257745210,
+          "",
+          218397903,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15 03:12:21",
+          0,
+          0,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          388,
+          24,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -377756471121369433,
+          3892450405813824794,
+          0
+        ],
+        [
+          5713826993848947331,
+          0,
+          "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+          1,
+          "2013-07-14 22:11:34",
+          "2013-07-15",
+          62,
+          1983786426,
+          211,
+          715003537659978536,
+          0,
+          44,
+          3,
+          "http://irr.ru/index.php?showalbum/login-jekrjuch_21_21019463#nav_state.google.ru/start=235431964&num=s57140736132382108416",
+          "http://state=19945206/foto-4/login-dress/sell/retail.ru/yandex.php/board/search",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1996,
+          1781,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2917201,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1261,
+          921,
+          135,
+          "2013-07-15 09:02:04",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8341779966257745210,
+          "",
+          511610880,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15 03:12:36",
+          0,
+          0,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          283,
+          5,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -377756471121369433,
+          3892450405813824794,
+          0
+        ],
+        [
+          8896084869010742218,
+          1,
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+          1,
+          "2013-07-14 22:55:36",
+          "2013-07-15",
+          62,
+          -2031954841,
+          229,
+          2200636520071736679,
+          0,
+          2,
+          5,
+          "http://irr.ru/index.php?showalbum/list=0&auto_car=0&auth=0&driver.ru%2Fproduct_brands[]=google-AppleWebKit%2F537.22&he=9000&price_ot=&price_ot=&price",
+          "http://state=19945206/foto-4/login-2006/makumiroshoowbiz/down%2Fholodilnik.ru/76568/",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          4124858,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1509,
+          770,
+          135,
+          "2013-07-15 11:02:07",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8935292601238307559,
+          "",
+          113728902,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15 16:38:21",
+          31,
+          0,
+          2,
+          27,
+          139,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          5885,
+          4,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2257173736865703734,
+          -6884575271718738841,
+          0
+        ],
+        [
+          5901375477503871871,
+          1,
+          "",
+          1,
+          "2013-07-14 22:59:22",
+          "2013-07-15",
+          59,
+          -345513905,
+          229,
+          8847014163651132045,
+          0,
+          44,
+          3,
+          "http://kurort/SINA, ADRIAN - PLAYERS-MIRACLE-REECT-THONY, BOB-FIREBALL LAKE, ROGERS-FAR EAST (EPISODE%3DfdSMzAwfeSNDAwNTIzNA%26url%3D//ads--googleusers",
+          "https://google.com/fee=\u043c\u0435\u043d\u044c\u0448\u0435",
+          0,
+          14550,
+          952,
+          9500,
+          520,
+          1250,
+          730,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2095433,
+          1,
+          0,
+          "",
+          0,
+          0,
+          484,
+          123,
+          135,
+          "2013-07-15 19:34:13",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          6422051822573226718,
+          "http://slovarenda/model=0&sf=1&tech=%D0%BB%D0%B1%D0%B0%D1%85%25253D278885%25253D661%2C700%20(compatible%3B%20U%3B%20.NET4.0C%3B%20%D0%B8%D0%B0%D0%BE%D0%B8/%D0%BB%D1%8C%D0%B4%D0%B0%D1%81%D0%B8&op_categories=20&pt=b&pd=6&pvno=2&evlg=VC,4;VL,199;IC,10899865",
+          553223013,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "g",
+          "2013-07-15 18:35:22",
+          31,
+          1,
+          3,
+          2812,
+          0,
+          -636626896,
+          54581,
+          -1,
+          14,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          337,
+          1,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -2731499718001795595,
+          -9195911304778208355,
+          0
+        ]
+      ],
+      "actual": [
+        [
+          5856761623345613087,
+          1,
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+          1,
+          "2013-07-14T20:03:13",
+          "2013-07-15",
+          62,
+          1662956071,
+          33,
+          737388493531663261,
+          0,
+          44,
+          5,
+          "http://irr.ru/index.php?showalbum/login-maris?sle=1297/?itemsg/d78072,95742.122918/hormor.kiev.ua/all/resident%2F5.0 (company/calculate.google.ru/search=1&target_0=yestered/main/news.ru/forum/top/resident%2F537.36 (KHTML, like Gecko) Chrome%2F27.0.1453.116 Safari%2F&sr=http://afisha.mail/16979/detail.ru/1.5199f9/bd54a6acf5-863323167&op_category_id=9640891%26ad%3D839322%26width%3D278885%26bid%3D2788840&pvno=2&evlg=VC,1;VL,541;IC,192356435/women.aspx#locale=ru&cE=trudnyj",
+          "http://state=19945206/foto-4/login-2006/makumiroshoowbiz/photo4533&order",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1368,
+          554,
+          37,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          22,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          1781923,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1035,
+          987,
+          135,
+          "2013-07-15T08:20:23",
+          4,
+          1,
+          16561,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          9123146090114127052,
+          "http%25253Dad.adriver.ru/chev/view/%D0%B5%20-%20bonprix.ru/search?text=%D1%8C%D0%B8%D0%BB%D0%BC%D0%BB%D1%8C%D0%B0%D0%BD%D0%B8%D1%82%D0%BC%20%D1%83%D1%81%D1%88%D0%B9%D0%BC%D0%BD%20%D1%83%D0%B0%D0%B8&where=all&filmId=4&sq=%25&submit_btn=%D0%B0%D0%B0%D1%80%D0%94%D0%B5%D1%80%D0%B5%D0%BE%20%D0%BE%D1%80%D0%BE%D0%9F%D0%B3%D0%B8%D0%B5%D0%BD%D1%80%D1%80%D1%82%D0%BB%D0%BD%D0%9A%D1%8B%D1%80%D0%BA%D0%9C%D0%BE%D0%BB%D0%BD%D0%B8%D0%B8%D0%B0%D1%8B%D0",
+          300338745,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15T02:49:26",
+          31,
+          1,
+          2,
+          0,
+          9,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          621,
+          1,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2679795232796104122,
+          -5495771028051340248,
+          0
+        ],
+        [
+          5816099920965546798,
+          1,
+          "Wildberries.ru \u2013 \u0418\u043d\u0442\u0435\u0440\u043d\u0435\u0442-\u043c\u0430\u0433\u0430\u0437\u0438\u043d\u0435 \u0410\u0432\u0442\u043e\u043f\u043e\u0438\u0441\u043a \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 (Mad Wax, The Like Feature \u0412\u0438\u0432\u0430\u0440\u043a\u0430 \u0441",
+          1,
+          "2013-07-14T20:08:25",
+          "2013-07-15",
+          38,
+          693678962,
+          7,
+          832672783979993999,
+          0,
+          2,
+          5,
+          "https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic",
+          "http://tambov.irr.ru/kategory_id=19420501pa405O4/",
+          1,
+          10282,
+          995,
+          15014,
+          519,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          1975756,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1369,
+          936,
+          135,
+          "2013-07-15T11:26:26",
+          0,
+          0,
+          0,
+          0,
+          "windows-1251;charset",
+          1601,
+          0,
+          0,
+          0,
+          6790921537755634610,
+          "",
+          532061222,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-14T21:08:47",
+          31,
+          2,
+          2,
+          15983,
+          52,
+          928483209,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          228,
+          76,
+          166,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2736134842390696647,
+          -5144962513904770511,
+          0
+        ],
+        [
+          5642186719302103400,
+          1,
+          "Wildberries.ru \u2013 \u0418\u043d\u0442\u0435\u0440\u043d\u0435\u0442-\u043c\u0430\u0433\u0430\u0437\u0438\u043d\u0435 \u0410\u0432\u0442\u043e\u043f\u043e\u0438\u0441\u043a \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 (Mad Wax, The Like Feature \u0412\u0438\u0432\u0430\u0440\u043a\u0430 \u0441",
+          1,
+          "2013-07-14T20:08:25",
+          "2013-07-15",
+          38,
+          693678962,
+          7,
+          832672783979993999,
+          0,
+          2,
+          5,
+          "https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic",
+          "http://tambov.irr.ru/kategory_id=19420501pa405O4/",
+          0,
+          10282,
+          995,
+          15014,
+          519,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          1975756,
+          -1,
+          0,
+          "",
+          0,
+          1,
+          1369,
+          936,
+          135,
+          "2013-07-15T11:26:26",
+          0,
+          0,
+          0,
+          0,
+          "windows-1251;charset",
+          1601,
+          0,
+          0,
+          0,
+          6790921537755634610,
+          "",
+          532061222,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-14T21:08:47",
+          31,
+          2,
+          2,
+          15983,
+          47,
+          928483209,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2736134842390696647,
+          -5144962513904770511,
+          0
+        ],
+        [
+          7685648394301400768,
+          1,
+          "\u041c\u043e\u0438 \u043a\u0430\u043c\u043f\u0430\u043d\u0438\u0438 \u0432 \u043c\u0430\u0433\u0430\u0437\u0438\u043d",
+          1,
+          "2013-07-14T20:18:55",
+          "2013-07-15",
+          62,
+          1700560340,
+          229,
+          973901199298668253,
+          0,
+          2,
+          5,
+          "http://svetlants/4369363/26/3/page_type=canalog285_1.html#msg12912219/page.googleBR",
+          "http://state=19945206/foto-4/login-2006/makumirostova.ru/GameMain.aspx?letter=Newsling_me_my_value_many",
+          0,
+          10813,
+          952,
+          0,
+          216,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2164656,
+          5,
+          0,
+          "",
+          0,
+          0,
+          1654,
+          936,
+          135,
+          "2013-07-15T16:51:53",
+          0,
+          0,
+          0,
+          0,
+          "windows",
+          1601,
+          1,
+          0,
+          0,
+          8956753423705230965,
+          "",
+          414668497,
+          0,
+          0,
+          0,
+          1,
+          0,
+          "5",
+          "2013-07-14T20:54:35",
+          31,
+          1,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          3900,
+          17,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -1743817035504669092,
+          6171603152480032341,
+          0
+        ],
+        [
+          4649371611520026744,
+          1,
+          "\u041c\u043e\u0438 \u043a\u0430\u043c\u043f\u0430\u043d\u0438\u0438 \u0432 \u043c\u0430\u0433\u0430\u0437\u0438\u043d",
+          1,
+          "2013-07-14T20:19:01",
+          "2013-07-15",
+          62,
+          1700560340,
+          229,
+          973901199298668253,
+          0,
+          2,
+          5,
+          "http://svetlants/4369363/26/3/page_type=canalog285_1.html#msg12912219/page.googleBR",
+          "http://state=19945206/foto-4/login-2006/makumirostova.ru/GameMain.aspx?letter=Newsling_me_my_value_many",
+          0,
+          10813,
+          952,
+          0,
+          216,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2164656,
+          5,
+          0,
+          "",
+          0,
+          0,
+          1654,
+          936,
+          135,
+          "2013-07-15T16:51:58",
+          0,
+          0,
+          0,
+          0,
+          "windows",
+          1601,
+          1,
+          0,
+          0,
+          8956753423705230965,
+          "",
+          414668497,
+          0,
+          0,
+          0,
+          1,
+          0,
+          "5",
+          "2013-07-14T20:54:41",
+          31,
+          1,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          3900,
+          17,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -1743817035504669092,
+          6171603152480032341,
+          0
+        ],
+        [
+          6556965995079484770,
+          1,
+          "\u0431\u0430\u0441\u0441\u0435\u00bb \u203a MR7.ru#photoedro. \u0426\u0432\u0435\u0442 \u0441\u0438\u043d\u0438\u0439. \u0415\u0441\u0442\u044c \u0438\u043b\u0438 \u0431/\u0443, \u0446\u0432\u0435\u0442 \u0447\u0435\u0440\u043d\u044b\u0435",
+          1,
+          "2013-07-14T21:51:03",
+          "2013-07-15",
+          62,
+          1607652597,
+          229,
+          1548560678646906842,
+          0,
+          44,
+          3,
+          "http://irr.ru/index.php?showalbum/login-siezona-prinimu-na-brietielkakh-2%2F%2Fwwwww.googleuser=lera-polnija/3464128192/1/?cat=0&auth=0&user/63898.jpg.html?items_perryjpottelfoto.kurortmag.ru/search?text=windroid",
+          "http://state=19945206/foto-4/login-marka=89&model=0&s_yers=200&brandsearch?filmId=6i05206/1.html?1=1&cid=577&oki=1&option=base.ru/combarovskaya-obl/talker-pub-46e9-400d22adf2976&text=\u0431\u0438\u043e\u043f\u0430\u0442\u044b&sll=10641_blank",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1750,
+          938,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          3994967,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1115,
+          970,
+          135,
+          "2013-07-14T22:50:43",
+          0,
+          0,
+          0,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8608490788370705490,
+          "",
+          42603055,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-14T23:11:45",
+          0,
+          0,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          1455,
+          59,
+          181,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          525137449274760863,
+          549315316365573634,
+          0
+        ],
+        [
+          7121853442383447326,
+          0,
+          "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+          1,
+          "2013-07-14T22:11:22",
+          "2013-07-15",
+          62,
+          1983786426,
+          211,
+          715003537659978536,
+          0,
+          44,
+          3,
+          "http://irr.ru/index.php?showalbum/login-jekrjuch_21_21019463#nav_state.google.ru/start=235431964&num=s57140736132382108416",
+          "http://state=19945206/foto-4/login-dress/sell/retail.ru/yandex.php/board/search",
+          1,
+          10813,
+          952,
+          9500,
+          520,
+          1996,
+          1781,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2917201,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1261,
+          921,
+          135,
+          "2013-07-15T09:01:50",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8341779966257745210,
+          "",
+          218397903,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15T03:12:21",
+          0,
+          0,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          388,
+          24,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -377756471121369433,
+          3892450405813824794,
+          0
+        ],
+        [
+          5713826993848947331,
+          0,
+          "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+          1,
+          "2013-07-14T22:11:34",
+          "2013-07-15",
+          62,
+          1983786426,
+          211,
+          715003537659978536,
+          0,
+          44,
+          3,
+          "http://irr.ru/index.php?showalbum/login-jekrjuch_21_21019463#nav_state.google.ru/start=235431964&num=s57140736132382108416",
+          "http://state=19945206/foto-4/login-dress/sell/retail.ru/yandex.php/board/search",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1996,
+          1781,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2917201,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1261,
+          921,
+          135,
+          "2013-07-15T09:02:04",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8341779966257745210,
+          "",
+          511610880,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15T03:12:36",
+          0,
+          0,
+          0,
+          0,
+          0,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          283,
+          5,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -377756471121369433,
+          3892450405813824794,
+          0
+        ],
+        [
+          8896084869010742218,
+          1,
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+          1,
+          "2013-07-14T22:55:36",
+          "2013-07-15",
+          62,
+          -2031954841,
+          229,
+          2200636520071736679,
+          0,
+          2,
+          5,
+          "http://irr.ru/index.php?showalbum/list=0&auto_car=0&auth=0&driver.ru%2Fproduct_brands[]=google-AppleWebKit%2F537.22&he=9000&price_ot=&price_ot=&price",
+          "http://state=19945206/foto-4/login-2006/makumiroshoowbiz/down%2Fholodilnik.ru/76568/",
+          0,
+          10813,
+          952,
+          9500,
+          520,
+          1638,
+          1658,
+          37,
+          15,
+          13,
+          "800",
+          0,
+          0,
+          31,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          4124858,
+          -1,
+          0,
+          "",
+          0,
+          0,
+          1509,
+          770,
+          135,
+          "2013-07-15T11:02:07",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          8935292601238307559,
+          "",
+          113728902,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "5",
+          "2013-07-15T16:38:21",
+          31,
+          0,
+          2,
+          27,
+          139,
+          1547096432,
+          -1,
+          -1,
+          -1,
+          "S0",
+          "\ufffd\f",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          5885,
+          4,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          2257173736865703734,
+          -6884575271718738841,
+          0
+        ],
+        [
+          5901375477503871871,
+          1,
+          "",
+          1,
+          "2013-07-14T22:59:22",
+          "2013-07-15",
+          59,
+          -345513905,
+          229,
+          8847014163651132045,
+          0,
+          44,
+          3,
+          "http://kurort/SINA, ADRIAN - PLAYERS-MIRACLE-REECT-THONY, BOB-FIREBALL LAKE, ROGERS-FAR EAST (EPISODE%3DfdSMzAwfeSNDAwNTIzNA%26url%3D//ads--googleusers",
+          "https://google.com/fee=\u043c\u0435\u043d\u044c\u0448\u0435",
+          0,
+          14550,
+          952,
+          9500,
+          520,
+          1250,
+          730,
+          23,
+          15,
+          7,
+          "700",
+          0,
+          0,
+          17,
+          "D\ufffd",
+          1,
+          1,
+          0,
+          0,
+          "",
+          "",
+          2095433,
+          1,
+          0,
+          "",
+          0,
+          0,
+          484,
+          123,
+          135,
+          "2013-07-15T19:34:13",
+          4,
+          1,
+          31337,
+          0,
+          "windows",
+          1601,
+          0,
+          0,
+          0,
+          6422051822573226718,
+          "http://slovarenda/model=0&sf=1&tech=%D0%BB%D0%B1%D0%B0%D1%85%25253D278885%25253D661%2C700%20(compatible%3B%20U%3B%20.NET4.0C%3B%20%D0%B8%D0%B0%D0%BE%D0%B8/%D0%BB%D1%8C%D0%B4%D0%B0%D1%81%D0%B8&op_categories=20&pt=b&pd=6&pvno=2&evlg=VC,4;VL,199;IC,10899865",
+          553223013,
+          0,
+          0,
+          0,
+          0,
+          0,
+          "g",
+          "2013-07-15T18:35:22",
+          31,
+          1,
+          3,
+          2812,
+          0,
+          -636626896,
+          54581,
+          -1,
+          14,
+          "S0",
+          "h1",
+          "",
+          "",
+          0,
+          0,
+          0,
+          0,
+          337,
+          1,
+          0,
+          0,
+          "",
+          0,
+          "",
+          "NH\u001c",
+          0,
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          0,
+          -2731499718001795595,
+          -9195911304778208355,
+          0
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          70.833,
+          71.219,
+          74.384
+        ],
+        "clickhouse": [
+          40.109,
+          38.915,
+          45.03
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 71.219,
+        "clickhouse": 40.109
+      }
+    },
+    {
+      "number": 25,
+      "pg_sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\" LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10;",
+      "expected": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443"
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443"
+        ]
+      ],
+      "actual": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+        ],
+        [
+          "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          22.494999999999997,
+          23.133,
+          23.273
+        ],
+        "clickhouse": [
+          3.37,
+          2.9650000000000003,
+          3.062
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 23.133,
+        "clickhouse": 3.062
+      }
+    },
+    {
+      "number": 26,
+      "pg_sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"searchphrase\" LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10;",
+      "expected": [
+        [
+          "'exis disco ryder injected cuda 7269"
+        ],
+        [
+          "'kbnyjuj gjhnf gtgthm vfibys row 3 \u0441\u0442\u0430\u0432\u0435"
+        ],
+        [
+          "'kbnyjuj gjhnf gtgthm vfibys row 3 \u0441\u0442\u0430\u0432\u0435"
+        ],
+        [
+          "'kbnyst exfcnm vekmnbdfhrf"
+        ],
+        [
+          "'kbnyst exfcnm vekmnbdfhrf"
+        ],
+        [
+          "(http://kommedium=cpc&utm_source=main \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0434"
+        ],
+        [
+          "+100 \u0434\u0438\u0437\u0435\u043b\u044c\u043a\u0430\u0442\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0441\u0442\u043e\u0439"
+        ],
+        [
+          "+100 \u0434\u0438\u0437\u0435\u043b\u044c\u043a\u0430\u0442\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0441\u0442\u043e\u0439"
+        ],
+        [
+          "+100500 4.5 \u043e\u0442\u0437\u044b\u0432\u044b"
+        ],
+        [
+          "+100500 4.5 \u043e\u0442\u0437\u044b\u0432\u044b"
+        ]
+      ],
+      "actual": [
+        [
+          "'exis disco ryder injected cuda 7269"
+        ],
+        [
+          "'kbnyjuj gjhnf gtgthm vfibys row 3 \u0441\u0442\u0430\u0432\u0435"
+        ],
+        [
+          "'kbnyjuj gjhnf gtgthm vfibys row 3 \u0441\u0442\u0430\u0432\u0435"
+        ],
+        [
+          "'kbnyst exfcnm vekmnbdfhrf"
+        ],
+        [
+          "'kbnyst exfcnm vekmnbdfhrf"
+        ],
+        [
+          "(http://kommedium=cpc&utm_source=main \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0434"
+        ],
+        [
+          "+100 \u0434\u0438\u0437\u0435\u043b\u044c\u043a\u0430\u0442\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0441\u0442\u043e\u0439"
+        ],
+        [
+          "+100 \u0434\u0438\u0437\u0435\u043b\u044c\u043a\u0430\u0442\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0441\u0442\u043e\u0439"
+        ],
+        [
+          "+100500 4.5 \u043e\u0442\u0437\u044b\u0432\u044b"
+        ],
+        [
+          "+100500 4.5 \u043e\u0442\u0437\u044b\u0432\u044b"
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          19.631999999999998,
+          19.903,
+          19.412000000000003
+        ],
+        "clickhouse": [
+          3.277,
+          2.968,
+          3.311
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 19.631999999999998,
+        "clickhouse": 3.277
+      }
+    },
+    {
+      "number": 27,
+      "pg_sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\", \"searchphrase\" LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10;",
+      "expected": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+        ],
+        [
+          "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+        ]
+      ],
+      "actual": [
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+        ],
+        [
+          "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+        ],
+        [
+          "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+        ],
+        [
+          "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          24.134999999999998,
+          24.649,
+          24.261
+        ],
+        "clickhouse": [
+          3.249,
+          2.7950000000000004,
+          3.296
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 24.261,
+        "clickhouse": 3.249
+      }
+    },
+    {
+      "number": 28,
+      "pg_sql": "SELECT \"counterid\", AVG(octet_length(\"url\")) AS l, COUNT(*) AS c FROM hits WHERE \"url\" <> '' GROUP BY \"counterid\" HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "clickhouse_sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "expected": [
+        [
+          62,
+          94.04974722820991,
+          413812
+        ],
+        [
+          38,
+          76.43665636016307,
+          507770
+        ]
+      ],
+      "actual": [
+        [
+          62,
+          94.04974722820992,
+          413812
+        ],
+        [
+          38,
+          76.43665636016307,
+          507770
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          38.457,
+          38.093,
+          37.254
+        ],
+        "clickhouse": [
+          3.945,
+          12.471,
+          3.85
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 38.093,
+        "clickhouse": 3.945
+      }
+    },
+    {
+      "number": 29,
+      "pg_sql": "SELECT REGEXP_REPLACE(\"referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "clickhouse_sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "expected": [
+        [
+          "state=19945206",
+          107.02823551483694,
+          287829,
+          "http://state=19945206/foto-4/login%20NoTs3M&where=all&filmId=u8aGGqtWs3M&where=all&server=sc.cheloveplanet.ru/forum.little&categoriya/muzhskaya_istory.com/demii-malchik_148_4055074241537][to]=&input_activalry: A Love&where=all&text=\u043a\u0443\u043f\u0438\u0442\u044c florer&aktion/loansert \u043f\u0435\u0440\u0435\u0432\u043e\u0437\u043e\u0431\u043d\u043e\u0441\u0442\u0438&site_id=197&text=\u0434\u043e\u0431\u0430\u0432\u044c   \u043b\u0430\u0437\u0435\u0440\u043d\u043e\u0433\u043e\u0440\u0441\u043a\u0438\u0439  \u0442\u0430\u0439\u0441\u043a\u0430\u044f \u043f\u043e\u043b\u0443\u043f\u0430\u044f \u0430\u0432\u0442\u043e\u043c\u043e\u0431\u0438\u043b\u044c\u043d\u0438\u043a\u0430&v=1414-resp_desyachnyeprague"
+        ],
+        [
+          "tambov.irr.ru",
+          77.98700519338128,
+          308277,
+          "http://tambov.irr.ru/0/c1/tgFtaeLDK0yb01A7xvQF08sjCFqQxn51"
+        ]
+      ],
+      "actual": [
+        [
+          "state=19945206",
+          107.02601224350823,
+          287826,
+          "http://state=19945206/foto-4/login%20NoTs3M&where=all&filmId=u8aGGqtWs3M&where=all&server=sc.cheloveplanet.ru/forum.little&categoriya/muzhskaya_istory.com/demii-malchik_148_4055074241537][to]=&input_activalry: A Love&where=all&text=\u043a\u0443\u043f\u0438\u0442\u044c florer&aktion/loansert \u043f\u0435\u0440\u0435\u0432\u043e\u0437\u043e\u0431\u043d\u043e\u0441\u0442\u0438&site_id=197&text=\u0434\u043e\u0431\u0430\u0432\u044c   \u043b\u0430\u0437\u0435\u0440\u043d\u043e\u0433\u043e\u0440\u0441\u043a\u0438\u0439  \u0442\u0430\u0439\u0441\u043a\u0430\u044f \u043f\u043e\u043b\u0443\u043f\u0430\u044f \u0430\u0432\u0442\u043e\u043c\u043e\u0431\u0438\u043b\u044c\u043d\u0438\u043a\u0430&v=1414-resp_desyachnyeprague"
+        ],
+        [
+          "tambov.irr.ru",
+          77.98700519338128,
+          308277,
+          "http://tambov.irr.ru/0/c1/tgFtaeLDK0yb01A7xvQF08sjCFqQxn51"
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          462.649,
+          461.303,
+          461.202
+        ],
+        "clickhouse": [
+          23.053,
+          29.903,
+          21.39
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 461.303,
+        "clickhouse": 23.053
+      }
+    },
+    {
+      "number": 30,
+      "pg_sql": "SELECT SUM(\"resolutionwidth\"), SUM(\"resolutionwidth\" + 1), SUM(\"resolutionwidth\" + 2), SUM(\"resolutionwidth\" + 3), SUM(\"resolutionwidth\" + 4), SUM(\"resolutionwidth\" + 5), SUM(\"resolutionwidth\" + 6), SUM(\"resolutionwidth\" + 7), SUM(\"resolutionwidth\" + 8), SUM(\"resolutionwidth\" + 9), SUM(\"resolutionwidth\" + 10), SUM(\"resolutionwidth\" + 11), SUM(\"resolutionwidth\" + 12), SUM(\"resolutionwidth\" + 13), SUM(\"resolutionwidth\" + 14), SUM(\"resolutionwidth\" + 15), SUM(\"resolutionwidth\" + 16), SUM(\"resolutionwidth\" + 17), SUM(\"resolutionwidth\" + 18), SUM(\"resolutionwidth\" + 19), SUM(\"resolutionwidth\" + 20), SUM(\"resolutionwidth\" + 21), SUM(\"resolutionwidth\" + 22), SUM(\"resolutionwidth\" + 23), SUM(\"resolutionwidth\" + 24), SUM(\"resolutionwidth\" + 25), SUM(\"resolutionwidth\" + 26), SUM(\"resolutionwidth\" + 27), SUM(\"resolutionwidth\" + 28), SUM(\"resolutionwidth\" + 29), SUM(\"resolutionwidth\" + 30), SUM(\"resolutionwidth\" + 31), SUM(\"resolutionwidth\" + 32), SUM(\"resolutionwidth\" + 33), SUM(\"resolutionwidth\" + 34), SUM(\"resolutionwidth\" + 35), SUM(\"resolutionwidth\" + 36), SUM(\"resolutionwidth\" + 37), SUM(\"resolutionwidth\" + 38), SUM(\"resolutionwidth\" + 39), SUM(\"resolutionwidth\" + 40), SUM(\"resolutionwidth\" + 41), SUM(\"resolutionwidth\" + 42), SUM(\"resolutionwidth\" + 43), SUM(\"resolutionwidth\" + 44), SUM(\"resolutionwidth\" + 45), SUM(\"resolutionwidth\" + 46), SUM(\"resolutionwidth\" + 47), SUM(\"resolutionwidth\" + 48), SUM(\"resolutionwidth\" + 49), SUM(\"resolutionwidth\" + 50), SUM(\"resolutionwidth\" + 51), SUM(\"resolutionwidth\" + 52), SUM(\"resolutionwidth\" + 53), SUM(\"resolutionwidth\" + 54), SUM(\"resolutionwidth\" + 55), SUM(\"resolutionwidth\" + 56), SUM(\"resolutionwidth\" + 57), SUM(\"resolutionwidth\" + 58), SUM(\"resolutionwidth\" + 59), SUM(\"resolutionwidth\" + 60), SUM(\"resolutionwidth\" + 61), SUM(\"resolutionwidth\" + 62), SUM(\"resolutionwidth\" + 63), SUM(\"resolutionwidth\" + 64), SUM(\"resolutionwidth\" + 65), SUM(\"resolutionwidth\" + 66), SUM(\"resolutionwidth\" + 67), SUM(\"resolutionwidth\" + 68), SUM(\"resolutionwidth\" + 69), SUM(\"resolutionwidth\" + 70), SUM(\"resolutionwidth\" + 71), SUM(\"resolutionwidth\" + 72), SUM(\"resolutionwidth\" + 73), SUM(\"resolutionwidth\" + 74), SUM(\"resolutionwidth\" + 75), SUM(\"resolutionwidth\" + 76), SUM(\"resolutionwidth\" + 77), SUM(\"resolutionwidth\" + 78), SUM(\"resolutionwidth\" + 79), SUM(\"resolutionwidth\" + 80), SUM(\"resolutionwidth\" + 81), SUM(\"resolutionwidth\" + 82), SUM(\"resolutionwidth\" + 83), SUM(\"resolutionwidth\" + 84), SUM(\"resolutionwidth\" + 85), SUM(\"resolutionwidth\" + 86), SUM(\"resolutionwidth\" + 87), SUM(\"resolutionwidth\" + 88), SUM(\"resolutionwidth\" + 89) FROM hits;",
+      "clickhouse_sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM hits;",
+      "expected": [
+        [
+          1604089590,
+          1605089590,
+          1606089590,
+          1607089590,
+          1608089590,
+          1609089590,
+          1610089590,
+          1611089590,
+          1612089590,
+          1613089590,
+          1614089590,
+          1615089590,
+          1616089590,
+          1617089590,
+          1618089590,
+          1619089590,
+          1620089590,
+          1621089590,
+          1622089590,
+          1623089590,
+          1624089590,
+          1625089590,
+          1626089590,
+          1627089590,
+          1628089590,
+          1629089590,
+          1630089590,
+          1631089590,
+          1632089590,
+          1633089590,
+          1634089590,
+          1635089590,
+          1636089590,
+          1637089590,
+          1638089590,
+          1639089590,
+          1640089590,
+          1641089590,
+          1642089590,
+          1643089590,
+          1644089590,
+          1645089590,
+          1646089590,
+          1647089590,
+          1648089590,
+          1649089590,
+          1650089590,
+          1651089590,
+          1652089590,
+          1653089590,
+          1654089590,
+          1655089590,
+          1656089590,
+          1657089590,
+          1658089590,
+          1659089590,
+          1660089590,
+          1661089590,
+          1662089590,
+          1663089590,
+          1664089590,
+          1665089590,
+          1666089590,
+          1667089590,
+          1668089590,
+          1669089590,
+          1670089590,
+          1671089590,
+          1672089590,
+          1673089590,
+          1674089590,
+          1675089590,
+          1676089590,
+          1677089590,
+          1678089590,
+          1679089590,
+          1680089590,
+          1681089590,
+          1682089590,
+          1683089590,
+          1684089590,
+          1685089590,
+          1686089590,
+          1687089590,
+          1688089590,
+          1689089590,
+          1690089590,
+          1691089590,
+          1692089590,
+          1693089590
+        ]
+      ],
+      "actual": [
+        [
+          1604089590,
+          1605089590,
+          1606089590,
+          1607089590,
+          1608089590,
+          1609089590,
+          1610089590,
+          1611089590,
+          1612089590,
+          1613089590,
+          1614089590,
+          1615089590,
+          1616089590,
+          1617089590,
+          1618089590,
+          1619089590,
+          1620089590,
+          1621089590,
+          1622089590,
+          1623089590,
+          1624089590,
+          1625089590,
+          1626089590,
+          1627089590,
+          1628089590,
+          1629089590,
+          1630089590,
+          1631089590,
+          1632089590,
+          1633089590,
+          1634089590,
+          1635089590,
+          1636089590,
+          1637089590,
+          1638089590,
+          1639089590,
+          1640089590,
+          1641089590,
+          1642089590,
+          1643089590,
+          1644089590,
+          1645089590,
+          1646089590,
+          1647089590,
+          1648089590,
+          1649089590,
+          1650089590,
+          1651089590,
+          1652089590,
+          1653089590,
+          1654089590,
+          1655089590,
+          1656089590,
+          1657089590,
+          1658089590,
+          1659089590,
+          1660089590,
+          1661089590,
+          1662089590,
+          1663089590,
+          1664089590,
+          1665089590,
+          1666089590,
+          1667089590,
+          1668089590,
+          1669089590,
+          1670089590,
+          1671089590,
+          1672089590,
+          1673089590,
+          1674089590,
+          1675089590,
+          1676089590,
+          1677089590,
+          1678089590,
+          1679089590,
+          1680089590,
+          1681089590,
+          1682089590,
+          1683089590,
+          1684089590,
+          1685089590,
+          1686089590,
+          1687089590,
+          1688089590,
+          1689089590,
+          1690089590,
+          1691089590,
+          1692089590,
+          1693089590
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          32.315999999999995,
+          33.132,
+          33.922
+        ],
+        "clickhouse": [
+          9.461,
+          539.282,
+          9.091999999999999
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 33.132,
+        "clickhouse": 9.461
+      }
+    },
+    {
+      "number": 31,
+      "pg_sql": "SELECT \"searchengineid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          2,
+          1124827693,
+          180,
+          90,
+          1734.088888888889
+        ],
+        [
+          2,
+          1090700661,
+          72,
+          34,
+          1410.3333333333333
+        ],
+        [
+          2,
+          1600523122,
+          55,
+          21,
+          1368
+        ],
+        [
+          2,
+          1388696273,
+          54,
+          27,
+          1893.3703703703704
+        ],
+        [
+          89,
+          1608608493,
+          53,
+          23,
+          1368
+        ],
+        [
+          2,
+          2117869668,
+          47,
+          19,
+          1638
+        ],
+        [
+          2,
+          1294197925,
+          46,
+          24,
+          1638
+        ],
+        [
+          2,
+          711074589,
+          44,
+          22,
+          1750
+        ],
+        [
+          2,
+          1644736651,
+          44,
+          22,
+          1368
+        ],
+        [
+          2,
+          1332033259,
+          44,
+          22,
+          1368
+        ]
+      ],
+      "actual": [
+        [
+          2,
+          1124827693,
+          180,
+          90,
+          1734.088888888889
+        ],
+        [
+          2,
+          1090700661,
+          72,
+          34,
+          1410.3333333333333
+        ],
+        [
+          2,
+          1600523122,
+          55,
+          21,
+          1368.0
+        ],
+        [
+          2,
+          1388696273,
+          54,
+          27,
+          1893.3703703703704
+        ],
+        [
+          89,
+          1608608493,
+          53,
+          23,
+          1368.0
+        ],
+        [
+          2,
+          2117869668,
+          47,
+          19,
+          1638.0
+        ],
+        [
+          2,
+          1294197925,
+          46,
+          24,
+          1638.0
+        ],
+        [
+          2,
+          1332033259,
+          44,
+          22,
+          1368.0
+        ],
+        [
+          2,
+          1644736651,
+          44,
+          22,
+          1368.0
+        ],
+        [
+          4,
+          -1579207735,
+          44,
+          22,
+          1638.0
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          30.804,
+          31.147,
+          31.147
+        ],
+        "clickhouse": [
+          5.77,
+          14.51,
+          5.5
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 31.147,
+        "clickhouse": 5.77
+      }
+    },
+    {
+      "number": 32,
+      "pg_sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          5319720602261668336,
+          1527771348,
+          1,
+          1,
+          1625
+        ],
+        [
+          6125904947444613668,
+          1325817566,
+          1,
+          0,
+          1917
+        ],
+        [
+          7501946303008725726,
+          1320087367,
+          1,
+          0,
+          1368
+        ],
+        [
+          8576000369298265037,
+          -202129728,
+          1,
+          1,
+          1828
+        ],
+        [
+          6836277129175577245,
+          -1394198446,
+          1,
+          0,
+          1917
+        ],
+        [
+          5733651620034517483,
+          859690797,
+          1,
+          0,
+          1917
+        ],
+        [
+          8694888815305854454,
+          1884701189,
+          1,
+          1,
+          1368
+        ],
+        [
+          7981500577059181760,
+          -384980442,
+          1,
+          0,
+          1368
+        ],
+        [
+          5956325194589721135,
+          1259635564,
+          1,
+          1,
+          1638
+        ],
+        [
+          5204803213255833601,
+          1869027746,
+          1,
+          1,
+          1750
+        ]
+      ],
+      "actual": [
+        [
+          8213777257529858200,
+          -1232791381,
+          1,
+          0,
+          1750.0
+        ],
+        [
+          4903278910157611352,
+          314699922,
+          1,
+          0,
+          1368.0
+        ],
+        [
+          5776879382835747991,
+          -1426983631,
+          1,
+          0,
+          1368.0
+        ],
+        [
+          5944427010840254870,
+          1142550193,
+          1,
+          0,
+          1368.0
+        ],
+        [
+          6779004157558009554,
+          -1374570453,
+          1,
+          0,
+          1638.0
+        ],
+        [
+          7332940410382586925,
+          -860276170,
+          1,
+          0,
+          1368.0
+        ],
+        [
+          6101458987287458675,
+          -608867022,
+          1,
+          0,
+          1368.0
+        ],
+        [
+          6820919797620208869,
+          1763889519,
+          1,
+          0,
+          1990.0
+        ],
+        [
+          6023832742850760355,
+          793047820,
+          1,
+          0,
+          1368.0
+        ],
+        [
+          5540547749448699185,
+          -1973222127,
+          1,
+          0,
+          1996.0
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          36.958999999999996,
+          35.287,
+          35.613
+        ],
+        "clickhouse": [
+          9.211,
+          8.58,
+          8.552000000000001
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 35.613,
+        "clickhouse": 8.58
+      }
+    },
+    {
+      "number": 33,
+      "pg_sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          7119917784617862396,
+          2102602511,
+          1,
+          0,
+          1917
+        ],
+        [
+          5381011156043086307,
+          1781089803,
+          1,
+          0,
+          1750
+        ],
+        [
+          7512089221923218516,
+          1946887981,
+          1,
+          0,
+          2038
+        ],
+        [
+          7379898482448241903,
+          1608234859,
+          1,
+          0,
+          1368
+        ],
+        [
+          5789606803979484854,
+          2056008444,
+          1,
+          1,
+          1828
+        ],
+        [
+          6787817841702857639,
+          -583340410,
+          1,
+          1,
+          1638
+        ],
+        [
+          5072542294834039177,
+          834864873,
+          1,
+          0,
+          1828
+        ],
+        [
+          5897753590349805179,
+          1852934819,
+          1,
+          1,
+          1638
+        ],
+        [
+          6040820890765284162,
+          -1689537417,
+          1,
+          1,
+          2038
+        ],
+        [
+          9080913243008195633,
+          2089118130,
+          1,
+          0,
+          1750
+        ]
+      ],
+      "actual": [
+        [
+          5528265843557369156,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          5001494043515850384,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          8067828457818858376,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          7889744121697224600,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          6211763948256149126,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          6027472856012669095,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          6043740151163392592,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          9222081818617291037,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          7081972006946347250,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ],
+        [
+          7028212652976963574,
+          1819562962,
+          1,
+          0,
+          1996.0
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          43.35,
+          42.724999999999994,
+          43.86
+        ],
+        "clickhouse": [
+          12.235,
+          12.055,
+          12.312999999999999
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 43.35,
+        "clickhouse": 12.235
+      }
+    },
+    {
+      "number": 34,
+      "pg_sql": "SELECT \"url\", COUNT(*) AS c FROM hits GROUP BY \"url\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+          58976
+        ],
+        [
+          "http://komme%2F27.0.1453.116",
+          29585
+        ],
+        [
+          "https://produkty%2Fproduct",
+          11464
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+          10480
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          10128
+        ],
+        [
+          "http://irr.ru/index.php",
+          7758
+        ],
+        [
+          "https://produkty%2F",
+          6649
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login",
+          6141
+        ],
+        [
+          "https://produkty/kurortmag",
+          5764
+        ],
+        [
+          "https://produkty%2Fpulove.ru/album/login",
+          5495
+        ]
+      ],
+      "actual": [
+        [
+          "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+          58976
+        ],
+        [
+          "http://komme%2F27.0.1453.116",
+          29585
+        ],
+        [
+          "https://produkty%2Fproduct",
+          11464
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+          10480
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          10128
+        ],
+        [
+          "http://irr.ru/index.php",
+          7758
+        ],
+        [
+          "https://produkty%2F",
+          6649
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login",
+          6141
+        ],
+        [
+          "https://produkty/kurortmag",
+          5764
+        ],
+        [
+          "https://produkty%2Fpulove.ru/album/login",
+          5495
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          53.75,
+          51.300999999999995,
+          54.702999999999996
+        ],
+        "clickhouse": [
+          21.937,
+          20.247,
+          21.048000000000002
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 53.75,
+        "clickhouse": 21.048000000000002
+      }
+    },
+    {
+      "number": 35,
+      "pg_sql": "SELECT 1, \"url\", COUNT(*) AS c FROM hits GROUP BY 1, \"url\" ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+          58976
+        ],
+        [
+          1,
+          "http://komme%2F27.0.1453.116",
+          29585
+        ],
+        [
+          1,
+          "https://produkty%2Fproduct",
+          11464
+        ],
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+          10480
+        ],
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          10128
+        ],
+        [
+          1,
+          "http://irr.ru/index.php",
+          7758
+        ],
+        [
+          1,
+          "https://produkty%2F",
+          6649
+        ],
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login",
+          6141
+        ],
+        [
+          1,
+          "https://produkty/kurortmag",
+          5764
+        ],
+        [
+          1,
+          "https://produkty%2Fpulove.ru/album/login",
+          5495
+        ]
+      ],
+      "actual": [
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+          58976
+        ],
+        [
+          1,
+          "http://komme%2F27.0.1453.116",
+          29585
+        ],
+        [
+          1,
+          "https://produkty%2Fproduct",
+          11464
+        ],
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+          10480
+        ],
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          10128
+        ],
+        [
+          1,
+          "http://irr.ru/index.php",
+          7758
+        ],
+        [
+          1,
+          "https://produkty%2F",
+          6649
+        ],
+        [
+          1,
+          "http://irr.ru/index.php?showalbum/login",
+          6141
+        ],
+        [
+          1,
+          "https://produkty/kurortmag",
+          5764
+        ],
+        [
+          1,
+          "https://produkty%2Fpulove.ru/album/login",
+          5495
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          52.299,
+          52.75,
+          52.235
+        ],
+        "clickhouse": [
+          20.668,
+          19.819,
+          20.657999999999998
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 52.299,
+        "clickhouse": 20.657999999999998
+      }
+    },
+    {
+      "number": 36,
+      "pg_sql": "SELECT \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3, COUNT(*) AS c FROM hits GROUP BY \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3 ORDER BY c DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10;",
+      "expected": [
+        [
+          -267589304,
+          -267589305,
+          -267589306,
+          -267589307,
+          1733
+        ],
+        [
+          -1064396353,
+          -1064396354,
+          -1064396355,
+          -1064396356,
+          1604
+        ],
+        [
+          2113746632,
+          2113746631,
+          2113746630,
+          2113746629,
+          1552
+        ],
+        [
+          -1071668921,
+          -1071668922,
+          -1071668923,
+          -1071668924,
+          1544
+        ],
+        [
+          2127211172,
+          2127211171,
+          2127211170,
+          2127211169,
+          1485
+        ],
+        [
+          1700560340,
+          1700560339,
+          1700560338,
+          1700560337,
+          1311
+        ],
+        [
+          657371700,
+          657371699,
+          657371698,
+          657371697,
+          1199
+        ],
+        [
+          1992394514,
+          1992394513,
+          1992394512,
+          1992394511,
+          1015
+        ],
+        [
+          1450638336,
+          1450638335,
+          1450638334,
+          1450638333,
+          1015
+        ],
+        [
+          1503108906,
+          1503108905,
+          1503108904,
+          1503108903,
+          990
+        ]
+      ],
+      "actual": [
+        [
+          -267589304,
+          -267589305,
+          -267589306,
+          -267589307,
+          1733
+        ],
+        [
+          -1064396353,
+          -1064396354,
+          -1064396355,
+          -1064396356,
+          1604
+        ],
+        [
+          2113746632,
+          2113746631,
+          2113746630,
+          2113746629,
+          1552
+        ],
+        [
+          -1071668921,
+          -1071668922,
+          -1071668923,
+          -1071668924,
+          1544
+        ],
+        [
+          2127211172,
+          2127211171,
+          2127211170,
+          2127211169,
+          1485
+        ],
+        [
+          1700560340,
+          1700560339,
+          1700560338,
+          1700560337,
+          1311
+        ],
+        [
+          657371700,
+          657371699,
+          657371698,
+          657371697,
+          1199
+        ],
+        [
+          1992394514,
+          1992394513,
+          1992394512,
+          1992394511,
+          1015
+        ],
+        [
+          1450638336,
+          1450638335,
+          1450638334,
+          1450638333,
+          1015
+        ],
+        [
+          1503108906,
+          1503108905,
+          1503108904,
+          1503108903,
+          990
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          23.696,
+          23.819,
+          23.731
+        ],
+        "clickhouse": [
+          4.714,
+          4.418,
+          4.798
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 23.731,
+        "clickhouse": 4.714
+      }
+    },
+    {
+      "number": 37,
+      "pg_sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"url\" <> '' GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10;",
+      "expected": [
+        [
+          "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+          56539
+        ],
+        [
+          "http://komme%2F27.0.1453.116",
+          28824
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+          10325
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          9650
+        ],
+        [
+          "http://irr.ru/index.php",
+          7530
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login",
+          6032
+        ],
+        [
+          "http://komme%2F27.0.1453.116 Safari%2F5.0 (compatible; MSIE 9.0;",
+          4271
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kupalnik",
+          2476
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert27256.html_params",
+          2300
+        ],
+        [
+          "http://komme%2F27.0.1453.116 Safari",
+          1612
+        ]
+      ],
+      "actual": [
+        [
+          "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+          56539
+        ],
+        [
+          "http://komme%2F27.0.1453.116",
+          28824
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+          10325
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          9650
+        ],
+        [
+          "http://irr.ru/index.php",
+          7530
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login",
+          6032
+        ],
+        [
+          "http://komme%2F27.0.1453.116 Safari%2F5.0 (compatible; MSIE 9.0;",
+          4271
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kupalnik",
+          2476
+        ],
+        [
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert27256.html_params",
+          2300
+        ],
+        [
+          "http://komme%2F27.0.1453.116 Safari",
+          1612
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          54.749,
+          56.656,
+          55.611
+        ],
+        "clickhouse": [
+          16.299,
+          16.144,
+          16.375
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 55.611,
+        "clickhouse": 16.299
+      }
+    },
+    {
+      "number": 38,
+      "pg_sql": "SELECT \"title\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"title\" <> '' GROUP BY \"title\" ORDER BY PageViews DESC LIMIT 10;",
+      "clickhouse_sql": "SELECT Title, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10;",
+      "expected": [
+        [
+          "\u0422\u0435\u0441\u0442 (\u0420\u043e\u0441\u0441\u0438\u044f) - \u042f\u043d\u0434\u0435\u043a\u0441",
+          67550
+        ],
+        [
+          "\u0428\u0430\u0440\u0430\u0440\u0430\u0439), \u0412\u044b\u0431\u0440\u0430\u0442\u044c! - \u043e\u0431\u0441\u0443\u0436\u0434\u0430\u044e\u0442\u0441\u044f \u043d\u0430 \u0433\u043e\u043b\u0434: \u0428\u043e\u0443\u0431\u0438\u0437 - \u0421\u0432\u043e\u0431\u043e\u0434\u043d\u0430\u044f \u0438\u0441\u0442\u043e\u0440\u0438\u0441",
+          46675
+        ],
+        [
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+          46530
+        ],
+        [
+          "\u0411\u0440\u044e\u043a\u0438 New Era H (\u0410\u0441\u0443\u0441) 258 \u043e\u0431\u0449\u0430\u044f \u0432\u044b\u043f\u043b\u0430\u0442\u043e\u043a, \u0433\u043e\u0440\u0448\u0435\u0447\u043d\u044b\u043c\u0438",
+          21167
+        ],
+        [
+          "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+          13432
+        ],
+        [
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a (\u0420\u043e\u0441\u0441\u0438\u044f) - \u042f\u043d\u0434\u0435\u043a\u0441.\u0412\u0438\u0434\u0435\u043e",
+          8260
+        ],
+        [
+          "AUTO.ria.ua \u2122 - \u0410\u043f\u043f\u0435\u0440",
+          8116
+        ],
+        [
+          "Dave and Hotpoint sport \u2013 \u0441\u0430\u043c\u044b\u0435 \u0432\u0435\u0449\u0438\u0435",
+          7867
+        ],
+        [
+          "OWAProfessign), \u043f\u0440\u043e\u0434\u0430\u0442\u044c",
+          5755
+        ],
+        [
+          "\u0422\u0440\u0443\u0441\u0438 - \u0428\u043e\u0443\u0431\u0438\u0437",
+          5692
+        ]
+      ],
+      "actual": [
+        [
+          "\u0422\u0435\u0441\u0442 (\u0420\u043e\u0441\u0441\u0438\u044f) - \u042f\u043d\u0434\u0435\u043a\u0441",
+          67550
+        ],
+        [
+          "\u0428\u0430\u0440\u0430\u0440\u0430\u0439), \u0412\u044b\u0431\u0440\u0430\u0442\u044c! - \u043e\u0431\u0441\u0443\u0436\u0434\u0430\u044e\u0442\u0441\u044f \u043d\u0430 \u0433\u043e\u043b\u0434: \u0428\u043e\u0443\u0431\u0438\u0437 - \u0421\u0432\u043e\u0431\u043e\u0434\u043d\u0430\u044f \u0438\u0441\u0442\u043e\u0440\u0438\u0441",
+          46675
+        ],
+        [
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+          46530
+        ],
+        [
+          "\u0411\u0440\u044e\u043a\u0438 New Era H (\u0410\u0441\u0443\u0441) 258 \u043e\u0431\u0449\u0430\u044f \u0432\u044b\u043f\u043b\u0430\u0442\u043e\u043a, \u0433\u043e\u0440\u0448\u0435\u0447\u043d\u044b\u043c\u0438",
+          21167
+        ],
+        [
+          "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+          13432
+        ],
+        [
+          "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a (\u0420\u043e\u0441\u0441\u0438\u044f) - \u042f\u043d\u0434\u0435\u043a\u0441.\u0412\u0438\u0434\u0435\u043e",
+          8260
+        ],
+        [
+          "AUTO.ria.ua \u2122 - \u0410\u043f\u043f\u0435\u0440",
+          8116
+        ],
+        [
+          "Dave and Hotpoint sport \u2013 \u0441\u0430\u043c\u044b\u0435 \u0432\u0435\u0449\u0438\u0435",
+          7867
+        ],
+        [
+          "OWAProfessign), \u043f\u0440\u043e\u0434\u0430\u0442\u044c",
+          5755
+        ],
+        [
+          "\u0422\u0440\u0443\u0441\u0438 - \u0428\u043e\u0443\u0431\u0438\u0437",
+          5692
+        ]
+      ],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          65.466,
+          64.818,
+          64.87100000000001
+        ],
+        "clickhouse": [
+          11.075,
+          11.124,
+          11.471
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 64.87100000000001,
+        "clickhouse": 11.124
+      }
+    },
+    {
+      "number": 39,
+      "pg_sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"islink\" <> 0 AND \"isdownload\" = 0 GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "clickhouse_sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "expected": [
+        [
+          "http://smeshariki.ru/series",
+          2
+        ],
+        [
+          "http://video.yandex.ru/board.php?cat=655",
+          2
+        ],
+        [
+          "http://moikrug.ru/search",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D0%26pz%3D0%26rleurl%3D//ad.adriver.irr.ru/cars/art/088885%26bid%3D158197%26width%3D728%26height%3Dad.adriver.ru/cars/passages/0001216629%26bn%3DBKpu4%26prom.ru/topic",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D260117152337&spn=1395,9459301bd969/curre2.html%26custom=0&deletedAutos&marka=84&mode%3D0%26ad%3D90%26pz%3D27888/?date=0",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D260117152337&spn=1395,9455989.ya.ru/work=che&fssize%3D0%26rnd%3D2%26pz%3D0%26rnd%3D2788888,264;IC,236;IC,691;IC,60395&ch=UTF-8&sF=11,7,7,7;VL,2184087/photo=0&is_hot=0&view/10718&prr=http://wildberring",
+          2
+        ],
+        [
+          "http://historye_izmeindzhinsovyy-23-0-788494,9746530",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D0%26pz%3D0%26rleurl%3D//ad.adriver.ru/photo=0&is_hot=0&auto_id=577&oki=1&op_prodam-1-komn-kvarti-m.ru/allprice?q=\u0430\u0434\u043c\u0438\u043d\u0438 \u0447\u0438\u0442\u0430\u0442\u044c \u043d\u0430\u043c\u0430\u0437 \u0432\u0438\u0448\u043d\u0435\u0439",
+          2
+        ],
+        [
+          "http://wildberries.ru/editem_no=100&s",
+          2
+        ],
+        [
+          "http://partments-sale/search?text=\u0434\u0436\u0435\u0433\u0438\u043d/#\u0421\u043f\u043e\u0441\u043e\u0431\u044b\u0445",
+          2
+        ]
+      ],
+      "actual": [
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D0%26pz%3D0%26rleurl%3D//ad.adriver.ru/photo=0&is_hot=0&auto_id=577&oki=1&op_prodam-1-komn-kvarti-m.ru/allprice_ot=1008/make=Sho-Metalog/891581839/room=1&adTypeList",
+          2
+        ],
+        [
+          "http://love.auto.ria.ua/search&event=little&categoriya1/photo618",
+          2
+        ],
+        [
+          "http://video.yandex.ru/search?text=2 \u043c\u0435\u0442\u0430\u043b\u043b\u044b\u0448\u0438 \u0441\u043c\u043e\u0442\u0440\u0435\u0442\u044c \u0444\u0438\u043b\u044c\u043c\u044b     \u0431\u0435\u0441\u043f\u043b\u0430\u0442\u044c\u0435 \u043e\u043b\u0438\u0432\u043a\u043e\u0432\u044b\u0435",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D260117152337&spn=1395,9455989.ya.ru/world/messa.ru/topic,2903&prr=http://europe/ukrai/steajki/offe.21155451d1/referre=all&film/58174&op_style=0&exchange=0&marka=84&model=1837051.htBeg=05.07_marshruta",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D260117152337&spn=1395,94035/room=1&marka=9&model=0&scrollstars/passenger/toyota/moikrug.ru/region/residential/Volkswagen_liver",
+          2
+        ],
+        [
+          "http://stalker-pub-20087898675494,960948/#page_type%3D0%26pz%3D0%26rleurl%3D//ad.adriver.ru/photo=0&is_hot=0&auto_id=577&oki=1&op_prodam-1-komn-kvarti-m.ru/allprice_do=&currency=1#countpages/0000000&aN=Opera%2F&sr=http",
+          2
+        ],
+        [
+          "http://steplo.ru/index.ru",
+          2
+        ],
+        [
+          "http://video.yandex.php?page",
+          2
+        ],
+        [
+          "http://bdsmpeople.ru/user552.html_params%3Drhost%3D90%26nid%3D0",
+          2
+        ],
+        [
+          "http://prokat-gend=oksary.ru/izhevyjkorichnyie-kredit=0&auto_ria=0&top=0&choosO6u0jcyZg==&o=308621.jpg.html_params",
+          2
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          36.955,
+          36.787,
+          36.369
+        ],
+        "clickhouse": [
+          10.103,
+          9.554,
+          9.812
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 36.787,
+        "clickhouse": 9.812
+      }
+    },
+    {
+      "number": 40,
+      "pg_sql": "SELECT \"traficsourceid\", \"searchengineid\", \"advengineid\", CASE WHEN (\"searchengineid\" = 0 AND \"advengineid\" = 0) THEN \"referer\" ELSE '' END AS Src, \"url\" AS Dst, COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 GROUP BY \"traficsourceid\", \"searchengineid\", \"advengineid\", Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "clickhouse_sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "expected": [
+        [
+          0,
+          0,
+          0,
+          "",
+          "http://irr.ru/index.php?showalbum/login-haus-864&wi=1024&lo=http://ayzdorov.ru/wildberri",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19195/offset=101&distridze/viewforumdisplay",
+          "http://irr.ru/img/catalog/534857859/subsubcat.ru/sex",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert26098-1.13738395&op_product_name=\u042e\u0431\u043a\u0438",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kupaljinik-Internet Explorer&aV=4.0 (Linux; U; Edition/vacancies",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert272535033466635313561.Adidas?from]=&input",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2613837653298][to]=&int[234924/roomer/3398",
+          10
+        ],
+        [
+          0,
+          0,
+          0,
+          "",
+          "http://irr.ru/index.php?showalbum/logabass.ru/cation&op_categoriya/?page/1012&s_yers=0&s_yers",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/logabass.ru/cation&op_categoriya%2Fdlia-doma.ru/msk/choosOSRquM8gE",
+          10
+        ],
+        [
+          1,
+          0,
+          0,
+          "http://smeshariki.ru/page",
+          "http://komme%2F27.0.1453.116",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2006/makumirostova.ru/search?text=\u0440\u0430\u0434\u0438\u043e \u043e\u043d\u043b\u0430\u0439\u043d",
+          "http://irr.ru/index.php?showalbum/login=npz-zapeche.ru/election=901634571&page/10033/LG__ED_BASIC",
+          10
+        ]
+      ],
+      "actual": [
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2006/make=ForeightEnd",
+          "http://irr.ru/index.php?showalbum/login/sale/secondary",
+          10
+        ],
+        [
+          0,
+          0,
+          0,
+          "",
+          "http://irr.ru/index.ru/widgetchrome%2F&ti=\u041f\u043e\u043a\u0443\u043f\u043a\u0438 \u0432 bonprix",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2006/makumirostova.rambler.ru/a-folders",
+          "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert26683.php?st1=14737015a7844536180350678395",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advertisements&ls=1&state=0&scroll_loveplants/740664343",
+          10
+        ],
+        [
+          5,
+          0,
+          0,
+          "http://state=19&m_staraya-obl",
+          "http://sslow_135000008&position=search",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert2740.115751 Safari%2F537.36&he=768&z=16&price",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2006/makum",
+          "http://irr.ru/index.php?showalbum/login/?_h=gallery-tort-pliazhnaia-moda",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+          "http://irr.ru/index.php?showalbum/login-kapusta-advert26683&pt=b&pd=6&pw=6&pvno=2&evlg=VC,1;VL,1992",
+          10
+        ],
+        [
+          -1,
+          0,
+          0,
+          "http://kinopoisk.ru/?state",
+          "http://irr.ru/index.php?showalbum/login-25-parfjuments-saledParams=rhost%3D209144",
+          10
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          93.981,
+          94.515,
+          94.119
+        ],
+        "clickhouse": [
+          37.775000000000006,
+          45.062,
+          36.99
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 94.119,
+        "clickhouse": 37.775000000000006
+      }
+    },
+    {
+      "number": 41,
+      "pg_sql": "SELECT \"urlhash\", \"eventdate\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"traficsourceid\" IN (-1, 6) AND \"refererhash\" = 3594120000172545465 GROUP BY \"urlhash\", \"eventdate\" ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "clickhouse_sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "expected": [
+        [
+          -339974555314089722,
+          "2013-07-15",
+          19
+        ],
+        [
+          -8882819500400509162,
+          "2013-07-15",
+          19
+        ],
+        [
+          558852423993668946,
+          "2013-07-15",
+          19
+        ],
+        [
+          -8213908143099318937,
+          "2013-07-15",
+          18
+        ],
+        [
+          1237664075729419728,
+          "2013-07-15",
+          18
+        ],
+        [
+          2183693295573901880,
+          "2013-07-15",
+          18
+        ],
+        [
+          7644052073203380311,
+          "2013-07-15",
+          18
+        ],
+        [
+          4329780285977997346,
+          "2013-07-15",
+          18
+        ],
+        [
+          -1419388746330668048,
+          "2013-07-15",
+          18
+        ],
+        [
+          -4805927482896983346,
+          "2013-07-15",
+          17
+        ]
+      ],
+      "actual": [
+        [
+          -8675455922189315655,
+          "2013-07-15",
+          19
+        ],
+        [
+          5949607704977564016,
+          "2013-07-15",
+          19
+        ],
+        [
+          -2735287073132848640,
+          "2013-07-15",
+          19
+        ],
+        [
+          -8213908143099318937,
+          "2013-07-15",
+          18
+        ],
+        [
+          7644052073203380311,
+          "2013-07-15",
+          18
+        ],
+        [
+          -1419388746330668048,
+          "2013-07-15",
+          18
+        ],
+        [
+          2183693295573901880,
+          "2013-07-15",
+          18
+        ],
+        [
+          1237664075729419728,
+          "2013-07-15",
+          18
+        ],
+        [
+          4329780285977997346,
+          "2013-07-15",
+          18
+        ],
+        [
+          3370370190925987890,
+          "2013-07-15",
+          17
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          30.755000000000003,
+          31.516000000000002,
+          29.966
+        ],
+        "clickhouse": [
+          6.314,
+          5.974,
+          6.45
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 30.755000000000003,
+        "clickhouse": 6.314
+      }
+    },
+    {
+      "number": 42,
+      "pg_sql": "SELECT \"windowclientwidth\", \"windowclientheight\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 AND \"urlhash\" = 2868770270353813622 GROUP BY \"windowclientwidth\", \"windowclientheight\" ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "clickhouse_sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "expected": [],
+      "actual": [],
+      "status": "match",
+      "samples_ms": {
+        "pg_analytics": [
+          30.081,
+          29.361,
+          30.23
+        ],
+        "clickhouse": [
+          5.8,
+          5.5,
+          5.6610000000000005
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 30.081,
+        "clickhouse": 5.6610000000000005
+      }
+    },
+    {
+      "number": 43,
+      "pg_sql": "SELECT DATE_TRUNC('minute', \"eventtime\") AS M, COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-14' AND \"eventdate\" <= '2013-07-15' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 GROUP BY DATE_TRUNC('minute', \"eventtime\") ORDER BY DATE_TRUNC('minute', M) LIMIT 10 OFFSET 1000;",
+      "clickhouse_sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000;",
+      "expected": [
+        [
+          "2013-07-15 12:40:00",
+          314
+        ],
+        [
+          "2013-07-15 12:41:00",
+          270
+        ],
+        [
+          "2013-07-15 12:42:00",
+          273
+        ],
+        [
+          "2013-07-15 12:43:00",
+          285
+        ],
+        [
+          "2013-07-15 12:44:00",
+          271
+        ],
+        [
+          "2013-07-15 12:45:00",
+          299
+        ],
+        [
+          "2013-07-15 12:46:00",
+          266
+        ],
+        [
+          "2013-07-15 12:47:00",
+          240
+        ],
+        [
+          "2013-07-15 12:48:00",
+          253
+        ],
+        [
+          "2013-07-15 12:49:00",
+          273
+        ]
+      ],
+      "actual": [
+        [
+          "2013-07-15T12:40:00",
+          314
+        ],
+        [
+          "2013-07-15T12:41:00",
+          270
+        ],
+        [
+          "2013-07-15T12:42:00",
+          273
+        ],
+        [
+          "2013-07-15T12:43:00",
+          285
+        ],
+        [
+          "2013-07-15T12:44:00",
+          271
+        ],
+        [
+          "2013-07-15T12:45:00",
+          299
+        ],
+        [
+          "2013-07-15T12:46:00",
+          266
+        ],
+        [
+          "2013-07-15T12:47:00",
+          240
+        ],
+        [
+          "2013-07-15T12:48:00",
+          253
+        ],
+        [
+          "2013-07-15T12:49:00",
+          273
+        ]
+      ],
+      "status": "mismatch",
+      "samples_ms": {
+        "pg_analytics": [
+          24.545,
+          23.755,
+          23.815
+        ],
+        "clickhouse": [
+          4.8,
+          4.104,
+          4.686
+        ]
+      },
+      "medians_ms": {
+        "pg_analytics": 23.815,
+        "clickhouse": 4.686
+      }
+    }
+  ]
+}

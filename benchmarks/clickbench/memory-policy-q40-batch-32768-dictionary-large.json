@@ -1,0 +1,919 @@
+{
+  "table": "hits_dict_large",
+  "query": 40,
+  "sql": "SELECT * FROM (SELECT \"traficsourceid\", \"searchengineid\", \"advengineid\", CASE WHEN (\"searchengineid\" = 0 AND \"advengineid\" = 0) THEN \"referer\" ELSE '' END AS Src, \"url\" AS Dst, COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 GROUP BY \"traficsourceid\", \"searchengineid\", \"advengineid\", Src, Dst ORDER BY PageViews DESC , 1,2,3,4,5,6 LIMIT 10 OFFSET 1000) AS result(c0,c1,c2,c3,c4,c5)",
+  "memory_bytes": 268435456,
+  "batch_size": 32768,
+  "vendor_topk_sha256": "434d7bcdcf711754683627384087392c50444406ac6d5543b3c0ea154c616c6a",
+  "vendor_repartition_sha256": "c9db018f397001b47d66dbf8ca8cad9f982f126645710f58d78f542b0b2e6dd6",
+  "vendor_group_views_sha256": "b2cd1418cc40eba5c439facea10c97c6d952550076d8ae6133b488d9415bb727",
+  "source_sha256": {
+    "src/convert.rs": "6d389105a79dab22bbacfd15bc1f82b595db52ee032a025fdc39dc38a1b0db6b",
+    "src/engine.rs": "770fe47b10c4647781787be8322d23ed51b11ff12f01f976352f61b9cb269b55",
+    "src/lib.rs": "bd4cc1434919c756492dcb04dc5cad60375c2eec7874f1fabdcc4e17ca420201",
+    "src/statistics_cache.rs": "b8beb8fd95ba0acfa634bd73cf1ceaec25eec12d56dc9a598851dd27aa41f894",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "samples": [
+    {
+      "iteration": 0,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.340417,
+          "catalog": 1.2878749999999999,
+          "execute": 61.648042,
+          "serialize": 0.043875000000000004,
+          "logical_plan": 0.770041,
+          "physical_plan": 4.7881670000000005
+        },
+        "elapsed_ms": 72.094959,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 0,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.314834,
+          "catalog": 1.33175,
+          "execute": 60.656707999999995,
+          "serialize": 0.04875,
+          "logical_plan": 0.7811670000000001,
+          "physical_plan": 4.799791
+        },
+        "elapsed_ms": 71.085333,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 1,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.424041,
+          "catalog": 1.2754999999999999,
+          "execute": 61.017666,
+          "serialize": 0.046625,
+          "logical_plan": 0.78025,
+          "physical_plan": 4.81025
+        },
+        "elapsed_ms": 71.511583,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 1,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.361417,
+          "catalog": 1.282291,
+          "execute": 60.276416,
+          "serialize": 0.045166,
+          "logical_plan": 0.790292,
+          "physical_plan": 4.836041
+        },
+        "elapsed_ms": 70.737708,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 2,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.341916,
+          "catalog": 1.272167,
+          "execute": 60.995208000000005,
+          "serialize": 0.04,
+          "logical_plan": 0.790833,
+          "physical_plan": 4.7682080000000004
+        },
+        "elapsed_ms": 71.359959,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 2,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.515709,
+          "catalog": 1.532875,
+          "execute": 60.756792,
+          "serialize": 0.043709,
+          "logical_plan": 0.8464160000000001,
+          "physical_plan": 4.92475
+        },
+        "elapsed_ms": 71.78925,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 3,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.360834,
+          "catalog": 1.279791,
+          "execute": 59.986083,
+          "serialize": 0.0425,
+          "logical_plan": 0.769291,
+          "physical_plan": 4.834874999999999
+        },
+        "elapsed_ms": 70.425,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 3,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.584,
+          "catalog": 1.257958,
+          "execute": 58.858875,
+          "serialize": 0.04629200000000001,
+          "logical_plan": 0.8312499999999999,
+          "physical_plan": 4.8870830000000005
+        },
+        "elapsed_ms": 69.632833,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 4,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.494959,
+          "catalog": 1.376542,
+          "execute": 61.638625000000005,
+          "serialize": 0.04375,
+          "logical_plan": 0.840541,
+          "physical_plan": 4.836166
+        },
+        "elapsed_ms": 72.387375,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 4,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.326,
+          "catalog": 1.286834,
+          "execute": 60.178166,
+          "serialize": 0.0455,
+          "logical_plan": 0.813458,
+          "physical_plan": 5.058417
+        },
+        "elapsed_ms": 70.87687500000001,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 5,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.575208,
+          "catalog": 1.276375,
+          "execute": 60.081084,
+          "serialize": 0.044833000000000005,
+          "logical_plan": 0.84975,
+          "physical_plan": 4.932875
+        },
+        "elapsed_ms": 70.946875,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 5,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.3210420000000003,
+          "catalog": 1.274458,
+          "execute": 59.957541000000006,
+          "serialize": 0.042542,
+          "logical_plan": 0.7765409999999999,
+          "physical_plan": 4.765542
+        },
+        "elapsed_ms": 70.30075,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 6,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.384833,
+          "catalog": 1.3014999999999999,
+          "execute": 61.059292,
+          "serialize": 0.042125,
+          "logical_plan": 0.781,
+          "physical_plan": 4.859917
+        },
+        "elapsed_ms": 71.58279200000001,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 6,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.34775,
+          "catalog": 1.3072920000000001,
+          "execute": 62.124875,
+          "serialize": 0.042375,
+          "logical_plan": 0.768417,
+          "physical_plan": 4.758291000000001
+        },
+        "elapsed_ms": 72.510292,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 7,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.372417,
+          "catalog": 1.2811249999999998,
+          "execute": 60.047833000000004,
+          "serialize": 0.044834,
+          "logical_plan": 0.769125,
+          "physical_plan": 4.754167
+        },
+        "elapsed_ms": 70.417292,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 7,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.345833,
+          "catalog": 1.3751659999999999,
+          "execute": 62.536708999999995,
+          "serialize": 0.040042,
+          "logical_plan": 0.783833,
+          "physical_plan": 4.747667
+        },
+        "elapsed_ms": 72.983833,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 8,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.381209,
+          "catalog": 1.3114999999999999,
+          "execute": 61.608917,
+          "serialize": 0.037417,
+          "logical_plan": 0.769917,
+          "physical_plan": 4.7754579999999995
+        },
+        "elapsed_ms": 72.032708,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 8,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.4390419999999997,
+          "catalog": 1.39875,
+          "execute": 62.75966700000001,
+          "serialize": 0.036792000000000005,
+          "logical_plan": 0.83575,
+          "physical_plan": 5.02675
+        },
+        "elapsed_ms": 73.641417,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 9,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.510834,
+          "catalog": 1.335083,
+          "execute": 63.146625,
+          "serialize": 0.043042,
+          "logical_plan": 0.813708,
+          "physical_plan": 5.041833
+        },
+        "elapsed_ms": 74.036542,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 9,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.561959,
+          "catalog": 1.507875,
+          "execute": 64.454,
+          "serialize": 0.042707999999999996,
+          "logical_plan": 0.877542,
+          "physical_plan": 5.04525
+        },
+        "elapsed_ms": 75.65325,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 10,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.4983750000000002,
+          "catalog": 1.537625,
+          "execute": 62.162417,
+          "serialize": 0.041541,
+          "logical_plan": 0.8982089999999999,
+          "physical_plan": 5.253209
+        },
+        "elapsed_ms": 73.56375,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 10,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.5587079999999998,
+          "catalog": 1.426625,
+          "execute": 64.889333,
+          "serialize": 0.038416,
+          "logical_plan": 0.837208,
+          "physical_plan": 5.20475
+        },
+        "elapsed_ms": 76.119375,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 11,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.552291,
+          "catalog": 1.441583,
+          "execute": 61.042375,
+          "serialize": 0.051084,
+          "logical_plan": 0.810083,
+          "physical_plan": 4.899708
+        },
+        "elapsed_ms": 71.957666,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 11,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.474167,
+          "catalog": 1.358625,
+          "execute": 62.128292,
+          "serialize": 0.050291999999999996,
+          "logical_plan": 0.781083,
+          "physical_plan": 4.83925
+        },
+        "elapsed_ms": 72.800958,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 12,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.488625,
+          "catalog": 1.460458,
+          "execute": 63.545457999999996,
+          "serialize": 0.040041,
+          "logical_plan": 0.856125,
+          "physical_plan": 5.0741249999999996
+        },
+        "elapsed_ms": 74.621208,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 12,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.605666,
+          "catalog": 1.445666,
+          "execute": 64.191917,
+          "serialize": 0.048458,
+          "logical_plan": 0.88925,
+          "physical_plan": 5.093792
+        },
+        "elapsed_ms": 75.43720800000001,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 13,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.535292,
+          "catalog": 1.432,
+          "execute": 62.954291,
+          "serialize": 0.041041999999999995,
+          "logical_plan": 0.8515,
+          "physical_plan": 5.050458
+        },
+        "elapsed_ms": 74.028458,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 13,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.361167,
+          "catalog": 1.431875,
+          "execute": 64.89954200000001,
+          "serialize": 0.042416,
+          "logical_plan": 0.8099580000000001,
+          "physical_plan": 4.993
+        },
+        "elapsed_ms": 75.682125,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 14,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.402459,
+          "catalog": 1.420542,
+          "execute": 65.414834,
+          "serialize": 0.0475,
+          "logical_plan": 0.780417,
+          "physical_plan": 4.940083
+        },
+        "elapsed_ms": 76.155292,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 14,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.345209,
+          "catalog": 1.391667,
+          "execute": 62.699959,
+          "serialize": 0.044708,
+          "logical_plan": 0.825833,
+          "physical_plan": 5.029291
+        },
+        "elapsed_ms": 73.49625,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 15,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.3821250000000003,
+          "catalog": 1.358042,
+          "execute": 63.13337500000001,
+          "serialize": 0.04475,
+          "logical_plan": 0.7901670000000001,
+          "physical_plan": 5.0435
+        },
+        "elapsed_ms": 73.94625,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 15,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.654,
+          "catalog": 1.4162919999999999,
+          "execute": 62.017250000000004,
+          "serialize": 0.038375,
+          "logical_plan": 0.891125,
+          "physical_plan": 5.097499999999999
+        },
+        "elapsed_ms": 73.279917,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 16,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.590791,
+          "catalog": 1.404625,
+          "execute": 69.394291,
+          "serialize": 0.040375,
+          "logical_plan": 0.884,
+          "physical_plan": 5.215
+        },
+        "elapsed_ms": 80.692209,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 16,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.7272920000000003,
+          "catalog": 1.5025,
+          "execute": 71.679792,
+          "serialize": 0.042166999999999996,
+          "logical_plan": 0.831083,
+          "physical_plan": 5.197292
+        },
+        "elapsed_ms": 83.15391699999999,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 17,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.7075419999999997,
+          "catalog": 1.526917,
+          "execute": 68.649958,
+          "serialize": 0.041167,
+          "logical_plan": 0.888459,
+          "physical_plan": 5.270083
+        },
+        "elapsed_ms": 80.245042,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 17,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.487583,
+          "catalog": 1.482,
+          "execute": 65.77108299999999,
+          "serialize": 0.039625,
+          "logical_plan": 0.825334,
+          "physical_plan": 5.228375000000001
+        },
+        "elapsed_ms": 76.99187500000001,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 18,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.649166,
+          "catalog": 1.404375,
+          "execute": 64.25725,
+          "serialize": 0.041625,
+          "logical_plan": 0.875291,
+          "physical_plan": 5.041833
+        },
+        "elapsed_ms": 75.457542,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 18,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.518875,
+          "catalog": 1.380125,
+          "execute": 65.517417,
+          "serialize": 0.043667,
+          "logical_plan": 0.8089590000000001,
+          "physical_plan": 4.853958
+        },
+        "elapsed_ms": 76.381625,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 19,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.44675,
+          "catalog": 1.420417,
+          "execute": 63.702,
+          "serialize": 0.040958,
+          "logical_plan": 0.826792,
+          "physical_plan": 5.283334
+        },
+        "elapsed_ms": 74.877542,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 19,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.3726659999999997,
+          "catalog": 1.310292,
+          "execute": 63.82549999999999,
+          "serialize": 0.042333,
+          "logical_plan": 0.7789579999999999,
+          "physical_plan": 4.892875
+        },
+        "elapsed_ms": 74.401458,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 20,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.3157080000000003,
+          "catalog": 1.397125,
+          "execute": 61.418833,
+          "serialize": 0.045667,
+          "logical_plan": 0.775083,
+          "physical_plan": 4.792917
+        },
+        "elapsed_ms": 71.8965,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 20,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.411375,
+          "catalog": 1.3414169999999999,
+          "execute": 60.784083,
+          "serialize": 0.041958,
+          "logical_plan": 0.7865,
+          "physical_plan": 4.883291
+        },
+        "elapsed_ms": 71.404792,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 21,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.388,
+          "catalog": 1.286417,
+          "execute": 61.002874999999996,
+          "serialize": 0.03875,
+          "logical_plan": 0.7755000000000001,
+          "physical_plan": 4.899416
+        },
+        "elapsed_ms": 71.54266700000001,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 21,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.376334,
+          "catalog": 1.30625,
+          "execute": 60.672125,
+          "serialize": 0.038167,
+          "logical_plan": 0.7747919999999999,
+          "physical_plan": 4.892333
+        },
+        "elapsed_ms": 71.21662500000001,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 22,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.346542,
+          "catalog": 1.333542,
+          "execute": 61.985208,
+          "serialize": 0.044583000000000005,
+          "logical_plan": 0.76575,
+          "physical_plan": 4.788708
+        },
+        "elapsed_ms": 72.41820899999999,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 22,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.353542,
+          "catalog": 1.3246250000000002,
+          "execute": 63.585459,
+          "serialize": 0.044625,
+          "logical_plan": 0.770917,
+          "physical_plan": 4.809917
+        },
+        "elapsed_ms": 74.054958,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 23,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.519625,
+          "catalog": 1.482333,
+          "execute": 60.631249999999994,
+          "serialize": 0.047292,
+          "logical_plan": 0.914083,
+          "physical_plan": 5.055208
+        },
+        "elapsed_ms": 71.821417,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 23,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.374667,
+          "catalog": 1.300708,
+          "execute": 60.649584,
+          "serialize": 0.0395,
+          "logical_plan": 0.788042,
+          "physical_plan": 4.842792
+        },
+        "elapsed_ms": 71.152125,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 24,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.345292,
+          "catalog": 1.300125,
+          "execute": 60.752624999999995,
+          "serialize": 0.038042,
+          "logical_plan": 0.7527910000000001,
+          "physical_plan": 4.778208
+        },
+        "elapsed_ms": 71.1065,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    },
+    {
+      "iteration": 24,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.48525,
+          "catalog": 1.539584,
+          "execute": 61.251583,
+          "serialize": 0.041665999999999995,
+          "logical_plan": 0.860084,
+          "physical_plan": 5.094833
+        },
+        "elapsed_ms": 72.443,
+        "read_bytes": 31793437,
+        "read_requests": 44
+      }
+    }
+  ]
+}

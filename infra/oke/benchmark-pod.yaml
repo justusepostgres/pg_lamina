@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: benchmark
+  namespace: kagent
+  labels:
+    app: pg-analytics-benchmark
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 10.0.1.220
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  initContainers:
+    - name: prepare-benchmark-directory
+      image: postgres@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5
+      command: ["bash", "-lc", "mkdir -p /volume/pg-analytics-bench-20261101"]
+      volumeMounts:
+        - name: work
+          mountPath: /volume
+  containers:
+    - name: benchmark
+      image: postgres@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5
+      imagePullPolicy: Always
+      command: ["bash", "-lc", "sleep infinity"]
+      resources:
+        requests:
+          cpu: "1500m"
+          memory: "6Gi"
+          ephemeral-storage: "1Gi"
+        limits:
+          cpu: "2"
+          memory: "8Gi"
+          ephemeral-storage: "4Gi"
+      volumeMounts:
+        - name: work
+          mountPath: /work
+          subPath: pg-analytics-bench-20261101
+  volumes:
+    - name: work
+      persistentVolumeClaim:
+        claimName: kagent-postgresql

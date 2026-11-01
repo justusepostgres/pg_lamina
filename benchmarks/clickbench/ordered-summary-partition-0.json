@@ -1,0 +1,56 @@
+{
+  "scope": "Official 1M partition; structural/IO evidence, not a latency comparison",
+  "extension_version": "0.2.0",
+  "source_sha256": {
+    "src/convert.rs": "a577132072fa774a09d616264b520df27106de63f7e7c282ec07ab2907f48fc9",
+    "src/engine.rs": "770fe47b10c4647781787be8322d23ed51b11ff12f01f976352f61b9cb269b55",
+    "src/lib.rs": "c2b0c331b99426b2a618eb7194c25e999807a2a643aad51f48956d5cbeba196b",
+    "src/statistics_cache.rs": "b8beb8fd95ba0acfa634bd73cf1ceaec25eec12d56dc9a598851dd27aa41f894",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "queries": [
+    {
+      "number": 24,
+      "unordered_read_bytes": 78189949,
+      "ordered_read_bytes": 67559136,
+      "read_reduction_fraction": 0.13596137529134344,
+      "sort_eliminated": true
+    },
+    {
+      "number": 25,
+      "unordered_read_bytes": 5163513,
+      "ordered_read_bytes": 690467,
+      "read_reduction_fraction": 0.8662796046025254,
+      "sort_eliminated": true
+    },
+    {
+      "number": 27,
+      "unordered_read_bytes": 5163513,
+      "ordered_read_bytes": 690467,
+      "read_reduction_fraction": 0.8662796046025254,
+      "sort_eliminated": true
+    }
+  ],
+  "validation": {
+    "adapted_queries_matched": 43,
+    "fixture_rows": 600000,
+    "fixture_segments": 5,
+    "checks": [
+      "0.1.0 to 0.2.0 upgrade and legacy reads",
+      "sorted/null/Unicode/quoted identifier/invalid key/rollback/empty input",
+      "concurrent snapshot cache tests",
+      "crash recovery",
+      "logical backup/restore",
+      "physical replication and promotion",
+      "clippy with warnings denied"
+    ],
+    "test_sources_sha256": {
+      "tests/sorted-conversion.sql": "4035e2d2992ee8168e438b258fc4f08fa472c856c6b9e538e367993d9ffec141",
+      "tests/integration.sql": "0fa848e4978edea494fbd64766da1d2de0e15acb8067294b7b4bfa0e882ba90b",
+      "scripts/recovery-test.sh": "fa50c4984dbb3e96ba3c16ed6c0d00a916f38f8e76bd2d72fea180fb80df6ce3"
+    }
+  },
+  "latency_comparison": "Not claimed: concurrent host activity; phase timings in raw profiles are diagnostic only.",
+  "sorted_storage_bytes": 119909680,
+  "unordered_storage_bytes": 95277601
+}

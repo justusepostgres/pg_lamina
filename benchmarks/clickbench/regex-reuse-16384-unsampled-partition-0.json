@@ -1,0 +1,401 @@
+{
+  "scope": "1M rows, regex reuse on/off, same storage and SQL; not full ClickBench",
+  "timing": "Two warmups then eight alternating PG planning+execution samples",
+  "source_sha256": {
+    "src/convert.rs": "6d389105a79dab22bbacfd15bc1f82b595db52ee032a025fdc39dc38a1b0db6b",
+    "src/engine.rs": "c3d2b5efd904af57a2d2b9181af3a408f55e459825e7b49c664769824714e141",
+    "src/lib.rs": "506c2ac8fc16532cbfd184a3e7d06d8158ec934c36cdc48cd31de3da0c793d68",
+    "src/regex_reuse.rs": "cbc0e11c8b1b9a6af7875108a4596df6041f7aec60533440756af79b10e35a4e",
+    "src/statistics_cache.rs": "b8beb8fd95ba0acfa634bd73cf1ceaec25eec12d56dc9a598851dd27aa41f894",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "host_start": {
+    "unix_seconds": 1793551400.950402,
+    "logical_cpus": 8,
+    "load_average": [
+      9.2314453125,
+      6.2744140625,
+      5.44873046875
+    ],
+    "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+    "non_engine_cpu_percent": 167.00000000000003,
+    "non_engine_rss_bytes": 11791269888,
+    "largest_non_engine_cpu_percent": 94.7
+  },
+  "results": [
+    {
+      "table": "hits",
+      "case": "q29",
+      "sql": "SELECT REGEXP_REPLACE(\"referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "samples_ms": {
+        "off": [
+          611.152,
+          484.952,
+          462.287,
+          463.309,
+          465.306,
+          463.1,
+          468.18899999999996,
+          462.216
+        ],
+        "on": [
+          454.848,
+          388.12399999999997,
+          382.954,
+          385.194,
+          388.09799999999996,
+          384.90000000000003,
+          383.559,
+          384.22700000000003
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 464.3075,
+        "on": 385.047
+      },
+      "host_after": {
+        "unix_seconds": 1793551410.8445802,
+        "logical_cpus": 8,
+        "load_average": [
+          9.08349609375,
+          6.345703125,
+          5.48388671875
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 120.79999999999998,
+        "non_engine_rss_bytes": 12006621184,
+        "largest_non_engine_cpu_percent": 97.4
+      }
+    },
+    {
+      "table": "hits",
+      "case": "q29_dotall",
+      "sql": "SELECT REGEXP_REPLACE(\"referer\", '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "samples_ms": {
+        "off": [
+          488.555,
+          462.48499999999996,
+          557.347,
+          457.95300000000003,
+          457.306,
+          461.111,
+          456.96799999999996,
+          471.284
+        ],
+        "on": [
+          381.90999999999997,
+          417.366,
+          388.018,
+          378.378,
+          381.446,
+          381.541,
+          389.678,
+          388.64799999999997
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 461.798,
+        "on": 384.96399999999994
+      },
+      "host_after": {
+        "unix_seconds": 1793551420.755743,
+        "logical_cpus": 8,
+        "load_average": [
+          8.99658203125,
+          6.41650390625,
+          5.51904296875
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 174.09999999999997,
+        "non_engine_rss_bytes": 12203065344,
+        "largest_non_engine_cpu_percent": 95.7
+      }
+    },
+    {
+      "table": "hits",
+      "case": "unique_strings",
+      "sql": "SELECT sum(length(regexp_replace(concat(referer, CAST(watchid AS VARCHAR)), 'https?', 'HTTP'))) AS n FROM hits",
+      "samples_ms": {
+        "off": [
+          257.89799999999997,
+          150.764,
+          157.495,
+          156.65099999999998,
+          159.054,
+          506.028,
+          167.55700000000002,
+          160.869
+        ],
+        "on": [
+          200.72299999999998,
+          163.385,
+          169.532,
+          169.69,
+          179.704,
+          171.976,
+          170.078,
+          175.852
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 159.9615,
+        "on": 171.027
+      },
+      "host_after": {
+        "unix_seconds": 1793551424.926852,
+        "logical_cpus": 8,
+        "load_average": [
+          8.99658203125,
+          6.41650390625,
+          5.51904296875
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 262.1,
+        "non_engine_rss_bytes": 12323807232,
+        "largest_non_engine_cpu_percent": 88.1
+      }
+    },
+    {
+      "table": "hits",
+      "case": "cheap_pattern",
+      "sql": "SELECT sum(length(regexp_replace(referer, 'a', 'b'))) AS n FROM hits",
+      "samples_ms": {
+        "off": [
+          69.14800000000001,
+          63.69,
+          61.518,
+          61.857,
+          63.253,
+          61.659,
+          62.787000000000006,
+          61.516000000000005
+        ],
+        "on": [
+          80.075,
+          71.221,
+          69.957,
+          68.447,
+          69.733,
+          69.068,
+          69.807,
+          70.88300000000001
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 62.322,
+        "on": 69.882
+      },
+      "host_after": {
+        "unix_seconds": 1793551426.450433,
+        "logical_cpus": 8,
+        "load_average": [
+          8.67626953125,
+          6.392578125,
+          5.515625
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 231.8,
+        "non_engine_rss_bytes": 12372144128,
+        "largest_non_engine_cpu_percent": 90.7
+      }
+    },
+    {
+      "table": "hits_dict_large",
+      "case": "q29",
+      "sql": "SELECT REGEXP_REPLACE(\"referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits_dict_large WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "samples_ms": {
+        "off": [
+          312.16499999999996,
+          315.286,
+          313.916,
+          316.24699999999996,
+          317.25,
+          316.10499999999996,
+          440.671,
+          320.295
+        ],
+        "on": [
+          155.508,
+          153.404,
+          152.929,
+          153.868,
+          155.74200000000002,
+          151.863,
+          152.054,
+          153.482
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 316.17599999999993,
+        "on": 153.44299999999998
+      },
+      "host_after": {
+        "unix_seconds": 1793551431.8330061,
+        "logical_cpus": 8,
+        "load_average": [
+          9.4228515625,
+          6.5849609375,
+          5.58837890625
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 179.0,
+        "non_engine_rss_bytes": 12273762304,
+        "largest_non_engine_cpu_percent": 89.5
+      }
+    },
+    {
+      "table": "hits_dict_large",
+      "case": "q29_dotall",
+      "sql": "SELECT REGEXP_REPLACE(\"referer\", '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits_dict_large WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "samples_ms": {
+        "off": [
+          312.529,
+          313.28999999999996,
+          326.976,
+          432.63,
+          334.38,
+          313.446,
+          325.348,
+          334.73600000000005
+        ],
+        "on": [
+          149.91500000000002,
+          151.964,
+          158.107,
+          159.553,
+          271.642,
+          157.19899999999998,
+          159.41199999999998,
+          157.365
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 326.16200000000003,
+        "on": 157.736
+      },
+      "host_after": {
+        "unix_seconds": 1793551437.3296158,
+        "logical_cpus": 8,
+        "load_average": [
+          9.708984375,
+          6.69140625,
+          5.63134765625
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 267.30000000000007,
+        "non_engine_rss_bytes": 12151697408,
+        "largest_non_engine_cpu_percent": 84.8
+      }
+    },
+    {
+      "table": "hits_dict_large",
+      "case": "unique_strings",
+      "sql": "SELECT sum(length(regexp_replace(concat(referer, CAST(watchid AS VARCHAR)), 'https?', 'HTTP'))) AS n FROM hits_dict_large",
+      "samples_ms": {
+        "off": [
+          143.687,
+          134.089,
+          121.801,
+          123.361,
+          121.396,
+          124.327,
+          123.845,
+          122.13499999999999
+        ],
+        "on": [
+          132.709,
+          136.492,
+          122.95200000000001,
+          128.982,
+          130.23000000000002,
+          127.157,
+          123.896,
+          122.95700000000001
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 123.60300000000001,
+        "on": 128.0695
+      },
+      "host_after": {
+        "unix_seconds": 1793551440.182234,
+        "logical_cpus": 8,
+        "load_average": [
+          9.41162109375,
+          6.6796875,
+          5.63330078125
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 172.10000000000002,
+        "non_engine_rss_bytes": 11887968256,
+        "largest_non_engine_cpu_percent": 93.9
+      }
+    },
+    {
+      "table": "hits_dict_large",
+      "case": "cheap_pattern",
+      "sql": "SELECT sum(length(regexp_replace(referer, 'a', 'b'))) AS n FROM hits_dict_large",
+      "samples_ms": {
+        "off": [
+          154.023,
+          67.633,
+          45.183,
+          44.515,
+          44.653,
+          44.092,
+          43.959,
+          44.224000000000004
+        ],
+        "on": [
+          39.512,
+          35.815000000000005,
+          35.346,
+          35.445,
+          34.901,
+          36.14,
+          35.376,
+          35.762
+        ]
+      },
+      "output_match": true,
+      "medians_ms": {
+        "off": 44.584,
+        "on": 35.6035
+      },
+      "host_after": {
+        "unix_seconds": 1793551441.257348,
+        "logical_cpus": 8,
+        "load_average": [
+          9.41162109375,
+          6.6796875,
+          5.63330078125
+        ],
+        "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+        "non_engine_cpu_percent": 187.49999999999997,
+        "non_engine_rss_bytes": 11913740288,
+        "largest_non_engine_cpu_percent": 89.0
+      }
+    }
+  ],
+  "scheduling": {
+    "off": {
+      "pid": 21396,
+      "priority": 31,
+      "nice": 0,
+      "state": "Ss"
+    },
+    "on": {
+      "pid": 21397,
+      "priority": 31,
+      "nice": 0,
+      "state": "Ss"
+    }
+  }
+}

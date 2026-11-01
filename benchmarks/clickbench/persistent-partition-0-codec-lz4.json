@@ -1,0 +1,2309 @@
+{
+  "scope": "Official partition zero, 1M rows; not full ClickBench",
+  "timing": "Persistent PG backend and CH HTTP connection; two warmups per engine, then rotated three-engine order; PG planning+execution vs CH elapsed",
+  "validation": "All 43 adapted variants independently validated; original timing SQL retained. Q4, Q28, Q29 excluded from comparison summary for semantic differences.",
+  "repeats": 6,
+  "analytics_table": "hits_codec_lz4",
+  "source_sha256": {
+    "src/convert.rs": "5339735ce5ce0e8127bb19fc446a3aa7dffa7ad165f3f2c69cb4c023a54e9608",
+    "src/engine.rs": "a416b9715583af7bd07aaef00ffc97bba622fa0aac05aa344bff3dc38f031d0c",
+    "src/lib.rs": "b76b3839a6817a5175b26e218fb15fe012242e42547bdf8c403031ff3cc39388",
+    "src/statistics_cache.rs": "b8beb8fd95ba0acfa634bd73cf1ceaec25eec12d56dc9a598851dd27aa41f894",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "vendor_patches": {
+    "upstream_package": "datafusion-physical-plan",
+    "upstream_version": "50.3.0",
+    "changes": [
+      {
+        "file": "src/topk/mod.rs",
+        "upstream_sha256": "ffff697eaa532e2438b2f07bdf975656356def0e2d83e3336db32ec53f3cfc61",
+        "patched_sha256": "434d7bcdcf711754683627384087392c50444406ac6d5543b3c0ea154c616c6a",
+        "patch": "topk-memory-pressure.patch"
+      },
+      {
+        "file": "src/repartition/mod.rs",
+        "upstream_sha256": "3693b1490841bccc53295cce68a07f8cd7606971223cf097959fb6a0db95c7fe",
+        "patched_sha256": "c9db018f397001b47d66dbf8ca8cad9f982f126645710f58d78f542b0b2e6dd6",
+        "patch": "repartition-view-compaction.patch"
+      },
+      {
+        "file": "src/aggregates/group_values/multi_group_by/bytes_view.rs",
+        "upstream_sha256": "77fac4c812915834fb9ea28912269c298facc3a047d326abccbd7ba87d578775",
+        "patched_sha256": "b2cd1418cc40eba5c439facea10c97c6d952550076d8ae6133b488d9415bb727",
+        "patch": "group-view-partial-emission.patch"
+      }
+    ]
+  },
+  "results": [
+    {
+      "number": 1,
+      "pg_sql": "SELECT COUNT(*) FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT COUNT(*) FROM timescale_hits",
+      "clickhouse_sql": "SELECT COUNT(*) FROM clickbench.hits",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          2.476,
+          2.548,
+          2.003,
+          2.41,
+          2.3289999999999997,
+          2.284
+        ],
+        "timescaledb": [
+          27.569,
+          26.864,
+          27.163999999999998,
+          27.230999999999998,
+          27.108999999999998,
+          27.2
+        ],
+        "clickhouse": [
+          0.9779999999999999,
+          0.9560000000000001,
+          0.727,
+          0.9700000000000001,
+          1.011,
+          0.912
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7622920000000001,
+          "catalog": 0.3605,
+          "execute": 0.02075,
+          "serialize": 0.009166,
+          "logical_plan": 0.257625,
+          "physical_plan": 0.768334
+        },
+        "elapsed_ms": 2.293542,
+        "read_bytes": 65536,
+        "read_requests": 0
+      },
+      "medians_ms": {
+        "pg_analytics": 2.3695,
+        "timescaledb": 27.182,
+        "clickhouse": 0.9630000000000001
+      }
+    },
+    {
+      "number": 2,
+      "pg_sql": "SELECT COUNT(*) FROM hits_codec_lz4 WHERE \"advengineid\" <> 0;",
+      "timescale_sql": "SELECT COUNT(*) FROM timescale_hits WHERE AdvEngineID <> 0",
+      "clickhouse_sql": "SELECT COUNT(*) FROM clickbench.hits WHERE AdvEngineID <> 0",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          4.75,
+          4.737,
+          4.371,
+          4.794,
+          4.896000000000001,
+          4.473000000000001
+        ],
+        "timescaledb": [
+          27.5,
+          27.405,
+          27.679,
+          27.509,
+          26.987000000000002,
+          26.957
+        ],
+        "clickhouse": [
+          1.0510000000000002,
+          1.125,
+          0.982,
+          1.048,
+          1.03,
+          0.905
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.76625,
+          "catalog": 0.3545,
+          "execute": 2.111875,
+          "serialize": 0.008833,
+          "logical_plan": 0.275708,
+          "physical_plan": 1.060708
+        },
+        "elapsed_ms": 4.706208,
+        "read_bytes": 91320,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 4.7435,
+        "timescaledb": 27.4525,
+        "clickhouse": 1.0390000000000001
+      }
+    },
+    {
+      "number": 3,
+      "pg_sql": "SELECT SUM(\"advengineid\"), COUNT(*), AVG(\"resolutionwidth\") FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM timescale_hits",
+      "clickhouse_sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM clickbench.hits",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          5.867,
+          5.821999999999999,
+          5.458,
+          5.565,
+          5.638999999999999,
+          5.807
+        ],
+        "timescaledb": [
+          27.457,
+          27.105,
+          27.378,
+          26.957,
+          27.189,
+          27.471999999999998
+        ],
+        "clickhouse": [
+          1.974,
+          2.059,
+          1.974,
+          1.9849999999999999,
+          1.965,
+          1.9689999999999999
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7615000000000001,
+          "catalog": 0.368959,
+          "execute": 3.072042,
+          "serialize": 0.012084,
+          "logical_plan": 0.318833,
+          "physical_plan": 0.9772080000000001
+        },
+        "elapsed_ms": 5.632959,
+        "read_bytes": 3509908,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 5.723,
+        "timescaledb": 27.2835,
+        "clickhouse": 1.974
+      }
+    },
+    {
+      "number": 4,
+      "pg_sql": "SELECT AVG(\"userid\") FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT AVG(UserID) FROM timescale_hits",
+      "clickhouse_sql": "SELECT AVG(UserID) FROM clickbench.hits",
+      "comparable": false,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          4.7379999999999995,
+          5.0489999999999995,
+          4.611,
+          4.939,
+          4.87,
+          4.619
+        ],
+        "timescaledb": [
+          27.195,
+          27.395999999999997,
+          28.074,
+          27.192,
+          27.0,
+          27.511
+        ],
+        "clickhouse": [
+          1.9829999999999999,
+          1.7810000000000001,
+          1.9009999999999998,
+          1.906,
+          1.9940000000000002,
+          1.839
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.75625,
+          "catalog": 0.372,
+          "execute": 2.193375,
+          "serialize": 0.009708999999999999,
+          "logical_plan": 0.26279199999999997,
+          "physical_plan": 0.779125
+        },
+        "elapsed_ms": 4.501375,
+        "read_bytes": 1301479,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 4.804,
+        "timescaledb": 27.295499999999997,
+        "clickhouse": 1.9034999999999997
+      }
+    },
+    {
+      "number": 5,
+      "pg_sql": "SELECT COUNT(DISTINCT \"userid\") FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT COUNT(DISTINCT UserID) FROM timescale_hits",
+      "clickhouse_sql": "SELECT COUNT(DISTINCT UserID) FROM clickbench.hits",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          8.375,
+          8.511,
+          8.18,
+          8.584,
+          9.126999999999999,
+          8.212
+        ],
+        "timescaledb": [
+          286.555,
+          287.609,
+          286.713,
+          286.221,
+          285.39500000000004,
+          287.08
+        ],
+        "clickhouse": [
+          3.3310000000000004,
+          3.31,
+          3.404,
+          3.383,
+          3.643,
+          3.529
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7715000000000001,
+          "catalog": 0.367,
+          "execute": 5.82175,
+          "serialize": 0.009375,
+          "logical_plan": 0.263834,
+          "physical_plan": 1.145
+        },
+        "elapsed_ms": 8.506916,
+        "read_bytes": 1301479,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 8.443,
+        "timescaledb": 286.634,
+        "clickhouse": 3.3935
+      }
+    },
+    {
+      "number": 6,
+      "pg_sql": "SELECT COUNT(DISTINCT \"searchphrase\") FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM timescale_hits",
+      "clickhouse_sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM clickbench.hits",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          12.685,
+          12.638,
+          12.545,
+          12.600999999999999,
+          12.668,
+          12.536000000000001
+        ],
+        "timescaledb": [
+          290.969,
+          282.606,
+          283.32800000000003,
+          282.00399999999996,
+          284.44,
+          284.608
+        ],
+        "clickhouse": [
+          4.068,
+          3.965,
+          3.888,
+          3.922,
+          3.9830000000000005,
+          3.9779999999999998
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.758667,
+          "catalog": 0.3545,
+          "execute": 9.780624999999999,
+          "serialize": 0.008416,
+          "logical_plan": 0.261875,
+          "physical_plan": 1.082625
+        },
+        "elapsed_ms": 12.40225,
+        "read_bytes": 915770,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 12.619499999999999,
+        "timescaledb": 283.884,
+        "clickhouse": 3.9715
+      }
+    },
+    {
+      "number": 7,
+      "pg_sql": "SELECT MIN(\"eventdate\"), MAX(\"eventdate\") FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT MIN(EventDate), MAX(EventDate) FROM timescale_hits",
+      "clickhouse_sql": "SELECT MIN(EventDate), MAX(EventDate) FROM clickbench.hits",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          2.437,
+          2.432,
+          2.025,
+          2.34,
+          2.4450000000000003,
+          2.0789999999999997
+        ],
+        "timescaledb": [
+          27.668,
+          27.455000000000002,
+          28.070999999999998,
+          27.691000000000003,
+          27.459,
+          27.511
+        ],
+        "clickhouse": [
+          1.772,
+          1.753,
+          1.439,
+          1.747,
+          1.807,
+          1.441
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7360840000000001,
+          "catalog": 0.35354199999999997,
+          "execute": 0.021583,
+          "serialize": 0.011,
+          "logical_plan": 0.25945900000000005,
+          "physical_plan": 0.7292919999999999
+        },
+        "elapsed_ms": 2.2257919999999998,
+        "read_bytes": 65536,
+        "read_requests": 0
+      },
+      "medians_ms": {
+        "pg_analytics": 2.386,
+        "timescaledb": 27.5895,
+        "clickhouse": 1.75
+      }
+    },
+    {
+      "number": 8,
+      "pg_sql": "SELECT \"advengineid\", COUNT(*) FROM hits_codec_lz4 WHERE \"advengineid\" <> 0 GROUP BY \"advengineid\" ORDER BY COUNT(*) DESC;",
+      "timescale_sql": "SELECT AdvEngineID, COUNT(*) FROM timescale_hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
+      "clickhouse_sql": "SELECT AdvEngineID, COUNT(*) FROM clickbench.hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          6.308,
+          5.9239999999999995,
+          5.452,
+          5.914000000000001,
+          5.924,
+          5.88
+        ],
+        "timescaledb": [
+          27.538999999999998,
+          27.14,
+          28.009,
+          27.317,
+          27.162999999999997,
+          27.349
+        ],
+        "clickhouse": [
+          2.598,
+          2.541,
+          2.2230000000000003,
+          2.5100000000000002,
+          2.426,
+          2.246
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.754084,
+          "catalog": 0.361792,
+          "execute": 2.687541,
+          "serialize": 0.015125,
+          "logical_plan": 0.35550000000000004,
+          "physical_plan": 1.510583
+        },
+        "elapsed_ms": 5.806125,
+        "read_bytes": 91320,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 5.9190000000000005,
+        "timescaledb": 27.333,
+        "clickhouse": 2.468
+      }
+    },
+    {
+      "number": 9,
+      "pg_sql": "SELECT \"regionid\", COUNT(DISTINCT \"userid\") AS u FROM hits_codec_lz4 GROUP BY \"regionid\" ORDER BY u DESC LIMIT 10;",
+      "timescale_sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM timescale_hits GROUP BY RegionID ORDER BY u DESC LIMIT 10",
+      "clickhouse_sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM clickbench.hits GROUP BY RegionID ORDER BY u DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          13.108,
+          12.85,
+          12.949,
+          13.238999999999999,
+          12.593,
+          14.877
+        ],
+        "timescaledb": [
+          508.78000000000003,
+          470.90000000000003,
+          476.389,
+          474.875,
+          471.166,
+          472.762
+        ],
+        "clickhouse": [
+          5.0,
+          4.799,
+          5.108,
+          5.061000000000001,
+          4.811,
+          4.923
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.766708,
+          "catalog": 0.379083,
+          "execute": 9.764458,
+          "serialize": 0.018791,
+          "logical_plan": 0.34258299999999997,
+          "physical_plan": 1.303167
+        },
+        "elapsed_ms": 12.713666,
+        "read_bytes": 1644706,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 13.028500000000001,
+        "timescaledb": 473.8185,
+        "clickhouse": 4.9615
+      }
+    },
+    {
+      "number": 10,
+      "pg_sql": "SELECT \"regionid\", SUM(\"advengineid\"), COUNT(*) AS c, AVG(\"resolutionwidth\"), COUNT(DISTINCT \"userid\") FROM hits_codec_lz4 GROUP BY \"regionid\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM timescale_hits GROUP BY RegionID ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM clickbench.hits GROUP BY RegionID ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          20.647,
+          21.652,
+          21.736,
+          21.223000000000003,
+          20.003999999999998,
+          20.048
+        ],
+        "timescaledb": [
+          521.1550000000001,
+          533.0,
+          526.9110000000001,
+          521.517,
+          518.178,
+          546.1690000000001
+        ],
+        "clickhouse": [
+          7.353,
+          9.691,
+          8.151,
+          7.641,
+          7.43,
+          7.355
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.799875,
+          "catalog": 0.423917,
+          "execute": 17.581125,
+          "serialize": 0.023709,
+          "logical_plan": 0.451958,
+          "physical_plan": 1.3271249999999999
+        },
+        "elapsed_ms": 20.791708,
+        "read_bytes": 5089078,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 20.935000000000002,
+        "timescaledb": 524.214,
+        "clickhouse": 7.5355
+      }
+    },
+    {
+      "number": 11,
+      "pg_sql": "SELECT \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits_codec_lz4 WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "timescale_sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM timescale_hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10",
+      "clickhouse_sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM clickbench.hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          8.41,
+          8.459,
+          8.051,
+          8.028,
+          8.245,
+          8.334999999999999
+        ],
+        "timescaledb": [
+          28.687,
+          28.505,
+          27.535,
+          27.326,
+          28.325,
+          27.512
+        ],
+        "clickhouse": [
+          3.424,
+          3.377,
+          3.353,
+          3.229,
+          3.387,
+          3.216
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.762792,
+          "catalog": 0.336584,
+          "execute": 4.864542,
+          "serialize": 0.016249999999999997,
+          "logical_plan": 0.360292,
+          "physical_plan": 1.534083
+        },
+        "elapsed_ms": 8.020084,
+        "read_bytes": 1319650,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 8.29,
+        "timescaledb": 27.93,
+        "clickhouse": 3.365
+      }
+    },
+    {
+      "number": 12,
+      "pg_sql": "SELECT \"mobilephone\", \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits_codec_lz4 WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephone\", \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "timescale_sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM timescale_hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10",
+      "clickhouse_sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM clickbench.hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          8.715,
+          9.077,
+          8.809999999999999,
+          8.594000000000001,
+          8.533000000000001,
+          8.598
+        ],
+        "timescaledb": [
+          33.287,
+          34.172999999999995,
+          33.332,
+          33.788,
+          34.031,
+          33.11
+        ],
+        "clickhouse": [
+          3.67,
+          4.001,
+          3.601,
+          3.709,
+          3.6229999999999998,
+          3.588
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7895000000000001,
+          "catalog": 0.34037500000000004,
+          "execute": 5.170916,
+          "serialize": 0.012083,
+          "logical_plan": 0.367875,
+          "physical_plan": 1.638417
+        },
+        "elapsed_ms": 8.442584,
+        "read_bytes": 1343878,
+        "read_requests": 24
+      },
+      "medians_ms": {
+        "pg_analytics": 8.656500000000001,
+        "timescaledb": 33.56,
+        "clickhouse": 3.6464999999999996
+      }
+    },
+    {
+      "number": 13,
+      "pg_sql": "SELECT \"searchphrase\", COUNT(*) AS c FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase, COUNT(*) AS c FROM timescale_hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase, COUNT(*) AS c FROM clickbench.hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          12.805,
+          12.725,
+          12.729,
+          12.642999999999999,
+          12.732,
+          12.796
+        ],
+        "timescaledb": [
+          29.378,
+          29.567,
+          29.305,
+          29.921,
+          29.598,
+          29.443
+        ],
+        "clickhouse": [
+          6.443,
+          6.383,
+          6.630999999999999,
+          6.52,
+          6.307,
+          6.257000000000001
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.746416,
+          "catalog": 0.36112500000000003,
+          "execute": 9.69275,
+          "serialize": 0.014666,
+          "logical_plan": 0.34862499999999996,
+          "physical_plan": 1.253208
+        },
+        "elapsed_ms": 12.546,
+        "read_bytes": 915770,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 12.7305,
+        "timescaledb": 29.505000000000003,
+        "clickhouse": 6.413
+      }
+    },
+    {
+      "number": 14,
+      "pg_sql": "SELECT \"searchphrase\", COUNT(DISTINCT \"userid\") AS u FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY u DESC LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM timescale_hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM clickbench.hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          18.178,
+          18.272000000000002,
+          18.07,
+          18.501,
+          17.989,
+          17.832
+        ],
+        "timescaledb": [
+          69.463,
+          69.81,
+          68.797,
+          68.579,
+          67.377,
+          69.87899999999999
+        ],
+        "clickhouse": [
+          7.772,
+          7.922999999999999,
+          7.952000000000001,
+          7.71,
+          7.821,
+          7.821
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.784541,
+          "catalog": 0.389084,
+          "execute": 14.863541,
+          "serialize": 0.01525,
+          "logical_plan": 0.375792,
+          "physical_plan": 1.508125
+        },
+        "elapsed_ms": 18.104584,
+        "read_bytes": 2151713,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 18.124000000000002,
+        "timescaledb": 69.13,
+        "clickhouse": 7.821
+      }
+    },
+    {
+      "number": 15,
+      "pg_sql": "SELECT \"searchengineid\", \"searchphrase\", COUNT(*) AS c FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM timescale_hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM clickbench.hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          16.266000000000002,
+          16.602,
+          16.011,
+          15.837,
+          15.88,
+          16.647000000000002
+        ],
+        "timescaledb": [
+          36.24,
+          36.257,
+          35.624,
+          34.223,
+          35.882999999999996,
+          34.716
+        ],
+        "clickhouse": [
+          7.714,
+          7.612,
+          7.562,
+          7.680000000000001,
+          7.602,
+          7.803
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.763791,
+          "catalog": 0.381583,
+          "execute": 12.995542,
+          "serialize": 0.018875000000000003,
+          "logical_plan": 0.373625,
+          "physical_plan": 1.32025
+        },
+        "elapsed_ms": 16.001791,
+        "read_bytes": 1036053,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 16.1385,
+        "timescaledb": 35.7535,
+        "clickhouse": 7.646000000000001
+      }
+    },
+    {
+      "number": 16,
+      "pg_sql": "SELECT \"userid\", COUNT(*) FROM hits_codec_lz4 GROUP BY \"userid\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "timescale_sql": "SELECT UserID, COUNT(*) FROM timescale_hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10",
+      "clickhouse_sql": "SELECT UserID, COUNT(*) FROM clickbench.hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          10.046999999999999,
+          10.084,
+          10.103,
+          10.03,
+          10.215,
+          10.197000000000001
+        ],
+        "timescaledb": [
+          56.003,
+          56.338,
+          54.922,
+          55.622,
+          58.689,
+          58.358999999999995
+        ],
+        "clickhouse": [
+          5.3309999999999995,
+          5.247,
+          5.25,
+          5.384,
+          5.391,
+          5.464
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.758209,
+          "catalog": 0.39399999999999996,
+          "execute": 7.210333,
+          "serialize": 0.014208,
+          "logical_plan": 0.341167,
+          "physical_plan": 1.385584
+        },
+        "elapsed_ms": 10.258209,
+        "read_bytes": 1301479,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 10.093499999999999,
+        "timescaledb": 56.170500000000004,
+        "clickhouse": 5.3575
+      }
+    },
+    {
+      "number": 17,
+      "pg_sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits_codec_lz4 GROUP BY \"userid\", \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "timescale_sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM timescale_hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10",
+      "clickhouse_sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM clickbench.hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          21.856,
+          22.554,
+          22.07,
+          21.637999999999998,
+          21.865,
+          23.243000000000002
+        ],
+        "timescaledb": [
+          188.655,
+          181.58100000000002,
+          195.668,
+          184.552,
+          181.759,
+          187.576
+        ],
+        "clickhouse": [
+          13.16,
+          14.398,
+          13.197000000000001,
+          12.942,
+          12.966,
+          12.8
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7542500000000001,
+          "catalog": 0.3625,
+          "execute": 18.421917,
+          "serialize": 0.017959,
+          "logical_plan": 0.366709,
+          "physical_plan": 1.377333
+        },
+        "elapsed_ms": 21.419792,
+        "read_bytes": 2151713,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 21.9675,
+        "timescaledb": 186.064,
+        "clickhouse": 13.062999999999999
+      }
+    },
+    {
+      "number": 18,
+      "pg_sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits_codec_lz4 GROUP BY \"userid\", \"searchphrase\" LIMIT 10;",
+      "timescale_sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM timescale_hits GROUP BY UserID, SearchPhrase LIMIT 10",
+      "clickhouse_sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM clickbench.hits GROUP BY UserID, SearchPhrase LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          20.468,
+          20.854,
+          20.926000000000002,
+          20.917,
+          21.194,
+          21.269
+        ],
+        "timescaledb": [
+          150.22,
+          142.25300000000001,
+          157.434,
+          155.543,
+          150.88199999999998,
+          162.379
+        ],
+        "clickhouse": [
+          3.112,
+          2.82,
+          2.847,
+          2.875,
+          3.064,
+          3.094
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.89325,
+          "catalog": 0.36725,
+          "execute": 19.840667,
+          "serialize": 0.01925,
+          "logical_plan": 0.41812499999999997,
+          "physical_plan": 0.991208
+        },
+        "elapsed_ms": 22.724792,
+        "read_bytes": 2151713,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 20.9215,
+        "timescaledb": 153.21249999999998,
+        "clickhouse": 2.9695
+      }
+    },
+    {
+      "number": 19,
+      "pg_sql": "SELECT \"userid\", extract(minute FROM \"eventtime\") AS m, \"searchphrase\", COUNT(*) FROM hits_codec_lz4 GROUP BY \"userid\", m, \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "timescale_sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM timescale_hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10",
+      "clickhouse_sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM clickbench.hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          35.371,
+          35.491,
+          35.497,
+          35.599000000000004,
+          36.402,
+          35.126000000000005
+        ],
+        "timescaledb": [
+          374.984,
+          370.654,
+          359.439,
+          362.068,
+          367.64099999999996,
+          362.389
+        ],
+        "clickhouse": [
+          18.439,
+          17.385,
+          17.125,
+          17.340999999999998,
+          17.226000000000003,
+          17.575
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.786208,
+          "catalog": 0.37675000000000003,
+          "execute": 31.565208,
+          "serialize": 0.022667000000000003,
+          "logical_plan": 0.46287500000000004,
+          "physical_plan": 1.7
+        },
+        "elapsed_ms": 35.048166,
+        "read_bytes": 8120196,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 35.494,
+        "timescaledb": 365.015,
+        "clickhouse": 17.363
+      }
+    },
+    {
+      "number": 20,
+      "pg_sql": "SELECT \"userid\" FROM hits_codec_lz4 WHERE \"userid\" = 435090932899640449;",
+      "timescale_sql": "SELECT UserID FROM timescale_hits WHERE UserID = 435090932899640449",
+      "clickhouse_sql": "SELECT UserID FROM clickbench.hits WHERE UserID = 435090932899640449",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          4.128,
+          4.324,
+          3.856,
+          4.311,
+          4.109,
+          3.7929999999999997
+        ],
+        "timescaledb": [
+          7.295999999999999,
+          7.364,
+          7.555,
+          7.327,
+          7.097,
+          7.755
+        ],
+        "clickhouse": [
+          1.345,
+          1.348,
+          1.41,
+          1.496,
+          1.224,
+          1.0610000000000002
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.754583,
+          "catalog": 0.32075000000000004,
+          "execute": 1.64975,
+          "serialize": 0.000917,
+          "logical_plan": 0.20316700000000001,
+          "physical_plan": 0.828125
+        },
+        "elapsed_ms": 3.874584,
+        "read_bytes": 842911,
+        "read_requests": 5
+      },
+      "medians_ms": {
+        "pg_analytics": 4.1185,
+        "timescaledb": 7.3454999999999995,
+        "clickhouse": 1.3465
+      }
+    },
+    {
+      "number": 21,
+      "pg_sql": "SELECT COUNT(*) FROM hits_codec_lz4 WHERE \"url\" LIKE '%google%';",
+      "timescale_sql": "SELECT COUNT(*) FROM timescale_hits WHERE URL LIKE '%google%'",
+      "clickhouse_sql": "SELECT COUNT(*) FROM clickbench.hits WHERE URL LIKE '%google%'",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          27.055,
+          26.592000000000002,
+          25.676,
+          27.151,
+          25.467,
+          26.266
+        ],
+        "timescaledb": [
+          64.757,
+          64.286,
+          64.596,
+          64.186,
+          64.373,
+          65.357
+        ],
+        "clickhouse": [
+          5.44,
+          5.526,
+          5.46,
+          5.487,
+          5.49,
+          5.524
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7445419999999999,
+          "catalog": 0.363375,
+          "execute": 23.581959,
+          "serialize": 0.013084,
+          "logical_plan": 0.275,
+          "physical_plan": 1.062875
+        },
+        "elapsed_ms": 26.167125,
+        "read_bytes": 20859985,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 26.429000000000002,
+        "timescaledb": 64.4845,
+        "clickhouse": 5.4885
+      }
+    },
+    {
+      "number": 22,
+      "pg_sql": "SELECT \"searchphrase\", MIN(\"url\"), COUNT(*) AS c FROM hits_codec_lz4 WHERE \"url\" LIKE '%google%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM timescale_hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM clickbench.hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          31.056,
+          30.189999999999998,
+          29.876,
+          28.995,
+          29.477,
+          29.715
+        ],
+        "timescaledb": [
+          67.21,
+          65.25699999999999,
+          64.695,
+          64.935,
+          64.27499999999999,
+          64.286
+        ],
+        "clickhouse": [
+          3.269,
+          3.161,
+          3.267,
+          2.9819999999999998,
+          2.969,
+          2.92
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.756791,
+          "catalog": 0.384875,
+          "execute": 26.618083000000002,
+          "serialize": 0.010332999999999998,
+          "logical_plan": 0.394708,
+          "physical_plan": 1.402458
+        },
+        "elapsed_ms": 29.701375,
+        "read_bytes": 21710219,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 29.7955,
+        "timescaledb": 64.815,
+        "clickhouse": 3.0715
+      }
+    },
+    {
+      "number": 23,
+      "pg_sql": "SELECT \"searchphrase\", MIN(\"url\"), MIN(\"title\"), COUNT(*) AS c, COUNT(DISTINCT \"userid\") FROM hits_codec_lz4 WHERE \"title\" LIKE '%Google%' AND \"url\" NOT LIKE '%.google.%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM timescale_hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM clickbench.hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          84.683,
+          84.85600000000001,
+          85.011,
+          84.783,
+          86.07600000000001,
+          85.748
+        ],
+        "timescaledb": [
+          284.64599999999996,
+          285.40700000000004,
+          286.647,
+          284.402,
+          284.159,
+          285.561
+        ],
+        "clickhouse": [
+          14.587,
+          14.699,
+          14.499,
+          14.472000000000001,
+          14.963000000000001,
+          15.488
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7484580000000001,
+          "catalog": 0.400459,
+          "execute": 81.390583,
+          "serialize": 0.041167,
+          "logical_plan": 0.432459,
+          "physical_plan": 1.584042
+        },
+        "elapsed_ms": 84.73075,
+        "read_bytes": 24924991,
+        "read_requests": 24
+      },
+      "medians_ms": {
+        "pg_analytics": 84.93350000000001,
+        "timescaledb": 285.0265,
+        "clickhouse": 14.643
+      }
+    },
+    {
+      "number": 24,
+      "pg_sql": "SELECT * FROM hits_codec_lz4 WHERE \"url\" LIKE '%google%' ORDER BY \"eventtime\" LIMIT 10;",
+      "timescale_sql": "SELECT * FROM timescale_hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
+      "clickhouse_sql": "SELECT * FROM clickbench.hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          50.361,
+          48.76,
+          49.57,
+          49.094,
+          48.44,
+          49.218
+        ],
+        "timescaledb": [
+          33.678,
+          33.851,
+          34.695,
+          33.963,
+          33.812000000000005,
+          33.356
+        ],
+        "clickhouse": [
+          52.43,
+          51.989,
+          51.951,
+          50.18,
+          52.193000000000005,
+          53.068
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7587079999999999,
+          "catalog": 0.334875,
+          "execute": 44.650333,
+          "serialize": 0.2655,
+          "logical_plan": 0.60075,
+          "physical_plan": 1.678583
+        },
+        "elapsed_ms": 48.438917,
+        "read_bytes": 91293647,
+        "read_requests": 33
+      },
+      "medians_ms": {
+        "pg_analytics": 49.156000000000006,
+        "timescaledb": 33.831500000000005,
+        "clickhouse": 52.091
+      }
+    },
+    {
+      "number": 25,
+      "pg_sql": "SELECT \"searchphrase\" FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\" LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase FROM timescale_hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase FROM clickbench.hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          11.557,
+          11.508000000000001,
+          11.498999999999999,
+          11.402,
+          11.581,
+          11.466
+        ],
+        "timescaledb": [
+          0.488,
+          0.477,
+          0.478,
+          0.473,
+          0.467,
+          0.474
+        ],
+        "clickhouse": [
+          3.4619999999999997,
+          3.038,
+          3.391,
+          3.3800000000000003,
+          3.042,
+          3.384
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.737708,
+          "catalog": 0.28441700000000003,
+          "execute": 8.820791,
+          "serialize": 0.011333,
+          "logical_plan": 0.24733300000000003,
+          "physical_plan": 1.068291
+        },
+        "elapsed_ms": 11.296459,
+        "read_bytes": 5593523,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 11.503499999999999,
+        "timescaledb": 0.4755,
+        "clickhouse": 3.382
+      }
+    },
+    {
+      "number": 26,
+      "pg_sql": "SELECT \"searchphrase\" FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' ORDER BY \"searchphrase\" LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase FROM timescale_hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase FROM clickbench.hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          9.654,
+          9.557,
+          9.503,
+          9.552,
+          9.719999999999999,
+          9.655
+        ],
+        "timescaledb": [
+          27.35,
+          26.959,
+          27.296,
+          27.389,
+          27.206999999999997,
+          27.576999999999998
+        ],
+        "clickhouse": [
+          3.684,
+          3.756,
+          3.8440000000000003,
+          3.837,
+          3.6519999999999997,
+          3.762
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7585409999999999,
+          "catalog": 0.346667,
+          "execute": 7.280208,
+          "serialize": 0.01475,
+          "logical_plan": 0.231375,
+          "physical_plan": 0.8657079999999999
+        },
+        "elapsed_ms": 9.6215,
+        "read_bytes": 915770,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 9.6055,
+        "timescaledb": 27.323,
+        "clickhouse": 3.759
+      }
+    },
+    {
+      "number": 27,
+      "pg_sql": "SELECT \"searchphrase\" FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\", \"searchphrase\" LIMIT 10;",
+      "timescale_sql": "SELECT SearchPhrase FROM timescale_hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10",
+      "clickhouse_sql": "SELECT SearchPhrase FROM clickbench.hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          13.393,
+          13.5,
+          13.028,
+          12.804,
+          13.398,
+          13.363
+        ],
+        "timescaledb": [
+          4.807,
+          4.638,
+          4.829,
+          4.917,
+          4.818,
+          4.83
+        ],
+        "clickhouse": [
+          3.489,
+          3.26,
+          3.415,
+          3.382,
+          3.219,
+          3.505
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7509170000000001,
+          "catalog": 0.29741700000000004,
+          "execute": 10.428916,
+          "serialize": 0.011250000000000001,
+          "logical_plan": 0.251958,
+          "physical_plan": 1.0745
+        },
+        "elapsed_ms": 12.939167,
+        "read_bytes": 5593523,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 13.378,
+        "timescaledb": 4.823499999999999,
+        "clickhouse": 3.3985000000000003
+      }
+    },
+    {
+      "number": 28,
+      "pg_sql": "SELECT \"counterid\", AVG(octet_length(\"url\")) AS l, COUNT(*) AS c FROM hits_codec_lz4 WHERE \"url\" <> '' GROUP BY \"counterid\" HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "timescale_sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM timescale_hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25",
+      "clickhouse_sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM clickbench.hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25",
+      "comparable": false,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          27.895,
+          26.902,
+          28.18,
+          26.95,
+          27.634,
+          26.886999999999997
+        ],
+        "timescaledb": [
+          97.676,
+          96.78,
+          98.448,
+          97.62599999999999,
+          96.911,
+          97.795
+        ],
+        "clickhouse": [
+          4.2909999999999995,
+          4.226,
+          4.428,
+          4.415,
+          4.305,
+          4.311
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.751708,
+          "catalog": 0.385208,
+          "execute": 23.361292,
+          "serialize": 0.013375,
+          "logical_plan": 0.396541,
+          "physical_plan": 1.6412499999999999
+        },
+        "elapsed_ms": 26.678416,
+        "read_bytes": 20876957,
+        "read_requests": 16
+      },
+      "medians_ms": {
+        "pg_analytics": 27.292,
+        "timescaledb": 97.651,
+        "clickhouse": 4.308
+      }
+    },
+    {
+      "number": 29,
+      "pg_sql": "SELECT REGEXP_REPLACE(\"referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits_codec_lz4 WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "timescale_sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM timescale_hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25",
+      "clickhouse_sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM clickbench.hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25",
+      "comparable": false,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          555.856,
+          558.2330000000001,
+          556.9440000000001,
+          552.659,
+          547.718,
+          542.179
+        ],
+        "timescaledb": [
+          1190.7350000000001,
+          1161.763,
+          1168.56,
+          1168.953,
+          1159.626,
+          1190.734
+        ],
+        "clickhouse": [
+          26.026,
+          26.463,
+          28.766,
+          27.396,
+          26.544,
+          26.368
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7611249999999999,
+          "catalog": 0.428458,
+          "execute": 542.5130419999999,
+          "serialize": 0.019167,
+          "logical_plan": 0.471084,
+          "physical_plan": 1.877833
+        },
+        "elapsed_ms": 546.242792,
+        "read_bytes": 19168934,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 554.2574999999999,
+        "timescaledb": 1168.7565,
+        "clickhouse": 26.503500000000003
+      }
+    },
+    {
+      "number": 30,
+      "pg_sql": "SELECT SUM(\"resolutionwidth\"), SUM(\"resolutionwidth\" + 1), SUM(\"resolutionwidth\" + 2), SUM(\"resolutionwidth\" + 3), SUM(\"resolutionwidth\" + 4), SUM(\"resolutionwidth\" + 5), SUM(\"resolutionwidth\" + 6), SUM(\"resolutionwidth\" + 7), SUM(\"resolutionwidth\" + 8), SUM(\"resolutionwidth\" + 9), SUM(\"resolutionwidth\" + 10), SUM(\"resolutionwidth\" + 11), SUM(\"resolutionwidth\" + 12), SUM(\"resolutionwidth\" + 13), SUM(\"resolutionwidth\" + 14), SUM(\"resolutionwidth\" + 15), SUM(\"resolutionwidth\" + 16), SUM(\"resolutionwidth\" + 17), SUM(\"resolutionwidth\" + 18), SUM(\"resolutionwidth\" + 19), SUM(\"resolutionwidth\" + 20), SUM(\"resolutionwidth\" + 21), SUM(\"resolutionwidth\" + 22), SUM(\"resolutionwidth\" + 23), SUM(\"resolutionwidth\" + 24), SUM(\"resolutionwidth\" + 25), SUM(\"resolutionwidth\" + 26), SUM(\"resolutionwidth\" + 27), SUM(\"resolutionwidth\" + 28), SUM(\"resolutionwidth\" + 29), SUM(\"resolutionwidth\" + 30), SUM(\"resolutionwidth\" + 31), SUM(\"resolutionwidth\" + 32), SUM(\"resolutionwidth\" + 33), SUM(\"resolutionwidth\" + 34), SUM(\"resolutionwidth\" + 35), SUM(\"resolutionwidth\" + 36), SUM(\"resolutionwidth\" + 37), SUM(\"resolutionwidth\" + 38), SUM(\"resolutionwidth\" + 39), SUM(\"resolutionwidth\" + 40), SUM(\"resolutionwidth\" + 41), SUM(\"resolutionwidth\" + 42), SUM(\"resolutionwidth\" + 43), SUM(\"resolutionwidth\" + 44), SUM(\"resolutionwidth\" + 45), SUM(\"resolutionwidth\" + 46), SUM(\"resolutionwidth\" + 47), SUM(\"resolutionwidth\" + 48), SUM(\"resolutionwidth\" + 49), SUM(\"resolutionwidth\" + 50), SUM(\"resolutionwidth\" + 51), SUM(\"resolutionwidth\" + 52), SUM(\"resolutionwidth\" + 53), SUM(\"resolutionwidth\" + 54), SUM(\"resolutionwidth\" + 55), SUM(\"resolutionwidth\" + 56), SUM(\"resolutionwidth\" + 57), SUM(\"resolutionwidth\" + 58), SUM(\"resolutionwidth\" + 59), SUM(\"resolutionwidth\" + 60), SUM(\"resolutionwidth\" + 61), SUM(\"resolutionwidth\" + 62), SUM(\"resolutionwidth\" + 63), SUM(\"resolutionwidth\" + 64), SUM(\"resolutionwidth\" + 65), SUM(\"resolutionwidth\" + 66), SUM(\"resolutionwidth\" + 67), SUM(\"resolutionwidth\" + 68), SUM(\"resolutionwidth\" + 69), SUM(\"resolutionwidth\" + 70), SUM(\"resolutionwidth\" + 71), SUM(\"resolutionwidth\" + 72), SUM(\"resolutionwidth\" + 73), SUM(\"resolutionwidth\" + 74), SUM(\"resolutionwidth\" + 75), SUM(\"resolutionwidth\" + 76), SUM(\"resolutionwidth\" + 77), SUM(\"resolutionwidth\" + 78), SUM(\"resolutionwidth\" + 79), SUM(\"resolutionwidth\" + 80), SUM(\"resolutionwidth\" + 81), SUM(\"resolutionwidth\" + 82), SUM(\"resolutionwidth\" + 83), SUM(\"resolutionwidth\" + 84), SUM(\"resolutionwidth\" + 85), SUM(\"resolutionwidth\" + 86), SUM(\"resolutionwidth\" + 87), SUM(\"resolutionwidth\" + 88), SUM(\"resolutionwidth\" + 89) FROM hits_codec_lz4;",
+      "timescale_sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM timescale_hits",
+      "clickhouse_sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM clickbench.hits",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          28.17,
+          27.823,
+          27.982,
+          28.082,
+          28.015,
+          28.232999999999997
+        ],
+        "timescaledb": [
+          204.131,
+          202.66,
+          203.262,
+          203.23999999999998,
+          202.655,
+          202.71200000000002
+        ],
+        "clickhouse": [
+          12.057,
+          11.741,
+          11.714,
+          11.796,
+          11.639999999999999,
+          11.780000000000001
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.754833,
+          "catalog": 0.717916,
+          "execute": 15.391874999999999,
+          "serialize": 0.042292,
+          "logical_plan": 3.688708,
+          "physical_plan": 7.108
+        },
+        "elapsed_ms": 27.843125,
+        "read_bytes": 340173,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 28.0485,
+        "timescaledb": 202.976,
+        "clickhouse": 11.7605
+      }
+    },
+    {
+      "number": 31,
+      "pg_sql": "SELECT \"searchengineid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM timescale_hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM clickbench.hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          24.776,
+          24.235,
+          23.668000000000003,
+          23.895,
+          23.578999999999997,
+          23.625
+        ],
+        "timescaledb": [
+          47.419,
+          48.512,
+          50.03,
+          49.534000000000006,
+          49.311,
+          49.4
+        ],
+        "clickhouse": [
+          7.184,
+          7.966000000000001,
+          6.939,
+          6.584,
+          6.689,
+          6.641
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7418750000000001,
+          "catalog": 0.378167,
+          "execute": 20.031,
+          "serialize": 0.023417,
+          "logical_plan": 0.418041,
+          "physical_plan": 1.617834
+        },
+        "elapsed_ms": 23.351750000000003,
+        "read_bytes": 5314047,
+        "read_requests": 24
+      },
+      "medians_ms": {
+        "pg_analytics": 23.7815,
+        "timescaledb": 49.3555,
+        "clickhouse": 6.814
+      }
+    },
+    {
+      "number": 32,
+      "pg_sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits_codec_lz4 WHERE \"searchphrase\" <> '' GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM timescale_hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM clickbench.hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          26.878,
+          26.494999999999997,
+          26.823999999999998,
+          25.717000000000002,
+          27.110999999999997,
+          25.781
+        ],
+        "timescaledb": [
+          91.358,
+          91.584,
+          92.269,
+          92.16300000000001,
+          92.41600000000001,
+          90.92399999999999
+        ],
+        "clickhouse": [
+          11.105,
+          10.656,
+          10.144,
+          10.613,
+          10.202,
+          10.52
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7655,
+          "catalog": 0.381583,
+          "execute": 22.129208000000002,
+          "serialize": 0.024042,
+          "logical_plan": 0.41800000000000004,
+          "physical_plan": 1.626084
+        },
+        "elapsed_ms": 25.478417,
+        "read_bytes": 14896085,
+        "read_requests": 30
+      },
+      "medians_ms": {
+        "pg_analytics": 26.659499999999998,
+        "timescaledb": 91.8735,
+        "clickhouse": 10.5665
+      }
+    },
+    {
+      "number": 33,
+      "pg_sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits_codec_lz4 GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM timescale_hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM clickbench.hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          29.502,
+          29.402,
+          28.843,
+          30.043999999999997,
+          31.148,
+          29.184
+        ],
+        "timescaledb": [
+          1077.853,
+          1046.505,
+          1062.329,
+          1043.007,
+          1045.398,
+          1051.327
+        ],
+        "clickhouse": [
+          14.973,
+          15.394,
+          14.81,
+          15.152000000000001,
+          16.058,
+          15.369000000000002
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.762208,
+          "catalog": 0.401375,
+          "execute": 27.361,
+          "serialize": 0.034084,
+          "logical_plan": 0.399917,
+          "physical_plan": 1.300125
+        },
+        "elapsed_ms": 30.426375,
+        "read_bytes": 14045851,
+        "read_requests": 22
+      },
+      "medians_ms": {
+        "pg_analytics": 29.451999999999998,
+        "timescaledb": 1048.9160000000002,
+        "clickhouse": 15.2605
+      }
+    },
+    {
+      "number": 34,
+      "pg_sql": "SELECT \"url\", COUNT(*) AS c FROM hits_codec_lz4 GROUP BY \"url\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT URL, COUNT(*) AS c FROM timescale_hits GROUP BY URL ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT URL, COUNT(*) AS c FROM clickbench.hits GROUP BY URL ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          44.437999999999995,
+          44.318,
+          49.00299999999999,
+          43.898,
+          50.480999999999995,
+          45.137
+        ],
+        "timescaledb": [
+          301.97499999999997,
+          319.224,
+          309.716,
+          312.082,
+          298.167,
+          305.028
+        ],
+        "clickhouse": [
+          27.209,
+          26.804000000000002,
+          26.887,
+          28.607,
+          48.265,
+          26.086000000000002
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.751375,
+          "catalog": 0.362542,
+          "execute": 40.706084,
+          "serialize": 0.018917,
+          "logical_plan": 0.32925,
+          "physical_plan": 1.104458
+        },
+        "elapsed_ms": 43.430125,
+        "read_bytes": 20859985,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 44.787499999999994,
+        "timescaledb": 307.372,
+        "clickhouse": 27.048000000000002
+      }
+    },
+    {
+      "number": 35,
+      "pg_sql": "SELECT 1, \"url\", COUNT(*) AS c FROM hits_codec_lz4 GROUP BY 1, \"url\" ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT 1, URL, COUNT(*) AS c FROM timescale_hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT 1, URL, COUNT(*) AS c FROM clickbench.hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          46.847,
+          43.996,
+          46.142,
+          43.617,
+          43.796,
+          43.563
+        ],
+        "timescaledb": [
+          356.457,
+          343.851,
+          345.986,
+          359.515,
+          346.18600000000004,
+          349.526
+        ],
+        "clickhouse": [
+          25.453,
+          27.192999999999998,
+          25.911,
+          25.606,
+          25.578,
+          25.288
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7527919999999999,
+          "catalog": 0.36925,
+          "execute": 40.794458,
+          "serialize": 0.025415999999999998,
+          "logical_plan": 0.34279200000000004,
+          "physical_plan": 1.1789999999999998
+        },
+        "elapsed_ms": 43.609417,
+        "read_bytes": 20859985,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 43.896,
+        "timescaledb": 347.856,
+        "clickhouse": 25.592
+      }
+    },
+    {
+      "number": 36,
+      "pg_sql": "SELECT \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3, COUNT(*) AS c FROM hits_codec_lz4 GROUP BY \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3 ORDER BY c DESC LIMIT 10;",
+      "timescale_sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM timescale_hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10",
+      "clickhouse_sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM clickbench.hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          16.136,
+          15.933,
+          16.065,
+          15.995000000000001,
+          16.35,
+          16.235999999999997
+        ],
+        "timescaledb": [
+          80.837,
+          78.92699999999999,
+          81.426,
+          76.824,
+          76.955,
+          83.60600000000001
+        ],
+        "clickhouse": [
+          5.684,
+          5.656,
+          5.739,
+          5.776,
+          5.638,
+          5.641
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.7625419999999999,
+          "catalog": 0.405833,
+          "execute": 12.341375,
+          "serialize": 0.023916,
+          "logical_plan": 0.41812499999999997,
+          "physical_plan": 1.77075
+        },
+        "elapsed_ms": 15.86475,
+        "read_bytes": 994190,
+        "read_requests": 8
+      },
+      "medians_ms": {
+        "pg_analytics": 16.1005,
+        "timescaledb": 79.882,
+        "clickhouse": 5.67
+      }
+    },
+    {
+      "number": 37,
+      "pg_sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"url\" <> '' GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10;",
+      "timescale_sql": "SELECT URL, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10",
+      "clickhouse_sql": "SELECT URL, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          41.975,
+          41.564,
+          41.338,
+          41.436,
+          41.483,
+          41.622
+        ],
+        "timescaledb": [
+          167.70800000000003,
+          169.006,
+          166.891,
+          165.075,
+          165.318,
+          173.915
+        ],
+        "clickhouse": [
+          19.919,
+          19.387999999999998,
+          19.094,
+          19.233,
+          19.621,
+          20.064999999999998
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.798125,
+          "catalog": 0.389584,
+          "execute": 38.329750000000004,
+          "serialize": 0.019458,
+          "logical_plan": 0.384375,
+          "physical_plan": 1.679458
+        },
+        "elapsed_ms": 41.766084,
+        "read_bytes": 21022218,
+        "read_requests": 40
+      },
+      "medians_ms": {
+        "pg_analytics": 41.5235,
+        "timescaledb": 167.29950000000002,
+        "clickhouse": 19.5045
+      }
+    },
+    {
+      "number": 38,
+      "pg_sql": "SELECT \"title\", COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"title\" <> '' GROUP BY \"title\" ORDER BY PageViews DESC LIMIT 10;",
+      "timescale_sql": "SELECT Title, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10",
+      "clickhouse_sql": "SELECT Title, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          62.229,
+          62.001999999999995,
+          62.125,
+          60.832,
+          61.986,
+          62.399
+        ],
+        "timescaledb": [
+          45.485,
+          44.196,
+          44.434,
+          43.906,
+          44.433,
+          43.914
+        ],
+        "clickhouse": [
+          13.667,
+          13.762,
+          13.632,
+          13.879000000000001,
+          13.45,
+          14.073
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.741667,
+          "catalog": 0.39883399999999997,
+          "execute": 60.661792,
+          "serialize": 0.0165,
+          "logical_plan": 0.370334,
+          "physical_plan": 1.672042
+        },
+        "elapsed_ms": 63.990875,
+        "read_bytes": 17296111,
+        "read_requests": 40
+      },
+      "medians_ms": {
+        "pg_analytics": 62.0635,
+        "timescaledb": 44.314499999999995,
+        "clickhouse": 13.714500000000001
+      }
+    },
+    {
+      "number": 39,
+      "pg_sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"islink\" <> 0 AND \"isdownload\" = 0 GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "timescale_sql": "SELECT URL, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+      "clickhouse_sql": "SELECT URL, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          22.756,
+          51.158,
+          23.358,
+          23.147,
+          24.491999999999997,
+          23.360999999999997
+        ],
+        "timescaledb": [
+          41.939,
+          42.519000000000005,
+          41.269,
+          42.245,
+          42.346,
+          41.646
+        ],
+        "clickhouse": [
+          11.813,
+          13.85,
+          12.156,
+          12.217,
+          12.756,
+          12.181000000000001
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.746792,
+          "catalog": 0.402,
+          "execute": 19.991417000000002,
+          "serialize": 0.017459,
+          "logical_plan": 0.43600000000000005,
+          "physical_plan": 1.633542
+        },
+        "elapsed_ms": 23.382167,
+        "read_bytes": 19135592,
+        "read_requests": 49
+      },
+      "medians_ms": {
+        "pg_analytics": 23.359499999999997,
+        "timescaledb": 42.092,
+        "clickhouse": 12.199000000000002
+      }
+    },
+    {
+      "number": 40,
+      "pg_sql": "SELECT \"traficsourceid\", \"searchengineid\", \"advengineid\", CASE WHEN (\"searchengineid\" = 0 AND \"advengineid\" = 0) THEN \"referer\" ELSE '' END AS Src, \"url\" AS Dst, COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 GROUP BY \"traficsourceid\", \"searchengineid\", \"advengineid\", Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "timescale_sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+      "clickhouse_sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          78.493,
+          78.86,
+          79.155,
+          78.896,
+          80.271,
+          78.913
+        ],
+        "timescaledb": [
+          586.332,
+          581.689,
+          603.9209999999999,
+          567.7869999999999,
+          562.249,
+          572.677
+        ],
+        "clickhouse": [
+          44.018,
+          43.074,
+          44.064,
+          43.68,
+          44.755,
+          43.82
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.762167,
+          "catalog": 0.403792,
+          "execute": 74.583167,
+          "serialize": 0.028541999999999998,
+          "logical_plan": 0.507833,
+          "physical_plan": 1.958125
+        },
+        "elapsed_ms": 78.417459,
+        "read_bytes": 44414349,
+        "read_requests": 32
+      },
+      "medians_ms": {
+        "pg_analytics": 78.9045,
+        "timescaledb": 577.183,
+        "clickhouse": 43.919
+      }
+    },
+    {
+      "number": 41,
+      "pg_sql": "SELECT \"urlhash\", \"eventdate\", COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"traficsourceid\" IN (-1, 6) AND \"refererhash\" = 3594120000172545465 GROUP BY \"urlhash\", \"eventdate\" ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "timescale_sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100",
+      "clickhouse_sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          24.029,
+          21.479000000000003,
+          21.419,
+          21.04,
+          48.603,
+          21.055
+        ],
+        "timescaledb": [
+          26.539,
+          25.637999999999998,
+          27.39,
+          27.103,
+          26.373,
+          27.657
+        ],
+        "clickhouse": [
+          7.86,
+          7.757,
+          7.769,
+          7.769,
+          7.9719999999999995,
+          14.765
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.8015,
+          "catalog": 0.421458,
+          "execute": 18.2395,
+          "serialize": 0.022833,
+          "logical_plan": 0.436125,
+          "physical_plan": 1.666917
+        },
+        "elapsed_ms": 21.802917,
+        "read_bytes": 8414591,
+        "read_requests": 48
+      },
+      "medians_ms": {
+        "pg_analytics": 21.449,
+        "timescaledb": 26.821,
+        "clickhouse": 7.814500000000001
+      }
+    },
+    {
+      "number": 42,
+      "pg_sql": "SELECT \"windowclientwidth\", \"windowclientheight\", COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 AND \"urlhash\" = 2868770270353813622 GROUP BY \"windowclientwidth\", \"windowclientheight\" ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "timescale_sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000",
+      "clickhouse_sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          20.684,
+          20.898,
+          21.193,
+          20.681,
+          21.371,
+          20.668
+        ],
+        "timescaledb": [
+          19.307000000000002,
+          18.274,
+          19.197000000000003,
+          18.94,
+          18.104000000000003,
+          18.438000000000002
+        ],
+        "clickhouse": [
+          6.849,
+          6.717,
+          6.688000000000001,
+          6.737,
+          6.593,
+          6.699
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.779375,
+          "catalog": 0.41066600000000003,
+          "execute": 17.386625,
+          "serialize": 0.001042,
+          "logical_plan": 0.398291,
+          "physical_plan": 1.6670829999999999
+        },
+        "elapsed_ms": 20.802041,
+        "read_bytes": 5737712,
+        "read_requests": 48
+      },
+      "medians_ms": {
+        "pg_analytics": 20.791,
+        "timescaledb": 18.689,
+        "clickhouse": 6.708
+      }
+    },
+    {
+      "number": 43,
+      "pg_sql": "SELECT DATE_TRUNC('minute', \"eventtime\") AS M, COUNT(*) AS PageViews FROM hits_codec_lz4 WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-14' AND \"eventdate\" <= '2013-07-15' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 GROUP BY DATE_TRUNC('minute', \"eventtime\") ORDER BY DATE_TRUNC('minute', M) LIMIT 10 OFFSET 1000;",
+      "timescale_sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM timescale_hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000",
+      "clickhouse_sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM clickbench.hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000",
+      "comparable": true,
+      "status": "executed",
+      "samples_ms": {
+        "pg_analytics": [
+          13.801,
+          13.607000000000001,
+          15.945,
+          16.812,
+          16.547,
+          14.74
+        ],
+        "timescaledb": [
+          31.631999999999998,
+          31.887999999999998,
+          36.729,
+          38.324,
+          38.972,
+          38.197
+        ],
+        "clickhouse": [
+          5.644,
+          5.683,
+          5.752,
+          6.673,
+          6.787999999999999,
+          7.0
+        ]
+      },
+      "profile": {
+        "phases_ms": {
+          "setup": 0.834125,
+          "catalog": 0.440875,
+          "execute": 12.210916000000001,
+          "serialize": 0.019334,
+          "logical_plan": 0.47524999999999995,
+          "physical_plan": 1.9628340000000002
+        },
+        "elapsed_ms": 16.108666,
+        "read_bytes": 4905522,
+        "read_requests": 40
+      },
+      "medians_ms": {
+        "pg_analytics": 15.342500000000001,
+        "timescaledb": 37.463,
+        "clickhouse": 6.2125
+      }
+    }
+  ],
+  "versions": {
+    "postgres": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+    "timescaledb": "2.31.0",
+    "clickhouse": "26.11.1.1001"
+  },
+  "pg_settings": {
+    "analytics.batch_size": "32768",
+    "analytics.fair_spill_pool": "off",
+    "analytics.metadata_cache": "on",
+    "analytics.parquet_filter_pushdown": "on",
+    "analytics.storage_compression": "Zstd",
+    "max_parallel_workers_per_gather": "4",
+    "shared_buffers": "16384",
+    "work_mem": "4096"
+  },
+  "ch_settings": [
+    [
+      "max_threads",
+      "4"
+    ],
+    [
+      "max_threads_min_free_memory_per_thread",
+      "0"
+    ],
+    [
+      "max_memory_usage",
+      "268435456"
+    ],
+    [
+      "use_query_cache",
+      "0"
+    ]
+  ]
+}

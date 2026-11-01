@@ -1,0 +1,671 @@
+{
+  "scope": "1M hits_dict_large; warm profiles, no external engine comparison",
+  "host_start": {
+    "unix_seconds": 1793551837.1532888,
+    "logical_cpus": 8,
+    "load_average": [
+      4.880859375,
+      5.169921875,
+      5.21875
+    ],
+    "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+    "non_engine_cpu_percent": 197.60000000000002,
+    "non_engine_rss_bytes": 11960410112,
+    "largest_non_engine_cpu_percent": 64.8
+  },
+  "source_sha256": {
+    "src/convert.rs": "6d389105a79dab22bbacfd15bc1f82b595db52ee032a025fdc39dc38a1b0db6b",
+    "src/engine.rs": "c3d2b5efd904af57a2d2b9181af3a408f55e459825e7b49c664769824714e141",
+    "src/lib.rs": "506c2ac8fc16532cbfd184a3e7d06d8158ec934c36cdc48cd31de3da0c793d68",
+    "src/regex_reuse.rs": "dfc4e3fac3c3e6014ebf52862e8e861ee4d8548762c2ab06b6c8c6ec98ebc986",
+    "src/statistics_cache.rs": "b8beb8fd95ba0acfa634bd73cf1ceaec25eec12d56dc9a598851dd27aa41f894",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "results": [
+    {
+      "number": 1,
+      "sql": "SELECT COUNT(*) FROM hits_dict_large;",
+      "elapsed_ms": 1.6589580000000002,
+      "phases_ms": {
+        "setup": 0.5421659999999999,
+        "catalog": 0.234542,
+        "execute": 0.014,
+        "serialize": 0.005,
+        "logical_plan": 0.231417,
+        "physical_plan": 0.507542
+      },
+      "read_bytes": 65536,
+      "read_requests": 0
+    },
+    {
+      "number": 2,
+      "sql": "SELECT COUNT(*) FROM hits_dict_large WHERE \"advengineid\" <> 0;",
+      "elapsed_ms": 3.343875,
+      "phases_ms": {
+        "setup": 0.521875,
+        "catalog": 0.237875,
+        "execute": 1.498875,
+        "serialize": 0.006958,
+        "logical_plan": 0.214458,
+        "physical_plan": 0.817875
+      },
+      "read_bytes": 90019,
+      "read_requests": 8
+    },
+    {
+      "number": 3,
+      "sql": "SELECT SUM(\"advengineid\"), COUNT(*), AVG(\"resolutionwidth\") FROM hits_dict_large;",
+      "elapsed_ms": 4.579708,
+      "phases_ms": {
+        "setup": 0.5664170000000001,
+        "catalog": 0.27908400000000005,
+        "execute": 2.472,
+        "serialize": 0.009708,
+        "logical_plan": 0.28125,
+        "physical_plan": 0.839542
+      },
+      "read_bytes": 5501641,
+      "read_requests": 8
+    },
+    {
+      "number": 4,
+      "sql": "SELECT AVG(\"userid\") FROM hits_dict_large;",
+      "elapsed_ms": 3.768334,
+      "phases_ms": {
+        "setup": 0.5682079999999999,
+        "catalog": 0.246667,
+        "execute": 1.890875,
+        "serialize": 0.009208000000000001,
+        "logical_plan": 0.227875,
+        "physical_plan": 0.5861249999999999
+      },
+      "read_bytes": 2542775,
+      "read_requests": 8
+    },
+    {
+      "number": 5,
+      "sql": "SELECT COUNT(DISTINCT \"userid\") FROM hits_dict_large;",
+      "elapsed_ms": 7.401750000000001,
+      "phases_ms": {
+        "setup": 0.560875,
+        "catalog": 0.300666,
+        "execute": 5.431541,
+        "serialize": 0.010125,
+        "logical_plan": 0.222292,
+        "physical_plan": 0.929458
+      },
+      "read_bytes": 2542775,
+      "read_requests": 8
+    },
+    {
+      "number": 6,
+      "sql": "SELECT COUNT(DISTINCT \"searchphrase\") FROM hits_dict_large;",
+      "elapsed_ms": 7.605834,
+      "phases_ms": {
+        "setup": 0.525041,
+        "catalog": 0.276792,
+        "execute": 5.585125,
+        "serialize": 0.009084,
+        "logical_plan": 0.212625,
+        "physical_plan": 0.884625
+      },
+      "read_bytes": 691299,
+      "read_requests": 8
+    },
+    {
+      "number": 7,
+      "sql": "SELECT MIN(\"eventdate\"), MAX(\"eventdate\") FROM hits_dict_large;",
+      "elapsed_ms": 1.3636659999999998,
+      "phases_ms": {
+        "setup": 0.468291,
+        "catalog": 0.164417,
+        "execute": 0.01425,
+        "serialize": 0.005833,
+        "logical_plan": 0.151958,
+        "physical_plan": 0.498417
+      },
+      "read_bytes": 65536,
+      "read_requests": 0
+    },
+    {
+      "number": 8,
+      "sql": "SELECT \"advengineid\", COUNT(*) FROM hits_dict_large WHERE \"advengineid\" <> 0 GROUP BY \"advengineid\" ORDER BY COUNT(*) DESC;",
+      "elapsed_ms": 4.216666,
+      "phases_ms": {
+        "setup": 0.5157090000000001,
+        "catalog": 0.24425,
+        "execute": 1.9284160000000001,
+        "serialize": 0.008417,
+        "logical_plan": 0.268125,
+        "physical_plan": 1.136541
+      },
+      "read_bytes": 90019,
+      "read_requests": 8
+    },
+    {
+      "number": 9,
+      "sql": "SELECT \"regionid\", COUNT(DISTINCT \"userid\") AS u FROM hits_dict_large GROUP BY \"regionid\" ORDER BY u DESC LIMIT 10;",
+      "elapsed_ms": 9.403583,
+      "phases_ms": {
+        "setup": 0.542333,
+        "catalog": 0.305709,
+        "execute": 7.141083,
+        "serialize": 0.013875,
+        "logical_plan": 0.278125,
+        "physical_plan": 1.0421250000000002
+      },
+      "read_bytes": 3260394,
+      "read_requests": 8
+    },
+    {
+      "number": 10,
+      "sql": "SELECT \"regionid\", SUM(\"advengineid\"), COUNT(*) AS c, AVG(\"resolutionwidth\"), COUNT(DISTINCT \"userid\") FROM hits_dict_large GROUP BY \"regionid\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 14.071583,
+      "phases_ms": {
+        "setup": 0.5572090000000001,
+        "catalog": 0.308417,
+        "execute": 11.648209,
+        "serialize": 0.023209,
+        "logical_plan": 0.34425,
+        "physical_plan": 1.0586659999999999
+      },
+      "read_bytes": 8696499,
+      "read_requests": 16
+    },
+    {
+      "number": 11,
+      "sql": "SELECT \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits_dict_large WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "elapsed_ms": 6.765083,
+      "phases_ms": {
+        "setup": 0.5533330000000001,
+        "catalog": 0.28975,
+        "execute": 4.372458,
+        "serialize": 0.010667,
+        "logical_plan": 0.281125,
+        "physical_plan": 1.181333
+      },
+      "read_bytes": 2581155,
+      "read_requests": 16
+    },
+    {
+      "number": 12,
+      "sql": "SELECT \"mobilephone\", \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits_dict_large WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephone\", \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "elapsed_ms": 7.802,
+      "phases_ms": {
+        "setup": 0.532834,
+        "catalog": 0.278917,
+        "execute": 5.201916,
+        "serialize": 0.012583,
+        "logical_plan": 0.29175,
+        "physical_plan": 1.263042
+      },
+      "read_bytes": 2631495,
+      "read_requests": 24
+    },
+    {
+      "number": 13,
+      "sql": "SELECT \"searchphrase\", COUNT(*) AS c FROM hits_dict_large WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 7.711749999999999,
+      "phases_ms": {
+        "setup": 0.5642079999999999,
+        "catalog": 0.329167,
+        "execute": 5.373,
+        "serialize": 0.0145,
+        "logical_plan": 0.30624999999999997,
+        "physical_plan": 1.0228329999999999
+      },
+      "read_bytes": 691299,
+      "read_requests": 8
+    },
+    {
+      "number": 14,
+      "sql": "SELECT \"searchphrase\", COUNT(DISTINCT \"userid\") AS u FROM hits_dict_large WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY u DESC LIMIT 10;",
+      "elapsed_ms": 11.906625,
+      "phases_ms": {
+        "setup": 0.597167,
+        "catalog": 0.317334,
+        "execute": 9.329875,
+        "serialize": 0.015709,
+        "logical_plan": 0.30129100000000003,
+        "physical_plan": 1.2382090000000001
+      },
+      "read_bytes": 3168538,
+      "read_requests": 16
+    },
+    {
+      "number": 15,
+      "sql": "SELECT \"searchengineid\", \"searchphrase\", COUNT(*) AS c FROM hits_dict_large WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 10.568083000000001,
+      "phases_ms": {
+        "setup": 0.566875,
+        "catalog": 0.343416,
+        "execute": 8.119291,
+        "serialize": 0.019166,
+        "logical_plan": 0.317875,
+        "physical_plan": 1.134083
+      },
+      "read_bytes": 786613,
+      "read_requests": 16
+    },
+    {
+      "number": 16,
+      "sql": "SELECT \"userid\", COUNT(*) FROM hits_dict_large GROUP BY \"userid\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "elapsed_ms": 7.721167,
+      "phases_ms": {
+        "setup": 0.572708,
+        "catalog": 0.334416,
+        "execute": 5.257625,
+        "serialize": 0.011834,
+        "logical_plan": 0.293666,
+        "physical_plan": 1.108417
+      },
+      "read_bytes": 2542775,
+      "read_requests": 8
+    },
+    {
+      "number": 17,
+      "sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits_dict_large GROUP BY \"userid\", \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "elapsed_ms": 14.002333,
+      "phases_ms": {
+        "setup": 0.557875,
+        "catalog": 0.319334,
+        "execute": 11.56775,
+        "serialize": 0.017625000000000002,
+        "logical_plan": 0.305667,
+        "physical_plan": 1.108042
+      },
+      "read_bytes": 3168538,
+      "read_requests": 16
+    },
+    {
+      "number": 18,
+      "sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits_dict_large GROUP BY \"userid\", \"searchphrase\" LIMIT 10;",
+      "elapsed_ms": 13.299834,
+      "phases_ms": {
+        "setup": 0.572708,
+        "catalog": 0.31625000000000003,
+        "execute": 11.140875,
+        "serialize": 0.018125,
+        "logical_plan": 0.27608299999999997,
+        "physical_plan": 0.820542
+      },
+      "read_bytes": 3168538,
+      "read_requests": 16
+    },
+    {
+      "number": 19,
+      "sql": "SELECT \"userid\", extract(minute FROM \"eventtime\") AS m, \"searchphrase\", COUNT(*) FROM hits_dict_large GROUP BY \"userid\", m, \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "elapsed_ms": 24.969667,
+      "phases_ms": {
+        "setup": 0.572542,
+        "catalog": 0.33387500000000003,
+        "execute": 22.063083000000002,
+        "serialize": 0.018959,
+        "logical_plan": 0.389125,
+        "physical_plan": 1.369
+      },
+      "read_bytes": 8122004,
+      "read_requests": 16
+    },
+    {
+      "number": 20,
+      "sql": "SELECT \"userid\" FROM hits_dict_large WHERE \"userid\" = 435090932899640449;",
+      "elapsed_ms": 3.347209,
+      "phases_ms": {
+        "setup": 0.552167,
+        "catalog": 0.22924999999999998,
+        "execute": 1.682917,
+        "serialize": 0.000833,
+        "logical_plan": 0.165542,
+        "physical_plan": 0.632875
+      },
+      "read_bytes": 2542775,
+      "read_requests": 8
+    },
+    {
+      "number": 21,
+      "sql": "SELECT COUNT(*) FROM hits_dict_large WHERE \"url\" LIKE '%google%';",
+      "elapsed_ms": 19.92625,
+      "phases_ms": {
+        "setup": 0.579958,
+        "catalog": 0.32733300000000004,
+        "execute": 17.616542,
+        "serialize": 0.011416,
+        "logical_plan": 0.255542,
+        "physical_plan": 0.9023749999999999
+      },
+      "read_bytes": 14404247,
+      "read_requests": 8
+    },
+    {
+      "number": 22,
+      "sql": "SELECT \"searchphrase\", MIN(\"url\"), COUNT(*) AS c FROM hits_dict_large WHERE \"url\" LIKE '%google%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 19.573166,
+      "phases_ms": {
+        "setup": 0.5885830000000001,
+        "catalog": 0.35474999999999995,
+        "execute": 16.7955,
+        "serialize": 0.013,
+        "logical_plan": 0.369958,
+        "physical_plan": 1.200625
+      },
+      "read_bytes": 15030010,
+      "read_requests": 16
+    },
+    {
+      "number": 23,
+      "sql": "SELECT \"searchphrase\", MIN(\"url\"), MIN(\"title\"), COUNT(*) AS c, COUNT(DISTINCT \"userid\") FROM hits_dict_large WHERE \"title\" LIKE '%Google%' AND \"url\" NOT LIKE '%.google.%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 28.243125,
+      "phases_ms": {
+        "setup": 0.547792,
+        "catalog": 0.312958,
+        "execute": 25.570208,
+        "serialize": 0.03375,
+        "logical_plan": 0.37283299999999997,
+        "physical_plan": 1.303875
+      },
+      "read_bytes": 23025201,
+      "read_requests": 30
+    },
+    {
+      "number": 24,
+      "sql": "SELECT * FROM hits_dict_large WHERE \"url\" LIKE '%google%' ORDER BY \"eventtime\" LIMIT 10;",
+      "elapsed_ms": 65.466458,
+      "phases_ms": {
+        "setup": 0.5722499999999999,
+        "catalog": 0.314042,
+        "execute": 62.405125,
+        "serialize": 0.210375,
+        "logical_plan": 0.49391699999999994,
+        "physical_plan": 1.403875
+      },
+      "read_bytes": 104544238,
+      "read_requests": 31
+    },
+    {
+      "number": 25,
+      "sql": "SELECT \"searchphrase\" FROM hits_dict_large WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\" LIMIT 10;",
+      "elapsed_ms": 9.970542,
+      "phases_ms": {
+        "setup": 0.5695830000000001,
+        "catalog": 0.297916,
+        "execute": 7.912875,
+        "serialize": 0.012374999999999999,
+        "logical_plan": 0.223458,
+        "physical_plan": 0.9610000000000001
+      },
+      "read_bytes": 2885701,
+      "read_requests": 16
+    },
+    {
+      "number": 26,
+      "sql": "SELECT \"searchphrase\" FROM hits_dict_large WHERE \"searchphrase\" <> '' ORDER BY \"searchphrase\" LIMIT 10;",
+      "elapsed_ms": 7.529958,
+      "phases_ms": {
+        "setup": 0.5501250000000001,
+        "catalog": 0.276875,
+        "execute": 5.562374999999999,
+        "serialize": 0.011,
+        "logical_plan": 0.20650000000000002,
+        "physical_plan": 0.733875
+      },
+      "read_bytes": 691299,
+      "read_requests": 8
+    },
+    {
+      "number": 27,
+      "sql": "SELECT \"searchphrase\" FROM hits_dict_large WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\", \"searchphrase\" LIMIT 10;",
+      "elapsed_ms": 10.435792,
+      "phases_ms": {
+        "setup": 0.559416,
+        "catalog": 0.289458,
+        "execute": 8.260667,
+        "serialize": 0.011792,
+        "logical_plan": 0.23925,
+        "physical_plan": 0.964083
+      },
+      "read_bytes": 2885701,
+      "read_requests": 16
+    },
+    {
+      "number": 28,
+      "sql": "SELECT \"counterid\", AVG(octet_length(\"url\")) AS l, COUNT(*) AS c FROM hits_dict_large WHERE \"url\" <> '' GROUP BY \"counterid\" HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "elapsed_ms": 19.438334,
+      "phases_ms": {
+        "setup": 0.5735,
+        "catalog": 0.364375,
+        "execute": 16.494791000000003,
+        "serialize": 0.013083,
+        "logical_plan": 0.368792,
+        "physical_plan": 1.442792
+      },
+      "read_bytes": 14406795,
+      "read_requests": 16
+    },
+    {
+      "number": 29,
+      "sql": "SELECT REGEXP_REPLACE(\"referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits_dict_large WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "elapsed_ms": 156.468667,
+      "phases_ms": {
+        "setup": 0.590083,
+        "catalog": 0.34270900000000004,
+        "execute": 153.278041,
+        "serialize": 0.016,
+        "logical_plan": 0.417792,
+        "physical_plan": 1.492709
+      },
+      "read_bytes": 13838770,
+      "read_requests": 8
+    },
+    {
+      "number": 30,
+      "sql": "SELECT SUM(\"resolutionwidth\"), SUM(\"resolutionwidth\" + 1), SUM(\"resolutionwidth\" + 2), SUM(\"resolutionwidth\" + 3), SUM(\"resolutionwidth\" + 4), SUM(\"resolutionwidth\" + 5), SUM(\"resolutionwidth\" + 6), SUM(\"resolutionwidth\" + 7), SUM(\"resolutionwidth\" + 8), SUM(\"resolutionwidth\" + 9), SUM(\"resolutionwidth\" + 10), SUM(\"resolutionwidth\" + 11), SUM(\"resolutionwidth\" + 12), SUM(\"resolutionwidth\" + 13), SUM(\"resolutionwidth\" + 14), SUM(\"resolutionwidth\" + 15), SUM(\"resolutionwidth\" + 16), SUM(\"resolutionwidth\" + 17), SUM(\"resolutionwidth\" + 18), SUM(\"resolutionwidth\" + 19), SUM(\"resolutionwidth\" + 20), SUM(\"resolutionwidth\" + 21), SUM(\"resolutionwidth\" + 22), SUM(\"resolutionwidth\" + 23), SUM(\"resolutionwidth\" + 24), SUM(\"resolutionwidth\" + 25), SUM(\"resolutionwidth\" + 26), SUM(\"resolutionwidth\" + 27), SUM(\"resolutionwidth\" + 28), SUM(\"resolutionwidth\" + 29), SUM(\"resolutionwidth\" + 30), SUM(\"resolutionwidth\" + 31), SUM(\"resolutionwidth\" + 32), SUM(\"resolutionwidth\" + 33), SUM(\"resolutionwidth\" + 34), SUM(\"resolutionwidth\" + 35), SUM(\"resolutionwidth\" + 36), SUM(\"resolutionwidth\" + 37), SUM(\"resolutionwidth\" + 38), SUM(\"resolutionwidth\" + 39), SUM(\"resolutionwidth\" + 40), SUM(\"resolutionwidth\" + 41), SUM(\"resolutionwidth\" + 42), SUM(\"resolutionwidth\" + 43), SUM(\"resolutionwidth\" + 44), SUM(\"resolutionwidth\" + 45), SUM(\"resolutionwidth\" + 46), SUM(\"resolutionwidth\" + 47), SUM(\"resolutionwidth\" + 48), SUM(\"resolutionwidth\" + 49), SUM(\"resolutionwidth\" + 50), SUM(\"resolutionwidth\" + 51), SUM(\"resolutionwidth\" + 52), SUM(\"resolutionwidth\" + 53), SUM(\"resolutionwidth\" + 54), SUM(\"resolutionwidth\" + 55), SUM(\"resolutionwidth\" + 56), SUM(\"resolutionwidth\" + 57), SUM(\"resolutionwidth\" + 58), SUM(\"resolutionwidth\" + 59), SUM(\"resolutionwidth\" + 60), SUM(\"resolutionwidth\" + 61), SUM(\"resolutionwidth\" + 62), SUM(\"resolutionwidth\" + 63), SUM(\"resolutionwidth\" + 64), SUM(\"resolutionwidth\" + 65), SUM(\"resolutionwidth\" + 66), SUM(\"resolutionwidth\" + 67), SUM(\"resolutionwidth\" + 68), SUM(\"resolutionwidth\" + 69), SUM(\"resolutionwidth\" + 70), SUM(\"resolutionwidth\" + 71), SUM(\"resolutionwidth\" + 72), SUM(\"resolutionwidth\" + 73), SUM(\"resolutionwidth\" + 74), SUM(\"resolutionwidth\" + 75), SUM(\"resolutionwidth\" + 76), SUM(\"resolutionwidth\" + 77), SUM(\"resolutionwidth\" + 78), SUM(\"resolutionwidth\" + 79), SUM(\"resolutionwidth\" + 80), SUM(\"resolutionwidth\" + 81), SUM(\"resolutionwidth\" + 82), SUM(\"resolutionwidth\" + 83), SUM(\"resolutionwidth\" + 84), SUM(\"resolutionwidth\" + 85), SUM(\"resolutionwidth\" + 86), SUM(\"resolutionwidth\" + 87), SUM(\"resolutionwidth\" + 88), SUM(\"resolutionwidth\" + 89) FROM hits_dict_large;",
+      "elapsed_ms": 20.623874999999998,
+      "phases_ms": {
+        "setup": 0.5828749999999999,
+        "catalog": 0.580125,
+        "execute": 10.309916000000001,
+        "serialize": 0.037167,
+        "logical_plan": 3.0145,
+        "physical_plan": 5.804917
+      },
+      "read_bytes": 538654,
+      "read_requests": 8
+    },
+    {
+      "number": 31,
+      "sql": "SELECT \"searchengineid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits_dict_large WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 13.66425,
+      "phases_ms": {
+        "setup": 0.57525,
+        "catalog": 0.32737499999999997,
+        "execute": 10.942791,
+        "serialize": 0.018791,
+        "logical_plan": 0.368792,
+        "physical_plan": 1.3567500000000001
+      },
+      "read_bytes": 8230378,
+      "read_requests": 24
+    },
+    {
+      "number": 32,
+      "sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits_dict_large WHERE \"searchphrase\" <> '' GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 15.366166,
+      "phases_ms": {
+        "setup": 0.5565840000000001,
+        "catalog": 0.31783300000000003,
+        "execute": 12.591292000000001,
+        "serialize": 0.021917,
+        "logical_plan": 0.353916,
+        "physical_plan": 1.3114999999999999
+      },
+      "read_bytes": 15390462,
+      "read_requests": 30
+    },
+    {
+      "number": 33,
+      "sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits_dict_large GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 28.510417,
+      "phases_ms": {
+        "setup": 0.549041,
+        "catalog": 0.325459,
+        "execute": 25.790666,
+        "serialize": 0.024,
+        "logical_plan": 0.34870799999999996,
+        "physical_plan": 1.0785829999999998
+      },
+      "read_bytes": 14764699,
+      "read_requests": 22
+    },
+    {
+      "number": 34,
+      "sql": "SELECT \"url\", COUNT(*) AS c FROM hits_dict_large GROUP BY \"url\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 39.36825,
+      "phases_ms": {
+        "setup": 0.5616669999999999,
+        "catalog": 0.37866700000000003,
+        "execute": 36.950583,
+        "serialize": 0.01825,
+        "logical_plan": 0.30616600000000005,
+        "physical_plan": 0.9544170000000001
+      },
+      "read_bytes": 14404247,
+      "read_requests": 8
+    },
+    {
+      "number": 35,
+      "sql": "SELECT 1, \"url\", COUNT(*) AS c FROM hits_dict_large GROUP BY 1, \"url\" ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 40.189958,
+      "phases_ms": {
+        "setup": 0.583208,
+        "catalog": 0.347875,
+        "execute": 37.702458,
+        "serialize": 0.018167,
+        "logical_plan": 0.317292,
+        "physical_plan": 1.047375
+      },
+      "read_bytes": 14404247,
+      "read_requests": 8
+    },
+    {
+      "number": 36,
+      "sql": "SELECT \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3, COUNT(*) AS c FROM hits_dict_large GROUP BY \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3 ORDER BY c DESC LIMIT 10;",
+      "elapsed_ms": 11.200292000000001,
+      "phases_ms": {
+        "setup": 0.559833,
+        "catalog": 0.342,
+        "execute": 8.207707999999998,
+        "serialize": 0.021625000000000002,
+        "logical_plan": 0.377375,
+        "physical_plan": 1.57525
+      },
+      "read_bytes": 2102060,
+      "read_requests": 8
+    },
+    {
+      "number": 37,
+      "sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"url\" <> '' GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10;",
+      "elapsed_ms": 29.659292,
+      "phases_ms": {
+        "setup": 0.566,
+        "catalog": 0.34816600000000003,
+        "execute": 26.72475,
+        "serialize": 0.0185,
+        "logical_plan": 0.340208,
+        "physical_plan": 1.4509589999999999
+      },
+      "read_bytes": 13513929,
+      "read_requests": 35
+    },
+    {
+      "number": 38,
+      "sql": "SELECT \"title\", COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"title\" <> '' GROUP BY \"title\" ORDER BY PageViews DESC LIMIT 10;",
+      "elapsed_ms": 19.708167,
+      "phases_ms": {
+        "setup": 0.563583,
+        "catalog": 0.323833,
+        "execute": 16.923458999999998,
+        "serialize": 0.017291,
+        "logical_plan": 0.333625,
+        "physical_plan": 1.385
+      },
+      "read_bytes": 6505552,
+      "read_requests": 35
+    },
+    {
+      "number": 39,
+      "sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"islink\" <> 0 AND \"isdownload\" = 0 GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "elapsed_ms": 18.905541000000003,
+      "phases_ms": {
+        "setup": 0.58325,
+        "catalog": 0.35145800000000005,
+        "execute": 16.226,
+        "serialize": 0.01975,
+        "logical_plan": 0.334542,
+        "physical_plan": 1.302
+      },
+      "read_bytes": 13481885,
+      "read_requests": 42
+    },
+    {
+      "number": 40,
+      "sql": "SELECT \"traficsourceid\", \"searchengineid\", \"advengineid\", CASE WHEN (\"searchengineid\" = 0 AND \"advengineid\" = 0) THEN \"referer\" ELSE '' END AS Src, \"url\" AS Dst, COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 GROUP BY \"traficsourceid\", \"searchengineid\", \"advengineid\", Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "elapsed_ms": 52.877250000000004,
+      "phases_ms": {
+        "setup": 0.5860839999999999,
+        "catalog": 0.39,
+        "execute": 49.694250000000004,
+        "serialize": 0.026375,
+        "logical_plan": 0.461792,
+        "physical_plan": 1.556125
+      },
+      "read_bytes": 31410538,
+      "read_requests": 28
+    },
+    {
+      "number": 41,
+      "sql": "SELECT \"urlhash\", \"eventdate\", COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"traficsourceid\" IN (-1, 6) AND \"refererhash\" = 3594120000172545465 GROUP BY \"urlhash\", \"eventdate\" ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "elapsed_ms": 14.934416,
+      "phases_ms": {
+        "setup": 0.581625,
+        "catalog": 0.334125,
+        "execute": 11.97075,
+        "serialize": 0.020041999999999997,
+        "logical_plan": 0.384625,
+        "physical_plan": 1.432584
+      },
+      "read_bytes": 7692541,
+      "read_requests": 42
+    },
+    {
+      "number": 42,
+      "sql": "SELECT \"windowclientwidth\", \"windowclientheight\", COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 AND \"urlhash\" = 2868770270353813622 GROUP BY \"windowclientwidth\", \"windowclientheight\" ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "elapsed_ms": 14.327833,
+      "phases_ms": {
+        "setup": 0.559542,
+        "catalog": 0.34891700000000003,
+        "execute": 11.003583,
+        "serialize": 0.001959,
+        "logical_plan": 0.386709,
+        "physical_plan": 1.557167
+      },
+      "read_bytes": 6227368,
+      "read_requests": 42
+    },
+    {
+      "number": 43,
+      "sql": "SELECT DATE_TRUNC('minute', \"eventtime\") AS M, COUNT(*) AS PageViews FROM hits_dict_large WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-14' AND \"eventdate\" <= '2013-07-15' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 GROUP BY DATE_TRUNC('minute', \"eventtime\") ORDER BY DATE_TRUNC('minute', M) LIMIT 10 OFFSET 1000;",
+      "elapsed_ms": 9.411083000000001,
+      "phases_ms": {
+        "setup": 0.559666,
+        "catalog": 0.294042,
+        "execute": 6.525542,
+        "serialize": 0.015375000000000002,
+        "logical_plan": 0.358625,
+        "physical_plan": 1.461
+      },
+      "read_bytes": 2060092,
+      "read_requests": 35
+    }
+  ]
+}

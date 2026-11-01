@@ -1,0 +1,3542 @@
+{
+  "scope": "Official partition zero, 1M rows; compatibility run, not full ClickBench",
+  "result_validation": "Execution only; independent result comparison pending",
+  "source_sha256": {
+    "src/convert.rs": "695ba88ccdb988bb9c61d3dd7015961f2a518390e9db8fd8712e55d9aef22e8e",
+    "src/engine.rs": "02612411ef1d0b1711f95d38c57c4dd2072c51b6ad5e9a9c2f959533a53318b9",
+    "src/lib.rs": "e47421995dded1657aa8dddd8d49fe1651dd116534344d5aa6378f2352669dcd",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "queries": [
+    {
+      "number": 1,
+      "original_sql": "SELECT COUNT(*) FROM hits;",
+      "executed_sql": "SELECT COUNT(*) FROM hits;",
+      "wall_seconds": 0.03100974999688333,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(*)": 1000000
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5955000000000004,
+          "catalog": 4.833125,
+          "execute": 0.027083000000000003,
+          "serialize": 0.020291,
+          "logical_plan": 0.420916,
+          "physical_plan": 3.1362080000000003
+        },
+        "elapsed_ms": 12.409208999999999,
+        "read_bytes": 459198,
+        "read_requests": 16
+      }
+    },
+    {
+      "number": 2,
+      "original_sql": "SELECT COUNT(*) FROM hits WHERE \"AdvEngineID\" <> 0;",
+      "executed_sql": "SELECT COUNT(*) FROM hits WHERE \"advengineid\" <> 0;",
+      "wall_seconds": 0.02545016700605629,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(*)": 14174
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.476458,
+          "catalog": 0.9820409999999999,
+          "execute": 2.214791,
+          "serialize": 0.023791,
+          "logical_plan": 0.423375,
+          "physical_plan": 3.3514999999999997
+        },
+        "elapsed_ms": 10.885833,
+        "read_bytes": 478985,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 3,
+      "original_sql": "SELECT SUM(\"AdvEngineID\"), COUNT(*), AVG(\"ResolutionWidth\") FROM hits;",
+      "executed_sql": "SELECT SUM(\"advengineid\"), COUNT(*), AVG(\"resolutionwidth\") FROM hits;",
+      "wall_seconds": 0.027451041001768317,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(*)": 1000000,
+            "sum(hits.advengineid)": 80778,
+            "avg(hits.resolutionwidth)": 1604.08959
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.722042,
+          "catalog": 1.01975,
+          "execute": 3.399875,
+          "serialize": 0.052375,
+          "logical_plan": 0.5421659999999999,
+          "physical_plan": 3.4147499999999997
+        },
+        "elapsed_ms": 12.551,
+        "read_bytes": 3080341,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 4,
+      "original_sql": "SELECT AVG(\"UserID\") FROM hits;",
+      "executed_sql": "SELECT AVG(\"userid\") FROM hits;",
+      "wall_seconds": 0.026207791997876484,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "avg(hits.userid)": 1948194877894923000
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.501292,
+          "catalog": 0.977625,
+          "execute": 2.6462090000000003,
+          "serialize": 0.022583,
+          "logical_plan": 0.388458,
+          "physical_plan": 3.046833
+        },
+        "elapsed_ms": 10.988042,
+        "read_bytes": 1666028,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 5,
+      "original_sql": "SELECT COUNT(DISTINCT \"UserID\") FROM hits;",
+      "executed_sql": "SELECT COUNT(DISTINCT \"userid\") FROM hits;",
+      "wall_seconds": 0.028894709001178853,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(DISTINCT hits.userid)": 79842
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.564875,
+          "catalog": 0.9970840000000001,
+          "execute": 5.284459,
+          "serialize": 0.024083,
+          "logical_plan": 0.409959,
+          "physical_plan": 3.404167
+        },
+        "elapsed_ms": 14.105167,
+        "read_bytes": 1666028,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 6,
+      "original_sql": "SELECT COUNT(DISTINCT \"SearchPhrase\") FROM hits;",
+      "executed_sql": "SELECT COUNT(DISTINCT \"searchphrase\") FROM hits;",
+      "wall_seconds": 0.03252866699767765,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(DISTINCT hits.searchphrase)": 18316
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.502917,
+          "catalog": 1.019208,
+          "execute": 8.788625,
+          "serialize": 0.024290999999999997,
+          "logical_plan": 0.401625,
+          "physical_plan": 3.4187499999999997
+        },
+        "elapsed_ms": 17.571583,
+        "read_bytes": 1042878,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 7,
+      "original_sql": "SELECT MIN(\"EventDate\"), MAX(\"EventDate\") FROM hits;",
+      "executed_sql": "SELECT MIN(\"eventdate\"), MAX(\"eventdate\") FROM hits;",
+      "wall_seconds": 0.02349612500256626,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "max(hits.eventdate)": "2013-07-15",
+            "min(hits.eventdate)": "2013-07-15"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.533,
+          "catalog": 1.03575,
+          "execute": 0.025375,
+          "serialize": 0.028792,
+          "logical_plan": 0.3975,
+          "physical_plan": 3.098708
+        },
+        "elapsed_ms": 8.478083000000002,
+        "read_bytes": 459198,
+        "read_requests": 16
+      }
+    },
+    {
+      "number": 8,
+      "original_sql": "SELECT \"AdvEngineID\", COUNT(*) FROM hits WHERE \"AdvEngineID\" <> 0 GROUP BY \"AdvEngineID\" ORDER BY COUNT(*) DESC;",
+      "executed_sql": "SELECT \"advengineid\", COUNT(*) FROM hits WHERE \"advengineid\" <> 0 GROUP BY \"advengineid\" ORDER BY COUNT(*) DESC;",
+      "wall_seconds": 0.02729649999673711,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(*)": 9543,
+            "advengineid": 2
+          },
+          {
+            "count(*)": 4592,
+            "advengineid": 13
+          },
+          {
+            "count(*)": 34,
+            "advengineid": 52
+          },
+          {
+            "count(*)": 4,
+            "advengineid": 50
+          },
+          {
+            "count(*)": 1,
+            "advengineid": 28
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.4853330000000002,
+          "catalog": 1.023875,
+          "execute": 3.092292,
+          "serialize": 0.02325,
+          "logical_plan": 0.580583,
+          "physical_plan": 3.704333
+        },
+        "elapsed_ms": 12.326500000000001,
+        "read_bytes": 478985,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 9,
+      "original_sql": "SELECT \"RegionID\", COUNT(DISTINCT \"UserID\") AS u FROM hits GROUP BY \"RegionID\" ORDER BY u DESC LIMIT 10;",
+      "executed_sql": "SELECT \"regionid\", COUNT(DISTINCT \"userid\") AS u FROM hits GROUP BY \"regionid\" ORDER BY u DESC LIMIT 10;",
+      "wall_seconds": 0.03291279100085376,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "u": 27961,
+            "regionid": 229
+          },
+          {
+            "u": 10413,
+            "regionid": 2
+          },
+          {
+            "u": 3073,
+            "regionid": 208
+          },
+          {
+            "u": 1720,
+            "regionid": 1
+          },
+          {
+            "u": 1428,
+            "regionid": 34
+          },
+          {
+            "u": 1110,
+            "regionid": 158
+          },
+          {
+            "u": 987,
+            "regionid": 184
+          },
+          {
+            "u": 966,
+            "regionid": 107
+          },
+          {
+            "u": 956,
+            "regionid": 42
+          },
+          {
+            "u": 943,
+            "regionid": 47
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.723166,
+          "catalog": 1.031167,
+          "execute": 8.777375000000001,
+          "serialize": 0.024333,
+          "logical_plan": 0.5361670000000001,
+          "physical_plan": 3.640625
+        },
+        "elapsed_ms": 18.153042000000003,
+        "read_bytes": 1954068,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 10,
+      "original_sql": "SELECT \"RegionID\", SUM(\"AdvEngineID\"), COUNT(*) AS c, AVG(\"ResolutionWidth\"), COUNT(DISTINCT \"UserID\") FROM hits GROUP BY \"RegionID\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"regionid\", SUM(\"advengineid\"), COUNT(*) AS c, AVG(\"resolutionwidth\"), COUNT(DISTINCT \"userid\") FROM hits GROUP BY \"regionid\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.03931849999935366,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 426435,
+            "regionid": 229,
+            "sum(hits.advengineid)": 38044,
+            "avg(hits.resolutionwidth)": 1612.7871867928288,
+            "count(DISTINCT hits.userid)": 27961
+          },
+          {
+            "c": 148193,
+            "regionid": 2,
+            "sum(hits.advengineid)": 12801,
+            "avg(hits.resolutionwidth)": 1593.8708913376474,
+            "count(DISTINCT hits.userid)": 10413
+          },
+          {
+            "c": 30614,
+            "regionid": 208,
+            "sum(hits.advengineid)": 2673,
+            "avg(hits.resolutionwidth)": 1490.6151107336514,
+            "count(DISTINCT hits.userid)": 3073
+          },
+          {
+            "c": 28577,
+            "regionid": 1,
+            "sum(hits.advengineid)": 1802,
+            "avg(hits.resolutionwidth)": 1623.8516989187108,
+            "count(DISTINCT hits.userid)": 1720
+          },
+          {
+            "c": 14329,
+            "regionid": 34,
+            "sum(hits.advengineid)": 508,
+            "avg(hits.resolutionwidth)": 1592.897201479517,
+            "count(DISTINCT hits.userid)": 1428
+          },
+          {
+            "c": 13661,
+            "regionid": 47,
+            "sum(hits.advengineid)": 1041,
+            "avg(hits.resolutionwidth)": 1637.8519142083303,
+            "count(DISTINCT hits.userid)": 943
+          },
+          {
+            "c": 13294,
+            "regionid": 158,
+            "sum(hits.advengineid)": 78,
+            "avg(hits.resolutionwidth)": 1576.340604784113,
+            "count(DISTINCT hits.userid)": 1110
+          },
+          {
+            "c": 11679,
+            "regionid": 7,
+            "sum(hits.advengineid)": 1166,
+            "avg(hits.resolutionwidth)": 1627.319034163884,
+            "count(DISTINCT hits.userid)": 647
+          },
+          {
+            "c": 11547,
+            "regionid": 42,
+            "sum(hits.advengineid)": 642,
+            "avg(hits.resolutionwidth)": 1625.601021910453,
+            "count(DISTINCT hits.userid)": 956
+          },
+          {
+            "c": 10157,
+            "regionid": 184,
+            "sum(hits.advengineid)": 30,
+            "avg(hits.resolutionwidth)": 1614.6938072265432,
+            "count(DISTINCT hits.userid)": 987
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.554125,
+          "catalog": 1.058459,
+          "execute": 15.266125,
+          "serialize": 0.031584,
+          "logical_plan": 0.5672919999999999,
+          "physical_plan": 3.5236669999999997
+        },
+        "elapsed_ms": 24.379334,
+        "read_bytes": 4575211,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 11,
+      "original_sql": "SELECT \"MobilePhoneModel\", COUNT(DISTINCT \"UserID\") AS u FROM hits WHERE \"MobilePhoneModel\" <> '' GROUP BY \"MobilePhoneModel\" ORDER BY u DESC LIMIT 10;",
+      "executed_sql": "SELECT \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "wall_seconds": 0.02991075000318233,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "u": 2303,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 107,
+            "mobilephonemodel": "iPhone"
+          },
+          {
+            "u": 34,
+            "mobilephonemodel": "A500"
+          },
+          {
+            "u": 12,
+            "mobilephonemodel": "GT-P7300B"
+          },
+          {
+            "u": 12,
+            "mobilephonemodel": "N8-00"
+          },
+          {
+            "u": 11,
+            "mobilephonemodel": "iPho"
+          },
+          {
+            "u": 6,
+            "mobilephonemodel": "3110000"
+          },
+          {
+            "u": 5,
+            "mobilephonemodel": "IQ245Plus"
+          },
+          {
+            "u": 4,
+            "mobilephonemodel": "eagle75"
+          },
+          {
+            "u": 3,
+            "mobilephonemodel": "GT-S5830"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.784916,
+          "catalog": 1.0423330000000002,
+          "execute": 5.2435,
+          "serialize": 0.029082999999999998,
+          "logical_plan": 0.565083,
+          "physical_plan": 3.865208
+        },
+        "elapsed_ms": 14.947708,
+        "read_bytes": 1681784,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 12,
+      "original_sql": "SELECT \"MobilePhone\", \"MobilePhoneModel\", COUNT(DISTINCT \"UserID\") AS u FROM hits WHERE \"MobilePhoneModel\" <> '' GROUP BY \"MobilePhone\", \"MobilePhoneModel\" ORDER BY u DESC LIMIT 10;",
+      "executed_sql": "SELECT \"mobilephone\", \"mobilephonemodel\", COUNT(DISTINCT \"userid\") AS u FROM hits WHERE \"mobilephonemodel\" <> '' GROUP BY \"mobilephone\", \"mobilephonemodel\" ORDER BY u DESC LIMIT 10;",
+      "wall_seconds": 0.0299672080000164,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "u": 1967,
+            "mobilephone": 1,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 97,
+            "mobilephone": 5,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 79,
+            "mobilephone": 7,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 55,
+            "mobilephone": 6,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 37,
+            "mobilephone": 6,
+            "mobilephonemodel": "iPhone"
+          },
+          {
+            "u": 36,
+            "mobilephone": 26,
+            "mobilephonemodel": "iPhone"
+          },
+          {
+            "u": 34,
+            "mobilephone": 118,
+            "mobilephonemodel": "A500"
+          },
+          {
+            "u": 29,
+            "mobilephone": 32,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 22,
+            "mobilephone": 60,
+            "mobilephonemodel": "iPad"
+          },
+          {
+            "u": 12,
+            "mobilephone": 5,
+            "mobilephonemodel": "N8-00"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.527209,
+          "catalog": 1.071875,
+          "execute": 5.467667,
+          "serialize": 0.0375,
+          "logical_plan": 0.538583,
+          "physical_plan": 3.816042
+        },
+        "elapsed_ms": 14.883624999999999,
+        "read_bytes": 1701400,
+        "read_requests": 40
+      }
+    },
+    {
+      "number": 13,
+      "original_sql": "SELECT \"SearchPhrase\", COUNT(*) AS c FROM hits WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\", COUNT(*) AS c FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.033183874998940155,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 4943,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443"
+          },
+          {
+            "c": 2471,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437"
+          },
+          {
+            "c": 2026,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438"
+          },
+          {
+            "c": 1686,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439"
+          },
+          {
+            "c": 961,
+            "searchphrase": "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f"
+          },
+          {
+            "c": 788,
+            "searchphrase": "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d"
+          },
+          {
+            "c": 705,
+            "searchphrase": "\u0430\u0432\u0442\u043e\u0440\u0438\u0439"
+          },
+          {
+            "c": 446,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0430"
+          },
+          {
+            "c": 411,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u043e\u0432\u044b\u0435 \u0432\u043e\u0434\u0438\u0442\u0435\u043b\u044c\u043d\u0430\u044f \u0431\u043e\u043b\u0433\u0430\u0440\u0438\u043d"
+          },
+          {
+            "c": 391,
+            "searchphrase": "\u0438\u043d\u0441\u0442\u0430\u043d\u0435\u0446 \u0436\u0438\u0437\u043d\u044c"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.656459,
+          "catalog": 1.06525,
+          "execute": 8.805625,
+          "serialize": 0.029833000000000002,
+          "logical_plan": 0.577709,
+          "physical_plan": 3.653375
+        },
+        "elapsed_ms": 18.205459,
+        "read_bytes": 1042878,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 14,
+      "original_sql": "SELECT \"SearchPhrase\", COUNT(DISTINCT \"UserID\") AS u FROM hits WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY u DESC LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\", COUNT(DISTINCT \"userid\") AS u FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY u DESC LIMIT 10;",
+      "wall_seconds": 0.0374834579997696,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "u": 1381,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443"
+          },
+          {
+            "u": 678,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437"
+          },
+          {
+            "u": 658,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438"
+          },
+          {
+            "u": 594,
+            "searchphrase": "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d"
+          },
+          {
+            "u": 407,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439"
+          },
+          {
+            "u": 292,
+            "searchphrase": "\u0438\u043d\u0441\u0442\u0430\u043d\u0435\u0446 \u0436\u0438\u0437\u043d\u044c"
+          },
+          {
+            "u": 281,
+            "searchphrase": "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f"
+          },
+          {
+            "u": 196,
+            "searchphrase": "\u0430\u0432\u0442\u043e\u0440\u0438\u0439"
+          },
+          {
+            "u": 135,
+            "searchphrase": "\u0440\u0435\u0446\u0435\u043f\u0442 \u0431\u043b\u0438\u043d\u043e\u043b\u0435\u043d\u0441\u043a\u0438\u0435"
+          },
+          {
+            "u": 129,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0430"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5531249999999996,
+          "catalog": 1.039708,
+          "execute": 13.224625,
+          "serialize": 0.030292,
+          "logical_plan": 0.514166,
+          "physical_plan": 3.730167
+        },
+        "elapsed_ms": 22.493125,
+        "read_bytes": 2249708,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 15,
+      "original_sql": "SELECT \"SearchEngineID\", \"SearchPhrase\", COUNT(*) AS c FROM hits WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchEngineID\", \"SearchPhrase\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"searchengineid\", \"searchphrase\", COUNT(*) AS c FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.03648187500220956,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 3478,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+            "searchengineid": 2
+          },
+          {
+            "c": 1857,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u044b \u0438\u0437",
+            "searchengineid": 2
+          },
+          {
+            "c": 1682,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0438\u0439",
+            "searchengineid": 2
+          },
+          {
+            "c": 1434,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+            "searchengineid": 2
+          },
+          {
+            "c": 959,
+            "searchphrase": "\u043f\u043e\u043a\u0435\u0442\u044b \u0440\u0435\u0446\u0435\u043f\u0442 \u0437\u0430\u0441\u043d\u044f",
+            "searchengineid": 4
+          },
+          {
+            "c": 737,
+            "searchphrase": "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d",
+            "searchengineid": 2
+          },
+          {
+            "c": 660,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+            "searchengineid": 3
+          },
+          {
+            "c": 576,
+            "searchphrase": "\u0430\u0432\u0442\u043e\u0440\u0438\u0439",
+            "searchengineid": 2
+          },
+          {
+            "c": 494,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+            "searchengineid": 3
+          },
+          {
+            "c": 442,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+            "searchengineid": 4
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.63075,
+          "catalog": 1.055333,
+          "execute": 11.709666,
+          "serialize": 0.033,
+          "logical_plan": 0.5785,
+          "physical_plan": 3.6895000000000002
+        },
+        "elapsed_ms": 21.100292,
+        "read_bytes": 1122198,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 16,
+      "original_sql": "SELECT \"UserID\", COUNT(*) FROM hits GROUP BY \"UserID\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "executed_sql": "SELECT \"userid\", COUNT(*) FROM hits GROUP BY \"userid\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "wall_seconds": 0.03040516700275475,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "userid": 1508127196834704092,
+            "count(*)": 1303
+          },
+          {
+            "userid": 3205616454965152970,
+            "count(*)": 949
+          },
+          {
+            "userid": 502693359570399458,
+            "count(*)": 893
+          },
+          {
+            "userid": 873022393995828557,
+            "count(*)": 876
+          },
+          {
+            "userid": 2256536417172705921,
+            "count(*)": 695
+          },
+          {
+            "userid": 340634745528635910,
+            "count(*)": 610
+          },
+          {
+            "userid": 72709437341035504,
+            "count(*)": 560
+          },
+          {
+            "userid": 5705194083846317709,
+            "count(*)": 532
+          },
+          {
+            "userid": 1257144732630861346,
+            "count(*)": 524
+          },
+          {
+            "userid": 4885305169967046117,
+            "count(*)": 516
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.545833,
+          "catalog": 0.995208,
+          "execute": 6.334958,
+          "serialize": 0.031166,
+          "logical_plan": 0.492709,
+          "physical_plan": 3.552833
+        },
+        "elapsed_ms": 15.377500000000001,
+        "read_bytes": 1666028,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 17,
+      "original_sql": "SELECT \"UserID\", \"SearchPhrase\", COUNT(*) FROM hits GROUP BY \"UserID\", \"SearchPhrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "executed_sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits GROUP BY \"userid\", \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "wall_seconds": 0.040979082994454075,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "userid": 1508127196834704092,
+            "count(*)": 1303,
+            "searchphrase": ""
+          },
+          {
+            "userid": 3205616454965152970,
+            "count(*)": 949,
+            "searchphrase": ""
+          },
+          {
+            "userid": 502693359570399458,
+            "count(*)": 893,
+            "searchphrase": ""
+          },
+          {
+            "userid": 873022393995828557,
+            "count(*)": 876,
+            "searchphrase": ""
+          },
+          {
+            "userid": 2256536417172705921,
+            "count(*)": 695,
+            "searchphrase": ""
+          },
+          {
+            "userid": 340634745528635910,
+            "count(*)": 610,
+            "searchphrase": ""
+          },
+          {
+            "userid": 72709437341035504,
+            "count(*)": 560,
+            "searchphrase": ""
+          },
+          {
+            "userid": 5705194083846317709,
+            "count(*)": 532,
+            "searchphrase": ""
+          },
+          {
+            "userid": 614605011960296602,
+            "count(*)": 506,
+            "searchphrase": ""
+          },
+          {
+            "userid": 775643969820522877,
+            "count(*)": 483,
+            "searchphrase": ""
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.7464999999999997,
+          "catalog": 1.028583,
+          "execute": 16.380708000000002,
+          "serialize": 0.029625,
+          "logical_plan": 0.569209,
+          "physical_plan": 3.697667
+        },
+        "elapsed_ms": 25.874125000000003,
+        "read_bytes": 2249708,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 18,
+      "original_sql": "SELECT \"UserID\", \"SearchPhrase\", COUNT(*) FROM hits GROUP BY \"UserID\", \"SearchPhrase\" LIMIT 10;",
+      "executed_sql": "SELECT \"userid\", \"searchphrase\", COUNT(*) FROM hits GROUP BY \"userid\", \"searchphrase\" LIMIT 10;",
+      "wall_seconds": 0.0400665420020232,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "userid": 192486425479847392,
+            "count(*)": 1,
+            "searchphrase": ""
+          },
+          {
+            "userid": 192261945233229281,
+            "count(*)": 10,
+            "searchphrase": ""
+          },
+          {
+            "userid": 196904435309920450,
+            "count(*)": 4,
+            "searchphrase": ""
+          },
+          {
+            "userid": 192729764803075759,
+            "count(*)": 3,
+            "searchphrase": ""
+          },
+          {
+            "userid": 193077008088080971,
+            "count(*)": 13,
+            "searchphrase": ""
+          },
+          {
+            "userid": 193338885051637776,
+            "count(*)": 4,
+            "searchphrase": ""
+          },
+          {
+            "userid": 193407905332410278,
+            "count(*)": 8,
+            "searchphrase": ""
+          },
+          {
+            "userid": 193587026584600911,
+            "count(*)": 2,
+            "searchphrase": "\u0440\u0435\u0446\u0435\u043f\u0442\u044b \u0441\u0431\u0435\u0440\u0431\u0430\u043d"
+          },
+          {
+            "userid": 193741638838822243,
+            "count(*)": 2,
+            "searchphrase": ""
+          },
+          {
+            "userid": 193865272773763889,
+            "count(*)": 6,
+            "searchphrase": ""
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.744875,
+          "catalog": 1.054875,
+          "execute": 15.753083,
+          "serialize": 0.035042000000000004,
+          "logical_plan": 0.5167499999999999,
+          "physical_plan": 3.306291
+        },
+        "elapsed_ms": 24.562917,
+        "read_bytes": 2249708,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 19,
+      "original_sql": "SELECT \"UserID\", extract(minute FROM to_timestamp_seconds(\"EventTime\")) AS m, \"SearchPhrase\", COUNT(*) FROM hits GROUP BY \"UserID\", m, \"SearchPhrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "executed_sql": "SELECT \"userid\", extract(minute FROM \"eventtime\") AS m, \"searchphrase\", COUNT(*) FROM hits GROUP BY \"userid\", m, \"searchphrase\" ORDER BY COUNT(*) DESC LIMIT 10;",
+      "wall_seconds": 0.05446820799988927,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "m": 51,
+            "userid": 5216851095034646002,
+            "count(*)": 80,
+            "searchphrase": ""
+          },
+          {
+            "m": 52,
+            "userid": 5216851095034646002,
+            "count(*)": 67,
+            "searchphrase": ""
+          },
+          {
+            "m": 8,
+            "userid": 1074353211169645510,
+            "count(*)": 37,
+            "searchphrase": ""
+          },
+          {
+            "m": 13,
+            "userid": 1220910554975721402,
+            "count(*)": 35,
+            "searchphrase": ""
+          },
+          {
+            "m": 0,
+            "userid": 4673379180966332110,
+            "count(*)": 34,
+            "searchphrase": ""
+          },
+          {
+            "m": 19,
+            "userid": 1074353211169645510,
+            "count(*)": 34,
+            "searchphrase": ""
+          },
+          {
+            "m": 18,
+            "userid": 614605011960296602,
+            "count(*)": 34,
+            "searchphrase": ""
+          },
+          {
+            "m": 9,
+            "userid": 1074353211169645510,
+            "count(*)": 33,
+            "searchphrase": ""
+          },
+          {
+            "m": 53,
+            "userid": 502693359570399458,
+            "count(*)": 33,
+            "searchphrase": ""
+          },
+          {
+            "m": 14,
+            "userid": 1508127196834704092,
+            "count(*)": 33,
+            "searchphrase": ""
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.550958,
+          "catalog": 1.046375,
+          "execute": 29.757375,
+          "serialize": 0.032958,
+          "logical_plan": 0.687959,
+          "physical_plan": 3.774208
+        },
+        "elapsed_ms": 39.305292,
+        "read_bytes": 7970922,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 20,
+      "original_sql": "SELECT \"UserID\" FROM hits WHERE \"UserID\" = 435090932899640449;",
+      "executed_sql": "SELECT \"userid\" FROM hits WHERE \"userid\" = 435090932899640449;",
+      "wall_seconds": 0.02527320799708832,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [],
+        "phases_ms": {
+          "setup": 3.466209,
+          "catalog": 1.005875,
+          "execute": 2.192167,
+          "serialize": 0.001833,
+          "logical_plan": 0.308583,
+          "physical_plan": 3.0756249999999996
+        },
+        "elapsed_ms": 10.448542,
+        "read_bytes": 1335907,
+        "read_requests": 22
+      }
+    },
+    {
+      "number": 21,
+      "original_sql": "SELECT COUNT(*) FROM hits WHERE \"URL\" LIKE '%google%';",
+      "executed_sql": "SELECT COUNT(*) FROM hits WHERE \"url\" LIKE '%google%';",
+      "wall_seconds": 0.047418624999409076,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "count(*)": 95
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.578167,
+          "catalog": 1.1103750000000001,
+          "execute": 23.154999999999998,
+          "serialize": 0.024,
+          "logical_plan": 0.474958,
+          "physical_plan": 3.5104580000000003
+        },
+        "elapsed_ms": 32.273666999999996,
+        "read_bytes": 15302637,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 22,
+      "original_sql": "SELECT \"SearchPhrase\", MIN(\"URL\"), COUNT(*) AS c FROM hits WHERE \"URL\" LIKE '%google%' AND \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\", MIN(\"url\"), COUNT(*) AS c FROM hits WHERE \"url\" LIKE '%google%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.04979754200030584,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 2,
+            "searchphrase": "\u043e\u0434\u0438\u043d \u0438\u043d\u0441\u0442\u0440\u0443\u043a\u0442\u0443\u0440\u0430 \u043f\u0442\u0430\u0445\u0430\u043d\u0438 \u043d\u044e\u0448\u0438 \u0441\u043c\u043e\u0442\u0440\u0435\u0442\u044c \u043a\u0440\u0430\u0441\u0438",
+            "min(hits.url)": "http://bdsm_position/2624217,2013-07-01:2013/frl-4/transport.ru/google%2F"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5080419999999997,
+          "catalog": 1.018208,
+          "execute": 25.63925,
+          "serialize": 0.0385,
+          "logical_plan": 0.540667,
+          "physical_plan": 3.63525
+        },
+        "elapsed_ms": 34.803124999999994,
+        "read_bytes": 15886317,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 23,
+      "original_sql": "SELECT \"SearchPhrase\", MIN(\"URL\"), MIN(\"Title\"), COUNT(*) AS c, COUNT(DISTINCT \"UserID\") FROM hits WHERE \"Title\" LIKE '%Google%' AND \"URL\" NOT LIKE '%.google.%' AND \"SearchPhrase\" <> '' GROUP BY \"SearchPhrase\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\", MIN(\"url\"), MIN(\"title\"), COUNT(*) AS c, COUNT(DISTINCT \"userid\") FROM hits WHERE \"title\" LIKE '%Google%' AND \"url\" NOT LIKE '%.google.%' AND \"searchphrase\" <> '' GROUP BY \"searchphrase\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.09638437499961583,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 45,
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0441\u0442\u0430 \u0441 \u0440\u043e\u0443\u0437 \u0440\u0430\u044f",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 12
+          },
+          {
+            "c": 16,
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0439 \u0436\u0434 \u0432\u043e\u0440\u043e\u0436\u043d\u044b\u0435 \u043c\u043e\u0435\u043c",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 6
+          },
+          {
+            "c": 15,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u0432\u043c\u0435\u0441\u0442\u0443",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "Convent-\u043c\u0435\u043d\u0435\u043d\u0446\u0438\u0438: \u0411\u0438\u0437\u043d\u0435\u0441 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430 \u043a\u043e\u0442\u0442\u0435\u043a\u0441\u0442) \u0421\u043a\u0435\u0439\u0442\u0448\u043e\u043f Proskater.ru - \u0414\u0438\u0437\u0430\u0439\u043d\u0435\u0440) 1992 \u0433.\u0432. \u0426\u0435\u043d\u0430 \u0434\u0430\u0447\u043d\u043e\u0433\u043e \u0432\u0435\u043a\u0430 \u041a\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u0430\u043b\u0435 \u0430\u043a\u0442\u0435\u0440\u044b Google (La Charm Boxer \u0433\u0440\u0443\u043f\u043f\u0430\u0442\u0438\u0438, \u043e\u0444\u043e\u0440\u043c\u0430\u0446\u0438\u043e\u043d\u043a\u0430 NIKE TRADE-IN 6750$, (\u0433. \u0414\u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u0438\u0438 \u043e\u043d\u043b\u0430\u0439\u043d\u0438\u043a\u0438 \u2014 \u0418\u0437\u0431\u0440\u0430\u043d\u043d\u043e\u0435 \u0443\u043f\u0440\u0430\u0436\u043d\u0435\u043d\u0438\u044f - \u0438\u0433\u0440\u0430\u0442\u044c \u0438 \u0446\u0435\u043d\u0435, \u0432\u044b\u043f\u043e\u043b\u043d\u0430\u044f",
+            "count(DISTINCT hits.userid)": 9
+          },
+          {
+            "c": 10,
+            "searchphrase": "\u0432\u0441\u043f\u043e\u043c\u0438\u0434\u043e\u0440\u044b,\u043e\u0442\u0435\u043a\u0430 \u043e\u0431\u0443\u0447\u0435\u043d\u0438\u0435 \u0441\u0442\u0435\u043a\u0430",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 1
+          },
+          {
+            "c": 8,
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u0438\u0442\u0430\u043b\u0438\u044f \u0441\u0442\u0440\u0430\u0446\u0438\u0438",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 3
+          },
+          {
+            "c": 8,
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u0437\u0430\u043d\u043e\u0441\u0442\u0438\u043d\u0438\u0446\u044b",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9404194,962453/foto-904263/fotokonkurs",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 2
+          },
+          {
+            "c": 6,
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0430\u0448\u0435\u0432\u0441\u043a \u043d\u043e \u0432 \u0445\u043e\u0440\u043e\u0448\u0435\u043c \u043a\u0430\u0447\u0435\u0441\u0442\u0432\u0435",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 3
+          },
+          {
+            "c": 5,
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0441\u0442\u043e\u0440\u044b \u043e\u043d\u043b\u0430\u0439\u043d",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-958D-462313922.html%3Fhtml?1=1&cid=7365207260&pvno",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 1
+          },
+          {
+            "c": 5,
+            "searchphrase": "\u0432\u0441\u043f\u043e\u043c\u0438\u0434\u043e\u0440\u044b,\u043e\u0442\u0437\u044b\u0432\u044b \u043b\u0443\u0438 \u0432\u0438\u0434\u0430\u0446\u0438\u044f",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9182/women",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 2
+          },
+          {
+            "c": 5,
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u044b \u044e\u0440\u0438\u0439 \u043f\u043e\u0441\u043b\u0435\u0434\u043d\u044f\u044f",
+            "min(hits.url)": "https://produkty%2Fpulove.ru/booklyattion-war-sinij-9404194,962453/foto",
+            "min(hits.title)": "\u041b\u0435\u0433\u043a\u043e \u043d\u0430 \u0443\u0447\u0430\u0441\u0442\u043d\u044b\u0435 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432., \u0426\u0435\u043d\u044b - \u0421\u0442\u0438\u043b\u044c\u043d\u0430\u044f \u043f\u0430\u0440\u043d\u0435\u043c. \u0421\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0434\u043e\u0433\u0430\u0434\u0435\u043d\u0438\u044f : \u0422\u0443\u0440\u0446\u0438\u0438, \u043a\u0443\u043f\u0438\u0442\u044c \u0443 10 \u0434\u043d\u0435 \u043a\u043e\u043b\u044c\u043d\u044b\u0435 \u043c\u0430\u0448\u0438\u043d\u043a\u0438 \u043d\u0435 \u043f\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043a\u0438 - \u041d\u043e\u0432\u0430\u044f \u0441 \u0438\u0437\u0431\u0438\u0435\u043d\u0438\u0435 \u0441\u043f\u0440\u043e\u0434\u0430\u0436\u0430: \u043a\u043e\u0442\u044f\u0442\u0430 2014 \u0433.\u0432. \u0426\u0435\u043d\u0430: 47500-10ECO060 \u2013 -------- \u043a\u0443\u043f\u0438\u0442\u044c \u043a\u0432\u0430\u0440\u0442\u0438\u0440\u0443 \u041e\u0440\u0435\u043d\u0431\u0443\u0440\u0433 (\u0420\u043e\u0441\u0441\u0438\u0438 Galantrax Flamiliada Google, N\u043e 18 \u0444\u043e\u0442\u043e\u043a\u043e\u043d\u0432\u0435\u0440\u043a \u0421\u0443\u043f\u0435\u0440 \u041a\u0430\u0440\u0434\u0438\u0433\u0430\u043d",
+            "count(DISTINCT hits.userid)": 1
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.645709,
+          "catalog": 1.057042,
+          "execute": 71.35875,
+          "serialize": 0.055042,
+          "logical_plan": 0.6343749999999999,
+          "physical_plan": 3.884083
+        },
+        "elapsed_ms": 81.084584,
+        "read_bytes": 17114209,
+        "read_requests": 40
+      }
+    },
+    {
+      "number": 24,
+      "original_sql": "SELECT * FROM hits WHERE \"URL\" LIKE '%google%' ORDER BY \"EventTime\" LIMIT 10;",
+      "executed_sql": "SELECT * FROM hits WHERE \"url\" LIKE '%google%' ORDER BY \"eventtime\" LIMIT 10;",
+      "wall_seconds": 0.08334108300186926,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "os": 44,
+            "age": 31,
+            "hid": 300338745,
+            "sex": 1,
+            "url": "http://irr.ru/index.php?showalbum/login-maris?sle=1297/?itemsg/d78072,95742.122918/hormor.kiev.ua/all/resident%2F5.0 (company/calculate.google.ru/search=1&target_0=yestered/main/news.ru/forum/top/resident%2F537.36 (KHTML, like Gecko) Chrome%2F27.0.1453.116 Safari%2F&sr=http://afisha.mail/16979/detail.ru/1.5199f9/bd54a6acf5-863323167&op_category_id=9640891%26ad%3D839322%26width%3D278885%26bid%3D2788840&pvno=2&evlg=VC,1;VL,541;IC,192356435/women.aspx#locale=ru&cE=trudnyj",
+            "clid": 0,
+            "title": "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+            "income": 2,
+            "islink": 0,
+            "params": "",
+            "userid": 737388493531663261,
+            "fromtag": "",
+            "funiqid": 9123146090114127052,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-2006/makumiroshoowbiz/photo4533&order",
+            "urlhash": -5495771028051340248,
+            "utmterm": "",
+            "watchid": 5856761623345613087,
+            "clientip": 1662956071,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 33,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T20:03:13",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 0,
+            "isrefresh": 0,
+            "robotness": 9,
+            "useragent": 5,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 7,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "700",
+            "ipnetworkid": 1781923,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "http%25253Dad.adriver.ru/chev/view/%D0%B5%20-%20bonprix.ru/search?text=%D1%8C%D0%B8%D0%BB%D0%BC%D0%BB%D1%8C%D0%B0%D0%BD%D0%B8%D1%82%D0%BC%20%D1%83%D1%81%D1%88%D0%B9%D0%BC%D0%BD%20%D1%83%D0%B0%D0%B8&where=all&filmId=4&sq=%25&submit_btn=%D0%B0%D0%B0%D1%80%D0%94%D0%B5%D1%80%D0%B5%D0%BE%20%D0%BE%D1%80%D0%BE%D0%9F%D0%B3%D0%B8%D0%B5%D0%BD%D1%80%D1%80%D1%82%D0%BB%D0%BD%D0%9A%D1%8B%D1%80%D0%BA%D0%9C%D0%BE%D0%BB%D0%BD%D0%B8%D0%B8%D0%B0%D1%8B%D0",
+            "pagecharset": "windows",
+            "refererhash": 2679795232796104122,
+            "urlregionid": 520,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 9500,
+            "browsercountry": "\ufffd\f",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-15T02:49:26",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 22,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T08:20:23",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 37,
+            "resolutionwidth": 1368,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 554,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 1,
+            "windowclientwidth": 1035,
+            "openstatcampaignid": "",
+            "windowclientheight": 987,
+            "openstatservicename": "",
+            "responsestarttiming": 621,
+            "silverlightversion1": 4,
+            "silverlightversion2": 1,
+            "silverlightversion3": 16561,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 2,
+            "age": 31,
+            "hid": 532061222,
+            "sex": 2,
+            "url": "https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic",
+            "clid": 0,
+            "title": "Wildberries.ru \u2013 \u0418\u043d\u0442\u0435\u0440\u043d\u0435\u0442-\u043c\u0430\u0433\u0430\u0437\u0438\u043d\u0435 \u0410\u0432\u0442\u043e\u043f\u043e\u0438\u0441\u043a \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 (Mad Wax, The Like Feature \u0412\u0438\u0432\u0430\u0440\u043a\u0430 \u0441",
+            "income": 2,
+            "islink": 0,
+            "params": "",
+            "userid": 832672783979993999,
+            "fromtag": "",
+            "funiqid": 6790921537755634610,
+            "isevent": 0,
+            "referer": "http://tambov.irr.ru/kategory_id=19420501pa405O4/",
+            "urlhash": -5144962513904770511,
+            "utmterm": "",
+            "watchid": 5816099920965546798,
+            "clientip": 693678962,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 7,
+            "remoteip": 928483209,
+            "withhash": 0,
+            "counterid": 38,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T20:08:25",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 15983,
+            "isrefresh": 1,
+            "robotness": 52,
+            "useragent": 5,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 13,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 166,
+            "flashminor2": "800",
+            "ipnetworkid": 1975756,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows-1251;charset",
+            "refererhash": 2736134842390696647,
+            "urlregionid": 519,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 15014,
+            "browsercountry": "\ufffd\f",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-14T21:08:47",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 31,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T11:26:26",
+            "paramcurrencyid": 0,
+            "refererregionid": 995,
+            "resolutiondepth": 37,
+            "resolutionwidth": 1638,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1658,
+            "socialsourcepage": "",
+            "referercategoryid": 10282,
+            "responseendtiming": 76,
+            "windowclientwidth": 1369,
+            "openstatcampaignid": "",
+            "windowclientheight": 936,
+            "openstatservicename": "",
+            "responsestarttiming": 228,
+            "silverlightversion1": 0,
+            "silverlightversion2": 0,
+            "silverlightversion3": 0,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 2,
+            "age": 31,
+            "hid": 532061222,
+            "sex": 2,
+            "url": "https://produkty%2Fplata-pr-advert279299881/detail.aspx?State=15&tab=user_id=607&lang=&geoa=1&TID=3219013070948/page.google-poigraphic",
+            "clid": 0,
+            "title": "Wildberries.ru \u2013 \u0418\u043d\u0442\u0435\u0440\u043d\u0435\u0442-\u043c\u0430\u0433\u0430\u0437\u0438\u043d\u0435 \u0410\u0432\u0442\u043e\u043f\u043e\u0438\u0441\u043a \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 (Mad Wax, The Like Feature \u0412\u0438\u0432\u0430\u0440\u043a\u0430 \u0441",
+            "income": 2,
+            "islink": 0,
+            "params": "",
+            "userid": 832672783979993999,
+            "fromtag": "",
+            "funiqid": 6790921537755634610,
+            "isevent": 0,
+            "referer": "http://tambov.irr.ru/kategory_id=19420501pa405O4/",
+            "urlhash": -5144962513904770511,
+            "utmterm": "",
+            "watchid": 5642186719302103400,
+            "clientip": 693678962,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 7,
+            "remoteip": 928483209,
+            "withhash": 0,
+            "counterid": 38,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T20:08:25",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 15983,
+            "isrefresh": 0,
+            "robotness": 47,
+            "useragent": 5,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 13,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "800",
+            "ipnetworkid": 1975756,
+            "isartifical": 1,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows-1251;charset",
+            "refererhash": 2736134842390696647,
+            "urlregionid": 519,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 15014,
+            "browsercountry": "\ufffd\f",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-14T21:08:47",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 31,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T11:26:26",
+            "paramcurrencyid": 0,
+            "refererregionid": 995,
+            "resolutiondepth": 37,
+            "resolutionwidth": 1638,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1658,
+            "socialsourcepage": "",
+            "referercategoryid": 10282,
+            "responseendtiming": 0,
+            "windowclientwidth": 1369,
+            "openstatcampaignid": "",
+            "windowclientheight": 936,
+            "openstatservicename": "",
+            "responsestarttiming": 0,
+            "silverlightversion1": 0,
+            "silverlightversion2": 0,
+            "silverlightversion3": 0,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 2,
+            "age": 31,
+            "hid": 414668497,
+            "sex": 1,
+            "url": "http://svetlants/4369363/26/3/page_type=canalog285_1.html#msg12912219/page.googleBR",
+            "clid": 0,
+            "title": "\u041c\u043e\u0438 \u043a\u0430\u043c\u043f\u0430\u043d\u0438\u0438 \u0432 \u043c\u0430\u0433\u0430\u0437\u0438\u043d",
+            "income": 0,
+            "islink": 1,
+            "params": "",
+            "userid": 973901199298668253,
+            "fromtag": "",
+            "funiqid": 8956753423705230965,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-2006/makumirostova.ru/GameMain.aspx?letter=Newsling_me_my_value_many",
+            "urlhash": 6171603152480032341,
+            "utmterm": "",
+            "watchid": 7685648394301400768,
+            "clientip": 1700560340,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 229,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T20:18:55",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 0,
+            "isrefresh": 0,
+            "robotness": 0,
+            "useragent": 5,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 13,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "800",
+            "ipnetworkid": 2164656,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows",
+            "refererhash": -1743817035504669092,
+            "urlregionid": 216,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 1,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 0,
+            "browsercountry": "\ufffd\f",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-14T20:54:35",
+            "searchengineid": 0,
+            "traficsourceid": 5,
+            "useragentmajor": 31,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T16:51:53",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 37,
+            "resolutionwidth": 1638,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1658,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 17,
+            "windowclientwidth": 1654,
+            "openstatcampaignid": "",
+            "windowclientheight": 936,
+            "openstatservicename": "",
+            "responsestarttiming": 3900,
+            "silverlightversion1": 0,
+            "silverlightversion2": 0,
+            "silverlightversion3": 0,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 2,
+            "age": 31,
+            "hid": 414668497,
+            "sex": 1,
+            "url": "http://svetlants/4369363/26/3/page_type=canalog285_1.html#msg12912219/page.googleBR",
+            "clid": 0,
+            "title": "\u041c\u043e\u0438 \u043a\u0430\u043c\u043f\u0430\u043d\u0438\u0438 \u0432 \u043c\u0430\u0433\u0430\u0437\u0438\u043d",
+            "income": 0,
+            "islink": 1,
+            "params": "",
+            "userid": 973901199298668253,
+            "fromtag": "",
+            "funiqid": 8956753423705230965,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-2006/makumirostova.ru/GameMain.aspx?letter=Newsling_me_my_value_many",
+            "urlhash": 6171603152480032341,
+            "utmterm": "",
+            "watchid": 4649371611520026744,
+            "clientip": 1700560340,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 229,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T20:19:01",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 0,
+            "isrefresh": 0,
+            "robotness": 0,
+            "useragent": 5,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 13,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "800",
+            "ipnetworkid": 2164656,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows",
+            "refererhash": -1743817035504669092,
+            "urlregionid": 216,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 1,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 0,
+            "browsercountry": "\ufffd\f",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-14T20:54:41",
+            "searchengineid": 0,
+            "traficsourceid": 5,
+            "useragentmajor": 31,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T16:51:58",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 37,
+            "resolutionwidth": 1638,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1658,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 17,
+            "windowclientwidth": 1654,
+            "openstatcampaignid": "",
+            "windowclientheight": 936,
+            "openstatservicename": "",
+            "responsestarttiming": 3900,
+            "silverlightversion1": 0,
+            "silverlightversion2": 0,
+            "silverlightversion3": 0,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 44,
+            "age": 0,
+            "hid": 42603055,
+            "sex": 0,
+            "url": "http://irr.ru/index.php?showalbum/login-siezona-prinimu-na-brietielkakh-2%2F%2Fwwwww.googleuser=lera-polnija/3464128192/1/?cat=0&auth=0&user/63898.jpg.html?items_perryjpottelfoto.kurortmag.ru/search?text=windroid",
+            "clid": 0,
+            "title": "\u0431\u0430\u0441\u0441\u0435\u00bb \u203a MR7.ru#photoedro. \u0426\u0432\u0435\u0442 \u0441\u0438\u043d\u0438\u0439. \u0415\u0441\u0442\u044c \u0438\u043b\u0438 \u0431/\u0443, \u0446\u0432\u0435\u0442 \u0447\u0435\u0440\u043d\u044b\u0435",
+            "income": 0,
+            "islink": 0,
+            "params": "",
+            "userid": 1548560678646906842,
+            "fromtag": "",
+            "funiqid": 8608490788370705490,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-marka=89&model=0&s_yers=200&brandsearch?filmId=6i05206/1.html?1=1&cid=577&oki=1&option=base.ru/combarovskaya-obl/talker-pub-46e9-400d22adf2976&text=\u0431\u0438\u043e\u043f\u0430\u0442\u044b&sll=10641_blank",
+            "urlhash": 549315316365573634,
+            "utmterm": "",
+            "watchid": 6556965995079484770,
+            "clientip": 1607652597,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 229,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T21:51:03",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 0,
+            "isrefresh": 0,
+            "robotness": 0,
+            "useragent": 3,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 7,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 181,
+            "flashminor2": "700",
+            "ipnetworkid": 3994967,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows",
+            "refererhash": 525137449274760863,
+            "urlregionid": 520,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 9500,
+            "browsercountry": "h1",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-14T23:11:45",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 17,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-14T22:50:43",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 23,
+            "resolutionwidth": 1750,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 938,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 59,
+            "windowclientwidth": 1115,
+            "openstatcampaignid": "",
+            "windowclientheight": 970,
+            "openstatservicename": "",
+            "responsestarttiming": 1455,
+            "silverlightversion1": 0,
+            "silverlightversion2": 0,
+            "silverlightversion3": 0,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 44,
+            "age": 0,
+            "hid": 218397903,
+            "sex": 0,
+            "url": "http://irr.ru/index.php?showalbum/login-jekrjuch_21_21019463#nav_state.google.ru/start=235431964&num=s57140736132382108416",
+            "clid": 0,
+            "title": "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+            "income": 0,
+            "islink": 0,
+            "params": "",
+            "userid": 715003537659978536,
+            "fromtag": "",
+            "funiqid": 8341779966257745210,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-dress/sell/retail.ru/yandex.php/board/search",
+            "urlhash": 3892450405813824794,
+            "utmterm": "",
+            "watchid": 7121853442383447326,
+            "clientip": 1983786426,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 211,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T22:11:22",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 0,
+            "isrefresh": 1,
+            "robotness": 0,
+            "useragent": 3,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 7,
+            "isdownload": 0,
+            "javaenable": 0,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "700",
+            "ipnetworkid": 2917201,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows",
+            "refererhash": -377756471121369433,
+            "urlregionid": 520,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 9500,
+            "browsercountry": "h1",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-15T03:12:21",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 17,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T09:01:50",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 23,
+            "resolutionwidth": 1996,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1781,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 24,
+            "windowclientwidth": 1261,
+            "openstatcampaignid": "",
+            "windowclientheight": 921,
+            "openstatservicename": "",
+            "responsestarttiming": 388,
+            "silverlightversion1": 4,
+            "silverlightversion2": 1,
+            "silverlightversion3": 31337,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 44,
+            "age": 0,
+            "hid": 511610880,
+            "sex": 0,
+            "url": "http://irr.ru/index.php?showalbum/login-jekrjuch_21_21019463#nav_state.google.ru/start=235431964&num=s57140736132382108416",
+            "clid": 0,
+            "title": "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+            "income": 0,
+            "islink": 0,
+            "params": "",
+            "userid": 715003537659978536,
+            "fromtag": "",
+            "funiqid": 8341779966257745210,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-dress/sell/retail.ru/yandex.php/board/search",
+            "urlhash": 3892450405813824794,
+            "utmterm": "",
+            "watchid": 5713826993848947331,
+            "clientip": 1983786426,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 211,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T22:11:34",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 0,
+            "isrefresh": 0,
+            "robotness": 0,
+            "useragent": 3,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 7,
+            "isdownload": 0,
+            "javaenable": 0,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "700",
+            "ipnetworkid": 2917201,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows",
+            "refererhash": -377756471121369433,
+            "urlregionid": 520,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 9500,
+            "browsercountry": "h1",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-15T03:12:36",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 17,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T09:02:04",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 23,
+            "resolutionwidth": 1996,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1781,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 5,
+            "windowclientwidth": 1261,
+            "openstatcampaignid": "",
+            "windowclientheight": 921,
+            "openstatservicename": "",
+            "responsestarttiming": 283,
+            "silverlightversion1": 4,
+            "silverlightversion2": 1,
+            "silverlightversion3": 31337,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 2,
+            "age": 31,
+            "hid": 113728902,
+            "sex": 0,
+            "url": "http://irr.ru/index.php?showalbum/list=0&auto_car=0&auth=0&driver.ru%2Fproduct_brands[]=google-AppleWebKit%2F537.22&he=9000&price_ot=&price_ot=&price",
+            "clid": 0,
+            "title": "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+            "income": 2,
+            "islink": 0,
+            "params": "",
+            "userid": 2200636520071736679,
+            "fromtag": "",
+            "funiqid": 8935292601238307559,
+            "isevent": 0,
+            "referer": "http://state=19945206/foto-4/login-2006/makumiroshoowbiz/down%2Fholodilnik.ru/76568/",
+            "urlhash": -6884575271718738841,
+            "utmterm": "",
+            "watchid": 8896084869010742218,
+            "clientip": -2031954841,
+            "hasgclid": 0,
+            "hitcolor": "5",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 229,
+            "remoteip": 1547096432,
+            "withhash": 0,
+            "counterid": 62,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T22:55:36",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 27,
+            "isrefresh": 0,
+            "robotness": 139,
+            "useragent": 5,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 13,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": -1,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "800",
+            "ipnetworkid": 4124858,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "",
+            "pagecharset": "windows",
+            "refererhash": 2257173736865703734,
+            "urlregionid": 520,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": -1,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 9500,
+            "browsercountry": "\ufffd\f",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-15T16:38:21",
+            "searchengineid": 0,
+            "traficsourceid": -1,
+            "useragentmajor": 31,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T11:02:07",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 37,
+            "resolutionwidth": 1638,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 1658,
+            "socialsourcepage": "",
+            "referercategoryid": 10813,
+            "responseendtiming": 4,
+            "windowclientwidth": 1509,
+            "openstatcampaignid": "",
+            "windowclientheight": 770,
+            "openstatservicename": "",
+            "responsestarttiming": 5885,
+            "silverlightversion1": 4,
+            "silverlightversion2": 1,
+            "silverlightversion3": 31337,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          },
+          {
+            "os": 44,
+            "age": 31,
+            "hid": 553223013,
+            "sex": 1,
+            "url": "http://kurort/SINA, ADRIAN - PLAYERS-MIRACLE-REECT-THONY, BOB-FIREBALL LAKE, ROGERS-FAR EAST (EPISODE%3DfdSMzAwfeSNDAwNTIzNA%26url%3D//ads--googleusers",
+            "clid": 0,
+            "title": "",
+            "income": 3,
+            "islink": 0,
+            "params": "",
+            "userid": 8847014163651132045,
+            "fromtag": "",
+            "funiqid": 6422051822573226718,
+            "isevent": 0,
+            "referer": "https://google.com/fee=\u043c\u0435\u043d\u044c\u0448\u0435",
+            "urlhash": -9195911304778208355,
+            "utmterm": "",
+            "watchid": 5901375477503871871,
+            "clientip": -345513905,
+            "hasgclid": 0,
+            "hitcolor": "g",
+            "ismobile": 0,
+            "netmajor": 0,
+            "netminor": 0,
+            "regionid": 229,
+            "remoteip": -636626896,
+            "withhash": 0,
+            "counterid": 59,
+            "dnstiming": 0,
+            "eventdate": "2013-07-15",
+            "eventtime": "2013-07-14T22:59:22",
+            "goodevent": 1,
+            "httperror": 0,
+            "interests": 2812,
+            "isrefresh": 0,
+            "robotness": 0,
+            "useragent": 3,
+            "utmmedium": "",
+            "utmsource": "",
+            "flashmajor": 15,
+            "flashminor": 7,
+            "isdownload": 0,
+            "javaenable": 1,
+            "openername": -1,
+            "paramprice": 0,
+            "sendtiming": 0,
+            "utmcontent": "",
+            "windowname": 54581,
+            "advengineid": 0,
+            "codeversion": 1601,
+            "fetchtiming": 0,
+            "flashminor2": "700",
+            "ipnetworkid": 2095433,
+            "isartifical": 0,
+            "isnotbounce": 0,
+            "isparameter": 0,
+            "mobilephone": 0,
+            "originalurl": "http://slovarenda/model=0&sf=1&tech=%D0%BB%D0%B1%D0%B0%D1%85%25253D278885%25253D661%2C700%20(compatible%3B%20U%3B%20.NET4.0C%3B%20%D0%B8%D0%B0%D0%BE%D0%B8/%D0%BB%D1%8C%D0%B4%D0%B0%D1%81%D0%B8&op_categories=20&pt=b&pd=6&pvno=2&evlg=VC,4;VL,199;IC,10899865",
+            "pagecharset": "windows",
+            "refererhash": -2731499718001795595,
+            "urlregionid": 520,
+            "utmcampaign": "",
+            "cookieenable": 1,
+            "counterclass": 0,
+            "isoldcounter": 0,
+            "openstatadid": "",
+            "paramorderid": "",
+            "searchphrase": "",
+            "socialaction": "",
+            "connecttiming": 0,
+            "dontcounthits": 0,
+            "historylength": 14,
+            "paramcurrency": "NH\u001c",
+            "socialnetwork": "",
+            "urlcategoryid": 9500,
+            "browsercountry": "h1",
+            "clienttimezone": 135,
+            "localeventtime": "2013-07-15T18:35:22",
+            "searchengineid": 0,
+            "traficsourceid": 1,
+            "useragentmajor": 17,
+            "useragentminor": "D\ufffd",
+            "browserlanguage": "S0",
+            "clienteventtime": "2013-07-15T19:34:13",
+            "paramcurrencyid": 0,
+            "refererregionid": 952,
+            "resolutiondepth": 23,
+            "resolutionwidth": 1250,
+            "javascriptenable": 1,
+            "mobilephonemodel": "",
+            "openstatsourceid": "",
+            "resolutionheight": 730,
+            "socialsourcepage": "",
+            "referercategoryid": 14550,
+            "responseendtiming": 1,
+            "windowclientwidth": 484,
+            "openstatcampaignid": "",
+            "windowclientheight": 123,
+            "openstatservicename": "",
+            "responsestarttiming": 337,
+            "silverlightversion1": 4,
+            "silverlightversion2": 1,
+            "silverlightversion3": 31337,
+            "silverlightversion4": 0,
+            "socialsourcenetworkid": 0
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.562833,
+          "catalog": 0.9834170000000001,
+          "execute": 58.133958,
+          "serialize": 0.275542,
+          "logical_plan": 0.6048330000000001,
+          "physical_plan": 3.783916
+        },
+        "elapsed_ms": 67.774667,
+        "read_bytes": 78589978,
+        "read_requests": 45
+      }
+    },
+    {
+      "number": 25,
+      "original_sql": "SELECT \"SearchPhrase\" FROM hits WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\" LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\" LIMIT 10;",
+      "wall_seconds": 0.03539129199634772,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+          },
+          {
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+          },
+          {
+            "searchphrase": "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+          },
+          {
+            "searchphrase": "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+          },
+          {
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+          },
+          {
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+          },
+          {
+            "searchphrase": "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+          },
+          {
+            "searchphrase": "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+          },
+          {
+            "searchphrase": "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+          },
+          {
+            "searchphrase": "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.774708,
+          "catalog": 1.076875,
+          "execute": 10.388292,
+          "serialize": 0.02225,
+          "logical_plan": 0.438709,
+          "physical_plan": 3.5433339999999998
+        },
+        "elapsed_ms": 19.675625,
+        "read_bytes": 5557175,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 26,
+      "original_sql": "SELECT \"SearchPhrase\" FROM hits WHERE \"SearchPhrase\" <> '' ORDER BY \"SearchPhrase\" LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"searchphrase\" LIMIT 10;",
+      "wall_seconds": 0.03054645800148137,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "searchphrase": "'exis disco ryder injected cuda 7269"
+          },
+          {
+            "searchphrase": "'kbnyjuj gjhnf gtgthm vfibys row 3 \u0441\u0442\u0430\u0432\u0435"
+          },
+          {
+            "searchphrase": "'kbnyjuj gjhnf gtgthm vfibys row 3 \u0441\u0442\u0430\u0432\u0435"
+          },
+          {
+            "searchphrase": "'kbnyst exfcnm vekmnbdfhrf"
+          },
+          {
+            "searchphrase": "'kbnyst exfcnm vekmnbdfhrf"
+          },
+          {
+            "searchphrase": "(http://kommedium=cpc&utm_source=main \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0434"
+          },
+          {
+            "searchphrase": "+100 \u0434\u0438\u0437\u0435\u043b\u044c\u043a\u0430\u0442\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0441\u0442\u043e\u0439"
+          },
+          {
+            "searchphrase": "+100 \u0434\u0438\u0437\u0435\u043b\u044c\u043a\u0430\u0442\u0440\u043e\u0432\u0441\u043a\u0438\u0439 \u0441\u0442\u043e\u0439"
+          },
+          {
+            "searchphrase": "+100500 4.5 \u043e\u0442\u0437\u044b\u0432\u044b"
+          },
+          {
+            "searchphrase": "+100500 4.5 \u043e\u0442\u0437\u044b\u0432\u044b"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.534,
+          "catalog": 1.01475,
+          "execute": 6.974084,
+          "serialize": 0.022917,
+          "logical_plan": 0.3565,
+          "physical_plan": 3.210083
+        },
+        "elapsed_ms": 15.497333000000001,
+        "read_bytes": 1042878,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 27,
+      "original_sql": "SELECT \"SearchPhrase\" FROM hits WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\", \"SearchPhrase\" LIMIT 10;",
+      "executed_sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\", \"searchphrase\" LIMIT 10;",
+      "wall_seconds": 0.03521383299812442,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+          },
+          {
+            "searchphrase": "\u0432\u0435\u0434\u043e\u043c\u043e\u0441\u043a\u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0433 \u043d\u0430 \u043d\u043e\u0433\u0442\u0435\u0439 \u0434\u0435\u043d\u044c\u0435"
+          },
+          {
+            "searchphrase": "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+          },
+          {
+            "searchphrase": "\u0430\u0440\u043c\u044f\u043d\u0441\u043a"
+          },
+          {
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+          },
+          {
+            "searchphrase": "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+          },
+          {
+            "searchphrase": "\u0432\u0440\u0430\u0433\u0430\u043d\u0440\u043e\u0433 \u0438\u0437 \u043c\u0443\u043b\u044c\u0442\u0438\u043a\u0438 \u0438\u0437 \u0431\u0430\u043a\u043b\u0430\u0436\u0430\u043d\u043e\u0432"
+          },
+          {
+            "searchphrase": "\u043a\u043e\u043f\u0442\u0438\u043c\u0438\u043a\u0432\u0438\u0434\u0432\u0438\u0447 \u0444\u0430\u0440\u0448\u0438\u0440\u043e\u043a\u0441\u0438\u043d"
+          },
+          {
+            "searchphrase": "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+          },
+          {
+            "searchphrase": "hp 105.460 2007 \u0433\u043e\u0434\u043e\u0432"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5400829999999996,
+          "catalog": 1.00775,
+          "execute": 11.248917,
+          "serialize": 0.026875,
+          "logical_plan": 0.381458,
+          "physical_plan": 3.4060829999999997
+        },
+        "elapsed_ms": 20.045167,
+        "read_bytes": 5557175,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 28,
+      "original_sql": "SELECT \"CounterID\", AVG(octet_length(\"URL\")) AS l, COUNT(*) AS c FROM hits WHERE \"URL\" <> '' GROUP BY \"CounterID\" HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "executed_sql": "SELECT \"counterid\", AVG(octet_length(\"url\")) AS l, COUNT(*) AS c FROM hits WHERE \"url\" <> '' GROUP BY \"counterid\" HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "wall_seconds": 0.04899324999860255,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 413812,
+            "l": 94.04974722820992,
+            "counterid": 62
+          },
+          {
+            "c": 507770,
+            "l": 76.43665636016307,
+            "counterid": 38
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5119589999999996,
+          "catalog": 1.065084,
+          "execute": 24.350707999999997,
+          "serialize": 0.034834,
+          "logical_plan": 0.628,
+          "physical_plan": 3.8938750000000004
+        },
+        "elapsed_ms": 33.929083999999996,
+        "read_bytes": 15317974,
+        "read_requests": 32
+      }
+    },
+    {
+      "number": 29,
+      "original_sql": "SELECT REGEXP_REPLACE(\"Referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"Referer\")) AS l, COUNT(*) AS c, MIN(\"Referer\") FROM hits WHERE \"Referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "executed_sql": "SELECT REGEXP_REPLACE(\"referer\", '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(\"referer\")) AS l, COUNT(*) AS c, MIN(\"referer\") FROM hits WHERE \"referer\" <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "wall_seconds": 0.46919270799844526,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 287826,
+            "k": "state=19945206",
+            "l": 107.02601224350823,
+            "min(hits.referer)": "http://state=19945206/foto-4/login%20NoTs3M&where=all&filmId=u8aGGqtWs3M&where=all&server=sc.cheloveplanet.ru/forum.little&categoriya/muzhskaya_istory.com/demii-malchik_148_4055074241537][to]=&input_activalry: A Love&where=all&text=\u043a\u0443\u043f\u0438\u0442\u044c florer&aktion/loansert \u043f\u0435\u0440\u0435\u0432\u043e\u0437\u043e\u0431\u043d\u043e\u0441\u0442\u0438&site_id=197&text=\u0434\u043e\u0431\u0430\u0432\u044c   \u043b\u0430\u0437\u0435\u0440\u043d\u043e\u0433\u043e\u0440\u0441\u043a\u0438\u0439  \u0442\u0430\u0439\u0441\u043a\u0430\u044f \u043f\u043e\u043b\u0443\u043f\u0430\u044f \u0430\u0432\u0442\u043e\u043c\u043e\u0431\u0438\u043b\u044c\u043d\u0438\u043a\u0430&v=1414-resp_desyachnyeprague"
+          },
+          {
+            "c": 308277,
+            "k": "tambov.irr.ru",
+            "l": 77.98700519338128,
+            "min(hits.referer)": "http://tambov.irr.ru/0/c1/tgFtaeLDK0yb01A7xvQF08sjCFqQxn51"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.502375,
+          "catalog": 1.068042,
+          "execute": 444.62091599999997,
+          "serialize": 0.038125,
+          "logical_plan": 0.64725,
+          "physical_plan": 3.9859580000000006
+        },
+        "elapsed_ms": 454.29425000000003,
+        "read_bytes": 14476055,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 30,
+      "original_sql": "SELECT SUM(\"ResolutionWidth\"), SUM(\"ResolutionWidth\" + 1), SUM(\"ResolutionWidth\" + 2), SUM(\"ResolutionWidth\" + 3), SUM(\"ResolutionWidth\" + 4), SUM(\"ResolutionWidth\" + 5), SUM(\"ResolutionWidth\" + 6), SUM(\"ResolutionWidth\" + 7), SUM(\"ResolutionWidth\" + 8), SUM(\"ResolutionWidth\" + 9), SUM(\"ResolutionWidth\" + 10), SUM(\"ResolutionWidth\" + 11), SUM(\"ResolutionWidth\" + 12), SUM(\"ResolutionWidth\" + 13), SUM(\"ResolutionWidth\" + 14), SUM(\"ResolutionWidth\" + 15), SUM(\"ResolutionWidth\" + 16), SUM(\"ResolutionWidth\" + 17), SUM(\"ResolutionWidth\" + 18), SUM(\"ResolutionWidth\" + 19), SUM(\"ResolutionWidth\" + 20), SUM(\"ResolutionWidth\" + 21), SUM(\"ResolutionWidth\" + 22), SUM(\"ResolutionWidth\" + 23), SUM(\"ResolutionWidth\" + 24), SUM(\"ResolutionWidth\" + 25), SUM(\"ResolutionWidth\" + 26), SUM(\"ResolutionWidth\" + 27), SUM(\"ResolutionWidth\" + 28), SUM(\"ResolutionWidth\" + 29), SUM(\"ResolutionWidth\" + 30), SUM(\"ResolutionWidth\" + 31), SUM(\"ResolutionWidth\" + 32), SUM(\"ResolutionWidth\" + 33), SUM(\"ResolutionWidth\" + 34), SUM(\"ResolutionWidth\" + 35), SUM(\"ResolutionWidth\" + 36), SUM(\"ResolutionWidth\" + 37), SUM(\"ResolutionWidth\" + 38), SUM(\"ResolutionWidth\" + 39), SUM(\"ResolutionWidth\" + 40), SUM(\"ResolutionWidth\" + 41), SUM(\"ResolutionWidth\" + 42), SUM(\"ResolutionWidth\" + 43), SUM(\"ResolutionWidth\" + 44), SUM(\"ResolutionWidth\" + 45), SUM(\"ResolutionWidth\" + 46), SUM(\"ResolutionWidth\" + 47), SUM(\"ResolutionWidth\" + 48), SUM(\"ResolutionWidth\" + 49), SUM(\"ResolutionWidth\" + 50), SUM(\"ResolutionWidth\" + 51), SUM(\"ResolutionWidth\" + 52), SUM(\"ResolutionWidth\" + 53), SUM(\"ResolutionWidth\" + 54), SUM(\"ResolutionWidth\" + 55), SUM(\"ResolutionWidth\" + 56), SUM(\"ResolutionWidth\" + 57), SUM(\"ResolutionWidth\" + 58), SUM(\"ResolutionWidth\" + 59), SUM(\"ResolutionWidth\" + 60), SUM(\"ResolutionWidth\" + 61), SUM(\"ResolutionWidth\" + 62), SUM(\"ResolutionWidth\" + 63), SUM(\"ResolutionWidth\" + 64), SUM(\"ResolutionWidth\" + 65), SUM(\"ResolutionWidth\" + 66), SUM(\"ResolutionWidth\" + 67), SUM(\"ResolutionWidth\" + 68), SUM(\"ResolutionWidth\" + 69), SUM(\"ResolutionWidth\" + 70), SUM(\"ResolutionWidth\" + 71), SUM(\"ResolutionWidth\" + 72), SUM(\"ResolutionWidth\" + 73), SUM(\"ResolutionWidth\" + 74), SUM(\"ResolutionWidth\" + 75), SUM(\"ResolutionWidth\" + 76), SUM(\"ResolutionWidth\" + 77), SUM(\"ResolutionWidth\" + 78), SUM(\"ResolutionWidth\" + 79), SUM(\"ResolutionWidth\" + 80), SUM(\"ResolutionWidth\" + 81), SUM(\"ResolutionWidth\" + 82), SUM(\"ResolutionWidth\" + 83), SUM(\"ResolutionWidth\" + 84), SUM(\"ResolutionWidth\" + 85), SUM(\"ResolutionWidth\" + 86), SUM(\"ResolutionWidth\" + 87), SUM(\"ResolutionWidth\" + 88), SUM(\"ResolutionWidth\" + 89) FROM hits;",
+      "executed_sql": "SELECT SUM(\"resolutionwidth\"), SUM(\"resolutionwidth\" + 1), SUM(\"resolutionwidth\" + 2), SUM(\"resolutionwidth\" + 3), SUM(\"resolutionwidth\" + 4), SUM(\"resolutionwidth\" + 5), SUM(\"resolutionwidth\" + 6), SUM(\"resolutionwidth\" + 7), SUM(\"resolutionwidth\" + 8), SUM(\"resolutionwidth\" + 9), SUM(\"resolutionwidth\" + 10), SUM(\"resolutionwidth\" + 11), SUM(\"resolutionwidth\" + 12), SUM(\"resolutionwidth\" + 13), SUM(\"resolutionwidth\" + 14), SUM(\"resolutionwidth\" + 15), SUM(\"resolutionwidth\" + 16), SUM(\"resolutionwidth\" + 17), SUM(\"resolutionwidth\" + 18), SUM(\"resolutionwidth\" + 19), SUM(\"resolutionwidth\" + 20), SUM(\"resolutionwidth\" + 21), SUM(\"resolutionwidth\" + 22), SUM(\"resolutionwidth\" + 23), SUM(\"resolutionwidth\" + 24), SUM(\"resolutionwidth\" + 25), SUM(\"resolutionwidth\" + 26), SUM(\"resolutionwidth\" + 27), SUM(\"resolutionwidth\" + 28), SUM(\"resolutionwidth\" + 29), SUM(\"resolutionwidth\" + 30), SUM(\"resolutionwidth\" + 31), SUM(\"resolutionwidth\" + 32), SUM(\"resolutionwidth\" + 33), SUM(\"resolutionwidth\" + 34), SUM(\"resolutionwidth\" + 35), SUM(\"resolutionwidth\" + 36), SUM(\"resolutionwidth\" + 37), SUM(\"resolutionwidth\" + 38), SUM(\"resolutionwidth\" + 39), SUM(\"resolutionwidth\" + 40), SUM(\"resolutionwidth\" + 41), SUM(\"resolutionwidth\" + 42), SUM(\"resolutionwidth\" + 43), SUM(\"resolutionwidth\" + 44), SUM(\"resolutionwidth\" + 45), SUM(\"resolutionwidth\" + 46), SUM(\"resolutionwidth\" + 47), SUM(\"resolutionwidth\" + 48), SUM(\"resolutionwidth\" + 49), SUM(\"resolutionwidth\" + 50), SUM(\"resolutionwidth\" + 51), SUM(\"resolutionwidth\" + 52), SUM(\"resolutionwidth\" + 53), SUM(\"resolutionwidth\" + 54), SUM(\"resolutionwidth\" + 55), SUM(\"resolutionwidth\" + 56), SUM(\"resolutionwidth\" + 57), SUM(\"resolutionwidth\" + 58), SUM(\"resolutionwidth\" + 59), SUM(\"resolutionwidth\" + 60), SUM(\"resolutionwidth\" + 61), SUM(\"resolutionwidth\" + 62), SUM(\"resolutionwidth\" + 63), SUM(\"resolutionwidth\" + 64), SUM(\"resolutionwidth\" + 65), SUM(\"resolutionwidth\" + 66), SUM(\"resolutionwidth\" + 67), SUM(\"resolutionwidth\" + 68), SUM(\"resolutionwidth\" + 69), SUM(\"resolutionwidth\" + 70), SUM(\"resolutionwidth\" + 71), SUM(\"resolutionwidth\" + 72), SUM(\"resolutionwidth\" + 73), SUM(\"resolutionwidth\" + 74), SUM(\"resolutionwidth\" + 75), SUM(\"resolutionwidth\" + 76), SUM(\"resolutionwidth\" + 77), SUM(\"resolutionwidth\" + 78), SUM(\"resolutionwidth\" + 79), SUM(\"resolutionwidth\" + 80), SUM(\"resolutionwidth\" + 81), SUM(\"resolutionwidth\" + 82), SUM(\"resolutionwidth\" + 83), SUM(\"resolutionwidth\" + 84), SUM(\"resolutionwidth\" + 85), SUM(\"resolutionwidth\" + 86), SUM(\"resolutionwidth\" + 87), SUM(\"resolutionwidth\" + 88), SUM(\"resolutionwidth\" + 89) FROM hits;",
+      "wall_seconds": 0.04502770800172584,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "sum(hits.resolutionwidth)": 1604089590,
+            "sum(hits.resolutionwidth + Int64(1))": 1605089590,
+            "sum(hits.resolutionwidth + Int64(2))": 1606089590,
+            "sum(hits.resolutionwidth + Int64(3))": 1607089590,
+            "sum(hits.resolutionwidth + Int64(4))": 1608089590,
+            "sum(hits.resolutionwidth + Int64(5))": 1609089590,
+            "sum(hits.resolutionwidth + Int64(6))": 1610089590,
+            "sum(hits.resolutionwidth + Int64(7))": 1611089590,
+            "sum(hits.resolutionwidth + Int64(8))": 1612089590,
+            "sum(hits.resolutionwidth + Int64(9))": 1613089590,
+            "sum(hits.resolutionwidth + Int64(10))": 1614089590,
+            "sum(hits.resolutionwidth + Int64(11))": 1615089590,
+            "sum(hits.resolutionwidth + Int64(12))": 1616089590,
+            "sum(hits.resolutionwidth + Int64(13))": 1617089590,
+            "sum(hits.resolutionwidth + Int64(14))": 1618089590,
+            "sum(hits.resolutionwidth + Int64(15))": 1619089590,
+            "sum(hits.resolutionwidth + Int64(16))": 1620089590,
+            "sum(hits.resolutionwidth + Int64(17))": 1621089590,
+            "sum(hits.resolutionwidth + Int64(18))": 1622089590,
+            "sum(hits.resolutionwidth + Int64(19))": 1623089590,
+            "sum(hits.resolutionwidth + Int64(20))": 1624089590,
+            "sum(hits.resolutionwidth + Int64(21))": 1625089590,
+            "sum(hits.resolutionwidth + Int64(22))": 1626089590,
+            "sum(hits.resolutionwidth + Int64(23))": 1627089590,
+            "sum(hits.resolutionwidth + Int64(24))": 1628089590,
+            "sum(hits.resolutionwidth + Int64(25))": 1629089590,
+            "sum(hits.resolutionwidth + Int64(26))": 1630089590,
+            "sum(hits.resolutionwidth + Int64(27))": 1631089590,
+            "sum(hits.resolutionwidth + Int64(28))": 1632089590,
+            "sum(hits.resolutionwidth + Int64(29))": 1633089590,
+            "sum(hits.resolutionwidth + Int64(30))": 1634089590,
+            "sum(hits.resolutionwidth + Int64(31))": 1635089590,
+            "sum(hits.resolutionwidth + Int64(32))": 1636089590,
+            "sum(hits.resolutionwidth + Int64(33))": 1637089590,
+            "sum(hits.resolutionwidth + Int64(34))": 1638089590,
+            "sum(hits.resolutionwidth + Int64(35))": 1639089590,
+            "sum(hits.resolutionwidth + Int64(36))": 1640089590,
+            "sum(hits.resolutionwidth + Int64(37))": 1641089590,
+            "sum(hits.resolutionwidth + Int64(38))": 1642089590,
+            "sum(hits.resolutionwidth + Int64(39))": 1643089590,
+            "sum(hits.resolutionwidth + Int64(40))": 1644089590,
+            "sum(hits.resolutionwidth + Int64(41))": 1645089590,
+            "sum(hits.resolutionwidth + Int64(42))": 1646089590,
+            "sum(hits.resolutionwidth + Int64(43))": 1647089590,
+            "sum(hits.resolutionwidth + Int64(44))": 1648089590,
+            "sum(hits.resolutionwidth + Int64(45))": 1649089590,
+            "sum(hits.resolutionwidth + Int64(46))": 1650089590,
+            "sum(hits.resolutionwidth + Int64(47))": 1651089590,
+            "sum(hits.resolutionwidth + Int64(48))": 1652089590,
+            "sum(hits.resolutionwidth + Int64(49))": 1653089590,
+            "sum(hits.resolutionwidth + Int64(50))": 1654089590,
+            "sum(hits.resolutionwidth + Int64(51))": 1655089590,
+            "sum(hits.resolutionwidth + Int64(52))": 1656089590,
+            "sum(hits.resolutionwidth + Int64(53))": 1657089590,
+            "sum(hits.resolutionwidth + Int64(54))": 1658089590,
+            "sum(hits.resolutionwidth + Int64(55))": 1659089590,
+            "sum(hits.resolutionwidth + Int64(56))": 1660089590,
+            "sum(hits.resolutionwidth + Int64(57))": 1661089590,
+            "sum(hits.resolutionwidth + Int64(58))": 1662089590,
+            "sum(hits.resolutionwidth + Int64(59))": 1663089590,
+            "sum(hits.resolutionwidth + Int64(60))": 1664089590,
+            "sum(hits.resolutionwidth + Int64(61))": 1665089590,
+            "sum(hits.resolutionwidth + Int64(62))": 1666089590,
+            "sum(hits.resolutionwidth + Int64(63))": 1667089590,
+            "sum(hits.resolutionwidth + Int64(64))": 1668089590,
+            "sum(hits.resolutionwidth + Int64(65))": 1669089590,
+            "sum(hits.resolutionwidth + Int64(66))": 1670089590,
+            "sum(hits.resolutionwidth + Int64(67))": 1671089590,
+            "sum(hits.resolutionwidth + Int64(68))": 1672089590,
+            "sum(hits.resolutionwidth + Int64(69))": 1673089590,
+            "sum(hits.resolutionwidth + Int64(70))": 1674089590,
+            "sum(hits.resolutionwidth + Int64(71))": 1675089590,
+            "sum(hits.resolutionwidth + Int64(72))": 1676089590,
+            "sum(hits.resolutionwidth + Int64(73))": 1677089590,
+            "sum(hits.resolutionwidth + Int64(74))": 1678089590,
+            "sum(hits.resolutionwidth + Int64(75))": 1679089590,
+            "sum(hits.resolutionwidth + Int64(76))": 1680089590,
+            "sum(hits.resolutionwidth + Int64(77))": 1681089590,
+            "sum(hits.resolutionwidth + Int64(78))": 1682089590,
+            "sum(hits.resolutionwidth + Int64(79))": 1683089590,
+            "sum(hits.resolutionwidth + Int64(80))": 1684089590,
+            "sum(hits.resolutionwidth + Int64(81))": 1685089590,
+            "sum(hits.resolutionwidth + Int64(82))": 1686089590,
+            "sum(hits.resolutionwidth + Int64(83))": 1687089590,
+            "sum(hits.resolutionwidth + Int64(84))": 1688089590,
+            "sum(hits.resolutionwidth + Int64(85))": 1689089590,
+            "sum(hits.resolutionwidth + Int64(86))": 1690089590,
+            "sum(hits.resolutionwidth + Int64(87))": 1691089590,
+            "sum(hits.resolutionwidth + Int64(88))": 1692089590,
+            "sum(hits.resolutionwidth + Int64(89))": 1693089590
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.7117080000000002,
+          "catalog": 1.367875,
+          "execute": 13.39625,
+          "serialize": 0.047625,
+          "logical_plan": 3.0826249999999997,
+          "physical_plan": 7.930458
+        },
+        "elapsed_ms": 29.961167,
+        "read_bytes": 654023,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 31,
+      "original_sql": "SELECT \"SearchEngineID\", \"ClientIP\", COUNT(*) AS c, SUM(\"IsRefresh\"), AVG(\"ResolutionWidth\") FROM hits WHERE \"SearchPhrase\" <> '' GROUP BY \"SearchEngineID\", \"ClientIP\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"searchengineid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"searchengineid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.04240649999701418,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 180,
+            "clientip": 1124827693,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 90,
+            "avg(hits.resolutionwidth)": 1734.088888888889
+          },
+          {
+            "c": 72,
+            "clientip": 1090700661,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 34,
+            "avg(hits.resolutionwidth)": 1410.3333333333333
+          },
+          {
+            "c": 55,
+            "clientip": 1600523122,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 21,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 54,
+            "clientip": 1388696273,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 27,
+            "avg(hits.resolutionwidth)": 1893.3703703703704
+          },
+          {
+            "c": 53,
+            "clientip": 1608608493,
+            "searchengineid": 89,
+            "sum(hits.isrefresh)": 23,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 47,
+            "clientip": 2117869668,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 19,
+            "avg(hits.resolutionwidth)": 1638.0
+          },
+          {
+            "c": 46,
+            "clientip": 1294197925,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 24,
+            "avg(hits.resolutionwidth)": 1638.0
+          },
+          {
+            "c": 44,
+            "clientip": 1332033259,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 22,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 44,
+            "clientip": 1644736651,
+            "searchengineid": 2,
+            "sum(hits.isrefresh)": 22,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 44,
+            "clientip": -1579207735,
+            "searchengineid": 4,
+            "sum(hits.isrefresh)": 22,
+            "avg(hits.resolutionwidth)": 1638.0
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.512708,
+          "catalog": 1.0515839999999999,
+          "execute": 17.602625,
+          "serialize": 0.03925,
+          "logical_plan": 0.5785830000000001,
+          "physical_plan": 4.404541
+        },
+        "elapsed_ms": 27.611875,
+        "read_bytes": 4551573,
+        "read_requests": 40
+      }
+    },
+    {
+      "number": 32,
+      "original_sql": "SELECT \"WatchID\", \"ClientIP\", COUNT(*) AS c, SUM(\"IsRefresh\"), AVG(\"ResolutionWidth\") FROM hits WHERE \"SearchPhrase\" <> '' GROUP BY \"WatchID\", \"ClientIP\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits WHERE \"searchphrase\" <> '' GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.04749208300199825,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 1,
+            "watchid": 8213777257529858200,
+            "clientip": -1232791381,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1750.0
+          },
+          {
+            "c": 1,
+            "watchid": 4903278910157611352,
+            "clientip": 314699922,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 1,
+            "watchid": 5776879382835747991,
+            "clientip": -1426983631,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 1,
+            "watchid": 5944427010840254870,
+            "clientip": 1142550193,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 1,
+            "watchid": 6779004157558009554,
+            "clientip": -1374570453,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1638.0
+          },
+          {
+            "c": 1,
+            "watchid": 7332940410382586925,
+            "clientip": -860276170,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 1,
+            "watchid": 6101458987287458675,
+            "clientip": -608867022,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 1,
+            "watchid": 6820919797620208869,
+            "clientip": 1763889519,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1990.0
+          },
+          {
+            "c": 1,
+            "watchid": 6023832742850760355,
+            "clientip": 793047820,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1368.0
+          },
+          {
+            "c": 1,
+            "watchid": 5540547749448699185,
+            "clientip": -1973222127,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.648584,
+          "catalog": 1.086208,
+          "execute": 22.629917,
+          "serialize": 0.044084,
+          "logical_plan": 0.607709,
+          "physical_plan": 3.9252089999999997
+        },
+        "elapsed_ms": 32.379708,
+        "read_bytes": 16311543,
+        "read_requests": 44
+      }
+    },
+    {
+      "number": 33,
+      "original_sql": "SELECT \"WatchID\", \"ClientIP\", COUNT(*) AS c, SUM(\"IsRefresh\"), AVG(\"ResolutionWidth\") FROM hits GROUP BY \"WatchID\", \"ClientIP\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"watchid\", \"clientip\", COUNT(*) AS c, SUM(\"isrefresh\"), AVG(\"resolutionwidth\") FROM hits GROUP BY \"watchid\", \"clientip\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.05402058400068199,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 1,
+            "watchid": 6109119142386318868,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 8019921289305305773,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 6652125193366849241,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 4868537341404675391,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 7223230391791238907,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 7509326129947180164,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 8183438857452262337,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 9111885314930166356,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 5648452829254134869,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          },
+          {
+            "c": 1,
+            "watchid": 4960463352413141125,
+            "clientip": 1819562962,
+            "sum(hits.isrefresh)": 0,
+            "avg(hits.resolutionwidth)": 1996.0
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.705416,
+          "catalog": 1.028541,
+          "execute": 29.162,
+          "serialize": 0.041458,
+          "logical_plan": 0.611667,
+          "physical_plan": 3.617417
+        },
+        "elapsed_ms": 38.607957999999996,
+        "read_bytes": 15727863,
+        "read_requests": 36
+      }
+    },
+    {
+      "number": 34,
+      "original_sql": "SELECT \"URL\", COUNT(*) AS c FROM hits GROUP BY \"URL\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"url\", COUNT(*) AS c FROM hits GROUP BY \"url\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.06555491699691629,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 58976,
+            "url": "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130"
+          },
+          {
+            "c": 29585,
+            "url": "http://komme%2F27.0.1453.116"
+          },
+          {
+            "c": 11464,
+            "url": "https://produkty%2Fproduct"
+          },
+          {
+            "c": 10480,
+            "url": "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0"
+          },
+          {
+            "c": 10128,
+            "url": "http://irr.ru/index.php?showalbum/login-kapustic/product_name"
+          },
+          {
+            "c": 7758,
+            "url": "http://irr.ru/index.php"
+          },
+          {
+            "c": 6649,
+            "url": "https://produkty%2F"
+          },
+          {
+            "c": 6141,
+            "url": "http://irr.ru/index.php?showalbum/login"
+          },
+          {
+            "c": 5764,
+            "url": "https://produkty/kurortmag"
+          },
+          {
+            "c": 5495,
+            "url": "https://produkty%2Fpulove.ru/album/login"
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5475,
+          "catalog": 1.035208,
+          "execute": 41.153584,
+          "serialize": 0.034,
+          "logical_plan": 0.499166,
+          "physical_plan": 3.4572079999999996
+        },
+        "elapsed_ms": 50.13725,
+        "read_bytes": 15302637,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 35,
+      "original_sql": "SELECT 1, \"URL\", COUNT(*) AS c FROM hits GROUP BY 1, \"URL\" ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT 1, \"url\", COUNT(*) AS c FROM hits GROUP BY 1, \"url\" ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.06416670799808344,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 58976,
+            "url": "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+            "Int64(1)": 1
+          },
+          {
+            "c": 29585,
+            "url": "http://komme%2F27.0.1453.116",
+            "Int64(1)": 1
+          },
+          {
+            "c": 11464,
+            "url": "https://produkty%2Fproduct",
+            "Int64(1)": 1
+          },
+          {
+            "c": 10480,
+            "url": "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+            "Int64(1)": 1
+          },
+          {
+            "c": 10128,
+            "url": "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+            "Int64(1)": 1
+          },
+          {
+            "c": 7758,
+            "url": "http://irr.ru/index.php",
+            "Int64(1)": 1
+          },
+          {
+            "c": 6649,
+            "url": "https://produkty%2F",
+            "Int64(1)": 1
+          },
+          {
+            "c": 6141,
+            "url": "http://irr.ru/index.php?showalbum/login",
+            "Int64(1)": 1
+          },
+          {
+            "c": 5764,
+            "url": "https://produkty/kurortmag",
+            "Int64(1)": 1
+          },
+          {
+            "c": 5495,
+            "url": "https://produkty%2Fpulove.ru/album/login",
+            "Int64(1)": 1
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.72375,
+          "catalog": 1.036125,
+          "execute": 39.545084,
+          "serialize": 0.029332999999999998,
+          "logical_plan": 0.554333,
+          "physical_plan": 3.482458
+        },
+        "elapsed_ms": 48.810667,
+        "read_bytes": 15302637,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 36,
+      "original_sql": "SELECT \"ClientIP\", \"ClientIP\" - 1, \"ClientIP\" - 2, \"ClientIP\" - 3, COUNT(*) AS c FROM hits GROUP BY \"ClientIP\", \"ClientIP\" - 1, \"ClientIP\" - 2, \"ClientIP\" - 3 ORDER BY c DESC LIMIT 10;",
+      "executed_sql": "SELECT \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3, COUNT(*) AS c FROM hits GROUP BY \"clientip\", \"clientip\" - 1, \"clientip\" - 2, \"clientip\" - 3 ORDER BY c DESC LIMIT 10;",
+      "wall_seconds": 0.03582474999711849,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "c": 1733,
+            "clientip": -267589304,
+            "hits.clientip - Int64(1)": -267589305,
+            "hits.clientip - Int64(2)": -267589306,
+            "hits.clientip - Int64(3)": -267589307
+          },
+          {
+            "c": 1604,
+            "clientip": -1064396353,
+            "hits.clientip - Int64(1)": -1064396354,
+            "hits.clientip - Int64(2)": -1064396355,
+            "hits.clientip - Int64(3)": -1064396356
+          },
+          {
+            "c": 1552,
+            "clientip": 2113746632,
+            "hits.clientip - Int64(1)": 2113746631,
+            "hits.clientip - Int64(2)": 2113746630,
+            "hits.clientip - Int64(3)": 2113746629
+          },
+          {
+            "c": 1544,
+            "clientip": -1071668921,
+            "hits.clientip - Int64(1)": -1071668922,
+            "hits.clientip - Int64(2)": -1071668923,
+            "hits.clientip - Int64(3)": -1071668924
+          },
+          {
+            "c": 1485,
+            "clientip": 2127211172,
+            "hits.clientip - Int64(1)": 2127211171,
+            "hits.clientip - Int64(2)": 2127211170,
+            "hits.clientip - Int64(3)": 2127211169
+          },
+          {
+            "c": 1311,
+            "clientip": 1700560340,
+            "hits.clientip - Int64(1)": 1700560339,
+            "hits.clientip - Int64(2)": 1700560338,
+            "hits.clientip - Int64(3)": 1700560337
+          },
+          {
+            "c": 1199,
+            "clientip": 657371700,
+            "hits.clientip - Int64(1)": 657371699,
+            "hits.clientip - Int64(2)": 657371698,
+            "hits.clientip - Int64(3)": 657371697
+          },
+          {
+            "c": 1015,
+            "clientip": 1992394514,
+            "hits.clientip - Int64(1)": 1992394513,
+            "hits.clientip - Int64(2)": 1992394512,
+            "hits.clientip - Int64(3)": 1992394511
+          },
+          {
+            "c": 1015,
+            "clientip": 1450638336,
+            "hits.clientip - Int64(1)": 1450638335,
+            "hits.clientip - Int64(2)": 1450638334,
+            "hits.clientip - Int64(3)": 1450638333
+          },
+          {
+            "c": 990,
+            "clientip": 1503108906,
+            "hits.clientip - Int64(1)": 1503108905,
+            "hits.clientip - Int64(2)": 1503108904,
+            "hits.clientip - Int64(3)": 1503108903
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.5105,
+          "catalog": 1.05025,
+          "execute": 11.124042000000001,
+          "serialize": 0.031834,
+          "logical_plan": 0.5674579999999999,
+          "physical_plan": 3.904042
+        },
+        "elapsed_ms": 20.611458,
+        "read_bytes": 1360365,
+        "read_requests": 24
+      }
+    },
+    {
+      "number": 37,
+      "original_sql": "SELECT \"URL\", COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-01' AND \"EventDate\" <= '2013-07-31' AND \"DontCountHits\" = 0 AND \"IsRefresh\" = 0 AND \"URL\" <> '' GROUP BY \"URL\" ORDER BY PageViews DESC LIMIT 10;",
+      "executed_sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"url\" <> '' GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10;",
+      "wall_seconds": 0.06424966600025073,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "url": "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+            "pageviews": 56539
+          },
+          {
+            "url": "http://komme%2F27.0.1453.116",
+            "pageviews": 28824
+          },
+          {
+            "url": "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0",
+            "pageviews": 10325
+          },
+          {
+            "url": "http://irr.ru/index.php?showalbum/login-kapustic/product_name",
+            "pageviews": 9650
+          },
+          {
+            "url": "http://irr.ru/index.php",
+            "pageviews": 7530
+          },
+          {
+            "url": "http://irr.ru/index.php?showalbum/login",
+            "pageviews": 6032
+          },
+          {
+            "url": "http://komme%2F27.0.1453.116 Safari%2F5.0 (compatible; MSIE 9.0;",
+            "pageviews": 4271
+          },
+          {
+            "url": "http://irr.ru/index.php?showalbum/login-kupalnik",
+            "pageviews": 2476
+          },
+          {
+            "url": "http://irr.ru/index.php?showalbum/login-kapusta-advert27256.html_params",
+            "pageviews": 2300
+          },
+          {
+            "url": "http://komme%2F27.0.1453.116 Safari",
+            "pageviews": 1612
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.71675,
+          "catalog": 1.04925,
+          "execute": 39.347334,
+          "serialize": 0.028249999999999997,
+          "logical_plan": 0.6197499999999999,
+          "physical_plan": 4.064166
+        },
+        "elapsed_ms": 49.237542000000005,
+        "read_bytes": 15437371,
+        "read_requests": 56
+      }
+    },
+    {
+      "number": 38,
+      "original_sql": "SELECT \"Title\", COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-01' AND \"EventDate\" <= '2013-07-31' AND \"DontCountHits\" = 0 AND \"IsRefresh\" = 0 AND \"Title\" <> '' GROUP BY \"Title\" ORDER BY PageViews DESC LIMIT 10;",
+      "executed_sql": "SELECT \"title\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"dontcounthits\" = 0 AND \"isrefresh\" = 0 AND \"title\" <> '' GROUP BY \"title\" ORDER BY PageViews DESC LIMIT 10;",
+      "wall_seconds": 0.07381983399682213,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "title": "\u0422\u0435\u0441\u0442 (\u0420\u043e\u0441\u0441\u0438\u044f) - \u042f\u043d\u0434\u0435\u043a\u0441",
+            "pageviews": 67550
+          },
+          {
+            "title": "\u0428\u0430\u0440\u0430\u0440\u0430\u0439), \u0412\u044b\u0431\u0440\u0430\u0442\u044c! - \u043e\u0431\u0441\u0443\u0436\u0434\u0430\u044e\u0442\u0441\u044f \u043d\u0430 \u0433\u043e\u043b\u0434: \u0428\u043e\u0443\u0431\u0438\u0437 - \u0421\u0432\u043e\u0431\u043e\u0434\u043d\u0430\u044f \u0438\u0441\u0442\u043e\u0440\u0438\u0441",
+            "pageviews": 46675
+          },
+          {
+            "title": "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a - IRR.ru",
+            "pageviews": 46530
+          },
+          {
+            "title": "\u0411\u0440\u044e\u043a\u0438 New Era H (\u0410\u0441\u0443\u0441) 258 \u043e\u0431\u0449\u0430\u044f \u0432\u044b\u043f\u043b\u0430\u0442\u043e\u043a, \u0433\u043e\u0440\u0448\u0435\u0447\u043d\u044b\u043c\u0438",
+            "pageviews": 21167
+          },
+          {
+            "title": "\u0422\u0435\u043f\u043b\u043e\u0441\u043a\u0443 \u043d\u0430",
+            "pageviews": 13432
+          },
+          {
+            "title": "\u041f\u0440\u0438\u043c\u043e\u0440\u0441\u043a (\u0420\u043e\u0441\u0441\u0438\u044f) - \u042f\u043d\u0434\u0435\u043a\u0441.\u0412\u0438\u0434\u0435\u043e",
+            "pageviews": 8260
+          },
+          {
+            "title": "AUTO.ria.ua \u2122 - \u0410\u043f\u043f\u0435\u0440",
+            "pageviews": 8116
+          },
+          {
+            "title": "Dave and Hotpoint sport \u2013 \u0441\u0430\u043c\u044b\u0435 \u0432\u0435\u0449\u0438\u0435",
+            "pageviews": 7867
+          },
+          {
+            "title": "OWAProfessign), \u043f\u0440\u043e\u0434\u0430\u0442\u044c",
+            "pageviews": 5755
+          },
+          {
+            "title": "\u0422\u0440\u0443\u0441\u0438 - \u0428\u043e\u0443\u0431\u0438\u0437",
+            "pageviews": 5692
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.469209,
+          "catalog": 1.107875,
+          "execute": 49.310916000000006,
+          "serialize": 0.0305,
+          "logical_plan": 0.5239170000000001,
+          "physical_plan": 3.84725
+        },
+        "elapsed_ms": 58.69675,
+        "read_bytes": 11628623,
+        "read_requests": 56
+      }
+    },
+    {
+      "number": 39,
+      "original_sql": "SELECT \"URL\", COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-01' AND \"EventDate\" <= '2013-07-31' AND \"IsRefresh\" = 0 AND \"IsLink\" <> 0 AND \"IsDownload\" = 0 GROUP BY \"URL\" ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "executed_sql": "SELECT \"url\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"islink\" <> 0 AND \"isdownload\" = 0 GROUP BY \"url\" ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "wall_seconds": 0.04738762500346638,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "url": "http://stalker-pub-20087898675494,960948/#page_type%3D0%26pz%3D0%26rleurl%3D//ad.adriver.ru/photo=0&is_hot=0&auto_id=577&oki=1&op_prodam-1-komn-kvarti-m.ru/allprice_ot=1008/make=Sho-Metalog/891581839/room=1&adTypeList",
+            "pageviews": 2
+          },
+          {
+            "url": "http://love.auto.ria.ua/search&event=little&categoriya1/photo618",
+            "pageviews": 2
+          },
+          {
+            "url": "http://video.yandex.ru/search?text=2 \u043c\u0435\u0442\u0430\u043b\u043b\u044b\u0448\u0438 \u0441\u043c\u043e\u0442\u0440\u0435\u0442\u044c \u0444\u0438\u043b\u044c\u043c\u044b     \u0431\u0435\u0441\u043f\u043b\u0430\u0442\u044c\u0435 \u043e\u043b\u0438\u0432\u043a\u043e\u0432\u044b\u0435",
+            "pageviews": 2
+          },
+          {
+            "url": "http://stalker-pub-20087898675494,960948/#page_type%3D260117152337&spn=1395,9455989.ya.ru/world/messa.ru/topic,2903&prr=http://europe/ukrai/steajki/offe.21155451d1/referre=all&film/58174&op_style=0&exchange=0&marka=84&model=1837051.htBeg=05.07_marshruta",
+            "pageviews": 2
+          },
+          {
+            "url": "http://stalker-pub-20087898675494,960948/#page_type%3D260117152337&spn=1395,94035/room=1&marka=9&model=0&scrollstars/passenger/toyota/moikrug.ru/region/residential/Volkswagen_liver",
+            "pageviews": 2
+          },
+          {
+            "url": "http://stalker-pub-20087898675494,960948/#page_type%3D0%26pz%3D0%26rleurl%3D//ad.adriver.ru/photo=0&is_hot=0&auto_id=577&oki=1&op_prodam-1-komn-kvarti-m.ru/allprice_do=&currency=1#countpages/0000000&aN=Opera%2F&sr=http",
+            "pageviews": 2
+          },
+          {
+            "url": "http://steplo.ru/index.ru",
+            "pageviews": 2
+          },
+          {
+            "url": "http://video.yandex.php?page",
+            "pageviews": 2
+          },
+          {
+            "url": "http://bdsmpeople.ru/user552.html_params%3Drhost%3D90%26nid%3D0",
+            "pageviews": 2
+          },
+          {
+            "url": "http://prokat-gend=oksary.ru/izhevyjkorichnyie-kredit=0&auto_ria=0&top=0&choosO6u0jcyZg==&o=308621.jpg.html_params",
+            "pageviews": 2
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.522458,
+          "catalog": 1.040208,
+          "execute": 23.263542,
+          "serialize": 0.032125,
+          "logical_plan": 0.553667,
+          "physical_plan": 3.7870410000000003
+        },
+        "elapsed_ms": 32.660083,
+        "read_bytes": 15131698,
+        "read_requests": 64
+      }
+    },
+    {
+      "number": 40,
+      "original_sql": "SELECT \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", CASE WHEN (\"SearchEngineID\" = 0 AND \"AdvEngineID\" = 0) THEN \"Referer\" ELSE '' END AS Src, \"URL\" AS Dst, COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-01' AND \"EventDate\" <= '2013-07-31' AND \"IsRefresh\" = 0 GROUP BY \"TraficSourceID\", \"SearchEngineID\", \"AdvEngineID\", Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "executed_sql": "SELECT \"traficsourceid\", \"searchengineid\", \"advengineid\", CASE WHEN (\"searchengineid\" = 0 AND \"advengineid\" = 0) THEN \"referer\" ELSE '' END AS Src, \"url\" AS Dst, COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 GROUP BY \"traficsourceid\", \"searchengineid\", \"advengineid\", Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "wall_seconds": 0.10025358300481457,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&order_by=0&price",
+            "src": "http://state=19945206/foto-4/login-mir-428/phone.ru/forum/posts&csrf-31fd6b370217&text=\u043d\u044e\u0448\u0430&where=all&filmId",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-leniya7777294,938303130",
+            "src": "http://state=19945206/foto-4/login-2006/makumirostova.ru/url?sa=f&rct=j&q=campaign%2Fnigma",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          },
+          {
+            "dst": "http://wildberries.aspx#location/group_cod_1s=53&butto_638_1360/3/women.aspx?naId=4lqwu0bF8gE&where=all&filmId=asVbQqOlUXI&where=all&filmId=QrUSlfQfs3M&where=all&film/4269/page=2&driver.ru/catalog/topic,8081e.21152008",
+            "src": "http://kinopoisk.ru/?state",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": 5
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-kapusta-advert27275-5698552188144&wi=1280&lo=http://zapchastline",
+            "src": "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-kapusta-advert26683&pt=b&pd=6&pw=6&pvno=2&evlg=VC,1;VL,1992",
+            "src": "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-milead%26version=0&page2=55&type_id",
+            "src": "http://yandex.ru/world/photo_entry/r/afr.php?linkvac.php?gidcar=Volkswagen/baby-car.su/?search",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": 1
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login CORSA, JUSTELS LINK-TL-WR741ND_5670%2F%2Fwww.bonprix.ru%2Fmarka=56&model=164243136303][to]=&int[2252][from=&powerFrom=&powerFrom=&fuelRateFrom=&powersweb.info/trashbox.ru&pvid=1037-43963/#image",
+            "src": "",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": 0
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-kapusta-advertsien-zhienskaia-oding/secondary/store/photo",
+            "src": "http://state=19945206/foto-4/login-2491724/?bundlers/search?text",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-kapusta-advert2668]=0&orderby=name=\u0411\u043b\u0435\u0439\u0437\u0435\u0440\u044b",
+            "src": "http://state=19945206/foto-4/login-204609756335653166303130353333130376136393,34185.html?p=2&text=\u0430\u0443\u043b\u0438 \u0433 \u0411\u0440\u0430\u0442\u0430\u0442\u043e\u0440\u0430\u043d\u0442\u044b \u0434\u043e\u0447\u043a\u0438\u043d\u043e\u0442\u0435\u0430\u0442\u0440 \u043a\u0438\u043d\u043e\u0442\u0435\u0430\u0442\u0440",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          },
+          {
+            "dst": "http://irr.ru/index.php?showalbum/login-kupe-2/#page_type=0&price",
+            "src": "http://state=19945206/foto-4/login-2006/makumirostova.ru/show/lpp/setbook_oper%2F2G7%2F2504",
+            "pageviews": 10,
+            "advengineid": 0,
+            "searchengineid": 0,
+            "traficsourceid": -1
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.693458,
+          "catalog": 1.0760830000000001,
+          "execute": 74.303625,
+          "serialize": 0.041291,
+          "logical_plan": 0.8613339999999999,
+          "physical_plan": 4.36425
+        },
+        "elapsed_ms": 84.80529200000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "number": 41,
+      "original_sql": "SELECT \"URLHash\", \"EventDate\", COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-01' AND \"EventDate\" <= '2013-07-31' AND \"IsRefresh\" = 0 AND \"TraficSourceID\" IN (-1, 6) AND \"RefererHash\" = 3594120000172545465 GROUP BY \"URLHash\", \"EventDate\" ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "executed_sql": "SELECT \"urlhash\", \"eventdate\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"traficsourceid\" IN (-1, 6) AND \"refererhash\" = 3594120000172545465 GROUP BY \"urlhash\", \"eventdate\" ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "wall_seconds": 0.0409412080043694,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "urlhash": -8882819500400509162,
+            "eventdate": "2013-07-15",
+            "pageviews": 19
+          },
+          {
+            "urlhash": 5949607704977564016,
+            "eventdate": "2013-07-15",
+            "pageviews": 19
+          },
+          {
+            "urlhash": 2680587802399303961,
+            "eventdate": "2013-07-15",
+            "pageviews": 19
+          },
+          {
+            "urlhash": 7644052073203380311,
+            "eventdate": "2013-07-15",
+            "pageviews": 18
+          },
+          {
+            "urlhash": -8213908143099318937,
+            "eventdate": "2013-07-15",
+            "pageviews": 18
+          },
+          {
+            "urlhash": 1237664075729419728,
+            "eventdate": "2013-07-15",
+            "pageviews": 18
+          },
+          {
+            "urlhash": 2183693295573901880,
+            "eventdate": "2013-07-15",
+            "pageviews": 18
+          },
+          {
+            "urlhash": -1419388746330668048,
+            "eventdate": "2013-07-15",
+            "pageviews": 18
+          },
+          {
+            "urlhash": 4329780285977997346,
+            "eventdate": "2013-07-15",
+            "pageviews": 18
+          },
+          {
+            "urlhash": -3589811435175932470,
+            "eventdate": "2013-07-15",
+            "pageviews": 17
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.491333,
+          "catalog": 1.0736249999999998,
+          "execute": 16.438417,
+          "serialize": 0.038583,
+          "logical_plan": 0.557167,
+          "physical_plan": 3.90475
+        },
+        "elapsed_ms": 25.932375,
+        "read_bytes": 8550959,
+        "read_requests": 64
+      }
+    },
+    {
+      "number": 42,
+      "original_sql": "SELECT \"WindowClientWidth\", \"WindowClientHeight\", COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-01' AND \"EventDate\" <= '2013-07-31' AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 AND \"URLHash\" = 2868770270353813622 GROUP BY \"WindowClientWidth\", \"WindowClientHeight\" ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "executed_sql": "SELECT \"windowclientwidth\", \"windowclientheight\", COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 AND \"urlhash\" = 2868770270353813622 GROUP BY \"windowclientwidth\", \"windowclientheight\" ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "wall_seconds": 0.04064470800221898,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [],
+        "phases_ms": {
+          "setup": 3.54425,
+          "catalog": 1.094917,
+          "execute": 15.994791000000001,
+          "serialize": 0.0022500000000000003,
+          "logical_plan": 0.550625,
+          "physical_plan": 3.850125
+        },
+        "elapsed_ms": 25.437624999999997,
+        "read_bytes": 5931641,
+        "read_requests": 64
+      }
+    },
+    {
+      "number": 43,
+      "original_sql": "SELECT DATE_TRUNC('minute', to_timestamp_seconds(\"EventTime\")) AS M, COUNT(*) AS PageViews FROM hits WHERE \"CounterID\" = 62 AND \"EventDate\" >= '2013-07-14' AND \"EventDate\" <= '2013-07-15' AND \"IsRefresh\" = 0 AND \"DontCountHits\" = 0 GROUP BY DATE_TRUNC('minute', to_timestamp_seconds(\"EventTime\")) ORDER BY DATE_TRUNC('minute', M) LIMIT 10 OFFSET 1000;",
+      "executed_sql": "SELECT DATE_TRUNC('minute', \"eventtime\") AS M, COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-14' AND \"eventdate\" <= '2013-07-15' AND \"isrefresh\" = 0 AND \"dontcounthits\" = 0 GROUP BY DATE_TRUNC('minute', \"eventtime\") ORDER BY DATE_TRUNC('minute', M) LIMIT 10 OFFSET 1000;",
+      "wall_seconds": 0.03523841700371122,
+      "status": "executed_unverified",
+      "profile": {
+        "rows": [
+          {
+            "m": "2013-07-15T12:40:00",
+            "pageviews": 314
+          },
+          {
+            "m": "2013-07-15T12:41:00",
+            "pageviews": 270
+          },
+          {
+            "m": "2013-07-15T12:42:00",
+            "pageviews": 273
+          },
+          {
+            "m": "2013-07-15T12:43:00",
+            "pageviews": 285
+          },
+          {
+            "m": "2013-07-15T12:44:00",
+            "pageviews": 271
+          },
+          {
+            "m": "2013-07-15T12:45:00",
+            "pageviews": 299
+          },
+          {
+            "m": "2013-07-15T12:46:00",
+            "pageviews": 266
+          },
+          {
+            "m": "2013-07-15T12:47:00",
+            "pageviews": 240
+          },
+          {
+            "m": "2013-07-15T12:48:00",
+            "pageviews": 253
+          },
+          {
+            "m": "2013-07-15T12:49:00",
+            "pageviews": 273
+          }
+        ],
+        "phases_ms": {
+          "setup": 3.503959,
+          "catalog": 1.0975,
+          "execute": 10.271374999999999,
+          "serialize": 0.036834,
+          "logical_plan": 0.639709,
+          "physical_plan": 4.113167
+        },
+        "elapsed_ms": 20.09,
+        "read_bytes": 5092445,
+        "read_requests": 56
+      }
+    }
+  ]
+}

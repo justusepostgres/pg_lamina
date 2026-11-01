@@ -1,0 +1,36 @@
+[package]
+name = "pg_analytics"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.92"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["pg17"]
+pg17 = ["pgrx/pg17"]
+pg_test = []
+
+[dependencies]
+pgrx = { version = "=0.16.1", default-features = false }
+datafusion = { version = "=50.3.0", default-features = false, features = ["parquet", "string_expressions", "datetime_expressions"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+object_store = "0.12"
+bytes = "1"
+url = "2"
+serde_json = "1"
+arrow-json = "56"
+async-trait = "0.1"
+futures = "0.3"
+
+[profile.dev]
+debug = 0
+
+[patch.crates-io]
+datafusion-physical-plan = { path = "vendor/datafusion-physical-plan" }
+
+[profile.release]
+debug = 0
+codegen-units = 16
+

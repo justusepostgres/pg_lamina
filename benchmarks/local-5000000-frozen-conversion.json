@@ -1,0 +1,35 @@
+{
+  "measured_at": "2026-11-01T11:20:09.341457+00:00",
+  "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+  "architecture": "arm64",
+  "logical_cpus": 8,
+  "postgres": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+  "rows": 5000000,
+  "repeats": 5,
+  "source_precondition": "vacuum_freeze",
+  "settings": {
+    "fsync": "on",
+    "max_parallel_workers_per_gather": "4",
+    "shared_buffers": "16384",
+    "synchronous_commit": "on",
+    "work_mem": "4096"
+  },
+  "datafusion_partitions": 4,
+  "conversion_seconds": 7.021286750001309,
+  "conversion_wal_bytes": 133532328,
+  "sizes": {
+    "heap_bytes": 585826304,
+    "parquet_bytes": 124571664,
+    "columnar_relation_bytes": 129384448,
+    "segments": 39
+  },
+  "results": [],
+  "limitations": [
+    "Synthetic in-memory-sized dataset; not ClickBench",
+    "Heap baseline has no indexes; input is ordered by id",
+    "All stored segments are loaded on each analytics.query call",
+    "JSON result conversion and runtime startup included",
+    "No ClickHouse comparison",
+    "Fresh psql backend per measurement; OS/PostgreSQL caches warmed"
+  ]
+}

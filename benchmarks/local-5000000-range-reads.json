@@ -1,0 +1,175 @@
+{
+  "measured_at": "2026-11-01T11:27:38.855788+00:00",
+  "platform": "macOS-26.5-arm64-arm-64bit-Mach-O",
+  "architecture": "arm64",
+  "logical_cpus": 8,
+  "postgres": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+  "rows": 5000000,
+  "repeats": 5,
+  "source_precondition": "fresh_ctas",
+  "settings": {
+    "fsync": "on",
+    "max_parallel_workers_per_gather": "4",
+    "shared_buffers": "16384",
+    "synchronous_commit": "on",
+    "work_mem": "4096"
+  },
+  "datafusion_partitions": 4,
+  "conversion_seconds": 11.539623625001695,
+  "conversion_wal_bytes": 716975120,
+  "sizes": {
+    "heap_bytes": 585826304,
+    "parquet_bytes": 124571664,
+    "columnar_relation_bytes": 129384448,
+    "segments": 39
+  },
+  "results": [
+    {
+      "query": "full_aggregate",
+      "heap_ms": 89.97,
+      "columnar_ms": 16.14,
+      "speedup": 5.574349442379182,
+      "samples_ms": {
+        "heap": [
+          95.703,
+          88.838,
+          89.97,
+          89.485,
+          101.496
+        ],
+        "columnar": [
+          16.14,
+          15.904,
+          16.15,
+          16.102,
+          16.58
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "elapsed_ms": 14.039041000000001,
+        "read_bytes": 5061339,
+        "read_requests": 156
+      }
+    },
+    {
+      "query": "filtered_group",
+      "heap_ms": 79.007,
+      "columnar_ms": 28.376,
+      "speedup": 2.784289540456724,
+      "samples_ms": {
+        "heap": [
+          79.007,
+          79.483,
+          79.054,
+          78.834,
+          76.91
+        ],
+        "columnar": [
+          29.455,
+          28.988,
+          28.373,
+          28.376,
+          28.02
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "elapsed_ms": 25.243374999999997,
+        "read_bytes": 5616570,
+        "read_requests": 156
+      }
+    },
+    {
+      "query": "range_filter",
+      "heap_ms": 65.285,
+      "columnar_ms": 12.245,
+      "speedup": 5.3315639036341365,
+      "samples_ms": {
+        "heap": [
+          65.176,
+          66.116,
+          64.283,
+          65.285,
+          66.188
+        ],
+        "columnar": [
+          12.224,
+          12.74,
+          12.245,
+          12.49,
+          12.044
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "elapsed_ms": 9.586541,
+        "read_bytes": 594645,
+        "read_requests": 118
+      }
+    },
+    {
+      "query": "group_1000_keys",
+      "heap_ms": 147.123,
+      "columnar_ms": 27.145,
+      "speedup": 5.419893166328974,
+      "samples_ms": {
+        "heap": [
+          133.13,
+          146.003,
+          147.123,
+          173.702,
+          192.797
+        ],
+        "columnar": [
+          26.453,
+          32.363,
+          26.646,
+          27.145,
+          34.776
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "elapsed_ms": 31.043000000000003,
+        "read_bytes": 5571276,
+        "read_requests": 156
+      }
+    },
+    {
+      "query": "nullable_aggregate",
+      "heap_ms": 149.712,
+      "columnar_ms": 22.48,
+      "speedup": 6.659786476868327,
+      "samples_ms": {
+        "heap": [
+          149.712,
+          162.755,
+          167.461,
+          138.147,
+          132.42
+        ],
+        "columnar": [
+          23.65,
+          23.484,
+          22.48,
+          21.255,
+          19.957
+        ]
+      },
+      "results_match": true,
+      "io_profile": {
+        "elapsed_ms": 17.949375,
+        "read_bytes": 284720,
+        "read_requests": 156
+      }
+    }
+  ],
+  "limitations": [
+    "Synthetic in-memory-sized dataset; not ClickBench",
+    "Heap baseline has no indexes; input is ordered by id",
+    "JSON result conversion and runtime startup included",
+    "No ClickHouse comparison",
+    "Fresh psql backend per measurement; OS/PostgreSQL caches warmed"
+  ]
+}

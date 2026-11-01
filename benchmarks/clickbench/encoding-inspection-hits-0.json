@@ -1,0 +1,93 @@
+{
+  "row_groups": [
+    {
+      "columns": [
+        {
+          "compressed_bytes": 2568699,
+          "dictionary": {
+            "decoded_bytes": 1070589,
+            "values": 4204
+          },
+          "encodings": "[PLAIN, RLE, RLE_DICTIONARY]",
+          "name": "title",
+          "page_encoding_stats": "Some([PageEncodingStats { page_type: DICTIONARY_PAGE, encoding: PLAIN, count: 1 }, PageEncodingStats { page_type: DATA_PAGE, encoding: RLE_DICTIONARY, count: 2 }, PageEncodingStats { page_type: DATA_PAGE, encoding: PLAIN, count: 22 }])",
+          "uncompressed_bytes": 25689231,
+          "values": 131072
+        },
+        {
+          "compressed_bytes": 152826,
+          "dictionary": {
+            "decoded_bytes": 76792,
+            "values": 9599
+          },
+          "encodings": "[PLAIN, RLE, RLE_DICTIONARY]",
+          "name": "userid",
+          "page_encoding_stats": "Some([PageEncodingStats { page_type: DICTIONARY_PAGE, encoding: PLAIN, count: 1 }, PageEncodingStats { page_type: DATA_PAGE, encoding: RLE_DICTIONARY, count: 7 }])",
+          "uncompressed_bytes": 176837,
+          "values": 131072
+        },
+        {
+          "compressed_bytes": 1077597,
+          "dictionary": {
+            "decoded_bytes": 1063604,
+            "values": 11176
+          },
+          "encodings": "[PLAIN, RLE, RLE_DICTIONARY]",
+          "name": "url",
+          "page_encoding_stats": "Some([PageEncodingStats { page_type: DICTIONARY_PAGE, encoding: PLAIN, count: 1 }, PageEncodingStats { page_type: DATA_PAGE, encoding: RLE_DICTIONARY, count: 3 }, PageEncodingStats { page_type: DATA_PAGE, encoding: PLAIN, count: 6 }])",
+          "uncompressed_bytes": 7377260,
+          "values": 131072
+        },
+        {
+          "compressed_bytes": 1364413,
+          "dictionary": {
+            "decoded_bytes": 1050541,
+            "values": 9458
+          },
+          "encodings": "[PLAIN, RLE, RLE_DICTIONARY]",
+          "name": "referer",
+          "page_encoding_stats": "Some([PageEncodingStats { page_type: DICTIONARY_PAGE, encoding: PLAIN, count: 1 }, PageEncodingStats { page_type: DATA_PAGE, encoding: RLE_DICTIONARY, count: 3 }, PageEncodingStats { page_type: DATA_PAGE, encoding: PLAIN, count: 7 }])",
+          "uncompressed_bytes": 8208804,
+          "values": 131072
+        },
+        {
+          "compressed_bytes": 132995,
+          "dictionary": {
+            "decoded_bytes": 282433,
+            "values": 4631
+          },
+          "encodings": "[PLAIN, RLE, RLE_DICTIONARY]",
+          "name": "searchphrase",
+          "page_encoding_stats": "Some([PageEncodingStats { page_type: DICTIONARY_PAGE, encoding: PLAIN, count: 1 }, PageEncodingStats { page_type: DATA_PAGE, encoding: RLE_DICTIONARY, count: 7 }])",
+          "uncompressed_bytes": 353873,
+          "values": 131072
+        }
+      ],
+      "rows": 131072
+    }
+  ],
+  "rows": 131072,
+  "string_cardinality": {
+    "referer": {
+      "distinct_nonnull": 21946,
+      "plain_dictionary_bytes": 2603020
+    },
+    "searchphrase": {
+      "distinct_nonnull": 4631,
+      "plain_dictionary_bytes": 282433
+    },
+    "title": {
+      "distinct_nonnull": 17053,
+      "plain_dictionary_bytes": 4349713
+    },
+    "url": {
+      "distinct_nonnull": 23011,
+      "plain_dictionary_bytes": 2250626
+    }
+  },
+  "table": "hits",
+  "segment": 0,
+  "segment_sha256": "dcfe2a773539a1bd19aaa90a2c87aa29c3cec238f9fe3f4be7d91927af872217",
+  "scope": "First segment of converted 1M partition; not whole-table statistics",
+  "inspector_sha256": "b957d2be546d555559c20c942a7550260d184e35c62bf48f461010bd06c742a2"
+}

@@ -1,0 +1,592 @@
+{
+  "query": 40,
+  "sql": "SELECT * FROM (SELECT \"traficsourceid\", \"searchengineid\", \"advengineid\", CASE WHEN (\"searchengineid\" = 0 AND \"advengineid\" = 0) THEN \"referer\" ELSE '' END AS Src, \"url\" AS Dst, COUNT(*) AS PageViews FROM hits WHERE \"counterid\" = 62 AND \"eventdate\" >= '2013-07-01' AND \"eventdate\" <= '2013-07-31' AND \"isrefresh\" = 0 GROUP BY \"traficsourceid\", \"searchengineid\", \"advengineid\", Src, Dst ORDER BY PageViews DESC , 1,2,3,4,5,6 LIMIT 10 OFFSET 1000) AS result(c0,c1,c2,c3,c4,c5)",
+  "memory_bytes": 268435456,
+  "batch_size": 32768,
+  "vendor_topk_sha256": "434d7bcdcf711754683627384087392c50444406ac6d5543b3c0ea154c616c6a",
+  "vendor_repartition_sha256": "3693b1490841bccc53295cce68a07f8cd7606971223cf097959fb6a0db95c7fe",
+  "source_sha256": {
+    "src/convert.rs": "695ba88ccdb988bb9c61d3dd7015961f2a518390e9db8fd8712e55d9aef22e8e",
+    "src/engine.rs": "a6ae7b094004da7b0f0b16250fa7a4c2596083339435948827e773fb0e3405ff",
+    "src/lib.rs": "c530c3b1de56c3e07efcd08f15182eb4b31dd199aee84979473aafea657772c5",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "samples": [
+    {
+      "iteration": 0,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 14 panicked with message \"range end index 764748 out of range for slice of length 131701\"\n"
+    },
+    {
+      "iteration": 0,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.625334,
+          "catalog": 1.3795840000000001,
+          "execute": 81.083542,
+          "serialize": 0.045042,
+          "logical_plan": 0.847958,
+          "physical_plan": 4.972207999999999
+        },
+        "elapsed_ms": 92.122709,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 1,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.549375,
+          "catalog": 1.297708,
+          "execute": 83.28379199999999,
+          "serialize": 0.041208,
+          "logical_plan": 0.748792,
+          "physical_plan": 4.721125
+        },
+        "elapsed_ms": 93.813458,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 1,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.842167,
+          "catalog": 1.433292,
+          "execute": 80.584125,
+          "serialize": 0.043375,
+          "logical_plan": 0.870583,
+          "physical_plan": 5.137666
+        },
+        "elapsed_ms": 92.118375,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 2,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 2,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.495875,
+          "catalog": 1.274458,
+          "execute": 81.944458,
+          "serialize": 0.042624999999999996,
+          "logical_plan": 0.7535419999999999,
+          "physical_plan": 4.730375
+        },
+        "elapsed_ms": 92.41775000000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 3,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.523083,
+          "catalog": 1.2561250000000002,
+          "execute": 80.981334,
+          "serialize": 0.045125,
+          "logical_plan": 0.749541,
+          "physical_plan": 4.71975
+        },
+        "elapsed_ms": 91.44583300000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 3,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 4,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 4,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.506667,
+          "catalog": 1.3322500000000002,
+          "execute": 82.99900000000001,
+          "serialize": 0.048374999999999994,
+          "logical_plan": 0.763667,
+          "physical_plan": 4.7336670000000005
+        },
+        "elapsed_ms": 93.562917,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 5,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.712041,
+          "catalog": 1.334042,
+          "execute": 82.642041,
+          "serialize": 0.04775,
+          "logical_plan": 0.7635,
+          "physical_plan": 4.954
+        },
+        "elapsed_ms": 93.639334,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 5,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 6,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.514333,
+          "catalog": 1.290167,
+          "execute": 82.454041,
+          "serialize": 0.050791,
+          "logical_plan": 0.7487079999999999,
+          "physical_plan": 4.700625
+        },
+        "elapsed_ms": 92.943625,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 6,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.526209,
+          "catalog": 1.273292,
+          "execute": 82.619,
+          "serialize": 0.052542,
+          "logical_plan": 0.754709,
+          "physical_plan": 4.764125
+        },
+        "elapsed_ms": 93.18075,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 7,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.503,
+          "catalog": 1.292417,
+          "execute": 81.708292,
+          "serialize": 0.048083,
+          "logical_plan": 0.753958,
+          "physical_plan": 4.770875
+        },
+        "elapsed_ms": 92.27000000000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 7,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 8,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.487167,
+          "catalog": 1.282084,
+          "execute": 82.60704100000001,
+          "serialize": 0.043000000000000003,
+          "logical_plan": 0.742708,
+          "physical_plan": 4.758208
+        },
+        "elapsed_ms": 93.13291699999999,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 8,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.742625,
+          "catalog": 1.2902090000000002,
+          "execute": 83.00429199999999,
+          "serialize": 0.050542,
+          "logical_plan": 0.848625,
+          "physical_plan": 4.815917000000001
+        },
+        "elapsed_ms": 93.954167,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 9,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.5921659999999997,
+          "catalog": 1.340292,
+          "execute": 79.95525,
+          "serialize": 0.040874999999999995,
+          "logical_plan": 0.7997920000000001,
+          "physical_plan": 4.829415999999999
+        },
+        "elapsed_ms": 90.732208,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 9,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.542833,
+          "catalog": 1.269583,
+          "execute": 83.048541,
+          "serialize": 0.041,
+          "logical_plan": 0.740916,
+          "physical_plan": 4.731624999999999
+        },
+        "elapsed_ms": 93.566583,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 10,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.477292,
+          "catalog": 1.284459,
+          "execute": 83.467416,
+          "serialize": 0.041291999999999995,
+          "logical_plan": 0.7412080000000001,
+          "physical_plan": 4.7204999999999995
+        },
+        "elapsed_ms": 93.918125,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 10,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.5834170000000003,
+          "catalog": 1.438542,
+          "execute": 82.218167,
+          "serialize": 0.041749999999999995,
+          "logical_plan": 0.7557090000000001,
+          "physical_plan": 4.747166
+        },
+        "elapsed_ms": 92.99383399999999,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 11,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.521334,
+          "catalog": 1.476458,
+          "execute": 82.23275,
+          "serialize": 0.040707999999999994,
+          "logical_plan": 0.7677499999999999,
+          "physical_plan": 4.788834
+        },
+        "elapsed_ms": 93.0125,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 11,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 12,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.5575,
+          "catalog": 1.30925,
+          "execute": 81.949375,
+          "serialize": 0.042249999999999996,
+          "logical_plan": 0.7675409999999999,
+          "physical_plan": 4.750417
+        },
+        "elapsed_ms": 92.58304100000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 12,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.530875,
+          "catalog": 1.271959,
+          "execute": 80.613125,
+          "serialize": 0.041415999999999994,
+          "logical_plan": 0.766541,
+          "physical_plan": 4.7383750000000004
+        },
+        "elapsed_ms": 91.161125,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 13,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.7279169999999997,
+          "catalog": 1.284917,
+          "execute": 81.476334,
+          "serialize": 0.04075,
+          "logical_plan": 0.832333,
+          "physical_plan": 4.877875
+        },
+        "elapsed_ms": 92.44108299999999,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 13,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.6554589999999996,
+          "catalog": 1.4295,
+          "execute": 81.578666,
+          "serialize": 0.042874999999999996,
+          "logical_plan": 0.919708,
+          "physical_plan": 4.996417
+        },
+        "elapsed_ms": 92.82558300000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 14,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 14,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.602792,
+          "catalog": 1.326958,
+          "execute": 81.103167,
+          "serialize": 0.044875,
+          "logical_plan": 0.7663340000000001,
+          "physical_plan": 4.771667
+        },
+        "elapsed_ms": 91.82650000000001,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 15,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.53025,
+          "catalog": 1.3054169999999998,
+          "execute": 84.222167,
+          "serialize": 0.041958,
+          "logical_plan": 0.7574580000000001,
+          "physical_plan": 4.721167
+        },
+        "elapsed_ms": 94.75720799999999,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 15,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 16,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 14 panicked with message \"range end index 764748 out of range for slice of length 131701\"\n"
+    },
+    {
+      "iteration": 16,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.490375,
+          "catalog": 1.2480410000000002,
+          "execute": 82.090375,
+          "serialize": 0.042624999999999996,
+          "logical_plan": 0.762667,
+          "physical_plan": 4.7465839999999995
+        },
+        "elapsed_ms": 92.556083,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 17,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.5041249999999997,
+          "catalog": 1.287583,
+          "execute": 82.085166,
+          "serialize": 0.042667000000000004,
+          "logical_plan": 0.740083,
+          "physical_plan": 4.724500000000001
+        },
+        "elapsed_ms": 92.569375,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 17,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    },
+    {
+      "iteration": 18,
+      "fair_spill": "on",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.541125,
+          "catalog": 1.240167,
+          "execute": 80.96291699999999,
+          "serialize": 0.041625,
+          "logical_plan": 0.736208,
+          "physical_plan": 4.804333
+        },
+        "elapsed_ms": 91.507875,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 18,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.495209,
+          "catalog": 1.2617909999999999,
+          "execute": 81.5815,
+          "serialize": 0.043417000000000004,
+          "logical_plan": 0.765875,
+          "physical_plan": 4.775084
+        },
+        "elapsed_ms": 92.234458,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 19,
+      "fair_spill": "off",
+      "status": "match",
+      "profile": {
+        "phases_ms": {
+          "setup": 3.744416,
+          "catalog": 1.455875,
+          "execute": 83.04275,
+          "serialize": 0.047916,
+          "logical_plan": 0.912167,
+          "physical_plan": 4.946708999999999
+        },
+        "elapsed_ms": 94.353041,
+        "read_bytes": 32620671,
+        "read_requests": 48
+      }
+    },
+    {
+      "iteration": 19,
+      "fair_spill": "on",
+      "status": "error",
+      "error": "ERROR:  analytical query failed: Join Error\ncaused by\nExternal error: task 16 panicked with message \"range end index 814818 out of range for slice of length 15527\"\n"
+    }
+  ]
+}

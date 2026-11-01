@@ -1,0 +1,53 @@
+{
+  "scope": "Official partition zero, 1M rows; not full ClickBench",
+  "timing": "Persistent PG backend and CH HTTP connection; two warmups per engine, then rotated three-engine order; PG planning+execution vs CH elapsed",
+  "report": "persistent-partition-0-unordered-v020-normal.json",
+  "analytics_table": "hits",
+  "engine_scheduling": {
+    "postgres_backend": {
+      "pid": 99395,
+      "priority": 31,
+      "nice": 0,
+      "state": "Ss"
+    },
+    "clickhouse": {
+      "pid": 92704,
+      "priority": 31,
+      "nice": 0,
+      "state": "S"
+    }
+  },
+  "completed": 43,
+  "comparable": 40,
+  "excluded": [
+    4,
+    28,
+    29
+  ],
+  "comparisons": {
+    "timescaledb": {
+      "faster_queries": 35,
+      "median_latency_ratio": 0.2758738327436053
+    },
+    "clickhouse": {
+      "faster_queries": 0,
+      "median_latency_ratio": 2.6465549006546665
+    }
+  },
+  "host_observations": {
+    "non_engine_cpu_percent_min": 86.89999999999998,
+    "non_engine_cpu_percent_max": 210.89999999999998,
+    "note": "Snapshots outside query timing; ps CPU percentages are OS estimates, not isolation proof. Non-engine RSS includes shared memory."
+  },
+  "sample_spread": {
+    "pg_analytics": {
+      "median_max_to_min_ratio": 1.0477643957099203
+    },
+    "timescaledb": {
+      "median_max_to_min_ratio": 1.0535294838520994
+    },
+    "clickhouse": {
+      "median_max_to_min_ratio": 1.0630897099431857
+    }
+  }
+}

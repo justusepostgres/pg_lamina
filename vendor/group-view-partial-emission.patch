@@ -1,0 +1,42 @@
+--- a/src/aggregates/group_values/multi_group_by/bytes_view.rs
++++ b/src/aggregates/group_values/multi_group_by/bytes_view.rs
+@@ -456,9 +456,10 @@
+         }
+ 
+         // Process the `last_remaining_buffer_index` buffers
+-        let last_buffer = if last_remaining_buffer_index < self.completed.len() {
+-            // If it is in `completed`, simply clone
+-            self.completed[last_remaining_buffer_index].clone()
++        let last_buffer = if let Some(buffer) = self.completed.first() {
++            // Earlier completed buffers were drained above, so the retained
++            // buffer is now at index zero, not its original index.
++            buffer.clone()
+         } else {
+             // If it is `in_progress`, copied `0 ~ offset` part
+             let taken_last_buffer = self.in_progress[0..last_take_len].to_vec();
+@@ -549,6 +550,25 @@
+     use arrow::datatypes::StringViewType;
+ 
+     use super::GroupColumn;
++
++    #[test]
++    fn partial_emission_after_draining_completed_buffers() {
++        let mut builder = ByteViewGroupValueBuilder::<StringViewType>::new()
++            .with_max_block_size(48);
++        let strings: Vec<String> = (0..5).map(|i| format!("{i:020}")).collect();
++        let input: ArrayRef = Arc::new(StringViewArray::from_iter(
++            strings.iter().map(|value| Some(value.as_str())),
++        ));
++        for row in 0..input.len() {
++            builder.append_val(&input, row).unwrap();
++        }
++        // Two completed buffers each contain two values. Taking three values
++        // drains buffer zero and takes only part of the former buffer one.
++        assert_eq!(builder.completed.len(), 2);
++        let first = builder.take_n(3);
++        assert_eq!(&first, &input.slice(0, 3));
++        assert_eq!(&Box::new(builder).build(), &input.slice(3, 2));
++    }
+ 
+     #[test]
+     fn test_byte_view_append_val() {

@@ -1,0 +1,22 @@
+{
+  "scope": "Official partition zero, 1M rows; not full ClickBench",
+  "timing": "Persistent PG backend and CH HTTP connection; two warmups per engine, then rotated three-engine order; PG planning+execution vs CH elapsed",
+  "report": "persistent-partition-0-codec-lz4.json",
+  "completed": 43,
+  "comparable": 40,
+  "excluded": [
+    4,
+    28,
+    29
+  ],
+  "comparisons": {
+    "timescaledb": {
+      "faster_queries": 35,
+      "median_latency_ratio": 0.25306979557292
+    },
+    "clickhouse": {
+      "faster_queries": 1,
+      "median_latency_ratio": 2.4788047275846026
+    }
+  }
+}

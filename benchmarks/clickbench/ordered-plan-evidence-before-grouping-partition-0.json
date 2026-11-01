@@ -1,0 +1,183 @@
+{
+  "scope": "Official 1M partition; structural/IO evidence, not a latency comparison",
+  "source_sha256": {
+    "src/convert.rs": "a577132072fa774a09d616264b520df27106de63f7e7c282ec07ab2907f48fc9",
+    "src/engine.rs": "2b0068114935cfe3c026e40b4bd5f8a9173dc5ad50d3f53abacb30c84f151471",
+    "src/lib.rs": "c2b0c331b99426b2a618eb7194c25e999807a2a643aad51f48956d5cbeba196b",
+    "src/statistics_cache.rs": "b8beb8fd95ba0acfa634bd73cf1ceaec25eec12d56dc9a598851dd27aa41f894",
+    "src/store.rs": "5bddd9c845b1643c0f23f930c9066146f6115aff8bedf315b008b49e481070c5"
+  },
+  "results": [
+    {
+      "number": 24,
+      "tables": {
+        "hits": {
+          "sql": "SELECT * FROM hits WHERE \"url\" LIKE '%google%' ORDER BY \"eventtime\" LIMIT 10",
+          "plan": [
+            {
+              "plan": "Sort: hits.eventtime ASC NULLS LAST, fetch=10\n  Filter: hits.url LIKE Utf8View(\"%google%\")\n    TableScan: hits projection=[watchid, javaenable, title, goodevent, eventtime, eventdate, counterid, clientip, regionid, userid, counterclass, os, useragent, url, referer, isrefresh, referercategoryid, refererregionid, urlcategoryid, urlregionid, resolutionwidth, resolutionheight, resolutiondepth, flashmajor, flashminor, flashminor2, netmajor, netminor, useragentmajor, useragentminor, cookieenable, javascriptenable, ismobile, mobilephone, mobilephonemodel, params, ipnetworkid, traficsourceid, searchengineid, searchphrase, advengineid, isartifical, windowclientwidth, windowclientheight, clienttimezone, clienteventtime, silverlightversion1, silverlightversion2, silverlightversion3, silverlightversion4, pagecharset, codeversion, islink, isdownload, isnotbounce, funiqid, originalurl, hid, isoldcounter, isevent, isparameter, dontcounthits, withhash, hitcolor, localeventtime, age, sex, income, interests, robotness, remoteip, windowname, openername, historylength, browserlanguage, browsercountry, socialnetwork, socialaction, httperror, sendtiming, dnstiming, connecttiming, responsestarttiming, responseendtiming, fetchtiming, socialsourcenetworkid, socialsourcepage, paramprice, paramorderid, paramcurrency, paramcurrencyid, openstatservicename, openstatcampaignid, openstatadid, openstatsourceid, utmsource, utmmedium, utmcampaign, utmcontent, utmterm, fromtag, hasgclid, refererhash, urlhash, clid], partial_filters=[hits.url LIKE Utf8View(\"%google%\")]",
+              "plan_type": "logical_plan"
+            },
+            {
+              "plan": "SortPreservingMergeExec: [eventtime@4 ASC NULLS LAST], fetch=10\n  SortExec: TopK(fetch=10), expr=[eventtime@4 ASC NULLS LAST], preserve_partitioning=[true]\n    DataSourceExec: file_groups={4 groups: [[hits/0.parquet:0..11111533, hits/1.parquet:0..10921396, hits/2.parquet:0..1786472], [hits/2.parquet:1786472..10954505, hits/3.parquet:0..10973819, hits/4.parquet:0..3677549], [hits/4.parquet:3677549..13757040, hits/5.parquet:0..13739910], [hits/5.parquet:13739910..14368334, hits/6.parquet:0..14226525, hits/7.parquet:0..8964449]]}, projection=[watchid, javaenable, title, goodevent, eventtime, eventdate, counterid, clientip, regionid, userid, counterclass, os, useragent, url, referer, isrefresh, referercategoryid, refererregionid, urlcategoryid, urlregionid, resolutionwidth, resolutionheight, resolutiondepth, flashmajor, flashminor, flashminor2, netmajor, netminor, useragentmajor, useragentminor, cookieenable, javascriptenable, ismobile, mobilephone, mobilephonemodel, params, ipnetworkid, traficsourceid, searchengineid, searchphrase, advengineid, isartifical, windowclientwidth, windowclientheight, clienttimezone, clienteventtime, silverlightversion1, silverlightversion2, silverlightversion3, silverlightversion4, pagecharset, codeversion, islink, isdownload, isnotbounce, funiqid, originalurl, hid, isoldcounter, isevent, isparameter, dontcounthits, withhash, hitcolor, localeventtime, age, sex, income, interests, robotness, remoteip, windowname, openername, historylength, browserlanguage, browsercountry, socialnetwork, socialaction, httperror, sendtiming, dnstiming, connecttiming, responsestarttiming, responseendtiming, fetchtiming, socialsourcenetworkid, socialsourcepage, paramprice, paramorderid, paramcurrency, paramcurrencyid, openstatservicename, openstatcampaignid, openstatadid, openstatsourceid, utmsource, utmmedium, utmcampaign, utmcontent, utmterm, fromtag, hasgclid, refererhash, urlhash, clid], file_type=parquet, predicate=url@13 LIKE %google% AND DynamicFilterPhysicalExpr [ true ]\n",
+              "plan_type": "physical_plan"
+            }
+          ],
+          "profile": {
+            "phases_ms": {
+              "setup": 2.906959,
+              "catalog": 1.410917,
+              "execute": 2917.708,
+              "serialize": 11.773499999999999,
+              "logical_plan": 2.458709,
+              "physical_plan": 5.512833
+            },
+            "elapsed_ms": 2985.731875,
+            "read_bytes": 78189949,
+            "read_requests": 29
+          }
+        },
+        "hits_sorted": {
+          "sql": "SELECT * FROM hits_sorted WHERE \"url\" LIKE '%google%' ORDER BY \"eventtime\" LIMIT 10",
+          "plan": [
+            {
+              "plan": "Sort: hits_sorted.eventtime ASC NULLS LAST, fetch=10\n  Filter: hits_sorted.url LIKE Utf8View(\"%google%\")\n    TableScan: hits_sorted projection=[watchid, javaenable, title, goodevent, eventtime, eventdate, counterid, clientip, regionid, userid, counterclass, os, useragent, url, referer, isrefresh, referercategoryid, refererregionid, urlcategoryid, urlregionid, resolutionwidth, resolutionheight, resolutiondepth, flashmajor, flashminor, flashminor2, netmajor, netminor, useragentmajor, useragentminor, cookieenable, javascriptenable, ismobile, mobilephone, mobilephonemodel, params, ipnetworkid, traficsourceid, searchengineid, searchphrase, advengineid, isartifical, windowclientwidth, windowclientheight, clienttimezone, clienteventtime, silverlightversion1, silverlightversion2, silverlightversion3, silverlightversion4, pagecharset, codeversion, islink, isdownload, isnotbounce, funiqid, originalurl, hid, isoldcounter, isevent, isparameter, dontcounthits, withhash, hitcolor, localeventtime, age, sex, income, interests, robotness, remoteip, windowname, openername, historylength, browserlanguage, browsercountry, socialnetwork, socialaction, httperror, sendtiming, dnstiming, connecttiming, responsestarttiming, responseendtiming, fetchtiming, socialsourcenetworkid, socialsourcepage, paramprice, paramorderid, paramcurrency, paramcurrencyid, openstatservicename, openstatcampaignid, openstatadid, openstatsourceid, utmsource, utmmedium, utmcampaign, utmcontent, utmterm, fromtag, hasgclid, refererhash, urlhash, clid], partial_filters=[hits_sorted.url LIKE Utf8View(\"%google%\")]",
+              "plan_type": "logical_plan"
+            },
+            {
+              "plan": "SortPreservingMergeExec: [eventtime@4 ASC NULLS LAST], fetch=10\n  SortExec: TopK(fetch=10), expr=[eventtime@4 ASC NULLS LAST], preserve_partitioning=[true]\n    DataSourceExec: file_groups={4 groups: [[hits_sorted/0.parquet:0..15776356, hits_sorted/1.parquet:0..14201064], [hits_sorted/1.parquet:14201064..15631502, hits_sorted/2.parquet:0..15584197, hits_sorted/3.parquet:0..12962785], [hits_sorted/3.parquet:12962785..15541958, hits_sorted/4.parquet:0..15607525, hits_sorted/5.parquet:0..11790722], [hits_sorted/5.parquet:11790722..15731413, hits_sorted/6.parquet:0..15939869, hits_sorted/7.parquet:0..10096860]]}, projection=[watchid, javaenable, title, goodevent, eventtime, eventdate, counterid, clientip, regionid, userid, counterclass, os, useragent, url, referer, isrefresh, referercategoryid, refererregionid, urlcategoryid, urlregionid, resolutionwidth, resolutionheight, resolutiondepth, flashmajor, flashminor, flashminor2, netmajor, netminor, useragentmajor, useragentminor, cookieenable, javascriptenable, ismobile, mobilephone, mobilephonemodel, params, ipnetworkid, traficsourceid, searchengineid, searchphrase, advengineid, isartifical, windowclientwidth, windowclientheight, clienttimezone, clienteventtime, silverlightversion1, silverlightversion2, silverlightversion3, silverlightversion4, pagecharset, codeversion, islink, isdownload, isnotbounce, funiqid, originalurl, hid, isoldcounter, isevent, isparameter, dontcounthits, withhash, hitcolor, localeventtime, age, sex, income, interests, robotness, remoteip, windowname, openername, historylength, browserlanguage, browsercountry, socialnetwork, socialaction, httperror, sendtiming, dnstiming, connecttiming, responsestarttiming, responseendtiming, fetchtiming, socialsourcenetworkid, socialsourcepage, paramprice, paramorderid, paramcurrency, paramcurrencyid, openstatservicename, openstatcampaignid, openstatadid, openstatsourceid, utmsource, utmmedium, utmcampaign, utmcontent, utmterm, fromtag, hasgclid, refererhash, urlhash, clid], file_type=parquet, predicate=url@13 LIKE %google% AND DynamicFilterPhysicalExpr [ true ]\n",
+              "plan_type": "physical_plan"
+            }
+          ],
+          "profile": {
+            "phases_ms": {
+              "setup": 2.615917,
+              "catalog": 2.111375,
+              "execute": 2159.784375,
+              "serialize": 6.554,
+              "logical_plan": 4.684875,
+              "physical_plan": 14.09875
+            },
+            "elapsed_ms": 2193.7529590000004,
+            "read_bytes": 60347724,
+            "read_requests": 22
+          }
+        }
+      }
+    },
+    {
+      "number": 25,
+      "tables": {
+        "hits": {
+          "sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\" LIMIT 10",
+          "plan": [
+            {
+              "plan": "Projection: hits.searchphrase\n  Sort: hits.eventtime ASC NULLS LAST, fetch=10\n    Projection: hits.searchphrase, hits.eventtime\n      Filter: hits.searchphrase != Utf8View(\"\")\n        TableScan: hits projection=[eventtime, searchphrase], partial_filters=[hits.searchphrase != Utf8View(\"\")]",
+              "plan_type": "logical_plan"
+            },
+            {
+              "plan": "ProjectionExec: expr=[searchphrase@0 as searchphrase]\n  SortPreservingMergeExec: [eventtime@1 ASC NULLS LAST], fetch=10\n    SortExec: TopK(fetch=10), expr=[eventtime@1 ASC NULLS LAST], preserve_partitioning=[true]\n      DataSourceExec: file_groups={4 groups: [[hits/0.parquet:0..11111533, hits/1.parquet:0..10921396, hits/2.parquet:0..1786472], [hits/2.parquet:1786472..10954505, hits/3.parquet:0..10973819, hits/4.parquet:0..3677549], [hits/4.parquet:3677549..13757040, hits/5.parquet:0..13739910], [hits/5.parquet:13739910..14368334, hits/6.parquet:0..14226525, hits/7.parquet:0..8964449]]}, projection=[searchphrase, eventtime], file_type=parquet, predicate=searchphrase@1 !=  AND DynamicFilterPhysicalExpr [ true ], pruning_predicate=searchphrase_null_count@2 != row_count@3 AND (searchphrase_min@0 !=  OR  != searchphrase_max@1), required_guarantees=[searchphrase not in ()]\n",
+              "plan_type": "physical_plan"
+            }
+          ],
+          "profile": {
+            "phases_ms": {
+              "setup": 1.786541,
+              "catalog": 4.259334,
+              "execute": 404.62045800000004,
+              "serialize": 0.032791,
+              "logical_plan": 1.172042,
+              "physical_plan": 3.9672910000000003
+            },
+            "elapsed_ms": 425.88745900000004,
+            "read_bytes": 5163513,
+            "read_requests": 16
+          }
+        },
+        "hits_sorted": {
+          "sql": "SELECT \"searchphrase\" FROM hits_sorted WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\" LIMIT 10",
+          "plan": [
+            {
+              "plan": "Projection: hits_sorted.searchphrase\n  Sort: hits_sorted.eventtime ASC NULLS LAST, fetch=10\n    Projection: hits_sorted.searchphrase, hits_sorted.eventtime\n      Filter: hits_sorted.searchphrase != Utf8View(\"\")\n        TableScan: hits_sorted projection=[eventtime, searchphrase], partial_filters=[hits_sorted.searchphrase != Utf8View(\"\")]",
+              "plan_type": "logical_plan"
+            },
+            {
+              "plan": "ProjectionExec: expr=[searchphrase@0 as searchphrase]\n  SortPreservingMergeExec: [eventtime@1 ASC NULLS LAST], fetch=10\n    SortExec: TopK(fetch=10), expr=[eventtime@1 ASC NULLS LAST], preserve_partitioning=[true]\n      DataSourceExec: file_groups={4 groups: [[hits_sorted/0.parquet:0..15776356, hits_sorted/1.parquet:0..14201064], [hits_sorted/1.parquet:14201064..15631502, hits_sorted/2.parquet:0..15584197, hits_sorted/3.parquet:0..12962785], [hits_sorted/3.parquet:12962785..15541958, hits_sorted/4.parquet:0..15607525, hits_sorted/5.parquet:0..11790722], [hits_sorted/5.parquet:11790722..15731413, hits_sorted/6.parquet:0..15939869, hits_sorted/7.parquet:0..10096860]]}, projection=[searchphrase, eventtime], file_type=parquet, predicate=searchphrase@1 !=  AND DynamicFilterPhysicalExpr [ true ], pruning_predicate=searchphrase_null_count@2 != row_count@3 AND (searchphrase_min@0 !=  OR  != searchphrase_max@1), required_guarantees=[searchphrase not in ()]\n",
+              "plan_type": "physical_plan"
+            }
+          ],
+          "profile": {
+            "phases_ms": {
+              "setup": 4.015542000000001,
+              "catalog": 9.728583,
+              "execute": 159.94575,
+              "serialize": 0.054625,
+              "logical_plan": 3.820292,
+              "physical_plan": 22.766792000000002
+            },
+            "elapsed_ms": 201.780833,
+            "read_bytes": 1570961,
+            "read_requests": 16
+          }
+        }
+      }
+    },
+    {
+      "number": 27,
+      "tables": {
+        "hits": {
+          "sql": "SELECT \"searchphrase\" FROM hits WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\", \"searchphrase\" LIMIT 10",
+          "plan": [
+            {
+              "plan": "Projection: hits.searchphrase\n  Sort: hits.eventtime ASC NULLS LAST, hits.searchphrase ASC NULLS LAST, fetch=10\n    Projection: hits.searchphrase, hits.eventtime\n      Filter: hits.searchphrase != Utf8View(\"\")\n        TableScan: hits projection=[eventtime, searchphrase], partial_filters=[hits.searchphrase != Utf8View(\"\")]",
+              "plan_type": "logical_plan"
+            },
+            {
+              "plan": "ProjectionExec: expr=[searchphrase@0 as searchphrase]\n  SortPreservingMergeExec: [eventtime@1 ASC NULLS LAST, searchphrase@0 ASC NULLS LAST], fetch=10\n    SortExec: TopK(fetch=10), expr=[eventtime@1 ASC NULLS LAST, searchphrase@0 ASC NULLS LAST], preserve_partitioning=[true]\n      DataSourceExec: file_groups={4 groups: [[hits/0.parquet:0..11111533, hits/1.parquet:0..10921396, hits/2.parquet:0..1786472], [hits/2.parquet:1786472..10954505, hits/3.parquet:0..10973819, hits/4.parquet:0..3677549], [hits/4.parquet:3677549..13757040, hits/5.parquet:0..13739910], [hits/5.parquet:13739910..14368334, hits/6.parquet:0..14226525, hits/7.parquet:0..8964449]]}, projection=[searchphrase, eventtime], file_type=parquet, predicate=searchphrase@1 !=  AND DynamicFilterPhysicalExpr [ true ], pruning_predicate=searchphrase_null_count@2 != row_count@3 AND (searchphrase_min@0 !=  OR  != searchphrase_max@1), required_guarantees=[searchphrase not in ()]\n",
+              "plan_type": "physical_plan"
+            }
+          ],
+          "profile": {
+            "phases_ms": {
+              "setup": 2.1189999999999998,
+              "catalog": 10.643583,
+              "execute": 280.977083,
+              "serialize": 0.056542,
+              "logical_plan": 2.905167,
+              "physical_plan": 12.947708
+            },
+            "elapsed_ms": 313.941667,
+            "read_bytes": 5163513,
+            "read_requests": 16
+          }
+        },
+        "hits_sorted": {
+          "sql": "SELECT \"searchphrase\" FROM hits_sorted WHERE \"searchphrase\" <> '' ORDER BY \"eventtime\", \"searchphrase\" LIMIT 10",
+          "plan": [
+            {
+              "plan": "Projection: hits_sorted.searchphrase\n  Sort: hits_sorted.eventtime ASC NULLS LAST, hits_sorted.searchphrase ASC NULLS LAST, fetch=10\n    Projection: hits_sorted.searchphrase, hits_sorted.eventtime\n      Filter: hits_sorted.searchphrase != Utf8View(\"\")\n        TableScan: hits_sorted projection=[eventtime, searchphrase], partial_filters=[hits_sorted.searchphrase != Utf8View(\"\")]",
+              "plan_type": "logical_plan"
+            },
+            {
+              "plan": "ProjectionExec: expr=[searchphrase@0 as searchphrase]\n  SortPreservingMergeExec: [eventtime@1 ASC NULLS LAST, searchphrase@0 ASC NULLS LAST], fetch=10\n    SortExec: TopK(fetch=10), expr=[eventtime@1 ASC NULLS LAST, searchphrase@0 ASC NULLS LAST], preserve_partitioning=[true]\n      DataSourceExec: file_groups={4 groups: [[hits_sorted/0.parquet:0..15776356, hits_sorted/1.parquet:0..14201064], [hits_sorted/1.parquet:14201064..15631502, hits_sorted/2.parquet:0..15584197, hits_sorted/3.parquet:0..12962785], [hits_sorted/3.parquet:12962785..15541958, hits_sorted/4.parquet:0..15607525, hits_sorted/5.parquet:0..11790722], [hits_sorted/5.parquet:11790722..15731413, hits_sorted/6.parquet:0..15939869, hits_sorted/7.parquet:0..10096860]]}, projection=[searchphrase, eventtime], file_type=parquet, predicate=searchphrase@1 !=  AND DynamicFilterPhysicalExpr [ true ], pruning_predicate=searchphrase_null_count@2 != row_count@3 AND (searchphrase_min@0 !=  OR  != searchphrase_max@1), required_guarantees=[searchphrase not in ()]\n",
+              "plan_type": "physical_plan"
+            }
+          ],
+          "profile": {
+            "phases_ms": {
+              "setup": 6.100124999999999,
+              "catalog": 1.141,
+              "execute": 58.073,
+              "serialize": 0.022875,
+              "logical_plan": 0.9749580000000001,
+              "physical_plan": 4.06325
+            },
+            "elapsed_ms": 70.89175,
+            "read_bytes": 1570961,
+            "read_requests": 16
+          }
+        }
+      }
+    }
+  ]
+}
