@@ -9,6 +9,7 @@ DO $$ BEGIN
   ASSERT (SELECT row_count FROM analytics.tables WHERE name='events') = 4;
   ASSERT (SELECT q->>'n' FROM analytics.query('SELECT count(*) AS n FROM events') q) = '4';
   ASSERT (SELECT q->>'total' FROM analytics.query('SELECT sum(n) AS total FROM events') q) = '6';
+  ASSERT (SELECT count(*) FROM analytics.query('EXPLAIN ANALYZE SELECT sum(n) FROM events')) > 0;
   ASSERT (SELECT q->>'id' FROM analytics.query('SELECT max(id) AS id FROM events') q) = '9223372036854775807';
   ASSERT (SELECT q->>'label' FROM analytics.query('SELECT label FROM events WHERE id=9223372036854775807') q) = '世界';
   ASSERT (SELECT q->>'n' FROM analytics.query('SELECT count(*) AS n FROM events WHERE label IS NULL') q) = '1';
@@ -132,9 +133,33 @@ DO $$ DECLARE profile jsonb; payload_bytes bigint; BEGIN
   profile := analytics.profile_query('WITH x AS (SELECT id FROM io_events) SELECT sum(id) AS n FROM x');
   ASSERT profile->'rows'->0->>'n' = '34359869440';
   ASSERT (profile->>'read_bytes')::bigint < payload_bytes / 3;
+  ASSERT (profile->>'read_service_ms')::double precision > 0;
+  ASSERT (profile->>'read_service_ms')::double precision <= (profile->>'elapsed_ms')::double precision;
+  ASSERT (profile->'phases_ms'->>'allocator_reclaim')::double precision >= 0;
+  ASSERT (profile->'phases_ms'->>'allocator_reclaim')::double precision <= (profile->>'elapsed_ms')::double precision;
   ASSERT (analytics.profile_query('SELECT 1')->>'read_bytes')::bigint = 0;
+  ASSERT (analytics.profile_query('SELECT 1')->>'read_service_ms')::double precision = 0;
   profile := analytics.profile_query('SELECT sum(id) AS n FROM IO_EVENTS WHERE id=262144');
   ASSERT profile->'rows'->0->>'n' = '262144';
+END $$;
+-- Reclamation is execution cleanup, independent of plan-cache eligibility.
+SET analytics.reclaim_memory = off;
+DO $$ DECLARE p jsonb; BEGIN
+  p := analytics.profile_query('SELECT sum(id) AS n FROM io_events');
+  ASSERT p->'rows'->0->>'n' = '34359869440';
+  ASSERT (p->'phases_ms'->>'allocator_reclaim')::double precision = 0;
+END $$;
+SET analytics.reclaim_memory = on;
+DO $$ DECLARE p jsonb; BEGIN
+  BEGIN
+    PERFORM analytics.query('SELECT missing_column FROM io_events');
+    RAISE EXCEPTION 'invalid query unexpectedly succeeded';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE 'analytical query failed:%missing_column%' THEN RAISE; END IF;
+  END;
+  p := analytics.profile_query('SELECT sum(id) AS n FROM io_events');
+  ASSERT p->'rows'->0->>'n' = '34359869440';
+  ASSERT (p->'phases_ms'->>'allocator_reclaim')::double precision >= 0;
 END $$;
 BEGIN;
 UPDATE analytics.segments SET data='\x00'::bytea

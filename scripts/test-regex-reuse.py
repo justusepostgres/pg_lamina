@@ -24,7 +24,7 @@ assert len(artifacts) == 1, artifacts
 binary = ROOT/'.local/regex-reuse-tests'
 binary.parent.mkdir(exist_ok=True)
 command = ['rustc', '--edition=2021', '--test', 'src/regex_reuse.rs',
-           '-L', 'dependency=target/release/deps', '-o', str(binary)]
+           '-L', 'dependency='+str(Path(artifacts['datafusion']).parent), '-o', str(binary)]
 for name, path in artifacts.items():
     command.extend(['--extern', name+'='+path])
 subprocess.run(command, cwd=ROOT, check=True)

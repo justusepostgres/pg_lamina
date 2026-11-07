@@ -65,23 +65,59 @@ fn builder(ty: &DataType) -> Box<dyn ArrayBuilder> {
 }
 
 fn store_segment(id: i64, ordinal: i32, data: Vec<u8>) -> Result<()> {
-    Spi::run_with_args(
-        "INSERT INTO analytics.segments(table_id, ordinal, data) VALUES ($1, $2, $3)",
-        &[id.into(), ordinal.into(), data.into()],
-    )?;
+    // Build the bytea inside SPI's memory context so each segment's argument
+    // is freed on disconnect, rather than retained for the whole conversion.
+    Spi::connect_mut(|client| {
+        client
+            .update(
+                "INSERT INTO analytics.segments(table_id, ordinal, data) VALUES ($1, $2, $3)",
+                None,
+                &[id.into(), ordinal.into(), data.into()],
+            )
+            .map(|_| ())
+    })?;
     Ok(())
 }
 
-fn writer(schema: Arc<Schema>) -> Result<ArrowWriter<Vec<u8>>> {
-    let properties = WriterProperties::builder()
+fn writer_properties(schema: &Schema) -> Result<WriterProperties> {
+    let mut properties = WriterProperties::builder()
         .set_compression(match crate::STORAGE_COMPRESSION.get() {
             crate::StorageCompression::Zstd => Compression::ZSTD(Default::default()),
             crate::StorageCompression::Lz4 => Compression::LZ4_RAW,
         })
         .set_dictionary_page_size_limit(crate::DICTIONARY_LIMIT_KB.get() as usize * 1024)
-        .set_max_row_group_size(SEGMENT_ROWS)
-        .build();
-    Ok(ArrowWriter::try_new(Vec::new(), schema, Some(properties))?)
+        .set_max_row_group_row_count(Some(crate::ROW_GROUP_ROWS.get() as usize));
+    let setting = crate::COLUMN_COMPRESSION.get();
+    let overrides: serde_json::Value = serde_json::from_str(
+        setting
+            .as_ref()
+            .map(|s| s.to_str())
+            .transpose()?
+            .unwrap_or("{}"),
+    )?;
+    let overrides = overrides
+        .as_object()
+        .ok_or("analytics.column_compression must be a JSON object")?;
+    for (name, codec) in overrides {
+        schema
+            .field_with_name(name)
+            .map_err(|_| format!("unknown compression column: {name}"))?;
+        let compression = match codec.as_str() {
+            Some("zstd") => Compression::ZSTD(Default::default()),
+            Some("lz4") => Compression::LZ4_RAW,
+            _ => return Err(format!("compression for column {name} must be zstd or lz4").into()),
+        };
+        // PostgreSQL identifiers containing dots are one field, not nested paths.
+        properties = properties.set_column_compression(
+            datafusion::parquet::schema::types::ColumnPath::new(vec![name.clone()]),
+            compression,
+        );
+    }
+    Ok(properties.build())
+}
+
+fn writer(schema: Arc<Schema>, properties: &WriterProperties) -> Result<ArrowWriter<Vec<u8>>> {
+    Ok(ArrowWriter::try_new(Vec::new(), schema, Some(properties.clone()))?)
 }
 
 /// An offline, transactional cutover. Never CASCADE: dependencies must be migrated explicitly.
@@ -157,6 +193,8 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
         )]));
     }
     let schema = Arc::new(schema);
+    // Validate even empty tables, before registering or reading source rows.
+    let properties = writer_properties(&schema)?;
     let order_by = if sort_expressions.is_empty() {
         String::new()
     } else {
@@ -198,7 +236,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
             .detach_into_name())
     })?;
     let total = {
-        let mut output = writer(schema.clone())?;
+        let mut output = writer(schema.clone(), &properties)?;
         let mut segment_rows = 0;
         let mut ordinal = 0;
         let mut total = 0;
@@ -301,7 +339,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
                 store_segment(id, ordinal, output.into_inner()?)?;
                 ordinal += 1;
                 segment_rows = 0;
-                output = writer(schema.clone())?;
+                output = writer(schema.clone(), &properties)?;
             }
         }
         // An empty Parquet file preserves the schema of an empty source table.

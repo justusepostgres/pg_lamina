@@ -11,7 +11,7 @@ use datafusion::{
     functions::regex::regexpreplace::RegexpReplaceFunc,
     logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature},
 };
-use std::{any::Any, collections::HashMap};
+use std::collections::HashMap;
 
 const MAX_UNIQUE: usize = 16384;
 const MAX_ROWS: usize = 131072;
@@ -67,9 +67,6 @@ fn repeated_indices(array: &StringViewArray) -> Option<(UInt32Array, UInt32Array
 }
 
 impl ScalarUDFImpl for RepeatedRegexpReplace {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         self.inner.name()
     }

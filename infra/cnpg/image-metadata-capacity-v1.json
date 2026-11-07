@@ -1,0 +1,24 @@
+{
+  "status": "uploaded, registry verified, and CNPG binary rollout passed",
+  "platform": "linux/arm64",
+  "postgres_major": 17,
+  "extension_sha256": "540911ecd94760128757d2387c40e88926a7b3fa8c2e6736f63d159ae9e32504",
+  "build_manifest": "/Users/salah/Documents/ChatGPT/pg-analytics/benchmarks/builds/datafusion55/metadata-capacity-image-input-v1.json",
+  "build_manifest_sha256": "9310958a433d3e7c5715230ab0f15d80787f6c48ee067ebb644bf40bc084a6da",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "proposed_private_destination": "ghcr.io/justusepostgres/pg_lamina:17.11-metadata-cache-540911ec",
+  "layer": "/Users/salah/Documents/ChatGPT/pg-analytics/.local/cnpg-metadata-capacity-v1/extension-layer.tar",
+  "layer_sha256": "c50d14cf962df7d245a759cbfa3d6d961dc16df77b816f76e5bdb71175c19d1f",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_analytics.so": "540911ecd94760128757d2387c40e88926a7b3fa8c2e6736f63d159ae9e32504",
+    "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_analytics--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3"
+  },
+  "upload_session_id": 3536,
+  "upload_log": ".local/cnpg-metadata-capacity-push-v1.log",
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-metadata-cache-540911ec@sha256:14e46c0cc2f230d38349776760d4753fd4bbcc110ad1fd97ad905e885510fdc3",
+  "runtime_user": "26",
+  "cnpg_evidence": "benchmarks/cnpg/upgrade-metadata-rollout-v1.json"
+}

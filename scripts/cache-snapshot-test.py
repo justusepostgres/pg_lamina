@@ -9,8 +9,10 @@ persistent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(persistent)
 
 
-def count(client):
-    return json.loads(client.query("SELECT * FROM analytics.query('SELECT count(*) AS n FROM snapshot_a')"))['n']
+def count(client, expected_hit):
+    profile = json.loads(client.query("SELECT analytics.profile_query('SELECT count(*) AS n FROM snapshot_a')"))
+    assert profile['plan_cache_hit'] == expected_hit, 'unexpected plan-cache state across snapshot boundary'
+    return profile['rows'][0]['n']
 
 
 def main():
@@ -22,15 +24,15 @@ def main():
         writer.query("SELECT analytics.convert_table('snapshot_source_a','snapshot_a')")
         writer.query("SELECT analytics.convert_table('snapshot_source_b','snapshot_b')")
         reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
-        assert count(reader)==2
-        assert count(reader)==2
+        assert count(reader,False)==2
+        assert count(reader,True)==2
         writer.query("UPDATE analytics.segments SET data=(SELECT data FROM analytics.segments WHERE table_id=(SELECT id FROM analytics.tables WHERE name='snapshot_b') AND ordinal=0) WHERE table_id=(SELECT id FROM analytics.tables WHERE name='snapshot_a') AND ordinal=0")
-        assert count(reader)==2, 'repeatable-read snapshot lost'
+        assert count(reader,True)==2, 'repeatable-read snapshot lost'
         reader.query('COMMIT')
-        assert count(reader)==5, 'metadata stale after concurrent commit'
-        assert count(reader)==5
+        assert count(reader,False)==5, 'metadata stale after concurrent commit'
+        assert count(reader,True)==5
         writer.query("DELETE FROM analytics.tables WHERE name IN ('snapshot_a','snapshot_b')")
-        print('Concurrent commit and repeatable-read metadata tests passed.')
+        print('Concurrent commit and repeatable-read metadata/plan-cache tests passed.')
     finally:
         reader.close()
         writer.close()

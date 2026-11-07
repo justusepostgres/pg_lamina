@@ -2,7 +2,7 @@
 name = "pg_analytics"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.92"
+rust-version = "1.94"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -11,26 +11,35 @@ crate-type = ["cdylib", "rlib"]
 default = ["pg17"]
 pg17 = ["pgrx/pg17"]
 pg_test = []
+diagnostics = []
 
 [dependencies]
 pgrx = { version = "=0.16.1", default-features = false }
-datafusion = { version = "=50.3.0", default-features = false, features = ["parquet", "string_expressions", "datetime_expressions"] }
+datafusion = { version = "=55.0.0", default-features = false, features = ["parquet", "string_expressions", "datetime_expressions", "regex_expressions", "sql"] }
+datafusion-proto = "=55.0.0"
+datafusion-datasource = { version = "=55.2.0", default-features = false }
+datafusion-datasource-parquet = { version = "=55.2.0", default-features = false }
+prost = { version = "=0.14.4", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-object_store = "0.12"
+object_store = "0.13.2"
 bytes = "1"
 url = "2"
 serde_json = "1"
-arrow-json = "56"
+arrow-json = "59.2.0"
 async-trait = "0.1"
 futures = "0.3"
 
 [profile.dev]
 debug = 0
 
-[patch.crates-io]
-datafusion-physical-plan = { path = "vendor/datafusion-physical-plan" }
-
 [profile.release]
 debug = 0
 codegen-units = 16
 
+[[bin]]
+name = "local-parquet-profile"
+path = "tools/local_parquet_profile.rs"
+required-features = ["diagnostics"]
+
+[patch.crates-io]
+datafusion-physical-plan = { path = "vendor/datafusion-physical-plan-packed-sort" }

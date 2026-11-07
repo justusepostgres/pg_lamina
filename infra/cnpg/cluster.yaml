@@ -1,0 +1,48 @@
+# ARM64 CNPG test cluster; image pinned to the uploaded candidate digest.
+# Requires a namespace-scoped CNPG operator and private-registry pull secret.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-analytics
+  namespace: pg-analytics-cnpg-test
+spec:
+  instances: 2
+  imageName: ghcr.io/justusepostgres/pg_lamina:17.11-packed-sort-5353ddc2@sha256:498b1b631162d126d67da2ec6cc7a2076acd3d5d079fdc4e7797fe8ba3751ffa
+  imagePullSecrets:
+    - name: registry-pull
+  primaryUpdateStrategy: supervised
+  enableSuperuserAccess: false
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: recovery-test
+  resources:
+    requests:
+      cpu: 50m
+      memory: 512Mi
+    limits:
+      cpu: '1'
+      memory: 2Gi
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: ['10.0.1.220', '10.0.1.244']
+  storage:
+    size: 50Gi
+  postgresql:
+    parameters:
+      shared_buffers: 128MB
+      max_connections: '30'
+  bootstrap:
+    initdb:
+      database: analytics_test
+      owner: analytics_owner
+      postInitApplicationSQL:
+        - CREATE EXTENSION pg_analytics;

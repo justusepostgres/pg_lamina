@@ -24,8 +24,16 @@ pub enum Event {
 }
 
 pub struct Execution {
+    pub execution_plan: Option<String>,
+    pub cache_usage: serde_json::Value,
+    pub packed_spill_sort: serde_json::Value,
+    pub condition_cache: serde_json::Value,
     pub rows: Vec<serde_json::Value>,
     pub phases_ms: serde_json::Map<String, serde_json::Value>,
+    pub plan_cache_hit: bool,
+    pub plan_cache_bytes: usize,
+    pub late_materialization: bool,
+    pub late_retained_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -123,13 +131,13 @@ impl ObjectStore for PgStore {
     ) -> Result<Box<dyn MultipartUpload>> {
         Err(read_only())
     }
-    async fn delete(&self, _: &Path) -> Result<()> {
-        Err(read_only())
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        locations.map(|_| Err(read_only())).boxed()
     }
-    async fn copy(&self, _: &Path, _: &Path) -> Result<()> {
-        Err(read_only())
-    }
-    async fn copy_if_not_exists(&self, _: &Path, _: &Path) -> Result<()> {
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
         Err(read_only())
     }
 }

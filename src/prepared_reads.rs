@@ -13,7 +13,7 @@ pub enum Read {
     Range,
 }
 
-const CATALOG_SQL: &str = "SELECT t.name, t.id, s.ordinal, octet_length(s.data)::bigint, substring(s.data FROM greatest(octet_length(s.data)-8192,0)+1), concat(s.tableoid, '/', pg_relation_filenode(s.tableoid), '/', s.xmin, '/', s.ctid) FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id WHERE t.name=ANY($1) ORDER BY t.name,s.ordinal";
+const CATALOG_SQL: &str = "SELECT t.name, t.id, s.ordinal, octet_length(s.data)::bigint, CASE WHEN $2 THEN substring(s.data FROM greatest(octet_length(s.data)-8192,0)+1) ELSE NULL::bytea END, concat(s.tableoid, '/', pg_relation_filenode(s.tableoid), '/', s.xmin, '/', s.ctid) FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id WHERE t.name=ANY($1) ORDER BY t.name,s.ordinal";
 const RANGE_SQL: &str = "SELECT substring(data FROM $3 FOR $4) FROM analytics.segments WHERE table_id=$1 AND ordinal=$2";
 
 thread_local! {
@@ -26,7 +26,11 @@ pub fn select<'conn>(
     args: &[DatumWithOid<'_>],
 ) -> SpiResult<SpiTupleTable<'conn>> {
     let (index, sql, types) = match read {
-        Read::Catalog => (0, CATALOG_SQL, vec![pg_sys::TEXTARRAYOID.into()]),
+        Read::Catalog => (
+            0,
+            CATALOG_SQL,
+            vec![pg_sys::TEXTARRAYOID.into(), pg_sys::BOOLOID.into()],
+        ),
         Read::Range => (
             1,
             RANGE_SQL,
