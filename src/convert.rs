@@ -117,7 +117,11 @@ fn writer_properties(schema: &Schema) -> Result<WriterProperties> {
 }
 
 fn writer(schema: Arc<Schema>, properties: &WriterProperties) -> Result<ArrowWriter<Vec<u8>>> {
-    Ok(ArrowWriter::try_new(Vec::new(), schema, Some(properties.clone()))?)
+    Ok(ArrowWriter::try_new(
+        Vec::new(),
+        schema,
+        Some(properties.clone()),
+    )?)
 }
 
 /// An offline, transactional cutover. Never CASCADE: dependencies must be migrated explicitly.

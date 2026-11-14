@@ -56,30 +56,35 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 Connect to your database as a PostgreSQL superuser and enable the extension:
 
 ```sql
-CREATE EXTENSION pg_analytics;
+CREATE EXTENSION pg_lamina;
 ```
 
-The project is named **pg_lamina**; its SQL extension name is `pg_analytics`,
+The project is named **pg_lamina**; its SQL extension name is `pg_lamina`,
 and its functions are in the `analytics` schema. Install it in each database
 where you want to use it. The current API requires a superuser.
 
-### CloudNativePG
+### Container releases and CloudNativePG
 
-An ARM64 PostgreSQL 17 image is available in the repository's GHCR package:
+Versioned container images are published by GitHub Actions after build,
+integration, recovery, and final-container checks pass. Check
+[GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases) for available
+versions and immutable image digests.
+
+Release tags use this format (replace the version with a published release):
 
 ```text
-ghcr.io/justusepostgres/pg_lamina:17.11-cache-35e68b71@sha256:48c4dc9135f0e9f022f2366ae7c206ffc21c37c45dfb3a4d7aba5682bf3d16f1
+ghcr.io/justusepostgres/pg_lamina:0.2.0-rc.1-pg17
 ```
 
-Set your CloudNativePG Cluster's `spec.imageName` to this image. The package is
-private, so configure `spec.imagePullSecrets` with a registry credential that has
-pull access. Schedule the cluster on ARM64 nodes, and enable `pg_analytics` in
-your database after deployment.
+Images target Linux ARM64 and PostgreSQL 17. For CloudNativePG, set
+`spec.imageName` to the published image, preferably pinned by digest, and schedule
+on ARM64 nodes. If package access requires authentication, configure
+`spec.imagePullSecrets` with a GHCR pull credential. Enable `pg_lamina` in each
+database after deployment.
 
-See the [CloudNativePG deployment guide](infra/cnpg/README.md) for configuration
-and upgrade details. The repository's cluster manifest includes test-environment
-settings; adapt its namespace, storage, scheduling, and backup configuration to
-your cluster.
+See [Releasing](RELEASING.md) for the build and publication process. Legacy
+`cache-*` and `topcount-*` images use the SQL name `pg_analytics`; they are not
+interchangeable with the versioned `pg_lamina` images.
 
 ## Convert an existing table
 
@@ -210,7 +215,7 @@ For an existing 0.1.0 installation, install the updated library and SQL files,
 then update the extension in each database:
 
 ```sql
-ALTER EXTENSION pg_analytics UPDATE TO '0.2.0';
+ALTER EXTENSION pg_lamina UPDATE TO '0.2.0';
 ```
 
 The SQL upgrade adds sorted conversion without rewriting existing converted
@@ -218,6 +223,4 @@ data. When replacing a loaded library, restart the affected PostgreSQL instances
 or follow your cluster's rolling-upgrade procedure so backends use the new binary.
 
 Use PostgreSQL backup and restore tools for converted data. Install compatible
-extension files on restore targets and replicas before using them. For
-CloudNativePG backup and recovery setup, see the
-[deployment guide](infra/cnpg/README.md).
+extension files on restore targets and replicas before using them. Configure backup and recovery through your PostgreSQL or CloudNativePG deployment.

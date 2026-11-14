@@ -115,7 +115,11 @@ async fn fetch_file(
         .with_footer_size_hint(8192);
     let builder = ParquetRecordBatchStreamBuilder::new_with_options(
         reader,
-        ArrowReaderOptions::new().with_schema(schema).with_offset_index_policy(datafusion::parquet::file::metadata::PageIndexPolicy::Optional),
+        ArrowReaderOptions::new()
+            .with_schema(schema)
+            .with_offset_index_policy(
+                datafusion::parquet::file::metadata::PageIndexPolicy::Optional,
+            ),
     )
     .await?;
     let total = usize::try_from(builder.metadata().file_metadata().num_rows())?;
