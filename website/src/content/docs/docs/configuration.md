@@ -3,7 +3,13 @@ title: Configuration & Tuning
 description: Configure pg_lamina storage encodings, certified segment summaries, worker execution, and per-backend caches.
 ---
 
-All settings are standard PostgreSQL session/transaction GUCs under the `lamina.*` prefix. Conversion settings apply to newly created segments and never rewrite existing tables; query settings take effect immediately in the current session.
+All settings are standard PostgreSQL session/transaction GUCs under the `lamina.*` prefix. Conversion settings are persisted on `lamina.tables` and reused automatically by `append_table`, `flush_table`, and `compact_table` (existing segments are only rewritten on `compact_table`); query and ingestion settings take effect immediately in the current session.
+
+## Automatic Ingestion
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `lamina.ingest_batch_rows` | `131072` | Delta row threshold for automatic statement-trigger flushing (`-1`–`2147483647`). Set `0` to flush every non-empty `INSERT`/`COPY` immediately into Parquet segments, or `-1` to buffer in `lamina._delta_<id>` until `lamina.flush_table` or `lamina.compact_table`. |
 
 ## Conversion: Storage & Encodings
 

@@ -7,17 +7,22 @@ description: Upgrade extensions, run backups and replication, and build or test 
 
 ### Extension upgrades
 
-To upgrade an existing `0.1.0` installation after installing the new library and SQL files:
+To upgrade an existing `0.1.0` or `0.2.0` installation after installing the new library and SQL files:
 
 ```sql
-ALTER EXTENSION pg_lamina UPDATE TO '0.2.0';
+ALTER EXTENSION pg_lamina UPDATE TO '0.3.0';
 ```
 
-Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Existing converted segments remain readable without rewriting.
+Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Existing converted segments remain readable without rewriting, and `append_table`, `compact_table`, and `attach_staging_table` work on upgraded tables.
+
+## Compaction & Flushing
+
+- **Flushing buffered deltas:** `lamina.flush_table('events')` drains any un-flushed rows in `lamina._delta_<id>` into new Parquet segments immediately. Automatic flushing is controlled by `lamina.ingest_batch_rows` (default `131072`; `0` flushes every statement, `-1` buffers until manual flush).
+- **Compacting segments:** `lamina.compact_table('events')` flushes pending deltas, merges small or overlapping segments into `131,072`-row globally sorted segments (preserving ordinal order for unsorted tables), and rebuilds whole-table certified summaries (`IFN1`/`IFP1`, `LAMSTR01`/`LAMSRUN1`, fresh `FQC2`/`LAMTLEN1`) in one atomic transaction.
 
 ## Backup & Replication
 
-Because `lamina.tables` and `lamina.segments` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, standard PostgreSQL tools back up and replicate analytical data natively:
+Because `lamina.tables` and `lamina.segments` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, and preserved heap tables plus `lamina._delta_<id>` delta tables are standard logged PostgreSQL tables, standard PostgreSQL tools back up and replicate analytical and delta data natively:
 
 - `pg_dump` / `pg_restore`
 - `pg_basebackup`
