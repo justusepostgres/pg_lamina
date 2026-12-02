@@ -5,8 +5,7 @@ INSERT INTO original VALUES (1, 10, 'hello', 1.25, true), (2, NULL, 'quoted '' t
 SELECT lamina.convert_table('original', 'events');
 ALTER EXTENSION pg_lamina UPDATE TO '0.2.0';
 DO $$ BEGIN
-  ASSERT to_regclass('original') IS NOT NULL;
-  ASSERT (SELECT count(*) FROM original) = 4;
+  ASSERT to_regclass('original') IS NULL;
   ASSERT (SELECT row_count FROM lamina.tables WHERE name='events') = 4;
   ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM events') q) = '4';
   ASSERT (SELECT q->>'total' FROM lamina.query('SELECT sum(n) AS total FROM events') q) = '6';
@@ -16,6 +15,7 @@ DO $$ BEGIN
   ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM events WHERE label IS NULL') q) = '1';
   ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM events a JOIN events b ON a.id=b.id') q) = '4';
 END $$;
+ALTER EXTENSION pg_lamina UPDATE TO '0.3.0';
 
 -- Codec choice applies at conversion; existing Zstd and new LZ4 data coexist.
 SET lamina.storage_compression='lz4';

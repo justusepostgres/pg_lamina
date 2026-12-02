@@ -275,24 +275,28 @@ BEGIN
     ), 'expected cleanup trigger to drop ingest trigger';
 END $$;
 
--- 4. 0.2.0 -> 0.3.0 upgrade + attach_staging_table reconstructs metadata & enables hybrid ingestion.
+-- 4. 0.2.0 -> 0.3.0 upgrade preserves 0.2.0 cutover semantics, and attach_staging_table enables hybrid ingestion.
 SAVEPOINT sp_upgrade;
 DROP EXTENSION pg_lamina CASCADE;
 CREATE EXTENSION pg_lamina VERSION '0.2.0';
 CREATE TABLE hyb_leg_src (k integer, label text);
 INSERT INTO hyb_leg_src VALUES (20, 'old-b'), (10, 'old-a');
 SELECT lamina.convert_table_sorted('hyb_leg_src', 'hyb_leg_tbl', ARRAY['k']);
+DO $$ BEGIN
+    ASSERT to_regclass('hyb_leg_src') IS NULL, 'expected 0.2.0 conversion to drop source heap';
+END $$;
 ALTER EXTENSION pg_lamina UPDATE TO '0.3.0';
-SELECT lamina.attach_staging_table('hyb_leg_src', 'hyb_leg_tbl');
+CREATE TABLE hyb_leg_stg (k integer, label text);
+SELECT lamina.attach_staging_table('hyb_leg_stg', 'hyb_leg_tbl');
 SET LOCAL lamina.ingest_batch_rows = -1;
-INSERT INTO hyb_leg_src VALUES (15, 'new-mid');
+INSERT INTO hyb_leg_stg VALUES (15, 'new-mid');
 DO $$
 DECLARE rec record;
 BEGIN
     SELECT * INTO rec FROM lamina.tables WHERE name = 'hyb_leg_tbl';
     ASSERT rec.sort_keys = ARRAY['k'];
     ASSERT rec.source_schema IS NOT NULL AND rec.config IS NOT NULL;
-    ASSERT rec.source_relid = 'hyb_leg_src'::regclass;
+    ASSERT rec.source_relid = 'hyb_leg_stg'::regclass;
     ASSERT rec.delta_table = format('lamina._delta_%s', rec.id);
     ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM hyb_leg_tbl') q) = '3';
     ASSERT (SELECT lamina.flush_table('hyb_leg_tbl')) = 1;
@@ -405,6 +409,51 @@ DO $$ BEGIN
     ASSERT (SELECT q FROM lamina.query('SELECT count(*) AS n, count(DISTINCT id) AS d, sum(id) AS s FROM hyb_upsert_tbl') q)
         = '{"n":5,"d":5,"s":15}'::jsonb;
 END $$;
+RESET lamina.ingest_batch_rows;
+
+-- 7. Streaming PgDeltaExec: selective projection, derived columns, LIMIT pushdown, tight memory budget, and zero cursor leaks.
+CREATE TABLE hyb_stream_src (id bigint, url text, payload text);
+INSERT INTO hyb_stream_src VALUES (1, 'https://base.example/0', repeat('x', 512));
+SELECT set_config(
+    'lamina.regexp_replace_columns',
+    jsonb_build_object('domain', jsonb_build_array('url', '^https?://([^/]+)/.*$', '\1'))::text,
+    true
+);
+SET LOCAL lamina.byte_length_columns = '{"payload":"payload_bytes"}';
+SELECT lamina.convert_table('hyb_stream_src', 'hyb_stream_tbl');
+RESET lamina.regexp_replace_columns;
+RESET lamina.byte_length_columns;
+
+SET LOCAL lamina.ingest_batch_rows = -1;
+INSERT INTO hyb_stream_src
+SELECT i::bigint, 'https://host' || (i % 5)::text || '.example/p', repeat('w', 512)
+FROM generate_series(2, 25001) i;
+
+-- Under 2 MiB memory budget (far smaller than the >12 MiB full delta backlog),
+-- selective LIMIT 1, COUNT(*), and derived-column projections succeed and leave 0 open cursors.
+SET LOCAL lamina.memory_limit_mb = 2;
+DO $$
+DECLARE
+    plan_txt text;
+    len_row jsonb;
+BEGIN
+    SELECT string_agg(q->>'plan', E'\n') INTO plan_txt
+    FROM lamina.query('EXPLAIN SELECT id FROM hyb_stream_tbl LIMIT 1') q;
+    ASSERT plan_txt LIKE '%PgDeltaExec%', format('expected PgDeltaExec in plan: %s', plan_txt);
+
+    ASSERT (SELECT q->>'id' FROM lamina.query('SELECT id FROM hyb_stream_tbl LIMIT 1') q) IS NOT NULL;
+    ASSERT (SELECT count(*) FROM pg_cursors) = 0, 'delta cursor leaked after LIMIT 1';
+
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM hyb_stream_tbl') q) = '25001';
+    ASSERT (SELECT count(*) FROM pg_cursors) = 0, 'delta cursor leaked after COUNT(*)';
+
+    SELECT q INTO len_row
+    FROM lamina.query('SELECT id, domain, octet_length(payload) AS bl FROM hyb_stream_tbl WHERE id = 25001') q;
+    ASSERT len_row = '{"id":25001,"domain":"host1.example","bl":512}'::jsonb,
+        format('unexpected derived streaming row: %s', len_row);
+    ASSERT (SELECT count(*) FROM pg_cursors) = 0, 'delta cursor leaked after filtered derived scan';
+END $$;
+RESET lamina.memory_limit_mb;
 RESET lamina.ingest_batch_rows;
 
 ROLLBACK;

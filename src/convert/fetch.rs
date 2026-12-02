@@ -6,12 +6,29 @@ pub(crate) fn next(
     cursor: &mut pgrx::spi::SpiCursor<'_>,
     schema: &Arc<Schema>,
 ) -> Result<Option<RecordBatch>> {
+    next_n(cursor, schema, BATCH_ROWS)
+}
+
+pub(crate) fn next_n(
+    cursor: &mut pgrx::spi::SpiCursor<'_>,
+    schema: &Arc<Schema>,
+    max_rows: i64,
+) -> Result<Option<RecordBatch>> {
     // pgrx 0.16 borrows SPI_tuptable in SpiTupleTable. Release that borrow
     // before reading PostgreSQL's current tuple table; SPI owns the storage
     // until the connection ends. No further SPI command runs in this function.
-    let count = cursor.fetch(BATCH_ROWS)?.len();
+    let count = cursor.fetch(max_rows.max(1))?.len();
     if count == 0 {
         return Ok(None);
+    }
+    if schema.fields().is_empty() {
+        let options =
+            datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(count));
+        return Ok(Some(RecordBatch::try_new_with_options(
+            schema.clone(),
+            Vec::new(),
+            &options,
+        )?));
     }
     // SAFETY: the successful nonempty cursor fetch populated SPI_tuptable on
     // this backend thread. All datum reads finish before returning to SPI.

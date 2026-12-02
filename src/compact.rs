@@ -551,6 +551,7 @@ async fn setup_compaction_context_with_options(
             dyn datafusion::physical_optimizer::PhysicalOptimizerRule + Send + Sync,
         >];
     rules.extend(state.physical_optimizers().iter().cloned());
+    rules.push(Arc::new(engine::RestoreOrderedScanPreserveOrder));
     let state = datafusion::execution::session_state::SessionStateBuilder::new_from_existing(state)
         .with_physical_optimizer_rules(rules)
         .build();
@@ -917,8 +918,14 @@ pub fn compact(destination: &str) -> Result<i64> {
                         .map_err(|e| e.to_string());
                     let _ = reply.send(result);
                 }
-                Ok(Event::CompactBatch { .. } | Event::CompactComplete(_)) => {
-                    unreachable!("sampling pass does not emit compaction batches");
+                Ok(
+                    Event::CompactBatch { .. }
+                    | Event::CompactComplete(_)
+                    | Event::DeltaOpen { .. }
+                    | Event::DeltaNext { .. }
+                    | Event::DeltaClose { .. },
+                ) => {
+                    unreachable!("sampling pass does not emit compaction or delta events");
                 }
                 Ok(Event::Complete(_)) => {
                     unreachable!("sampling pass does not emit query completion");
@@ -1019,8 +1026,13 @@ pub fn compact(destination: &str) -> Result<i64> {
                 res?;
                 break;
             }
-            Ok(Event::Complete(_)) => {
-                unreachable!("compaction never emits query completion");
+            Ok(
+                Event::Complete(_)
+                | Event::DeltaOpen { .. }
+                | Event::DeltaNext { .. }
+                | Event::DeltaClose { .. },
+            ) => {
+                unreachable!("compaction never emits query completion or delta events");
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(e) => return Err(e.into()),

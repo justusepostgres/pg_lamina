@@ -24,7 +24,7 @@ use schema::{builder, field_type, identifier};
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub const SORT_COLUMNS_METADATA: &str = "pg_lamina.sort_columns.v1";
-const BATCH_ROWS: i64 = 8192;
+pub(crate) const BATCH_ROWS: i64 = 8192;
 pub(crate) const SEGMENT_ROWS: usize = 131_072;
 
 pub(crate) fn store_segment(id: i64, ordinal: i32, data: Vec<u8>) -> Result<()> {
@@ -195,7 +195,8 @@ pub(crate) fn stream_source_into_pipeline(
 }
 
 /// Transactional heap-to-segment conversion that preserves the source heap table
-/// and attaches automatic delta ingestion when 0.3.0 catalog/trigger support exists.
+/// and attaches automatic delta ingestion when 0.3.0 catalog/trigger support exists,
+/// or drops the source table to preserve 0.2.0 cutover semantics on older SQL schemas.
 pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> Result<i64> {
     if !schema::valid_name(destination) {
         return Err("destination must be a lowercase identifier of at most 63 bytes".into());
@@ -261,6 +262,8 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
     )?;
     if schema::has_v030_ingest_support()? {
         crate::ingest::provision_and_attach_locked(id, &inspected)?;
+    } else {
+        Spi::run(&format!("DROP TABLE {}", inspected.qualified_name))?;
     }
     Ok(total)
 }

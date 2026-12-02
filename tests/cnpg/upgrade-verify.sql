@@ -1,8 +1,8 @@
 \set ON_ERROR_STOP on
 DO $$ BEGIN
  ASSERT (SELECT extversion FROM pg_extension WHERE extname='pg_lamina')='0.2.0';
- ASSERT to_regclass('upgrade_source') IS NOT NULL;
- ASSERT to_regclass('upgrade_new_source') IS NOT NULL;
+ ASSERT to_regclass('upgrade_source') IS NULL;
+ ASSERT to_regclass('upgrade_new_source') IS NULL;
  ASSERT (SELECT count(*) FROM upgrade_expected)=2;
  ASSERT NOT EXISTS (
    (SELECT ordinal,encode(sha256(data),'hex') FROM lamina.segments

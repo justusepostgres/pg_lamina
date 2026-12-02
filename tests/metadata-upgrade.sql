@@ -17,6 +17,9 @@ END $$;
 CREATE TABLE legacy_source (id bigint, label text);
 INSERT INTO legacy_source VALUES (1, 'alpha'), (2, 'beta'), (3, NULL);
 SELECT lamina.convert_table('legacy_source', 'legacy_tbl');
+DO $$ BEGIN
+    ASSERT to_regclass('legacy_source') IS NULL;
+END $$;
 
 CREATE TABLE legacy_sorted_source (k integer, v text);
 INSERT INTO legacy_sorted_source VALUES (20, 'z'), (10, 'a');

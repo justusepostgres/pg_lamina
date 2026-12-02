@@ -577,6 +577,66 @@ BEGIN
     ASSERT (SELECT count(*) FROM stg_varchar) = 1;
 END $$;
 
+-- Actively attached source heap must be rejected by append_table (all cleanup modes),
+-- and allowed only after detach_staging_table.
+CREATE TABLE attached_src (id bigint, label text);
+INSERT INTO attached_src VALUES (1, 'init-a'), (2, 'init-b');
+SELECT lamina.convert_table('attached_src', 'attached_col');
+
+CREATE TABLE other_src (id bigint, label text);
+INSERT INTO other_src VALUES (10, 'other-init');
+SELECT lamina.convert_table('other_src', 'other_col');
+
+SET LOCAL lamina.ingest_batch_rows = -1;
+INSERT INTO attached_src VALUES (3, 'live-c');
+
+DO $$
+DECLARE
+    mode text;
+    failed boolean;
+BEGIN
+    FOREACH mode IN ARRAY ARRAY['drop', 'truncate', 'keep'] LOOP
+        failed := false;
+        BEGIN
+            PERFORM lamina.append_table('attached_src', 'attached_col', mode);
+        EXCEPTION WHEN OTHERS THEN
+            IF SQLERRM NOT LIKE '%actively attached%' THEN RAISE; END IF;
+            failed := true;
+        END;
+        ASSERT failed, format('expected append_table rejection for attached_src with cleanup=%s', mode);
+    END LOOP;
+
+    -- Also reject destructive cleanup when source is actively attached to a different lamina table.
+    FOREACH mode IN ARRAY ARRAY['drop', 'truncate'] LOOP
+        failed := false;
+        BEGIN
+            PERFORM lamina.append_table('attached_src', 'other_col', mode);
+        EXCEPTION WHEN OTHERS THEN
+            IF SQLERRM NOT LIKE '%actively attached to another%' THEN RAISE; END IF;
+            failed := true;
+        END;
+        ASSERT failed, format('expected cross-table rejection for cleanup=%s', mode);
+    END LOOP;
+
+    -- Counts and source heap remain completely intact.
+    ASSERT to_regclass('attached_src') IS NOT NULL;
+    ASSERT (SELECT count(*) FROM attached_src) = 3;
+    ASSERT (SELECT row_count FROM lamina.tables WHERE name = 'attached_col') = 2;
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM attached_col') q) = '3';
+    ASSERT (SELECT row_count FROM lamina.tables WHERE name = 'other_col') = 1;
+END $$;
+
+-- Once detached, append_table works cleanly without double-counting prior attached rows.
+SELECT lamina.detach_staging_table('attached_src', 'attached_col');
+SELECT lamina.flush_table('attached_col');
+CREATE TABLE attached_extra_stg (id bigint, label text);
+INSERT INTO attached_extra_stg VALUES (4, 'extra-d');
+SELECT lamina.append_table('attached_extra_stg', 'attached_col', 'drop');
+DO $$ BEGIN
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM attached_col') q) = '4';
+END $$;
+RESET lamina.ingest_batch_rows;
+
 -- Non-superuser rejection
 CREATE ROLE append_unprivileged;
 SET LOCAL ROLE append_unprivileged;

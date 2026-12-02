@@ -1,6 +1,7 @@
 //! DataFusion requests owned byte ranges; only the backend services PostgreSQL I/O.
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use futures::{stream, stream::BoxStream, StreamExt, TryStreamExt};
 use object_store::{path::Path, *};
 use std::{collections::BTreeMap, fmt, ops::Range, sync::mpsc::Sender};
@@ -27,6 +28,21 @@ pub enum Event {
         ack: tokio::sync::oneshot::Sender<()>,
     },
     CompactComplete(std::result::Result<(), String>),
+    DeltaOpen {
+        table_id: i64,
+        qualified_delta: String,
+        target_schema: SchemaRef,
+        projection: Option<Vec<usize>>,
+        limit: Option<usize>,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<u64, String>>,
+    },
+    DeltaNext {
+        cursor_id: u64,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<Option<RecordBatch>, String>>,
+    },
+    DeltaClose {
+        cursor_id: u64,
+    },
     Complete(std::result::Result<Execution, String>),
 }
 
@@ -162,6 +178,43 @@ impl PgStore {
             })
             .map_err(failure)?;
         response.await.map_err(failure)?.map_err(failure)
+    }
+
+    /// Open a streaming PostgreSQL cursor over a table's pending delta rows.
+    pub async fn open_delta(
+        &self,
+        table_id: i64,
+        qualified_delta: String,
+        target_schema: SchemaRef,
+        projection: Option<Vec<usize>>,
+        limit: Option<usize>,
+    ) -> Result<u64> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(Event::DeltaOpen {
+                table_id,
+                qualified_delta,
+                target_schema,
+                projection,
+                limit,
+                reply,
+            })
+            .map_err(failure)?;
+        response.await.map_err(failure)?.map_err(failure)
+    }
+
+    /// Fetch the next batch from an open streaming delta cursor.
+    pub async fn next_delta_batch(&self, cursor_id: u64) -> Result<Option<RecordBatch>> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(Event::DeltaNext { cursor_id, reply })
+            .map_err(failure)?;
+        response.await.map_err(failure)?.map_err(failure)
+    }
+
+    /// Close an open streaming delta cursor (best-effort on early stream drop).
+    pub fn close_delta(&self, cursor_id: u64) {
+        let _ = self.sender.send(Event::DeltaClose { cursor_id });
     }
 }
 

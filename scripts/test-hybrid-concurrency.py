@@ -360,25 +360,133 @@ def test_cross_backend_cache_invalidation(admin):
         session_b.close()
 
 
+def test_insert_and_detach_no_deadlock_with_immediate_flush(admin):
+    admin.query(
+        "CREATE TABLE hyb_dl_src (id bigint, v bigint)"
+    )
+    admin.query("SELECT lamina.convert_table('hyb_dl_src', 'hyb_dl_tbl')")
+
+    # 1. Deterministic interleaving: Session A inserts with immediate flush (ingest_batch_rows = 0)
+    #    inside an open transaction (holding heap ROW EXCLUSIVE then lamina.tables FOR UPDATE),
+    #    while Session B calls detach_staging_table (which locks heap ACCESS EXCLUSIVE first, then
+    #    lamina.tables FOR UPDATE) so Session B waits cleanly and never deadlocks with Session A.
+    sess_a = persistent.Postgres("pg_lamina_test")
+    sess_b = persistent.Postgres("pg_lamina_test")
+    try:
+        sess_a.query("SET lamina.ingest_batch_rows = 0")
+        sess_a.query("BEGIN")
+        sess_a.query("INSERT INTO hyb_dl_src VALUES (1, 10), (2, 20)")
+
+        b_err = []
+
+        def run_detach():
+            try:
+                sess_b.query("SELECT lamina.detach_staging_table('hyb_dl_src', 'hyb_dl_tbl')")
+            except Exception as exc:
+                b_err.append(exc)
+
+        t = threading.Thread(target=run_detach)
+        t.start()
+        threading.Event().wait(0.25)
+        # Session A does a second immediate-flush INSERT while Session B is waiting on heap lock;
+        # previously (lamina.tables -> heap vs heap -> lamina.tables) this deadlocked.
+        sess_a.query("INSERT INTO hyb_dl_src VALUES (3, 30)")
+        sess_a.query("COMMIT")
+        t.join(timeout=30)
+        assert not b_err, f"detach_staging_table failed/deadlocked: {b_err}"
+
+        # 2. Concurrent stress loop: immediate-flush inserts vs repeated detach/re-attach.
+        sess_a.query("SELECT lamina.attach_staging_table('hyb_dl_src', 'hyb_dl_tbl')")
+        stress_errors = []
+        stop = threading.Event()
+        expected_ids = [1, 2, 3]
+        insert_done = []
+
+        def writer_loop():
+            try:
+                for idx in range(10, 40):
+                    sess_a.query(f"INSERT INTO hyb_dl_src VALUES ({idx}, {idx * 10})")
+                    insert_done.append(idx)
+            except Exception as exc:
+                stress_errors.append(("writer", exc))
+            finally:
+                stop.set()
+
+        def detach_attach_loop():
+            try:
+                while not stop.is_set():
+                    try:
+                        sess_b.query(
+                            "SELECT lamina.detach_staging_table('hyb_dl_src', 'hyb_dl_tbl')"
+                        )
+                    except Exception as exc:
+                        if "deadlock" in str(exc).lower():
+                            stress_errors.append(("detach-deadlock", exc))
+                            return
+                    try:
+                        sess_b.query(
+                            "SELECT lamina.attach_staging_table('hyb_dl_src', 'hyb_dl_tbl')"
+                        )
+                    except Exception as exc:
+                        if "deadlock" in str(exc).lower():
+                            stress_errors.append(("attach-deadlock", exc))
+                            return
+            except Exception as exc:
+                stress_errors.append(("detach-attach", exc))
+
+        t1 = threading.Thread(target=writer_loop)
+        t2 = threading.Thread(target=detach_attach_loop)
+        t1.start()
+        t2.start()
+        t1.join(timeout=60)
+        stop.set()
+        t2.join(timeout=30)
+        assert not stress_errors, f"concurrent insert/detach stress errors: {stress_errors}"
+
+        # Re-attach cleanly, verify no deadlocks occurred and flushed rows match.
+        sess_a.query("SELECT lamina.attach_staging_table('hyb_dl_src', 'hyb_dl_tbl')")
+        assert len(insert_done) == 30, f"expected 30 inserts, got {len(insert_done)}"
+        # Heap rows inserted while detached won't trigger ingest; rows inserted while attached did.
+        # Ensure at least the initial deterministic 3 rows are present and heap has all 33.
+        heap_n = int(admin.query("SELECT count(*) FROM hyb_dl_src"))
+        assert heap_n == len(expected_ids) + len(insert_done), f"unexpected heap count: {heap_n}"
+        lamina_n = json.loads(
+            admin.query("SELECT lamina.query('SELECT count(*) AS n FROM hyb_dl_tbl')")
+        )["n"]
+        assert 3 <= lamina_n <= heap_n, f"unexpected lamina count: {lamina_n}"
+    finally:
+        try:
+            sess_a.query("ROLLBACK")
+        except Exception:
+            pass
+        sess_a.close()
+        sess_b.close()
+
+
 def main():
     admin = persistent.Postgres("pg_lamina_test")
     try:
         admin.query(
-            "DELETE FROM lamina.tables WHERE name IN ('hyb_conc_tbl', 'hyb_rr_tbl', 'hyb_cache_tbl')"
+            "DELETE FROM lamina.tables WHERE name IN ('hyb_conc_tbl', 'hyb_rr_tbl', 'hyb_cache_tbl', 'hyb_dl_tbl')"
         )
-        admin.query("DROP TABLE IF EXISTS hyb_conc_src, hyb_rr_src, hyb_cache_src, hyb_cache_stg")
+        admin.query(
+            "DROP TABLE IF EXISTS hyb_conc_src, hyb_rr_src, hyb_cache_src, hyb_cache_stg, hyb_dl_src"
+        )
 
         test_concurrent_inserts_flush_compact_and_readers(admin)
         test_repeatable_read_and_lock_serialization(admin)
         test_pg_dump_restore_preserves_deltas_and_triggers()
         test_cross_backend_cache_invalidation(admin)
+        test_insert_and_detach_no_deadlock_with_immediate_flush(admin)
         print("Hybrid concurrency, isolation, cache invalidation, and pg_dump/pg_restore tests passed.")
     finally:
         try:
             admin.query(
-                "DELETE FROM lamina.tables WHERE name IN ('hyb_conc_tbl', 'hyb_rr_tbl', 'hyb_cache_tbl')"
+                "DELETE FROM lamina.tables WHERE name IN ('hyb_conc_tbl', 'hyb_rr_tbl', 'hyb_cache_tbl', 'hyb_dl_tbl')"
             )
-            admin.query("DROP TABLE IF EXISTS hyb_conc_src, hyb_rr_src, hyb_cache_src, hyb_cache_stg")
+            admin.query(
+                "DROP TABLE IF EXISTS hyb_conc_src, hyb_rr_src, hyb_cache_src, hyb_cache_stg, hyb_dl_src"
+            )
         finally:
             admin.close()
 

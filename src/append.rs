@@ -489,15 +489,57 @@ pub(crate) fn load_segment_zero_vocabularies(
     })
 }
 
+fn ensure_source_not_attached_for_append(
+    source_oid: pg_sys::Oid,
+    table_id: i64,
+    destination: &str,
+    cleanup: Cleanup,
+) -> Result<()> {
+    let Some(trig_fn_oid) = Spi::get_one::<pg_sys::Oid>(
+        "SELECT pg_catalog.to_regprocedure('lamina._ingest_trigger()')::oid",
+    )?
+    else {
+        return Ok(());
+    };
+    let triggers: Vec<String> = Spi::connect(|client| -> Result<Vec<String>> {
+        let rows = client.select(
+            "SELECT t.tgname::text
+             FROM pg_catalog.pg_trigger t
+             WHERE t.tgrelid = $1
+               AND NOT t.tgisinternal
+               AND t.tgfoid = $2",
+            None,
+            &[source_oid.into(), trig_fn_oid.into()],
+        )?;
+        rows.map(|r| Ok(r.get::<String>(1)?.unwrap_or_default()))
+            .collect()
+    })?;
+    let expected_trig = crate::ingest::trigger_name(table_id);
+    if triggers.iter().any(|name| name == &expected_trig) {
+        return Err(format!(
+            "source table is actively attached to '{destination}' for automatic ingestion; detach it first with lamina.detach_staging_table"
+        )
+        .into());
+    }
+    if !triggers.is_empty() && cleanup != Cleanup::Keep {
+        return Err(
+            "source table is actively attached to another lamina table; detach it first or use cleanup = 'keep'"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> Result<i64> {
     if !schema::valid_name(destination) {
         return Err("destination must be a lowercase identifier of at most 63 bytes".into());
     }
     let cleanup = Cleanup::parse(cleanup)?;
 
-    // Canonical lock order: lamina.tables row FOR UPDATE first, then source table.
-    let table = lock_table_row(destination)?;
+    // Canonical lock order: source heap -> lamina.tables (FOR UPDATE) -> lamina._delta_<id>.
     let inspected = schema::lock_and_inspect_source(source)?;
+    let table = lock_table_row(destination)?;
+    ensure_source_not_attached_for_append(inspected.oid, table.id, destination, cleanup)?;
 
     let (sort_keys, config) = match (table.source_schema, table.config) {
         (Some(schema_json), Some(config_json)) => {

@@ -1,6 +1,17 @@
 //! Heap-table preservation, staging-table attachment, statement-trigger delta
-//! buffering, MVCC-safe flushing, and delta batch fetching for hybrid queries.
-use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+//! buffering, MVCC-safe flushing, and streaming delta cursor execution for hybrid queries.
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+use datafusion::arrow::{
+    array::ArrayRef,
+    compute::kernels::length::length,
+    datatypes::{Schema, SchemaRef},
+    record_batch::{RecordBatch, RecordBatchOptions},
+};
 use pgrx::prelude::*;
 use serde_json::Value;
 
@@ -15,6 +26,62 @@ use crate::{
         Result,
     },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThresholdEntry {
+    known_rows: u64,
+    added_since_probe: u64,
+}
+
+#[derive(Default)]
+struct DeltaThresholdTracker {
+    entries: HashMap<(u32, i64), ThresholdEntry>,
+}
+
+impl DeltaThresholdTracker {
+    fn record_and_should_probe(&mut self, key: (u32, i64), inserted: u64, threshold: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return true;
+        };
+        entry.added_since_probe = entry.added_since_probe.saturating_add(inserted);
+        let gap = threshold.saturating_sub(entry.known_rows);
+        let stride = gap.min((threshold / 4).max(1));
+        entry.known_rows >= threshold || entry.added_since_probe >= stride
+    }
+
+    fn record_probe_below(&mut self, key: (u32, i64), actual_rows: u64) {
+        if self.entries.len() >= 1024 && !self.entries.contains_key(&key) {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            key,
+            ThresholdEntry {
+                known_rows: actual_rows,
+                added_since_probe: 0,
+            },
+        );
+    }
+
+    fn invalidate(&mut self, key: (u32, i64)) {
+        self.entries.remove(&key);
+    }
+}
+
+thread_local! {
+    static THRESHOLD_TRACKER: RefCell<DeltaThresholdTracker> =
+        RefCell::new(DeltaThresholdTracker::default());
+}
+
+fn tracker_key(table_id: i64) -> (u32, i64) {
+    // SAFETY: MyDatabaseId is initialized for every connected PostgreSQL backend.
+    let db_oid = unsafe { pg_sys::MyDatabaseId.to_u32() };
+    (db_oid, table_id)
+}
+
+fn invalidate_threshold_tracker(table_id: i64) {
+    let key = tracker_key(table_id);
+    THRESHOLD_TRACKER.with(|tracker| tracker.borrow_mut().invalidate(key));
+}
 
 pub(crate) fn delta_table_name(table_id: i64) -> String {
     format!("lamina._delta_{table_id}")
@@ -194,9 +261,9 @@ pub fn attach_staging_table(source: pg_sys::Oid, destination: &str) -> Result<()
         return Err("destination must be a lowercase identifier of at most 63 bytes".into());
     }
 
-    // Canonical lock order: lamina.tables row FOR UPDATE first, then source table.
-    let table = append::lock_table_row(destination)?;
+    // Canonical lock order: source heap -> lamina.tables (FOR UPDATE) -> lamina._delta_<id>.
     let inspected = schema::lock_and_inspect_source(source)?;
+    let table = append::lock_table_row(destination)?;
 
     let (sort_keys, config, need_persist_metadata) = match (table.source_schema, table.config) {
         (Some(schema_json), Some(config_json)) => {
@@ -307,8 +374,8 @@ pub fn detach_staging_table(source: pg_sys::Oid, destination: &str) -> Result<()
     if !schema::valid_name(destination) {
         return Err("destination must be a lowercase identifier of at most 63 bytes".into());
     }
-    let table = append::lock_table_row(destination)?;
 
+    // Canonical lock order: source heap -> lamina.tables (FOR UPDATE) -> lamina._delta_<id>.
     let source_oid = source.to_u32();
     let source_name = Spi::get_one::<String>(&format!(
         "SELECT format('%I.%I', n.nspname, c.relname)
@@ -330,6 +397,8 @@ pub fn detach_staging_table(source: pg_sys::Oid, destination: &str) -> Result<()
     {
         return Err("source identity changed while acquiring detach lock; retry".into());
     }
+
+    let table = append::lock_table_row(destination)?;
 
     let expected_trig = trigger_name(table.id);
     let attached = Spi::get_one_with_args::<bool>(
@@ -370,6 +439,7 @@ pub fn flush_table(destination: &str) -> Result<i64> {
 }
 
 pub(crate) fn flush_locked(table: &append::LockedTable) -> Result<i64> {
+    invalidate_threshold_tracker(table.id);
     let Some(raw_delta) = table.delta_table.as_deref() else {
         return Ok(0);
     };
@@ -480,76 +550,270 @@ pub(crate) fn flush_locked(table: &append::LockedTable) -> Result<i64> {
     }
 }
 
-pub(crate) fn fetch_delta_batches(
-    client: &pgrx::spi::SpiClient<'_>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeltaOutputStep {
+    Fetched(usize),
+    ByteLengthOf(usize),
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedDeltaPlan {
+    select_sql: String,
+    fetch_schema: SchemaRef,
+    output_schema: SchemaRef,
+    output_steps: Vec<DeltaOutputStep>,
+}
+
+impl ProjectedDeltaPlan {
+    fn assemble_batch(&self, fetched: &RecordBatch) -> Result<RecordBatch> {
+        if self.output_steps.is_empty() {
+            let options = RecordBatchOptions::new().with_row_count(Some(fetched.num_rows()));
+            return Ok(RecordBatch::try_new_with_options(
+                self.output_schema.clone(),
+                Vec::new(),
+                &options,
+            )?);
+        }
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.output_steps.len());
+        let mut computed_lengths: HashMap<usize, ArrayRef> = HashMap::new();
+        for &step in &self.output_steps {
+            match step {
+                DeltaOutputStep::Fetched(pos) => arrays.push(fetched.column(pos).clone()),
+                DeltaOutputStep::ByteLengthOf(pos) => {
+                    let arr = if let Some(existing) = computed_lengths.get(&pos) {
+                        existing.clone()
+                    } else {
+                        let len_arr = length(fetched.column(pos).as_ref())?;
+                        computed_lengths.insert(pos, len_arr.clone());
+                        len_arr
+                    };
+                    arrays.push(arr);
+                }
+            }
+        }
+        Ok(RecordBatch::try_new(self.output_schema.clone(), arrays)?)
+    }
+}
+
+fn build_projected_delta_plan(
+    source_arrow_schema: &Schema,
+    target: &TargetSchemas,
+    qualified_delta: &str,
+    projection: Option<&[usize]>,
+    limit: Option<usize>,
+) -> Result<ProjectedDeltaPlan> {
+    let parquet_fields = target.parquet_schema.fields();
+    let requested: Vec<usize> = match projection {
+        Some(indices) => indices.to_vec(),
+        None => (0..parquet_fields.len()).collect(),
+    };
+    let limit_clause = match limit {
+        Some(n) => format!(" LIMIT {n}"),
+        None => String::new(),
+    };
+    if requested.is_empty() {
+        return Ok(ProjectedDeltaPlan {
+            select_sql: format!("SELECT 1 FROM {qualified_delta}{limit_clause}"),
+            fetch_schema: Arc::new(Schema::empty()),
+            output_schema: Arc::new(Schema::empty()),
+            output_steps: Vec::new(),
+        });
+    }
+
+    let source_len = source_arrow_schema.fields().len();
+    let cursor_fields = target.cursor_schema.fields();
+    let cursor_len = cursor_fields.len();
+
+    let mut required_cursor = BTreeSet::new();
+    for &pq_idx in &requested {
+        if pq_idx >= parquet_fields.len() {
+            return Err(format!(
+                "delta projection index {pq_idx} out of bounds for {} columns",
+                parquet_fields.len()
+            )
+            .into());
+        }
+        if pq_idx < cursor_len {
+            required_cursor.insert(pq_idx);
+        } else {
+            let len_slot = pq_idx - cursor_len;
+            let src_cursor_idx = *target
+                .length_indices
+                .get(len_slot)
+                .ok_or("invalid byte_length projection slot")?;
+            required_cursor.insert(src_cursor_idx);
+        }
+    }
+
+    let mut select_exprs = Vec::with_capacity(required_cursor.len());
+    let mut fetch_fields = Vec::with_capacity(required_cursor.len());
+    let mut cursor_to_fetch = HashMap::with_capacity(required_cursor.len());
+    for cursor_idx in required_cursor {
+        let fetch_pos = fetch_fields.len();
+        cursor_to_fetch.insert(cursor_idx, fetch_pos);
+        if cursor_idx < source_len {
+            let field = source_arrow_schema.field(cursor_idx);
+            let ident = schema::identifier(field.name());
+            if field.data_type() == &datafusion::arrow::datatypes::DataType::Utf8 {
+                select_exprs.push(format!("{ident}::text"));
+            } else {
+                select_exprs.push(ident);
+            }
+            fetch_fields.push(Arc::new(field.clone()));
+        } else {
+            let field = &cursor_fields[cursor_idx];
+            let expr = target
+                .regex_columns
+                .get(field.name())
+                .ok_or_else(|| format!("missing regex expression for '{}'", field.name()))?;
+            select_exprs.push(format!("{expr} AS {}", schema::identifier(field.name())));
+            fetch_fields.push(field.clone());
+        }
+    }
+
+    let mut output_fields = Vec::with_capacity(requested.len());
+    let mut output_steps = Vec::with_capacity(requested.len());
+    for pq_idx in requested {
+        output_fields.push(parquet_fields[pq_idx].clone());
+        if pq_idx < cursor_len {
+            output_steps.push(DeltaOutputStep::Fetched(cursor_to_fetch[&pq_idx]));
+        } else {
+            let src_cursor_idx = target.length_indices[pq_idx - cursor_len];
+            output_steps.push(DeltaOutputStep::ByteLengthOf(
+                cursor_to_fetch[&src_cursor_idx],
+            ));
+        }
+    }
+
+    Ok(ProjectedDeltaPlan {
+        select_sql: format!(
+            "SELECT {} FROM {qualified_delta}{limit_clause}",
+            select_exprs.join(", ")
+        ),
+        fetch_schema: Arc::new(Schema::new(fetch_fields)),
+        output_schema: Arc::new(Schema::new(output_fields)),
+        output_steps,
+    })
+}
+
+pub(crate) struct ActiveDeltaCursor {
+    cursor_name: String,
+    plan: ProjectedDeltaPlan,
+    target_schema: SchemaRef,
+    remaining: Option<usize>,
+}
+
+pub(crate) fn open_delta_cursor(
     table_id: i64,
     qualified_delta: &str,
-) -> Result<Vec<RecordBatch>> {
-    let meta_row = client
-        .select(
-            "SELECT pg_catalog.to_json(sort_keys)::text, source_schema::text, config::text
-             FROM lamina.tables WHERE id = $1",
-            None,
-            &[table_id.into()],
-        )?
-        .next()
-        .ok_or_else(|| format!("lamina table id {table_id} disappeared during query"))?;
+    target_schema: SchemaRef,
+    projection: Option<&[usize]>,
+    limit: Option<usize>,
+) -> Result<ActiveDeltaCursor> {
+    let (sort_keys, schema_raw, config_raw) = Spi::connect(|client| -> Result<_> {
+        let row = client
+            .select(
+                "SELECT pg_catalog.to_json(sort_keys)::text, source_schema::text, config::text
+                 FROM lamina.tables WHERE id = $1",
+                None,
+                &[table_id.into()],
+            )?
+            .next()
+            .ok_or_else(|| format!("lamina table id {table_id} disappeared during query"))?;
 
-    let sort_keys = meta_row
-        .get::<String>(1)?
-        .map(|raw| {
-            let keys: Vec<Option<String>> = serde_json::from_str(&raw)?;
-            keys.into_iter()
-                .map(|k| k.ok_or_else(|| "sort_keys cannot contain NULL".into()))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let schema_raw = meta_row
-        .get::<String>(2)?
-        .ok_or("delta table query requires 0.3.0 source_schema metadata")?;
-    let config_raw = meta_row
-        .get::<String>(3)?
-        .ok_or("delta table query requires 0.3.0 config metadata")?;
+        let sort_keys = row
+            .get::<String>(1)?
+            .map(|raw| {
+                let keys: Vec<Option<String>> = serde_json::from_str(&raw)?;
+                keys.into_iter()
+                    .map(|k| k.ok_or_else(|| "sort_keys cannot contain NULL".into()))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let schema_raw = row
+            .get::<String>(2)?
+            .ok_or("delta table query requires 0.3.0 source_schema metadata")?;
+        let config_raw = row
+            .get::<String>(3)?
+            .ok_or("delta table query requires 0.3.0 config metadata")?;
+        Ok((sort_keys, schema_raw, config_raw))
+    })?;
 
     let source_columns =
         schema::source_schema_from_json(&serde_json::from_str::<Value>(&schema_raw)?)?;
     let source_arrow_schema = schema::source_arrow_schema(&source_columns)?;
     let config = TableConfig::from_json(&serde_json::from_str::<Value>(&config_raw)?)?;
     let target = schema::build_target_schemas(&source_arrow_schema, &config, &sort_keys)?;
-    let parquet_schema = std::sync::Arc::new(target.parquet_schema.clone());
-    let fetch_schema = if target.length_indices.is_empty() {
-        parquet_schema.clone()
-    } else {
-        target.cursor_schema.clone()
-    };
-
-    let select_sql =
-        build_projection_select_sql(&source_arrow_schema, &target, qualified_delta, false);
-    let cursor_name = client.try_open_cursor(&select_sql, &[])?.detach_into_name();
-
-    let mut batches = Vec::new();
-    loop {
-        pgrx::check_for_interrupts();
-        let batch = Spi::connect(|batch_client| -> Result<Option<RecordBatch>> {
-            let mut cursor = batch_client.find_cursor(&cursor_name)?;
-            let Some(batch) = fetch::next(&mut cursor, &fetch_schema)? else {
-                return Ok(None);
-            };
-            cursor.detach_into_name();
-            Ok(Some(batch))
-        })?;
-        let Some(batch) = batch else {
-            break;
-        };
-        let batch = if target.length_indices.is_empty() {
-            batch
-        } else {
-            crate::byte_lengths::append(&batch, parquet_schema.clone(), &target.length_indices)?
-        };
-        batches.push(batch);
+    let plan = build_projected_delta_plan(
+        &source_arrow_schema,
+        &target,
+        qualified_delta,
+        projection,
+        limit,
+    )?;
+    if plan.output_schema.fields().len() != target_schema.fields().len() {
+        return Err("projected delta schema width does not match query schema".into());
     }
-    Ok(batches)
+
+    let cursor_name = Spi::connect(|client| -> Result<String> {
+        Ok(client
+            .try_open_cursor(&plan.select_sql, &[])?
+            .detach_into_name())
+    })?;
+
+    Ok(ActiveDeltaCursor {
+        cursor_name,
+        plan,
+        target_schema,
+        remaining: limit,
+    })
+}
+
+pub(crate) fn next_delta_batch(
+    cursor_state: &mut ActiveDeltaCursor,
+) -> Result<Option<RecordBatch>> {
+    if cursor_state.remaining == Some(0) {
+        return Ok(None);
+    }
+    let max_rows = cursor_state
+        .remaining
+        .map_or(convert::BATCH_ROWS, |rem| {
+            i64::try_from(rem)
+                .unwrap_or(i64::MAX)
+                .min(convert::BATCH_ROWS)
+        })
+        .max(1);
+
+    let batch = Spi::connect(|client| -> Result<Option<RecordBatch>> {
+        let mut cursor = client.find_cursor(&cursor_state.cursor_name)?;
+        let Some(batch) = fetch::next_n(&mut cursor, &cursor_state.plan.fetch_schema, max_rows)?
+        else {
+            // Returning without detach_into_name drops SpiCursor and closes the portal.
+            return Ok(None);
+        };
+        cursor.detach_into_name();
+        Ok(Some(batch))
+    })?;
+
+    let Some(batch) = batch else {
+        return Ok(None);
+    };
+    if let Some(rem) = &mut cursor_state.remaining {
+        *rem = rem.saturating_sub(batch.num_rows());
+    }
+    let assembled = cursor_state.plan.assemble_batch(&batch)?;
+    let aligned = crate::engine::align_batch_to_schema(&assembled, &cursor_state.target_schema)
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    Ok(Some(aligned))
+}
+
+pub(crate) fn close_delta_cursor(cursor_state: ActiveDeltaCursor) {
+    let _ = Spi::connect(|client| -> Result<()> {
+        let _cursor = client.find_cursor(&cursor_state.cursor_name)?;
+        // Dropping `_cursor` without detach closes the PostgreSQL portal cleanly.
+        Ok(())
+    });
 }
 
 pub(crate) fn handle_ingest_trigger<'a>(
@@ -624,29 +888,57 @@ pub(crate) fn handle_ingest_trigger<'a>(
         return Ok(None);
     }
 
+    let threshold_u64 = u64::try_from(threshold)?;
     let threshold_i64 = i64::from(threshold);
-    let over_threshold = inserted >= threshold as usize
-        || Spi::get_one_with_args::<bool>(
-            &format!(
-                "SELECT (SELECT count(*) FROM (SELECT 1 FROM {qualified_delta} LIMIT $1) _t) >= $1"
-            ),
-            &[threshold_i64.into()],
-        )?
-        .unwrap_or(false);
-
-    if over_threshold {
+    let key = tracker_key(table_id);
+    if inserted as u64 >= threshold_u64 {
         let locked = append::lock_table_row_by_id(table_id)?;
-        // Re-check under FOR UPDATE in case a concurrent flush already drained prior rows.
-        let still_over = Spi::get_one_with_args::<bool>(
-            &format!(
-                "SELECT (SELECT count(*) FROM (SELECT 1 FROM {qualified_delta} LIMIT $1) _t) >= $1"
-            ),
+        let count = Spi::get_one_with_args::<i64>(
+            &format!("SELECT count(*)::bigint FROM (SELECT 1 FROM {qualified_delta} LIMIT $1) _t"),
             &[threshold_i64.into()],
         )?
-        .unwrap_or(false);
-        if still_over {
+        .unwrap_or(0);
+        if count >= threshold_i64 {
             flush_locked(&locked)?;
+        } else {
+            THRESHOLD_TRACKER.with(|t| t.borrow_mut().record_probe_below(key, count.max(0) as u64));
         }
+        return Ok(None);
+    }
+
+    let should_probe = THRESHOLD_TRACKER.with(|tracker| {
+        tracker
+            .borrow_mut()
+            .record_and_should_probe(key, inserted as u64, threshold_u64)
+    });
+    if !should_probe {
+        return Ok(None);
+    }
+
+    let count = Spi::get_one_with_args::<i64>(
+        &format!("SELECT count(*)::bigint FROM (SELECT 1 FROM {qualified_delta} LIMIT $1) _t"),
+        &[threshold_i64.into()],
+    )?
+    .unwrap_or(0);
+    if count < threshold_i64 {
+        THRESHOLD_TRACKER.with(|t| t.borrow_mut().record_probe_below(key, count.max(0) as u64));
+        return Ok(None);
+    }
+
+    let locked = append::lock_table_row_by_id(table_id)?;
+    // Re-check under FOR UPDATE in case a concurrent flush already drained prior rows.
+    let recheck = Spi::get_one_with_args::<i64>(
+        &format!("SELECT count(*)::bigint FROM (SELECT 1 FROM {qualified_delta} LIMIT $1) _t"),
+        &[threshold_i64.into()],
+    )?
+    .unwrap_or(0);
+    if recheck >= threshold_i64 {
+        flush_locked(&locked)?;
+    } else {
+        THRESHOLD_TRACKER.with(|t| {
+            t.borrow_mut()
+                .record_probe_below(key, recheck.max(0) as u64)
+        });
     }
 
     Ok(None)
@@ -667,6 +959,7 @@ pub(crate) fn handle_cleanup_table_trigger<'a>(
     let Some(table_id) = old_row.get_by_name::<i64>("id")? else {
         return Ok(None);
     };
+    invalidate_threshold_tracker(table_id);
     let delta_table = old_row.get_by_name::<String>("delta_table")?;
 
     let expected_trig = trigger_name(table_id);
@@ -831,5 +1124,165 @@ mod tests {
             build_projection_select_sql(&src_schema, &target, "lamina.\"_delta_1\"", false);
         assert!(!without_order.contains("ORDER BY"));
         assert!(without_order.contains("FROM lamina.\"_delta_1\""));
+    }
+
+    #[test]
+    fn threshold_tracker_amortizes_default_batch_and_stays_exact() {
+        let mut tracker = DeltaThresholdTracker::default();
+        let key = (1_u32, 42_i64);
+        let threshold = 131_072_u64;
+
+        let mut probes = 0usize;
+        let mut flushed = false;
+        for row in 1..=threshold {
+            if tracker.record_and_should_probe(key, 1, threshold) {
+                probes += 1;
+                if row < threshold {
+                    tracker.record_probe_below(key, row);
+                } else {
+                    tracker.invalidate(key);
+                    flushed = true;
+                }
+            }
+        }
+        assert!(flushed);
+        assert_eq!(
+            probes, 5,
+            "expected 5 probes across 131072 single-row inserts"
+        );
+
+        // Small threshold flushes on the exact target row.
+        let small_key = (1_u32, 99_i64);
+        let mut small_probes = Vec::new();
+        for row in 1..=5_u64 {
+            if tracker.record_and_should_probe(small_key, 1, 5) {
+                small_probes.push(row);
+                if row < 5 {
+                    tracker.record_probe_below(small_key, row);
+                } else {
+                    tracker.invalidate(small_key);
+                }
+            }
+        }
+        assert_eq!(small_probes, vec![1, 2, 3, 4, 5]);
+
+        // Lowering threshold mid-batch triggers an immediate probe when known_rows >= threshold.
+        let lowered_key = (1_u32, 77_i64);
+        assert!(tracker.record_and_should_probe(lowered_key, 1, 1000));
+        tracker.record_probe_below(lowered_key, 50);
+        assert!(tracker.record_and_should_probe(lowered_key, 1, 25));
+
+        // Invalidation after flush/rollback forces re-probe on the next insert.
+        tracker.invalidate(lowered_key);
+        assert!(tracker.record_and_should_probe(lowered_key, 1, 1000));
+    }
+
+    #[test]
+    fn projected_delta_plan_pushes_projection_derived_cols_and_limit() {
+        use datafusion::arrow::array::{Array, Int64Array, StringArray};
+
+        let src_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+        ]);
+        let regex_expr =
+            "pg_catalog.regexp_replace(\"url\"::pg_catalog.text, '^https?://([^/]+)/.*$', '\\1')"
+                .to_owned();
+        let cursor_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+            Field::new("domain", DataType::Utf8, true),
+        ]));
+        let parquet_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+            Field::new("domain", DataType::Utf8, true),
+            Field::new("url_bytes", DataType::Int32, true),
+        ]);
+        let target = TargetSchemas {
+            cursor_schema,
+            parquet_schema,
+            regex_columns: BTreeMap::from([("domain".to_owned(), regex_expr)]),
+            length_indices: vec![1], // url_bytes measures cursor_schema[1] ("url")
+            sort_expressions: Vec::new(),
+        };
+
+        // Empty projection (COUNT(*)) emits SELECT 1 and 0 columns while preserving row count.
+        let empty_plan = build_projected_delta_plan(
+            &src_schema,
+            &target,
+            "lamina.\"_delta_1\"",
+            Some(&[]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(empty_plan.select_sql, "SELECT 1 FROM lamina.\"_delta_1\"");
+        assert_eq!(empty_plan.fetch_schema.fields().len(), 0);
+        let empty_fetched = RecordBatch::try_new_with_options(
+            empty_plan.fetch_schema.clone(),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(7)),
+        )
+        .unwrap();
+        let empty_out = empty_plan.assemble_batch(&empty_fetched).unwrap();
+        assert_eq!(empty_out.num_rows(), 7);
+        assert_eq!(empty_out.num_columns(), 0);
+
+        // Subset + reordered projection requesting only [url_bytes, id] with LIMIT 2.
+        let len_id_plan = build_projected_delta_plan(
+            &src_schema,
+            &target,
+            "lamina.\"_delta_1\"",
+            Some(&[3, 0]),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(
+            len_id_plan.select_sql,
+            "SELECT \"id\", \"url\"::text FROM lamina.\"_delta_1\" LIMIT 2"
+        );
+        assert!(!len_id_plan.select_sql.contains("domain"));
+        let fetched = RecordBatch::try_new(
+            len_id_plan.fetch_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+                Arc::new(StringArray::from(vec![Some("東京"), None])),
+            ],
+        )
+        .unwrap();
+        let assembled = len_id_plan.assemble_batch(&fetched).unwrap();
+        assert_eq!(assembled.schema().field(0).name(), "url_bytes");
+        assert_eq!(assembled.schema().field(1).name(), "id");
+        let lens = assembled
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int32Array>()
+            .unwrap();
+        assert_eq!(lens.value(0), 6);
+        assert!(lens.is_null(1));
+
+        // Projection requesting [url, url_bytes] fetches "url" once and derives "url_bytes".
+        let paired_plan = build_projected_delta_plan(
+            &src_schema,
+            &target,
+            "lamina.\"_delta_1\"",
+            Some(&[1, 3]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            paired_plan.select_sql,
+            "SELECT \"url\"::text FROM lamina.\"_delta_1\""
+        );
+        assert_eq!(paired_plan.fetch_schema.fields().len(), 1);
+        assert_eq!(paired_plan.output_schema.fields().len(), 2);
+
+        // Full projection (None) fetches id, url, domain and derives url_bytes.
+        let full_plan =
+            build_projected_delta_plan(&src_schema, &target, "lamina.\"_delta_1\"", None, None)
+                .unwrap();
+        assert!(full_plan.select_sql.contains("AS \"domain\""));
+        assert_eq!(full_plan.fetch_schema.fields().len(), 3);
+        assert_eq!(full_plan.output_schema.fields().len(), 4);
     }
 }

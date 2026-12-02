@@ -3,14 +3,16 @@ use bytes::Bytes;
 use datafusion::{
     arrow::{
         datatypes::{DataType, SchemaRef},
-        record_batch::RecordBatch,
+        record_batch::{RecordBatch, RecordBatchOptions},
     },
     catalog::{Session, TableProvider},
+    common::{project_schema, tree_node::TreeNodeRecursion},
     dataframe::DataFrame,
     datasource::{
         listing::{ListingTable, ListingTableConfig, ListingTableUrl},
-        MemTable, TableType,
+        TableType,
     },
+    error::DataFusionError,
     execution::{
         cache::{
             cache_manager::{CacheManagerConfig, CachedFileMetadataEntry},
@@ -18,23 +20,34 @@ use datafusion::{
             Cache,
         },
         context::SQLOptions,
-        memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool},
+        memory_pool::{
+            FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+        },
         options::ReadOptions,
         runtime_env::RuntimeEnvBuilder,
+        RecordBatchStream, SendableRecordBatchStream, TaskContext,
     },
     logical_expr::TableProviderFilterPushDown,
-    physical_plan::{union::UnionExec, ExecutionPlan},
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
+    physical_plan::{
+        execution_plan::{Boundedness, EmissionType},
+        union::UnionExec,
+        DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    },
     prelude::*,
     sql::sqlparser::{ast::visit_relations, dialect::GenericDialect, parser::Parser},
 };
+use futures::{future::BoxFuture, stream::Stream, FutureExt};
 use object_store::{path::Path, ObjectMeta};
 use pgrx::prelude::*;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::ControlFlow,
+    pin::Pin,
     sync::{mpsc, Arc},
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -190,8 +203,9 @@ fn metadata_cache(catalog: &Catalog) -> QueryCaches {
 }
 
 #[derive(Clone)]
-pub(crate) struct DeltaData {
-    pub(crate) batches: Vec<RecordBatch>,
+pub(crate) struct DeltaDescriptor {
+    pub(crate) table_id: i64,
+    pub(crate) qualified_delta: String,
 }
 
 #[derive(Clone)]
@@ -200,7 +214,7 @@ pub struct Catalog {
     pub(crate) segments: Arc<BTreeMap<Path, Segment>>,
     signature: Arc<CatalogSignature>,
     footer_bytes_read: u64,
-    deltas: Arc<BTreeMap<String, DeltaData>>,
+    deltas: Arc<BTreeMap<String, DeltaDescriptor>>,
 }
 
 impl Catalog {
@@ -281,7 +295,7 @@ struct DeltaCandidate {
 fn load_visible_deltas(
     client: &pgrx::spi::SpiClient<'_>,
     candidates: &BTreeMap<String, DeltaCandidate>,
-) -> Result<BTreeMap<String, DeltaData>> {
+) -> Result<BTreeMap<String, DeltaDescriptor>> {
     let mut deltas = BTreeMap::new();
     for (name, candidate) in candidates {
         let Some(qualified_delta) = candidate.qualified_delta.as_deref() else {
@@ -302,11 +316,13 @@ fn load_visible_deltas(
         if !has_rows {
             continue;
         }
-        let batches =
-            crate::ingest::fetch_delta_batches(client, candidate.table_id, qualified_delta)?;
-        if !batches.is_empty() {
-            deltas.insert(name.clone(), DeltaData { batches });
-        }
+        deltas.insert(
+            name.clone(),
+            DeltaDescriptor {
+                table_id: candidate.table_id,
+                qualified_delta: qualified_delta.to_owned(),
+            },
+        );
     }
     Ok(deltas)
 }
@@ -632,6 +648,16 @@ fn query_inner(sql: &str) -> Result<Output> {
         }
     }
     let _task = AbortOnDrop(handle);
+    struct DeltaCursors(HashMap<u64, crate::ingest::ActiveDeltaCursor>);
+    impl Drop for DeltaCursors {
+        fn drop(&mut self) {
+            for (_, cursor) in self.0.drain() {
+                crate::ingest::close_delta_cursor(cursor);
+            }
+        }
+    }
+    let mut delta_cursors = DeltaCursors(HashMap::new());
+    let mut next_cursor_id: u64 = 1;
     let mut read_bytes = metadata_bytes;
     let mut read_requests = 0;
     let mut read_service = std::time::Duration::ZERO;
@@ -657,7 +683,72 @@ fn query_inner(sql: &str) -> Result<Output> {
                 }
                 let _ = reply.send(result);
             }
+            Ok(Event::DeltaOpen {
+                table_id,
+                qualified_delta,
+                target_schema,
+                projection,
+                limit,
+                reply,
+            }) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                match crate::ingest::open_delta_cursor(
+                    table_id,
+                    &qualified_delta,
+                    target_schema,
+                    projection.as_deref(),
+                    limit,
+                ) {
+                    Ok(cursor) => {
+                        let cursor_id = next_cursor_id;
+                        next_cursor_id += 1;
+                        if reply.send(Ok(cursor_id)).is_ok() {
+                            delta_cursors.0.insert(cursor_id, cursor);
+                        } else {
+                            crate::ingest::close_delta_cursor(cursor);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e.to_string()));
+                    }
+                }
+            }
+            Ok(Event::DeltaNext { cursor_id, reply }) => {
+                if reply.is_closed() {
+                    if let Some(cursor) = delta_cursors.0.remove(&cursor_id) {
+                        crate::ingest::close_delta_cursor(cursor);
+                    }
+                    continue;
+                }
+                let result = match delta_cursors.0.get_mut(&cursor_id) {
+                    Some(cursor) => match crate::ingest::next_delta_batch(cursor) {
+                        Ok(Some(batch)) => Ok(Some(batch)),
+                        Ok(None) => {
+                            if let Some(cursor) = delta_cursors.0.remove(&cursor_id) {
+                                crate::ingest::close_delta_cursor(cursor);
+                            }
+                            Ok(None)
+                        }
+                        Err(e) => {
+                            if let Some(cursor) = delta_cursors.0.remove(&cursor_id) {
+                                crate::ingest::close_delta_cursor(cursor);
+                            }
+                            Err(e.to_string())
+                        }
+                    },
+                    None => Err("delta cursor closed".to_owned()),
+                };
+                let _ = reply.send(result);
+            }
+            Ok(Event::DeltaClose { cursor_id }) => {
+                if let Some(cursor) = delta_cursors.0.remove(&cursor_id) {
+                    crate::ingest::close_delta_cursor(cursor);
+                }
+            }
             Ok(Event::Complete(result)) => {
+                drop(delta_cursors);
                 let mut execution = result?;
                 execution
                     .phases_ms
@@ -776,10 +867,272 @@ enum PostOptimizeOutcome {
 }
 
 #[derive(Debug)]
+struct PgDeltaTableProvider {
+    schema: SchemaRef,
+    table_id: i64,
+    qualified_delta: String,
+    store: Arc<PgStore>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for PgDeltaTableProvider {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let projected_schema = project_schema(&self.schema, projection)?;
+        Ok(Arc::new(PgDeltaExec::new(
+            projected_schema,
+            self.table_id,
+            self.qualified_delta.clone(),
+            projection.cloned(),
+            limit,
+            self.store.clone(),
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct PgDeltaExec {
+    projected_schema: SchemaRef,
+    table_id: i64,
+    qualified_delta: String,
+    projection: Option<Vec<usize>>,
+    limit: Option<usize>,
+    store: Arc<PgStore>,
+    properties: Arc<PlanProperties>,
+}
+
+impl PgDeltaExec {
+    fn new(
+        projected_schema: SchemaRef,
+        table_id: i64,
+        qualified_delta: String,
+        projection: Option<Vec<usize>>,
+        limit: Option<usize>,
+        store: Arc<PgStore>,
+    ) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(projected_schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            projected_schema,
+            table_id,
+            qualified_delta,
+            projection,
+            limit,
+            store,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for PgDeltaExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match t {
+            DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
+                f,
+                "PgDeltaExec: table={}, projection={:?}, fetch={:?}",
+                self.qualified_delta, self.projection, self.limit
+            ),
+            DisplayFormatType::TreeRender => write!(f, "table={}", self.qualified_delta),
+        }
+    }
+}
+
+impl ExecutionPlan for PgDeltaExec {
+    fn name(&self) -> &str {
+        "PgDeltaExec"
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Plan(
+                "PgDeltaExec is a leaf node and takes no children".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.limit
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let merged = match (self.limit, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Some(Arc::new(Self::new(
+            self.projected_schema.clone(),
+            self.table_id,
+            self.qualified_delta.clone(),
+            self.projection.clone(),
+            merged,
+            self.store.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Execution(format!(
+                "invalid PgDeltaExec partition {partition}"
+            )));
+        }
+        let reservation = MemoryConsumer::new("PgDeltaExec").register(context.memory_pool());
+        let store = self.store.clone();
+        let table_id = self.table_id;
+        let qualified_delta = self.qualified_delta.clone();
+        let target_schema = self.projected_schema.clone();
+        let projection = self.projection.clone();
+        let limit = self.limit;
+        let opening = async move {
+            store
+                .open_delta(table_id, qualified_delta, target_schema, projection, limit)
+                .await
+        }
+        .boxed();
+        Ok(Box::pin(PgDeltaStream {
+            schema: self.projected_schema.clone(),
+            store: self.store.clone(),
+            reservation,
+            state: DeltaStreamState::Opening(opening),
+        }))
+    }
+}
+
+enum DeltaStreamState {
+    Opening(BoxFuture<'static, object_store::Result<u64>>),
+    Reading {
+        cursor_id: u64,
+        pending: Option<BoxFuture<'static, object_store::Result<Option<RecordBatch>>>>,
+    },
+    Closed,
+}
+
+struct PgDeltaStream {
+    schema: SchemaRef,
+    store: Arc<PgStore>,
+    reservation: MemoryReservation,
+    state: DeltaStreamState,
+}
+
+impl Drop for PgDeltaStream {
+    fn drop(&mut self) {
+        if let DeltaStreamState::Reading { cursor_id, .. } = self.state {
+            self.store.close_delta(cursor_id);
+        }
+    }
+}
+
+impl RecordBatchStream for PgDeltaStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+impl Stream for PgDeltaStream {
+    type Item = datafusion::common::Result<RecordBatch>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                DeltaStreamState::Closed => return Poll::Ready(None),
+                DeltaStreamState::Opening(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(cursor_id)) => {
+                        this.state = DeltaStreamState::Reading {
+                            cursor_id,
+                            pending: None,
+                        };
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.reservation.free();
+                        this.state = DeltaStreamState::Closed;
+                        return Poll::Ready(Some(Err(DataFusionError::External(Box::new(err)))));
+                    }
+                },
+                DeltaStreamState::Reading { cursor_id, pending } => {
+                    let id = *cursor_id;
+                    let fut = pending.get_or_insert_with(|| {
+                        let store = this.store.clone();
+                        async move { store.next_delta_batch(id).await }.boxed()
+                    });
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(Some(batch))) => {
+                            *pending = None;
+                            let bytes = batch.get_array_memory_size();
+                            if let Err(err) = this.reservation.try_resize(bytes) {
+                                this.reservation.free();
+                                this.store.close_delta(id);
+                                this.state = DeltaStreamState::Closed;
+                                return Poll::Ready(Some(Err(err)));
+                            }
+                            return Poll::Ready(Some(Ok(batch)));
+                        }
+                        Poll::Ready(Ok(None)) => {
+                            this.reservation.free();
+                            this.state = DeltaStreamState::Closed;
+                            return Poll::Ready(None);
+                        }
+                        Poll::Ready(Err(err)) => {
+                            this.reservation.free();
+                            this.store.close_delta(id);
+                            this.state = DeltaStreamState::Closed;
+                            return Poll::Ready(Some(Err(DataFusionError::External(Box::new(
+                                err,
+                            )))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct HybridTableProvider {
     schema: SchemaRef,
     listing: Arc<ListingTable>,
-    delta: Arc<MemTable>,
+    delta: Arc<dyn TableProvider>,
 }
 
 #[async_trait::async_trait]
@@ -820,12 +1173,20 @@ impl TableProvider for HybridTableProvider {
     }
 }
 
-fn align_batch_to_schema(
+pub(crate) fn align_batch_to_schema(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
 ) -> std::result::Result<RecordBatch, EngineError> {
     if batch.schema().fields().len() != target_schema.fields().len() {
         return Err("delta batch column count does not match Parquet schema".into());
+    }
+    if target_schema.fields().is_empty() {
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        return Ok(RecordBatch::try_new_with_options(
+            target_schema.clone(),
+            Vec::new(),
+            &options,
+        )?);
     }
     let mut columns = Vec::with_capacity(target_schema.fields().len());
     for (col, target_field) in batch.columns().iter().zip(target_schema.fields()) {
@@ -853,7 +1214,7 @@ fn align_batch_to_schema(
 
 async fn setup_session(
     names: Vec<String>,
-    deltas: &BTreeMap<String, DeltaData>,
+    deltas: &BTreeMap<String, DeltaDescriptor>,
     store: &Arc<PgStore>,
     options: &ExecutionOptions,
     metadata_cache: &QueryCaches,
@@ -908,6 +1269,7 @@ async fn setup_session(
             dyn datafusion::physical_optimizer::PhysicalOptimizerRule + Send + Sync,
         >];
     rules.extend(state.physical_optimizers().iter().cloned());
+    rules.push(Arc::new(RestoreOrderedScanPreserveOrder));
     let state = datafusion::execution::session_state::SessionStateBuilder::new_from_existing(state)
         .with_physical_optimizer_rules(rules)
         .build();
@@ -963,17 +1325,17 @@ async fn setup_session(
             )?
             .with_cache(Some(metadata_cache.statistics.clone())),
         );
-        let provider: Arc<dyn TableProvider> = if let Some(delta_data) = table_delta {
-            let aligned = delta_data
-                .batches
-                .iter()
-                .map(|batch| align_batch_to_schema(batch, &schema))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let delta_mem = Arc::new(MemTable::try_new(schema.clone(), vec![aligned])?);
+        let provider: Arc<dyn TableProvider> = if let Some(delta_desc) = table_delta {
+            let delta_provider: Arc<dyn TableProvider> = Arc::new(PgDeltaTableProvider {
+                schema: schema.clone(),
+                table_id: delta_desc.table_id,
+                qualified_delta: delta_desc.qualified_delta.clone(),
+                store: store.clone(),
+            });
             Arc::new(HybridTableProvider {
                 schema,
                 listing: table,
-                delta: delta_mem,
+                delta: delta_provider,
             })
         } else {
             table
@@ -1561,15 +1923,19 @@ async fn compile_and_execute_physical_plan(
             // the fresh SortExec nodes created by that rewrite. This is the
             // same order as DataFusion's final optimizer passes. Sort pushdown
             // alone leaves scans without the new sort's live pruning bounds.
-            let restored = ["PushdownSort", "FilterPushdown(Post)"]
-                .into_iter()
-                .try_fold(plan, |plan, name| {
-                    state
-                        .physical_optimizers()
-                        .iter()
-                        .find(|rule| rule.name() == name)
-                        .and_then(|rule| rule.optimize(plan, state.config_options()).ok())
-                });
+            let restored = [
+                "PushdownSort",
+                "FilterPushdown(Post)",
+                "RestoreOrderedScanPreserveOrder",
+            ]
+            .into_iter()
+            .try_fold(plan, |plan, name| {
+                state
+                    .physical_optimizers()
+                    .iter()
+                    .find(|rule| rule.name() == name)
+                    .and_then(|rule| rule.optimize(plan, state.config_options()).ok())
+            });
             match restored {
                 Some(plan) => plan,
                 None => {
@@ -1844,10 +2210,51 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for ValidateNullsLast
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct RestoreOrderedScanPreserveOrder;
+
+impl datafusion::physical_optimizer::PhysicalOptimizerRule for RestoreOrderedScanPreserveOrder {
+    fn optimize(
+        &self,
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
+
+        Ok(plan
+            .transform_up(|node| {
+                let Some(scan) = node.downcast_ref::<DataSourceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
+                    return Ok(Transformed::no(node));
+                };
+                if config.preserve_order || config.output_ordering.is_empty() {
+                    return Ok(Transformed::no(node));
+                }
+                let mut new_config = config.clone();
+                new_config.preserve_order = true;
+                Ok(Transformed::yes(Arc::new(
+                    scan.clone().with_data_source(Arc::new(new_config)),
+                )))
+            })?
+            .data)
+    }
+
+    fn name(&self) -> &str {
+        "RestoreOrderedScanPreserveOrder"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
 async fn execute(
     sql: &str,
     names: Vec<String>,
-    deltas: Arc<BTreeMap<String, DeltaData>>,
+    deltas: Arc<BTreeMap<String, DeltaDescriptor>>,
     store: Arc<PgStore>,
     options: ExecutionOptions,
     metadata_cache: QueryCaches,
@@ -1909,6 +2316,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use datafusion::datasource::MemTable;
     use datafusion::{
         arrow::{
             array::{
@@ -2179,5 +2587,305 @@ mod tests {
             .value(0);
         assert_eq!(empty_c, 2);
         assert_eq!(empty_s, 9);
+    }
+
+    #[tokio::test]
+    async fn pg_delta_exec_streams_projects_limits_enforces_memory_and_closes_on_drop() {
+        use datafusion::arrow::array::StringViewArray;
+        use futures::StreamExt;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("txt", DataType::Utf8View, true),
+        ]));
+        let (tx, rx) = mpsc::channel();
+        let store = Arc::new(PgStore {
+            segments: Arc::new(BTreeMap::new()),
+            sender: tx,
+        });
+
+        let observed_opens = Arc::new(std::sync::Mutex::new(Vec::<(
+            Option<Vec<usize>>,
+            Option<usize>,
+        )>::new()));
+        let observed_closes = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let fetches_per_cursor = Arc::new(std::sync::Mutex::new(HashMap::<u64, usize>::new()));
+
+        let opens_bg = observed_opens.clone();
+        let closes_bg = observed_closes.clone();
+        let fetches_bg = fetches_per_cursor.clone();
+        let backend = std::thread::spawn(move || {
+            let mut next_id = 1_u64;
+            let mut open_state: HashMap<
+                u64,
+                (SchemaRef, Option<Vec<usize>>, Option<usize>, usize),
+            > = HashMap::new();
+            while let Ok(event) = rx.recv() {
+                match event {
+                    Event::DeltaOpen {
+                        target_schema,
+                        projection,
+                        limit,
+                        reply,
+                        ..
+                    } => {
+                        let id = next_id;
+                        next_id += 1;
+                        opens_bg.lock().unwrap().push((projection.clone(), limit));
+                        open_state.insert(id, (target_schema, projection, limit, 0));
+                        let _ = reply.send(Ok(id));
+                    }
+                    Event::DeltaNext { cursor_id, reply } => {
+                        *fetches_bg.lock().unwrap().entry(cursor_id).or_default() += 1;
+                        let Some((target_schema, projection, limit, batch_idx)) =
+                            open_state.get_mut(&cursor_id)
+                        else {
+                            let _ = reply.send(Err("closed".into()));
+                            continue;
+                        };
+                        if *batch_idx >= 3 {
+                            open_state.remove(&cursor_id);
+                            let _ = reply.send(Ok(None));
+                            continue;
+                        }
+                        let base = (*batch_idx as i64) * 2;
+                        *batch_idx += 1;
+                        let mut cols: Vec<datafusion::arrow::array::ArrayRef> = Vec::new();
+                        let requested = projection.clone().unwrap_or_else(|| vec![0, 1]);
+                        let row_count = limit.map_or(2, |l| l.min(2));
+                        for idx in &requested {
+                            match idx {
+                                0 => {
+                                    let vals: Vec<Option<i64>> =
+                                        (0..row_count).map(|i| Some(base + i as i64 + 1)).collect();
+                                    cols.push(Arc::new(Int64Array::from(vals)));
+                                }
+                                1 => {
+                                    let vals: Vec<Option<&str>> = (0..row_count)
+                                        .map(|_| Some("wide-delta-payload"))
+                                        .collect();
+                                    cols.push(Arc::new(StringViewArray::from(vals)));
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let batch = if cols.is_empty() {
+                            RecordBatch::try_new_with_options(
+                                target_schema.clone(),
+                                Vec::new(),
+                                &RecordBatchOptions::new().with_row_count(Some(row_count)),
+                            )
+                            .unwrap()
+                        } else {
+                            RecordBatch::try_new(target_schema.clone(), cols).unwrap()
+                        };
+                        if let Some(rem) = limit {
+                            *rem = rem.saturating_sub(row_count);
+                            if *rem == 0 {
+                                *batch_idx = 3;
+                            }
+                        }
+                        let _ = reply.send(Ok(Some(batch)));
+                    }
+                    Event::DeltaClose { cursor_id } => {
+                        open_state.remove(&cursor_id);
+                        closes_bg.lock().unwrap().push(cursor_id);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let ctx = SessionContext::new();
+        let provider: Arc<dyn TableProvider> = Arc::new(PgDeltaTableProvider {
+            schema: schema.clone(),
+            table_id: 1,
+            qualified_delta: "lamina.\"_delta_1\"".to_owned(),
+            store: store.clone(),
+        });
+        ctx.register_table("delta_tbl", provider).unwrap();
+
+        // 1. Projection + LIMIT pushdown: only column [0] and limit=1, early drop sends DeltaClose or closes on EOF.
+        let limited = ctx
+            .sql("SELECT id FROM delta_tbl LIMIT 1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(limited[0].num_rows(), 1);
+        assert_eq!(limited[0].num_columns(), 1);
+
+        // 2. Empty projection COUNT(*) fetches 0 columns across all 3 batches (2 + 2 + 2 = 6).
+        let counted = ctx
+            .sql("SELECT COUNT(*) AS n FROM delta_tbl")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let n = counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(n, 6);
+
+        // 3. Self-join opens two independent cursor IDs and finishes cleanly.
+        let self_joined = ctx
+            .sql("SELECT COUNT(*) AS n FROM delta_tbl a JOIN delta_tbl b ON a.id = b.id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let jn = self_joined[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(jn, 6);
+
+        // 4. Direct early stream drop after 1st batch sends DeltaClose without fetching batches 2 and 3.
+        let exec = PgDeltaExec::new(
+            schema.clone(),
+            1,
+            "lamina.\"_delta_1\"".to_owned(),
+            None,
+            None,
+            store.clone(),
+        );
+        let task_ctx = ctx.task_ctx();
+        let mut stream = exec.execute(0, task_ctx).unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), 2);
+        drop(stream);
+        tokio::task::yield_now().await;
+
+        // 5. MemoryPool exhaustion fails cleanly when batch array memory exceeds pool budget.
+        let tight_rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(8)))
+            .build_arc()
+            .unwrap();
+        let tight_ctx = SessionContext::new_with_config_rt(SessionConfig::new(), tight_rt);
+        let mut tight_stream = exec.execute(0, tight_ctx.task_ctx()).unwrap();
+        let mem_err = tight_stream.next().await.unwrap().unwrap_err();
+        assert!(
+            mem_err
+                .to_string()
+                .to_lowercase()
+                .contains("resources exhausted")
+                || mem_err.to_string().to_lowercase().contains("memory"),
+            "unexpected memory pool error: {mem_err}"
+        );
+        drop(tight_stream);
+
+        drop(exec);
+        drop(ctx);
+        drop(tight_ctx);
+        drop(store);
+        backend.join().unwrap();
+
+        let opens = observed_opens.lock().unwrap();
+        assert!(
+            opens.contains(&(Some(vec![0]), Some(1))),
+            "missing projection+limit open: {opens:?}"
+        );
+        assert!(
+            opens
+                .iter()
+                .any(|(p, _)| p.as_ref().is_some_and(|v| v.is_empty())),
+            "missing empty COUNT(*) projection: {opens:?}"
+        );
+        assert!(
+            !observed_closes.lock().unwrap().is_empty(),
+            "expected DeltaClose on early stream drop"
+        );
+    }
+
+    #[test]
+    fn restore_ordered_scan_preserve_order_blocks_work_stealing_on_ordered_scans() {
+        use datafusion::{
+            arrow::{
+                compute::SortOptions,
+                datatypes::{Field, Schema},
+            },
+            config::ConfigOptions,
+            datasource::{
+                listing::PartitionedFile,
+                object_store::ObjectStoreUrl,
+                physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource},
+            },
+            physical_expr::{expressions::Column as PhysColumn, LexOrdering, PhysicalSortExpr},
+            physical_optimizer::PhysicalOptimizerRule,
+        };
+        use datafusion_datasource::{source::DataSource, source::DataSourceExec};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let source = Arc::new(ParquetSource::new(schema));
+        let sort_expr = PhysicalSortExpr::new(
+            Arc::new(PhysColumn::new("k", 0)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        );
+        let ordering = LexOrdering::new(vec![sort_expr]).unwrap();
+
+        let ordered_config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source.clone())
+                .with_file_groups(vec![
+                    FileGroup::new(vec![PartitionedFile::new("0.parquet", 100)]),
+                    FileGroup::new(vec![PartitionedFile::new("1.parquet", 100)]),
+                ])
+                .with_output_ordering(vec![ordering])
+                .build();
+        let ordered_exec: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(ordered_config);
+        // Simulate LimitPushdown clearing preserve_order on an ordered scan.
+        let corrupted = ordered_exec.with_preserve_order(false).unwrap();
+        let corrupted_scan = corrupted.downcast_ref::<DataSourceExec>().unwrap();
+        let corrupted_cfg = corrupted_scan
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .unwrap();
+        assert!(!corrupted_cfg.preserve_order);
+        assert!(corrupted_cfg
+            .create_sibling_state(&ConfigOptions::default())
+            .is_some());
+
+        let restored = RestoreOrderedScanPreserveOrder
+            .optimize(corrupted, &ConfigOptions::default())
+            .unwrap();
+        let restored_scan = restored.downcast_ref::<DataSourceExec>().unwrap();
+        let restored_cfg = restored_scan
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .unwrap();
+        assert!(restored_cfg.preserve_order);
+        assert!(restored_cfg
+            .create_sibling_state(&ConfigOptions::default())
+            .is_none());
+
+        // Unordered scans must retain preserve_order = false for work-stealing.
+        let unordered_config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file_groups(vec![
+                    FileGroup::new(vec![PartitionedFile::new("0.parquet", 100)]),
+                    FileGroup::new(vec![PartitionedFile::new("1.parquet", 100)]),
+                ])
+                .build();
+        let unordered_exec: Arc<dyn ExecutionPlan> =
+            DataSourceExec::from_data_source(unordered_config);
+        let unordered_after = RestoreOrderedScanPreserveOrder
+            .optimize(unordered_exec, &ConfigOptions::default())
+            .unwrap();
+        let unordered_scan = unordered_after.downcast_ref::<DataSourceExec>().unwrap();
+        let unordered_cfg = unordered_scan
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .unwrap();
+        assert!(!unordered_cfg.preserve_order);
     }
 }
