@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PG_BIN=${PG_BIN:-/opt/homebrew/opt/postgresql@17/bin}
+if [[ -z "${PG_BIN:-}" ]]; then
+  if [[ -x /usr/lib/postgresql/17/bin/psql ]]; then
+    PG_BIN=/usr/lib/postgresql/17/bin
+  elif [[ -x /opt/homebrew/opt/postgresql@17/bin/psql ]]; then
+    PG_BIN=/opt/homebrew/opt/postgresql@17/bin
+  else
+    PG_BIN=$(dirname "$(command -v psql)")
+  fi
+fi
+export PG_BIN
 export PGHOST="$ROOT/.local/socket" PGPORT=55437 PGUSER=postgres
 PSQL=("$PG_BIN/psql" -XAtq -v ON_ERROR_STOP=1 -d pg_lamina_test)
 

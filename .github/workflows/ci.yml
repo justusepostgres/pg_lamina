@@ -11,9 +11,115 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
-  build:
-    name: Build and test PostgreSQL 17 / ARM64
-    runs-on: ubuntu-24.04-arm
+  native-ubuntu:
+    name: Native Ubuntu 24.04 / PG17 (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release metadata
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 ci/test-release-version.py
+          if [[ "$REF_TYPE" == tag ]]; then
+            python3 ci/release-version.py "$REF_NAME"
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+      - name: Install PostgreSQL 17 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg clang libclang-dev pkg-config libssl-dev build-essential python3
+          sudo install -d -m 0755 /usr/share/keyrings
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/keyrings/postgresql.asc
+          echo 'deb [signed-by=/usr/share/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            postgresql-17 postgresql-server-dev-17
+          sudo systemctl stop postgresql || true
+          sudo systemctl disable postgresql || true
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-${{ matrix.arch }}
+      - name: Format and build release extension
+        env:
+          PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/17/bin/pg_config
+        run: |
+          cargo fmt --all -- --check
+          cargo build --release --locked
+      - name: Install and run integration and recovery tests
+        run: |
+          sudo env PGRX_PG_CONFIG_PATH=/usr/lib/postgresql/17/bin/pg_config bash scripts/install-local.sh
+          PG_BIN=/usr/lib/postgresql/17/bin bash ci/test.sh
+      - name: Package Ubuntu 24.04 tarball and smoke-test install
+        env:
+          ARCH: ${{ matrix.arch }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF_TYPE" == tag ]]; then
+            export RELEASE_TAG="$REF_NAME"
+          fi
+          bash ci/package-ubuntu.sh
+
+          sudo rm -f /usr/lib/postgresql/17/lib/pg_lamina.so /usr/share/postgresql/17/extension/pg_lamina*
+          smoke_dir="$RUNNER_TEMP/lamina-tarball-smoke-${{ matrix.arch }}"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir/extract" "$smoke_dir/socket"
+          tar -xzf release-artifacts/pg_lamina-v*-pg17-ubuntu24.04-${{ matrix.arch }}.tar.gz -C "$smoke_dir/extract"
+          pkg_root=$(find "$smoke_dir/extract" -mindepth 1 -maxdepth 1 -type d)
+          ldd "$pkg_root/lib/pg_lamina.so"
+          ! ldd "$pkg_root/lib/pg_lamina.so" | grep -q 'not found'
+          sudo bash "$pkg_root/install.sh"
+
+          /usr/lib/postgresql/17/bin/initdb -D "$smoke_dir/pgdata" -U postgres --auth-local=trust --auth-host=reject
+          trap '/usr/lib/postgresql/17/bin/pg_ctl -D "$smoke_dir/pgdata" -m immediate -w stop || true' EXIT
+          /usr/lib/postgresql/17/bin/pg_ctl -D "$smoke_dir/pgdata" -o "-k $smoke_dir/socket -c listen_addresses=" -w start
+          /usr/lib/postgresql/17/bin/psql -h "$smoke_dir/socket" -U postgres -d postgres -XAtq -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE EXTENSION pg_lamina;
+          CREATE TABLE tarball_smoke(id bigint);
+          INSERT INTO tarball_smoke VALUES (1), (2);
+          SELECT lamina.convert_table('tarball_smoke', 'tarball_smoke');
+          DO $$ BEGIN
+            ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM tarball_smoke') q) = '2';
+          END $$;
+          SQL
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu24.04-${{ matrix.arch }}-tarball
+          path: |
+            release-artifacts/pg_lamina-v*-pg17-ubuntu24.04-${{ matrix.arch }}.tar.gz
+            release-artifacts/pg_lamina-v*-pg17-ubuntu24.04-${{ matrix.arch }}.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  container:
+    name: Container PG17 (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -36,40 +142,42 @@ jobs:
         with:
           context: .
           file: packaging/Dockerfile
-          platforms: linux/arm64
+          platforms: ${{ matrix.platform }}
           load: true
-          tags: pg-lamina-ci:${{ github.sha }}
+          tags: pg-lamina-ci:${{ github.sha }}-${{ matrix.arch }}
           build-args: |
             REVISION=${{ github.sha }}
             VERSION=${{ github.ref_name }}
-          cache-from: type=gha,scope=pg17-arm64
-          cache-to: type=gha,mode=max,scope=pg17-arm64
+          cache-from: type=gha,scope=pg17-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=pg17-${{ matrix.arch }}
       - name: Verify final runtime image
         env:
-          IMAGE: pg-lamina-ci:${{ github.sha }}
+          IMAGE: pg-lamina-ci:${{ github.sha }}-${{ matrix.arch }}
         run: bash ci/smoke-image.sh "$IMAGE"
       - name: Export tested image
         if: startsWith(github.ref, 'refs/tags/')
         env:
-          IMAGE: pg-lamina-ci:${{ github.sha }}
+          IMAGE: pg-lamina-ci:${{ github.sha }}-${{ matrix.arch }}
         run: |
           mkdir -p release-artifacts
-          docker save "$IMAGE" | gzip > release-artifacts/image.tar.gz
+          docker save "$IMAGE" | gzip > release-artifacts/image-${{ matrix.arch }}.tar.gz
           cd release-artifacts
-          sha256sum image.tar.gz > SHA256SUMS
+          sha256sum image-${{ matrix.arch }}.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          name: tested-arm64-image
-          path: release-artifacts/
+          name: tested-${{ matrix.arch }}-image
+          path: |
+            release-artifacts/image-${{ matrix.arch }}.tar.gz
+            release-artifacts/SHA256SUMS
           retention-days: 7
           if-no-files-found: error
 
   release:
     name: Publish tested prerelease or release
-    needs: build
+    needs: [native-ubuntu, container]
     if: startsWith(github.ref, 'refs/tags/') && github.event_name == 'push'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -78,15 +186,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: ubuntu24.04-amd64-tarball
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: ubuntu24.04-arm64-tarball
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-amd64-image
+          path: release-images/amd64
       - uses: actions/download-artifact@v4
         with:
           name: tested-arm64-image
-          path: release-artifacts
-      - name: Verify and load tested image
+          path: release-images/arm64
+      - name: Prepare combined tarball SHA256SUMS and load tested images
         run: |
-          cd release-artifacts
-          sha256sum --check SHA256SUMS
-          gunzip -c image.tar.gz | docker load
+          (
+            cd release-artifacts
+            for f in *.tar.gz.sha256; do
+              sha256sum --check "$f"
+            done
+            cat *.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          )
+          (cd release-images/amd64 && sha256sum --check SHA256SUMS && gunzip -c image-amd64.tar.gz | docker load)
+          (cd release-images/arm64 && sha256sum --check SHA256SUMS && gunzip -c image-arm64.tar.gz | docker load)
       - name: Log in to GHCR
         env:
           GH_TOKEN: ${{ github.token }}

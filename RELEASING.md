@@ -2,60 +2,78 @@
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on pull requests, pushes to `main`, and manual
-workflow dispatches. It builds a Linux ARM64 PostgreSQL 17 image directly from
-the checked-out source with locked Cargo dependencies. Formatting, compilation,
-integration tests, crash recovery, logical backup/restore, streaming replication,
-promotion, and a smoke test of the final container must pass.
+`.github/workflows/ci.yml` runs on pull requests, pushes to `main`, tag pushes (`v*`),
+and manual workflow dispatches across both `x86_64` (`amd64`, `ubuntu-24.04`) and
+`aarch64` (`arm64`, `ubuntu-24.04-arm`):
 
-The final container uses the digest-pinned CloudNativePG PostgreSQL base. Build
-tools are confined to the build stage. The runtime image contains the extension
-library and SQL files and runs as the base image's PostgreSQL user.
+- **`native-ubuntu` (`amd64` and `arm64`)**: Installs PostgreSQL 17 from PGDG
+  `noble-pgdg`, validates formatting and release compilation (`--locked`), runs
+  `ci/test.sh` (Rust unit tests, SQL integration tests, snapshot tests, crash recovery,
+  logical backup/restore, and streaming replication/promotion), packages
+  `pg_lamina-v<version>-pg17-ubuntu24.04-<arch>.tar.gz` via `ci/package-ubuntu.sh`,
+  checks `ldd` shared library dependencies, and smoke-tests installing from the tarball.
+- **`container` (`linux/amd64` and `linux/arm64`)**: Builds `packaging/Dockerfile`
+  against the multi-arch CloudNativePG PostgreSQL 17 Bookworm base image (running
+  `ci/test.sh` in the build stage) and validates the runtime image with
+  `ci/smoke-image.sh`. Build tools remain confined to the build stage; the runtime
+  image runs as the base image's PostgreSQL user.
 
-## Publish a release candidate
+## Publish a release or release candidate
 
-1. Merge the intended code into `main` and wait for CI to pass.
-2. Confirm `Cargo.toml` and `pg_lamina.control` agree on the base version.
-3. Create and push an annotated tag from that tested commit:
+1. Merge the intended code into `main` and wait for all `native-ubuntu` and `container`
+   CI jobs to pass.
+2. Confirm `LICENSE` exists and `Cargo.toml` (`version`, `license`) agrees with
+   `pg_lamina.control` (`default_version`).
+3. Create and push an annotated tag from that tested commit on `origin/main`:
 
    ```sh
-   git tag -a v0.2.0-rc.1 -m "pg_lamina 0.2.0 release candidate 1"
-   git push origin v0.2.0-rc.1
+   git tag -a v0.2.0 -m "pg_lamina 0.2.0"
+   git push origin v0.2.0
    ```
 
-4. The tag workflow rebuilds and tests that source, then transfers the tested
-   image to a separate publishing job. It verifies the transfer checksum before
-   publishing `ghcr.io/justusepostgres/pg_lamina:0.2.0-rc.1-pg17`.
-5. Confirm the GitHub prerelease includes the image digest and extension checksum.
-   Use the digest for deployment. A tag appearing in Git is not evidence of a
-   successful release; the publishing job and GitHub release must also exist.
+   For a release candidate, use `v0.2.0-rc.1` instead.
+4. The tag workflow rebuilds and tests both native Ubuntu 24.04 architectures and both
+   container architectures, verifies tarball and image transfer checksums in the
+   `release` job, publishes per-arch GHCR images plus the multi-arch manifest
+   `ghcr.io/justusepostgres/pg_lamina:<version>-pg17`, and attaches:
+   - `pg_lamina-v<version>-pg17-ubuntu24.04-amd64.tar.gz`
+   - `pg_lamina-v<version>-pg17-ubuntu24.04-arm64.tar.gz`
+   - `SHA256SUMS`
+   - `image.txt` (multi-arch manifest and pinned per-arch digests)
+   - `extension-sha256.txt` (`amd64` and `arm64` `pg_lamina.so` checksums)
+5. Confirm the GitHub release (or prerelease for `-rc.N`) is published with all assets.
+   A tag appearing in Git is not evidence of a successful release; the `release` job and
+   GitHub release assets must also exist.
 
 Tags must match `vX.Y.Z` or `vX.Y.Z-rc.N`, agree with the source's base version,
-and point to a commit in `main`. RC releases never update `latest`. Stable tags
-use the same validation path. Published version tags must not be moved or reused
-for different images; create a new RC instead. Release reruns only reuse an
-existing image when its configuration digest matches the tested image.
+and point to a commit in `main`. RC releases are marked prerelease and never update
+`latest`. Published version tags must not be moved or reused for different artifacts;
+bump the patch version or create a new RC instead.
 
 ## Repository setup
 
 Enable GitHub Actions. The publishing job uses `GITHUB_TOKEN` with
-`packages: write` and `contents: write`; pull-request builds have read-only
-permissions and do not log in to GHCR. If the package was originally created
+`packages: write` and `contents: write`; pull-request and branch builds have read-only
+permissions and do not log in to GHCR. If the GHCR package was originally created
 manually, grant this repository Actions access under the package settings.
-Package visibility is configured in GHCR; publication does not change it.
+GHCR package visibility is configured in GitHub Package Settings; workflow publication
+does not change it.
 
-Only ARM64 images are currently built. AMD64 requires its own native build and
-test job before adding a multi-platform manifest. This pipeline does not run
-ClickBench or certify CloudNativePG failover/PITR at scale.
+This pipeline does not run ClickBench or certify CloudNativePG failover/PITR at scale.
 
 ## Local checks
 
 ```sh
 python3 ci/test-release-version.py
 cargo fmt --all -- --check
+
+# Native Ubuntu 24.04 build, test, and tarball check
+PGRX_PG_CONFIG_PATH=/usr/lib/postgresql/17/bin/pg_config cargo build --release --locked
+sudo env PGRX_PG_CONFIG_PATH=/usr/lib/postgresql/17/bin/pg_config bash scripts/install-local.sh
+PG_BIN=/usr/lib/postgresql/17/bin bash ci/test.sh
+bash ci/package-ubuntu.sh
+
+# Container build and smoke check (for host architecture)
 docker build -f packaging/Dockerfile -t pg-lamina-local .
 bash ci/smoke-image.sh pg-lamina-local
 ```
-
-Run the image build on ARM64. The Docker build runs database tests in its isolated
-build stage and does not connect to a developer's PostgreSQL instance.
