@@ -1,5 +1,5 @@
 {
-  "status": "uploaded and registry layer independently verified; CNPG rollout pending",
+  "status": "uploaded and registry verified; CNPG primary and replica rollout, existing-data, engine and cache checks passed",
   "platform": "linux/arm64",
   "postgres_major": 17,
   "extension_sha256": "35e68b7146b64acdec90b46d28c6100af39d944843c81840d79a08f01aa10327",
@@ -27,5 +27,6 @@
     "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
   },
   "upload_log": ".local/cnpg-limited-scan-push-v1.log",
-  "validation_manifest": "benchmarks/builds/datafusion55/limited-scan-pg-v1.json"
+  "validation_manifest": "benchmarks/builds/datafusion55/limited-scan-pg-v1.json",
+  "cnpg_evidence": "benchmarks/cnpg/summary-v9.json"
 }

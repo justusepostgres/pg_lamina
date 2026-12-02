@@ -7,7 +7,7 @@ metadata:
   namespace: pg-analytics-cnpg-test
 spec:
   instances: 2
-  imageName: ghcr.io/justusepostgres/pg_lamina:17.11-packed-sort-5353ddc2@sha256:498b1b631162d126d67da2ec6cc7a2076acd3d5d079fdc4e7797fe8ba3751ffa
+  imageName: ghcr.io/justusepostgres/pg_lamina:17.11-q10-pair-runs-0fde3c06@sha256:ae0ab480e409980e27b18a792a3fdc9b403341b8ff3e86c383d0b76522681881
   imagePullSecrets:
     - name: registry-pull
   primaryUpdateStrategy: supervised

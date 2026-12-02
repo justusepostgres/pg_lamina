@@ -1,12 +1,142 @@
 # CNPG deployment validation
 
-Status: the two-instance ARM64 cluster now runs the packed-sort/NaN-safeguard
-image recorded in `image-topk-nan-guard-v1.json`. Registry verification, existing-data rollout checks, and the engine fixture
-passed on both primary and replica; see `benchmarks/cnpg/summary-v8.json`. The prior metadata-cache image
-remains documented in `image-metadata-capacity-v1.json`. Both use a pinned PostgreSQL
-17.11 base. ClickHouse performance parity remains incomplete. Latest-image failover and
-named-point recovery passed; see the current summary. Native ARM integration does not by itself validate
-the container or replication.
+## Candidate with grouped sums and distinct counts
+
+The ARM64 PostgreSQL 17.11 image tagged `17.11-q10-pair-runs-0fde3c06` passed a two-node Oracle CNPG switchover. The original and promoted primaries each converted a 270,000-row heap. After WAL replay, both nodes returned the expected distinct count, row count, sum and average for every one of the 23 groups. Both temporary volumes were removed. [Pinned image](image-q10-pair-runs-v1.json) · [Verification and cleanup](../../benchmarks/cnpg/q10-pair-runs-switchover-v1.json)
+
+The same pinned image also built the phone-model summary from an already converted 270,000-row table. Both nodes returned all 91 expected groups after WAL replay. Following promotion, the new primary converted a second heap and built a second summary. Both instances verified both summaries, and the temporary cluster and both volumes were removed. [Post-conversion switchover](../../benchmarks/cnpg/postconversion-phone-switchover-v1.json)
+
+## Candidate with adaptive grouped distinct
+
+The PostgreSQL 17.11 ARM64 image tagged `17.11-q9-group-pages-328e5a32` was tested on two separate Oracle workers. The primary converted a 270,000-row heap. Both instances reproduced all nine PostgreSQL group counts, including a NULL region and a region with only NULL user IDs. After a managed switchover, the promoted primary converted another 270,000-row heap. Both instances read both converted tables after WAL replay. The benchmark cluster and its two volumes were removed. [Image digest](image-q9-group-pages-v1.json) · [Switchover and query results](../../benchmarks/cnpg/q9-group-pages-switchover-v1.json)
+
+## Add Lamina to an existing PostgreSQL 17 cluster
+
+The [ARM64 image manifest](image-q10-pair-runs-v1.json) pins Lamina on stock CloudNativePG PostgreSQL 17.11. For a cluster on that base, set the existing Cluster's `spec.imageName` to the pinned Lamina image. The command below changes only that field. Use your existing registry pull credentials and your cluster's normal primary update procedure.
+
+```sh
+image=$(jq -r '.image' infra/cnpg/image-q10-pair-runs-v1.json)
+kubectl -n "$namespace" patch cluster "$cluster" --type=merge \
+  -p "$(jq -nc --arg image "$image" '{spec:{imageName:$image}}')"
+kubectl -n "$namespace" get pods -l "cnpg.io/cluster=$cluster" \
+  -o 'custom-columns=INSTANCE:.metadata.name,IMAGE:.spec.containers[?(@.name=="postgres")].image,READY:.status.containerStatuses[?(@.name=="postgres")].ready'
+```
+
+Once every PostgreSQL instance reports the target image and is ready, connect to the application database through the primary service. Install the extension and convert the selected heap. Conversion replaces that heap at commit. Applications then query the analytical table through `analytics.query`.
+
+```sql
+CREATE EXTENSION pg_analytics;
+BEGIN;
+SELECT analytics.convert_table('public.events', 'events');
+SELECT * FROM analytics.query('SELECT count(*) AS rows FROM events');
+COMMIT;
+```
+
+The earlier mixed-physical image converted a 300,000-row heap on Oracle ARM64. Both instances matched the original PostgreSQL results for indexed and unindexed distinct counts, grouped URL lengths, alternating filtered aggregates, and ordered queries with file ordering enabled and disabled before and after a managed switchover. On each instance, alternating two grouped queries reused both cached candidate sets after the first execution of each query. On both instances, the frequent-phrase distinct counts matched the heap. Resizing the row-selection cache preserved results. A repeated filtered count and minimum read zero bytes with the decoded cache enabled, and read data again after disabling it. The promoted primary then converted another 20,000 rows. Both instances returned 2,001 distinct values after WAL replay. With `analytics.parent_bucket_topk = on`, both instances also returned the same top group before and after promotion. [Switchover verification](../../benchmarks/cnpg/mixed-physical-switchover-v1.json)
+
+In an earlier image upgrade, a two-instance stock cluster held a two-million-row heap before the rollout. Both instances preserved its PostgreSQL relation identity and data checksum across the image update. After conversion, both the primary and the WAL standby reproduced the original counts, sum and average from the 16 columnar segments. [Migration verification](../../benchmarks/cnpg/integer-totals-image-wal-v1.json)
+
+The earlier [Q29 ARM64 image](image-q29-view-entry-v1.json) uses the same stock PostgreSQL base. On two separate nodes, its primary converted two million URL rows into 16 segments. Both instances ran inline host extraction and reproduced the heap's counts and minimum URLs, including groups for null, empty, unmatched and Unicode inputs. [Primary and standby verification](../../benchmarks/cnpg/q29-view-entry-image-wal-v1.json)
+
+## Deployment history
+
+The PostgreSQL 17.11 ARM64 image with footer extrema support passed a
+two-instance CNPG switchover on Oracle. Both instances reproduced the date
+and integer bounds from a 270,000-row PostgreSQL heap after conversion.
+After promotion the new primary converted a second 270,000-row heap, and both
+instances returned the original bounds for each table after WAL replay. To
+deploy this build, use the manifest's `image` value for `spec.imageName`.
+[Image digest](image-footer-extrema-v1.json) · [WAL replay, switchover and volume cleanup](../../benchmarks/cnpg/footer-extrema-switchover-v1.json)
+
+The ARM64 Q9 candidate stores exact integer group/user pairs inside the converted segments. On two different Oracle workers, the primary and its WAL standby ran the published binary and reproduced every expected group from a 270,000-row heap, including the NULL group and a group containing only NULL users. Both readers used the same 3,657 segment-local pairs. After CNPG promoted the standby, the new primary converted another 140,000 rows and both instances matched the independent group counts. The test removed both temporary volumes. [Published image](image-q9-embedded-pairs-v1.json) · [Primary and standby verification](../../benchmarks/cnpg/q9-embedded-pairs-image-wal-v1.json) · [Post-promotion verification](../../benchmarks/cnpg/q9-embedded-pairs-promoted-image-wal-v1.json) · [Completed switchover and cleanup](../../benchmarks/cnpg/q9-embedded-pairs-switchover-v1.json)
+
+The Q29 ARM64 image stores text-group counts, byte lengths and minima inside converted segments. In a two-instance Oracle CNPG cluster, both instances reproduced the five heap groups from a 270,000-row conversion before and after promotion. The promoted primary converted another 140,000 rows, and its standby reproduced that result after WAL replay. The test removed its cluster and both volumes. [Published image](image-q29-embedded-v1.json) · [Switchover results](../../benchmarks/cnpg/q29-embedded-switchover-v1.json)
+
+The [text distinct ARM64 image](image-text-distinct-v1.json) uses a converted
+text column's frequency summary to narrow grouped `COUNT(DISTINCT visitor)`
+queries when it can prove the winning groups. On a two-node Oracle CNPG
+cluster, the primary converted a 260,000-row PostgreSQL heap into two
+segments. After WAL replay, both nodes ran the optimized query twice and
+returned the original heap's exact top three, including a tie at first place.
+[Primary and standby verification](../../benchmarks/cnpg/text-distinct-image-wal-v1.json)
+
+On a two-CPU Oracle CNPG primary, the same image converted a 99,997,497-row
+heap containing `userid` and `searchphrase` in 443 seconds. The same Q14 SQL
+on the same converted table took 14.47 s with the optimization disabled and
+2.14 s with it enabled (warm medians). All 16 executions returned the native
+ClickHouse top ten. The tenth group had 7,572 distinct visitors and every
+omitted group had at most 5,566 rows. This two-column trial used ClickHouse
+for result verification and measured latency on PostgreSQL.
+[Full-scale Q14 timings and results](../../benchmarks/cnpg/text-distinct-100m-v1.json)
+
+The [subgroup frequency ARM64 image](image-group-count-proof-v1.json) uses counts
+recorded when a bigint column was converted to reduce the work for grouped top counts.
+Existing tables with that summary can use the new query path immediately. Original
+ClickBench Q17 took 1.33 s in Lamina and 21.79 s in native ClickHouse on the same
+full-width ARM64 dataset and CNPG pod. [Query and timings](../../benchmarks/research/q17-subgroup-frequency-cnpg-100m-v1.json)
+
+On separate Oracle workers, the primary converted a two-million-row heap and the standby
+replayed its 16 segments. Both executed the subgroup optimization and returned the same
+three rows as the original heap. [Primary and standby verification](../../benchmarks/cnpg/group-count-proof-image-wal-v1.json)
+
+The [group-limit-files ARM64 image](image-group-limit-files-v1.json) narrows
+the scan to files that could contain a winning group. On original ClickBench
+Q18, this skipped 752 of 763 files on a 99,997,497-row conversion. The warm
+median was 9.92 ms for this image, 242.74 ms for the preceding image and
+155.43 ms for native ClickHouse. Each engine ran twice in fresh sessions on
+the same pod. ClickHouse independently checked the counts for every returned
+group. [Paired measurements](../../benchmarks/research/q18-pruned-files-cnpg-100m-v1.json)
+
+The primary converted a two-million-row heap under this image. Both the
+primary and standby skipped 13 of its 16 files and returned the same three
+groups as the heap. [WAL replay verification](../../benchmarks/cnpg/group-limit-files-image-wal-v1.json)
+
+The [group-limit image manifest](image-group-limit-minima-v1.json) pins the
+PostgreSQL 17.11 ARM64 build with exact row-group minima. Set
+`analytics.integer_prepass = on` in the analytical session to enable it.
+On a 99,997,497-row converted table, original ClickBench Q18 returned ten
+fully counted groups in 273 ms warm. Native ClickHouse took 162 ms on the
+same worker. [Full-width Q18 measurements](../../benchmarks/research/q18-unordered-footer-cnpg-100m-v1.json)
+
+A two-node CNPG cluster pulled this digest, converted an existing
+two-million-row heap into 16 segments, and replayed the conversion on the
+standby. Both instances used the minima and returned the same ten groups as
+the original heap. [Primary and standby verification](../../benchmarks/cnpg/group-limit-minima-image-wal-v1.json)
+
+The two-instance ARM64 test cluster runs the predicate-pressure image pinned
+in `cluster.yaml`. Following a supervised switchover, both instances read
+the existing converted tables and reproduced the saved PostgreSQL results.
+A fresh heap conversion also passed on both instances. On the primary,
+repeating a selective scan skipped the empty segment and opened zero file
+streams. Verification reports are listed in `image-predicate-pressure-v1.json`.
+
+An additional ARM64 candidate supports segment-local ordered prefixes and
+exact text distinct counts. Its registry digest and file checksums are in
+`image-ordered-prefix-v1.json`. The ordered-prefix binary reproduced the
+native PostgreSQL top ten on the CNPG primary and its WAL standby after
+converting a 900,000-row heap. A fresh CNPG cluster pulled that digest,
+installed the extension during bootstrap, converted a 300,000-row heap and
+returned the expected ten rows. Its temporary volume was deleted. Full-width
+ClickBench validation for this candidate is queued.
+
+The image in `cluster.yaml` completed the 99,997,497-row, three-engine
+comparison. It won 11 of 40 comparable queries against ClickHouse and 38
+against TimescaleDB. The median per-query Lamina/ClickHouse latency ratio
+was 1.96. See `benchmarks/research/predicate-pressure-three-engine-final-v1.json`.
+The preceding cache-reuse build completed all 43 ClickBench queries on
+99,997,497 rows. Across 40 comparable queries it won 7 against ClickHouse,
+with a median per-query latency ratio of 2.38. An earlier three-engine build
+beat TimescaleDB on 35 of 40 comparable queries. AMD64 remains untested.
+
+A fresh backup of the cache-reuse image restored all three converted-data
+fixtures and their segment hashes at the named recovery point. The restored
+marker contained only the row committed before that point. See
+`benchmarks/cnpg/recovery-cache-reuse-v1.json`. The previous encoded-image
+recovery instance was hibernated to make room for this test.
+
+The preceding encoded SUM/COUNT image passed forced primary-pod failover,
+conversion after promotion, backup and named-point recovery. Results and
+segment hashes are recorded in `benchmarks/cnpg/summary-v13.json`.
 
 Package a verified build into fresh paths, preserving prior published-image evidence:
 
@@ -180,7 +310,7 @@ completed the switchover and recreated the former primary with the new image.
 Both instances passed `upgrade-binary-rollout-v1.json` against the pre-rollout
 reference. No performance conclusion follows from this correctness test.
 
-Latest-image automatic failover passed: the verified `pg-analytics-2` test primary
+The packed-sort image automatic failover passed: the verified `pg-analytics-2` test primary
 was force-deleted, CNPG promoted `pg-analytics-1`, and recreated the removed pod
 as a replica with a new UID. Both instances passed unchanged engine and upgrade
 fixture hashes, packed-sort and NaN checks, and a fresh conversion with rollback,
@@ -189,7 +319,7 @@ verifier was corrected for omitted null-valued JSON keys; its initial failed
 assertion and corrected result are both retained. Latest-image backup/PITR has since passed as described below; earlier-image
 restore evidence is unchanged.
 
-Latest-image backup/PITR passed with backup `20261104T062425` on timeline 9
+The packed-sort image backup/PITR passed with backup `20261104T062425` on timeline 9
 and target `lamina_packed_before_later_v1`. A separate cluster,
 `pg-analytics-packed-pitr`, restored the committed conversion and rolled-back
 heap, excluded the later conversion, and undid the later deletion. All target
@@ -200,3 +330,102 @@ and both verification reports retained. Evidence: `summary-v8.json` and
 `verification-packed-pitr-v2.json` under `benchmarks/cnpg/`. The new 50 GiB
 PVC/PV identifiers are preserved in `packed-pitr-pvc-v1.json` and
 `packed-pitr-pv-v1.json` in the same directory.
+
+
+The cache candidate `17.11-cache-35e68b71` is now deployed on both instances;
+`cluster.yaml` pins its verified digest. Existing converted segment hashes,
+SQL-upgrade fixtures, packed-sort/NaN results, positive count reuse, bounded
+scan rewriting, and count correctness after early termination passed on primary
+and replica. See `benchmarks/cnpg/summary-v9.json`. The operator completed the
+rollout after standby validation; `primaryUpdateStrategy` was restored to
+`supervised`. Forced failover, fresh conversion, backup and PITR have not been
+repeated for this candidate; the preceding evidence applies to the packed-sort
+image.
+
+The completed 99,997,497-row comparison for this cache candidate executed all
+43 ClickBench queries, with 40 semantically comparable queries. It beat
+TimescaleDB on 37/40 and ClickHouse on 5/40; the median per-query latency ratio
+to ClickHouse was 2.97. These are warm measurements, including positive count
+reuse, and do not establish ClickHouse parity or cold-query performance.
+The source report is
+`benchmarks/clickbench/oracle-arm64-full/persistent-limited-scan-three-engine-v1.json`.
+
+The ARM64 candidate `ghcr.io/justusepostgres/pg_lamina:17.11-grouped-lists-0e008d62@sha256:0ebbec57d933802d8ca58c4431b2c6c31655d3838cc39a8947eda7361f854a6f` passed fresh-cluster initialization, conversion
+of 300,000 rows and exact grouped distinct, frequency and text ordering checks.
+A separate 900,000-row conversion returned identical results on a primary and
+its WAL standby. See `benchmarks/cnpg/grouped-lists-image-bootstrap-v1.json`
+and `benchmarks/cnpg/grouped-lists-wal-v1.json`.
+
+The ARM64 release in `infra/cnpg/image-tuple-deform-v1.json` includes the
+single-pass heap tuple reader and conversion-time bigint frequency index.
+Its primary and WAL standby returned the same indexed answer on 900,000 rows.
+A separate CNPG cluster bootstrapped from that digest and converted 300,000
+rows. See `benchmarks/cnpg/tuple-deform-wal-v1.json` and
+`benchmarks/cnpg/tuple-deform-image-bootstrap-v1.json`.
+
+### PostgreSQL 17 ARM64 image with filtered-column caching
+
+Set `spec.imageName` to `ghcr.io/justusepostgres/pg_lamina:17.11-smallint-selection-a66445a4@sha256:ccbf659639f40d45736816841a93805262af0870e88f83893f33043c55f9160c`.
+A fresh CNPG cluster loaded the extension and converted 300,000 existing rows.
+On a primary and its WAL standby, the same binary returned identical results
+from a 900,000-row conversion. This image uses a fixed 64 MiB decoded-selection
+cache per backend when enabled. [Image manifest](image-smallint-selection-v1.json) ·
+[Bootstrap test](../../benchmarks/cnpg/smallint-selection-image-bootstrap-v1.json) ·
+[Replication test](../../benchmarks/cnpg/smallint-selection-wal-v1.json)
+
+### PostgreSQL 17 ARM64 image with a configurable decoded-column cache
+
+Set `spec.imageName` to `ghcr.io/justusepostgres/pg_lamina:17.11-q31-budget-guc-c5e2d85a@sha256:4505e5734ca4f9fc941c9d1d6398427426edd49d0e4d67425ca35ef00adc2105`.
+When decoded-column caching is enabled, `analytics.decoded_selection_cache_mb`
+sets its budget per PostgreSQL backend. The default is 64 MiB. A fresh cluster
+converted 300,000 rows and applied a 256 MiB setting. The same extension binary
+returned identical results on a primary and its WAL standby after a 900,000-row
+conversion. [Image manifest](image-q31-budget-guc-v1.json) ·
+[Bootstrap test](../../benchmarks/cnpg/q31-budget-guc-image-bootstrap-v1.json) ·
+[Replication test](../../benchmarks/cnpg/q31-budget-guc-wal-v1.json)
+
+### Signed integer frequency index
+
+Use this PostgreSQL 17 ARM64 image to convert a heap with a frequency index on a
+`smallint`, `integer`, or `bigint` column.
+
+```yaml
+spec:
+  imageName: ghcr.io/justusepostgres/pg_lamina:17.11-q36-index-9b076f2f@sha256:1f92ba393aa88c9d8444751abcfb5319e58c410546b0689e80d7e83009e44670
+```
+
+A fresh CNPG cluster installed the extension during bootstrap, converted a
+300,000-row heap and used the integer summary. The same binary also passed a
+900,000-row conversion and query check on a primary and its WAL standby.
+[Image manifest](image-q36-index-v1.json) ·
+[Bootstrap test](../../benchmarks/cnpg/q36-index-image-bootstrap-v1.json) ·
+[Replication test](../../benchmarks/cnpg/q36-index-wal-v1.json)
+
+On two separate Oracle ARM workers, the same image converted an existing
+99,997,497-row PostgreSQL heap containing the official ClickBench ClientIP
+column in 317 seconds. After WAL replay, the standby matched the primary's
+763 segment digests and all ten Q36 result rows matched the native ClickHouse
+reference on both instances. The converted segments occupied 171,349,566
+bytes. [100-million-row CNPG verification](../../benchmarks/cnpg/q36-index-official-100m-wal-v1.json)
+
+The ARM64 selection-scan candidate was bootstrapped from its registry digest on
+two CloudNativePG nodes. It converted a two-million-row PostgreSQL heap. After
+WAL replay, both instances reproduced the heap's filtered count and sum. Each
+instance reused its own session's row selection across all 16 segments. The
+repeat count read zero Parquet bytes. The full-width ClickBench comparison for
+this image is queued behind the preceding build's timing run.
+[Candidate image](image-selection-scan-v1.json) ·
+[Primary and standby verification](../../benchmarks/cnpg/selection-scan-image-wal-v1.json)
+
+## Multiple integer frequency summaries
+
+The PostgreSQL 17 ARM64 candidate accepts
+`SET LOCAL analytics.integer_frequency_columns = '["userid","clientip"]'`
+before converting an existing heap. A fresh two-instance CNPG cluster
+converted 2 million rows. On separate nodes, both the primary and the WAL
+standby returned the original heap's top ten for each column and reused
+both summaries when queries alternated. The exact image binary also matched
+ClickHouse on alternating Q16 and Q36 runs on a 99,997,497-row two-column
+projection. [Image digest](image-multi-frequency-v1.json) ·
+[Primary and standby verification](../../benchmarks/cnpg/multi-frequency-image-wal-v1.json) ·
+[Scale comparison](../../benchmarks/research/multi-frequency-100m-arm-v1.json)

@@ -1,4 +1,4 @@
-//! Two fixed SPI plans, owned and used only by the PostgreSQL backend thread.
+//! Fixed SPI plans, owned and used only by the PostgreSQL backend thread.
 //! PostgreSQL retains responsibility for dependency invalidation and snapshots;
 //! no tuple, argument datum, result or Rust worker reference is retained.
 use pgrx::{
@@ -10,14 +10,33 @@ use std::cell::RefCell;
 
 pub enum Read {
     Catalog,
+    CatalogIdentities,
     Range,
+    Ranges,
 }
 
-const CATALOG_SQL: &str = "SELECT t.name, t.id, s.ordinal, octet_length(s.data)::bigint, CASE WHEN $2 THEN substring(s.data FROM greatest(octet_length(s.data)-8192,0)+1) ELSE NULL::bytea END, concat(s.tableoid, '/', pg_relation_filenode(s.tableoid), '/', s.xmin, '/', s.ctid) FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id WHERE t.name=ANY($1) ORDER BY t.name,s.ordinal";
+// All send functions below emit fixed-width, network-order binary values.
+macro_rules! catalog_query {
+    ($before:literal, $after:literal) => {
+        concat!($before,
+            "pg_catalog.xidsend(s.xmin)||pg_catalog.tidsend(s.ctid)||pg_catalog.int4send(s.ordinal)||pg_catalog.int4send(octet_length(s.data)) AS token ",
+            "FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id WHERE t.name=ANY($1)", $after)
+    };
+}
+const CATALOG_SQL: &str = catalog_query!(
+    "SELECT t.name, t.id, s.ordinal, octet_length(s.data)::bigint, CASE WHEN $2 THEN substring(s.data FROM greatest(octet_length(s.data)-8192,0)+1) ELSE NULL::bytea END, pg_catalog.oidsend(s.tableoid)||pg_catalog.oidsend(pg_catalog.pg_relation_filenode(s.tableoid))||",
+    " ORDER BY t.name,t.id,s.tableoid,s.ordinal");
+// Limit before ordering. If more rows are visible than the cached count,
+// any extra row disproves equality, regardless of its position.
+const CATALOG_IDENTITIES_SQL: &str = catalog_query!(
+    "SELECT name,id,pg_catalog.oidsend(rel)||pg_catalog.oidsend(pg_catalog.pg_relation_filenode(rel)),string_agg(token,''::bytea ORDER BY ordinal) FROM (SELECT t.name,t.id,s.tableoid AS rel,s.ordinal,",
+    " LIMIT $2) visible GROUP BY name,id,rel ORDER BY name,id,rel");
 const RANGE_SQL: &str = "SELECT substring(data FROM $3 FOR $4) FROM analytics.segments WHERE table_id=$1 AND ordinal=$2";
 
+const RANGES_SQL: &str = "SELECT string_agg(substring(data FROM $3 FOR $4), ''::bytea ORDER BY ordinal) FROM analytics.segments WHERE table_id=$1 AND ordinal BETWEEN $2 AND $5";
+
 thread_local! {
-    static PLANS: RefCell<[Option<OwnedPreparedStatement>; 2]> = const { RefCell::new([None, None]) };
+    static PLANS: RefCell<[Option<OwnedPreparedStatement>; 4]> = const { RefCell::new([None, None, None, None]) };
 }
 
 pub fn select<'conn>(
@@ -31,11 +50,23 @@ pub fn select<'conn>(
             CATALOG_SQL,
             vec![pg_sys::TEXTARRAYOID.into(), pg_sys::BOOLOID.into()],
         ),
+        Read::CatalogIdentities => (3, CATALOG_IDENTITIES_SQL, vec![pg_sys::TEXTARRAYOID.into(), pg_sys::INT8OID.into()]),
         Read::Range => (
             1,
             RANGE_SQL,
             vec![
                 pg_sys::INT8OID.into(),
+                pg_sys::INT4OID.into(),
+                pg_sys::INT4OID.into(),
+                pg_sys::INT4OID.into(),
+            ],
+        ),
+        Read::Ranges => (
+            2,
+            RANGES_SQL,
+            vec![
+                pg_sys::INT8OID.into(),
+                pg_sys::INT4OID.into(),
                 pg_sys::INT4OID.into(),
                 pg_sys::INT4OID.into(),
                 pg_sys::INT4OID.into(),

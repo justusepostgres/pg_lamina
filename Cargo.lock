@@ -2179,6 +2179,7 @@ dependencies = [
 name = "pg_analytics"
 version = "0.2.0"
 dependencies = [
+ "ahash",
  "arrow-json",
  "async-trait",
  "bytes",
@@ -2187,9 +2188,13 @@ dependencies = [
  "datafusion-datasource-parquet",
  "datafusion-proto",
  "futures",
+ "hashbrown 0.17.1",
+ "memchr",
  "object_store",
  "pgrx",
  "prost",
+ "regex",
+ "regex-syntax",
  "serde_json",
  "tokio",
  "url",

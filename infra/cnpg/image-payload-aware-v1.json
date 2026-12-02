@@ -1,0 +1,19 @@
+{
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-payload-aware-c072a65b@sha256:c255321bf5f323fe5e7f904487b5d6033b81e33e0892d5a29e0fdda1a86f860c",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "runtime_user": "26",
+  "platform": "linux/arm64",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_analytics.so": "c072a65b146472754e2171bdff03b6d75e5f63fbc926b6b1af6d6da584e96211",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_analytics--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
+    "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
+  },
+  "candidate_sha256": "c072a65b146472754e2171bdff03b6d75e5f63fbc926b6b1af6d6da584e96211",
+  "registry_layer": "sha256:359d526283518152b53efbeb59c5bb7855e5f8d69c6f5ff7de39ace66ac2b9b8",
+  "uncompressed_layer_sha256": "547b8f3d3c9a6633f2d8e972eb346754f10fab020325a0b1502821b54c67a276",
+  "source_manifest_sha256": "8aec30441f053a2050efcc1b0427bf27a02065e829aa3829aab0415f812b8a2b",
+  "benchmark": "benchmarks/research/byte-length-payload-and-alias-partition-v1.json",
+  "benchmark_platform": "local Apple ARM64"
+}

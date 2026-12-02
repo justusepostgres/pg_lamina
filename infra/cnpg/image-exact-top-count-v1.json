@@ -1,0 +1,39 @@
+{
+  "status": "published, registry verified, CNPG rollout, failover and fresh backup/PITR passed",
+  "platform": "linux/arm64",
+  "postgres_major": 17,
+  "extension_sha256": "5ec0e4a94668a05d6d7ea96256d3604321b5ab05f60f3b9d5731b6db145fe518",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "layer": "/Users/salah/Documents/ChatGPT/pg-analytics/.local/cnpg-exact-top-count-v1/extension-layer.tar",
+  "layer_sha256": "121d108f94d5f42a94cfa6e01657cfab691cec3f6d92df75fa05dcb14babc4bf",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_analytics.so": "5ec0e4a94668a05d6d7ea96256d3604321b5ab05f60f3b9d5731b6db145fe518",
+    "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_analytics--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3"
+  },
+  "build_manifest": ".local/cloud/exact-top-count-extension-v1/manifest.json",
+  "build_manifest_sha256": "2a3d18d8e4c2d3ffaf13e3e56ece332f207ea93832c204faff6ae9e72f78b554",
+  "validation": "benchmarks/clickbench/oracle-arm64-full/exact-top-count-pg-validation-v2.json",
+  "validation_sha256": "6e849c913054bb9ea5f2f1c719c7de0bdd52e55177e9ddb2716820baf778e066",
+  "validation_comparisons": 129,
+  "performance_gate": "Full three-engine comparison complete: 7/40 faster than ClickHouse; median ratio 2.789; parity not achieved",
+  "deployment_gate": "ARM64 CNPG validation passed; overall performance goal remains unmet",
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-topcount-5ec0e4a9@sha256:921ab58cb9cf259113ecd56a00e504bc488d9fc18ce7bc79c53aa09605c7d19a",
+  "runtime_user": "26",
+  "registry_layer_sha256": "sha256:afc374ce5acc4edc182457c56d5da3ccedb673f4521bd623c723ce91ff1a11fd",
+  "upload_log": ".local/cnpg-exact-top-count-push-v1.log",
+  "registry_readback": {
+    "status": "passed",
+    "report": ".local/cnpg-exact-top-count-v1/registry-verification.json"
+  },
+  "registry_verified_files": {
+    "usr/lib/postgresql/17/lib/pg_analytics.so": "5ec0e4a94668a05d6d7ea96256d3604321b5ab05f60f3b9d5731b6db145fe518",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_analytics--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
+    "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
+  },
+  "cnpg_evidence": "benchmarks/cnpg/summary-v12.json"
+}

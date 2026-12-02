@@ -45,3 +45,30 @@ DO $$ BEGIN
  ASSERT (SELECT q->>'n' FROM analytics.query('SELECT sum(column_200) AS n FROM catalog_scale') q)='220000';
 END $$;
 ROLLBACK;
+
+BEGIN;
+CREATE TABLE catalog_left AS SELECT 1 AS x;
+CREATE TABLE catalog_right AS SELECT 2 AS x;
+SELECT analytics.convert_table('catalog_left','directory_a');
+SELECT analytics.convert_table('catalog_right','directory_b');
+CREATE FUNCTION pg_temp.check_directory(expected bigint, hit boolean) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+    p:=analytics.profile_query('SELECT sum(x) AS total FROM (SELECT x FROM directory_b UNION ALL SELECT x FROM directory_a) inputs');
+    ASSERT (p->'rows'->0->>'total')::bigint=expected;
+    ASSERT (p->>'plan_cache_hit')::boolean=hit;
+END $$;
+SELECT pg_temp.check_directory(3,false);
+SELECT pg_temp.check_directory(3,true);
+SAVEPOINT old_directory;
+-- The changed first table can fill the bounded identity read before the second table.
+INSERT INTO analytics.segments(table_id,ordinal,data)
+SELECT table_id,n,data FROM analytics.segments CROSS JOIN generate_series(1,4) n
+WHERE table_id=(SELECT id FROM analytics.tables WHERE name='directory_a');
+SELECT pg_temp.check_directory(7,false);
+SELECT pg_temp.check_directory(7,true);
+ROLLBACK TO old_directory;
+SELECT pg_temp.check_directory(3,false);
+SELECT pg_temp.check_directory(3,true);
+ROLLBACK;

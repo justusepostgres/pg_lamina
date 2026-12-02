@@ -31,7 +31,15 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_RESULT_ROWS: usize = 10_000;
 
-type CatalogSignature = Vec<(String, Bytes)>;
+const RELATION_BYTES: usize = 8;
+const TUPLE_BYTES: usize = 18;
+#[derive(Clone, PartialEq, Eq)]
+struct SegmentIdentity {
+    name: String,
+    table_id: i64,
+    token: [u8; RELATION_BYTES + TUPLE_BYTES],
+}
+type CatalogSignature = Vec<(SegmentIdentity, Bytes)>;
 const CATALOG_IDENTITY_LIMIT: usize = 8 * 1024 * 1024;
 const CATALOG_TAIL_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -57,7 +65,8 @@ fn retained_signature(signature: &CatalogSignature) -> CatalogSignature {
         .collect()
 }
 struct MetadataCache {
-    signature: CatalogSignature,
+    signature: Arc<CatalogSignature>,
+    catalog: Option<Catalog>,
     cache: QueryCaches,
 }
 #[derive(Clone)]
@@ -68,7 +77,29 @@ struct QueryCaches {
     statistics: Arc<crate::statistics_cache::StatisticsCache>,
     schemas: Arc<crate::schema_cache::SchemaCache>,
     plans: Arc<crate::plan_cache::PlanCache>,
+    physical_plans: Arc<crate::physical_plan_cache::PhysicalPlanCache>,
     conditions: Arc<crate::condition_cache::ConditionCache>,
+    selections: Arc<crate::selection_cache::SelectionCache>,
+    decoded_selections: Arc<crate::selection_cache::decoded::Registry>,
+    parent_buckets: Arc<crate::top_count::parent::Cache>,
+    frequencies: Arc<crate::frequency::Cache>,
+    extrema: Arc<crate::encoded_counts::ExtremaCache>,
+    ordered_prefix: Arc<crate::ordered_prefix::Cache>,
+    integer_keys: Arc<crate::int_top_count::Cache>,
+}
+impl QueryCaches {
+    fn usage(&self) -> Value {
+        json!({
+            "decoded_selections": self.decoded_selections.usage(),
+            "integer_keys": self.integer_keys.usage(),
+            "metadata_entries": self.metadata.len(),
+            "metadata_bytes": self.metadata.memory_used(),
+            "metadata_limit_bytes": self.metadata_limit_bytes,
+            "statistics_entries": self.statistics.len(),
+            "statistics_bytes": self.statistics.memory_used(),
+            "statistics_limit_bytes": self.statistics_limit_bytes,
+        })
+    }
 }
 impl Default for QueryCaches {
     fn default() -> Self {
@@ -81,7 +112,15 @@ impl Default for QueryCaches {
             statistics: crate::statistics_cache::new_cache(statistics_limit_bytes),
             schemas: Arc::new(DefaultCache::new(crate::schema_cache::LIMIT)),
             plans: Arc::new(crate::plan_cache::PlanCache::default()),
+            physical_plans: Arc::new(crate::physical_plan_cache::PhysicalPlanCache::default()),
             conditions: Arc::new(crate::condition_cache::ConditionCache::default()),
+            selections: crate::selection_cache::new_cache(),
+            decoded_selections: crate::selection_cache::decoded::Registry::new(),
+            parent_buckets: Arc::default(),
+            frequencies: Arc::default(),
+            extrema: Arc::default(),
+            ordered_prefix: Arc::default(),
+            integer_keys: crate::int_top_count::new_cache(),
         }
     }
 }
@@ -98,21 +137,29 @@ fn metadata_cache(catalog: &Catalog) -> QueryCaches {
         let signature_bytes: usize = catalog
             .signature
             .iter()
-            .map(|(id, _)| id.len())
+            .map(|(id, _)| id.name.len() + std::mem::size_of::<SegmentIdentity>())
             .sum();
         if !crate::METADATA_CACHE_ENABLED.get() || signature_bytes > CATALOG_IDENTITY_LIMIT {
             *slot = None;
             return QueryCaches::default();
         }
         if slot.as_ref().is_none_or(|cached| {
-            !same_catalog(&cached.signature, &catalog.signature)
+            (!Arc::ptr_eq(&cached.signature, &catalog.signature)
+                    && !same_catalog(&cached.signature, &catalog.signature))
                 || cached.cache.metadata_limit_bytes
                     != crate::METADATA_CACHE_MB.get() as usize * 1024 * 1024
                 || cached.cache.statistics_limit_bytes
                     != crate::STATISTICS_CACHE_MB.get() as usize * 1024 * 1024
         }) {
+            // For a large directory retain the bounded footer signature alone.
+            let keep_directory = catalog.segments.len().saturating_mul(512)
+                .saturating_add(signature_bytes.saturating_mul(3)) <= CATALOG_IDENTITY_LIMIT
+                && catalog.signature.iter().map(|(_, b)| b.len()).sum::<usize>() <= CATALOG_TAIL_LIMIT;
+            let signature = if keep_directory { catalog.signature.clone() }
+                else { Arc::new(retained_signature(&catalog.signature)) };
             *slot = Some(MetadataCache {
-                signature: retained_signature(&catalog.signature),
+                signature,
+                catalog: keep_directory.then(|| catalog.clone()),
                 cache: QueryCaches::default(),
             });
         }
@@ -120,10 +167,11 @@ fn metadata_cache(catalog: &Catalog) -> QueryCaches {
     })
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     names: Vec<String>,
-    segments: BTreeMap<Path, Segment>,
-    signature: CatalogSignature,
+    segments: Arc<BTreeMap<Path, Segment>>,
+    signature: Arc<CatalogSignature>,
     footer_bytes_read: u64,
 }
 
@@ -132,6 +180,10 @@ pub struct Output {
     pub cache_usage: Value,
     pub packed_spill_sort: Value,
     pub condition_cache: Value,
+    pub physical_plan_cache: Value,
+    pub exact_top_count: Value,
+    pub integer_prepass: Value,
+    pub encoded_counts: Value,
     pub rows: Vec<Value>,
     pub read_bytes: u64,
     pub read_requests: u64,
@@ -147,7 +199,7 @@ pub struct Output {
 
 impl Output {
     pub fn profile(self) -> Value {
-        json!({"rows": self.rows, "execution_plan": self.execution_plan, "cache_usage": self.cache_usage, "packed_spill_sort": self.packed_spill_sort, "condition_cache": self.condition_cache, "read_bytes": self.read_bytes,
+        json!({"rows": self.rows, "execution_plan": self.execution_plan, "cache_usage": self.cache_usage, "packed_spill_sort": self.packed_spill_sort, "condition_cache": self.condition_cache, "exact_top_count": self.exact_top_count, "integer_prepass": self.integer_prepass, "encoded_counts": self.encoded_counts, "physical_plan_cache": self.physical_plan_cache, "read_bytes": self.read_bytes,
                "read_requests": self.read_requests, "read_service_ms": self.read_service_ms,
                "elapsed_ms": self.elapsed_ms, "phases_ms": self.phases_ms,
                "plan_cache_hit": self.plan_cache_hit, "plan_cache_bytes": self.plan_cache_bytes,
@@ -182,13 +234,44 @@ fn load_catalog(sql: &str) -> Result<Catalog> {
         METADATA_CACHE.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .map(|cached| cached.signature.clone())
+                .map(|cached| (cached.signature.clone(), cached.catalog.clone()))
         })
     } else {
         None
     };
     Spi::connect(|client| {
-        if let Some(catalog) = read_catalog(client, &names, previous.as_ref())? {
+        if let Some((signature, Some(directory))) = &previous {
+            let rows = crate::prepared_reads::select(client,
+                crate::prepared_reads::Read::CatalogIdentities,
+                &[names.clone().into(), (signature.len() as i64 + 1).into()])?;
+            let mut remaining = signature.as_slice();
+            let mut matches = true;
+            for row in rows {
+                pgrx::check_for_interrupts!();
+                let name = row.get::<String>(1)?.ok_or("missing table name")?;
+                let id = row.get::<i64>(2)?.ok_or("missing table id")?;
+                let relation = row.get::<Vec<u8>>(3)?.ok_or("missing relation identity")?;
+                let tokens = row.get::<Vec<u8>>(4)?.ok_or("missing segment identities")?;
+                let count = tokens.len() / TUPLE_BYTES;
+                if tokens.len() % TUPLE_BYTES != 0 || count > remaining.len()
+                    || !remaining[..count].iter().zip(tokens.chunks_exact(TUPLE_BYTES))
+                        .all(|((key, _), token)| key.name == name && key.table_id == id
+                            && key.token[..RELATION_BYTES] == relation
+                            && &key.token[RELATION_BYTES..] == token)
+                {
+                    matches = false;
+                    break;
+                }
+                remaining = &remaining[count..];
+            }
+            if matches && remaining.is_empty() {
+                let mut catalog = directory.clone();
+                catalog.footer_bytes_read = 0;
+                return Ok(catalog);
+            }
+            return read_catalog(client, &names, None)?.ok_or_else(|| "missing catalog footer".into());
+        }
+        if let Some(catalog) = read_catalog(client, &names, previous.as_ref().map(|(s, _)| s.as_ref()))? {
             return Ok(catalog);
         }
         // A changed tuple, relation, name, length or ordinal requires fresh
@@ -207,25 +290,27 @@ fn read_catalog(
         crate::prepared_reads::Read::Catalog,
         &[names.to_vec().into(), previous.is_none().into()],
     )?;
-    let mut catalog = Catalog {
-        names: Vec::new(),
-        segments: BTreeMap::new(),
-        signature: Vec::new(),
-        footer_bytes_read: 0,
-    };
+    let mut table_names = Vec::new();
+    let mut segments = BTreeMap::new();
+    let mut signature = Vec::with_capacity(rows.len());
+    let mut footer_bytes_read = 0;
     for row in rows {
         pgrx::check_for_interrupts!();
         let name = row.get::<String>(1)?.ok_or("missing name")?;
         let table_id = row.get::<i64>(2)?.ok_or("missing table id")?;
         let ordinal = row.get::<i32>(3)?.ok_or("missing segment ordinal")?;
         let size = row.get::<i64>(4)?.ok_or("missing segment length")? as u64;
-        let generation = row.get::<String>(6)?.ok_or("missing segment identity")?;
-        let identity = format!("{generation}/{name}/{table_id}/{ordinal}/{size}");
+        let token = row.get::<Vec<u8>>(6)?.ok_or("missing segment identity")?;
+        let identity = SegmentIdentity {
+            name: name.clone(),
+            table_id,
+            token: token.try_into().map_err(|_| "invalid segment identity length")?,
+        };
         let tail = if let Some(bytes) = row.get::<Vec<u8>>(5)? {
-            catalog.footer_bytes_read += bytes.len() as u64;
+            footer_bytes_read += bytes.len() as u64;
             Bytes::from(bytes)
         } else if let Some((_, tail)) = previous
-            .and_then(|signature| signature.get(catalog.signature.len()))
+            .and_then(|prior| prior.get(signature.len()))
             .filter(|(id, _)| id == &identity)
         {
             tail.clone()
@@ -235,12 +320,12 @@ fn read_catalog(
         // Visible tuple identity, relation rewrite identity, logical identity
         // and length determine validity. Tail bytes are an optional read cache;
         // UPDATE/rollback/recreation changes the identity even at equal length.
-        catalog.signature.push((identity, tail.clone()));
+        signature.push((identity, tail.clone()));
         let path = Path::from(format!("{name}/{ordinal}.parquet"));
-        if catalog.names.last() != Some(&name) {
-            catalog.names.push(name);
+        if table_names.last() != Some(&name) {
+            table_names.push(name);
         }
-        catalog.segments.insert(
+        segments.insert(
             path.clone(),
             Segment {
                 table_id,
@@ -256,23 +341,32 @@ fn read_catalog(
             },
         );
     }
-    Ok(Some(catalog))
+    Ok(Some(Catalog { names: table_names, segments: Arc::new(segments), signature: Arc::new(signature), footer_bytes_read }))
 }
 
-fn read_range(table_id: i64, ordinal: i32, range: std::ops::Range<u64>) -> Result<Bytes> {
+fn read_range(
+    table_id: i64,
+    ordinal: i32,
+    count: i32,
+    range: std::ops::Range<u64>,
+) -> Result<Bytes> {
+    use crate::prepared_reads::{select, Read};
     let start = i32::try_from(range.start + 1)?;
     let len = i32::try_from(range.end - range.start)?;
     let data = Spi::connect(|client| {
-        crate::prepared_reads::select(
-            client,
-            crate::prepared_reads::Read::Range,
-            &[table_id.into(), ordinal.into(), start.into(), len.into()],
-        )?
-        .first()
+        let args = [table_id.into(), ordinal.into(), start.into(), len.into()];
+        let tuples = if count == 1 {
+            select(client, Read::Range, &args)?
+        } else {
+            let mut args = Vec::from(args);
+            args.push((ordinal + (count - 1)).into());
+            select(client, Read::Ranges, &args)?
+        };
+        tuples.first()
         .get_one::<Vec<u8>>()
     })?
     .ok_or("segment disappeared during query")?;
-    if data.len() != len as usize {
+    if data.len() != len as usize * count as usize {
         return Err("segment range read returned a short result".into());
     }
     Ok(Bytes::from(data))
@@ -298,10 +392,13 @@ fn query_inner(sql: &str) -> Result<Output> {
     let started = Instant::now();
     let catalog = load_catalog(sql)?;
     let metadata_cache = metadata_cache(&catalog);
+    metadata_cache.selections.set_limit(crate::ROW_SELECTION_CACHE_MB.get() as usize * 1024 * 1024);
+    metadata_cache.decoded_selections.set_limit(crate::DECODED_SELECTION_CACHE_MB.get() as usize * 1024 * 1024);
     let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
     let metadata_bytes = catalog.footer_bytes_read;
+    let workers = crate::QUERY_WORKERS.get() as usize;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(workers)
         .enable_all()
         .build()?;
     let (sender, receiver) = mpsc::channel();
@@ -312,10 +409,14 @@ fn query_inner(sql: &str) -> Result<Output> {
     let sql = sql.to_owned();
     let profile_execution = crate::PROFILE_EXECUTION.get();
     let options = ExecutionOptions {
+        workers,
+        use_file_ordering: crate::USE_FILE_ORDERING.get(),
         packed_spill_sort: crate::PACKED_SPILL_SORT.get(),
         condition_cache: crate::CONDITION_CACHE_ENABLED.get(),
         cache_limited_scans: crate::CACHE_LIMITED_SCANS.get(),
         condition_count_cache: crate::CONDITION_COUNT_CACHE_ENABLED.get(),
+        row_selection_cache: crate::ROW_SELECTION_CACHE_ENABLED.get(),
+        decoded_selection_cache: crate::DECODED_SELECTION_CACHE_ENABLED.get(),
         row_group_scan: crate::ROW_GROUP_SCAN.get(),
         batch_size: crate::BATCH_SIZE.get() as usize,
         partial_aggregation_probe_rows: crate::PARTIAL_AGGREGATION_PROBE_ROWS.get() as usize,
@@ -326,6 +427,24 @@ fn query_inner(sql: &str) -> Result<Output> {
         regex_reuse: crate::REGEX_REUSE.get(),
         plan_cache: crate::PLAN_CACHE_ENABLED.get(),
         late_materialization: crate::LATE_MATERIALIZATION.get(),
+        grouped_byte_lengths: crate::USE_GROUPED_BYTE_LENGTHS.get(),
+        timestamp_window: crate::TIMESTAMP_WINDOW.get(),
+        parent_bucket_topk: crate::PARENT_BUCKET_TOPK.get(),
+        exact_top_count: crate::EXACT_TOP_COUNT.get(),
+        integer_prepass: crate::INTEGER_PREPASS.get(),
+        integer_prepass_cache: crate::INTEGER_PREPASS_CACHE.get(),
+        integer_prepass_min_rows: crate::INTEGER_PREPASS_MIN_ROWS.get() as usize,
+        encoded_counts: crate::ENCODED_COUNTS.get(),
+        direct_statistics: crate::DIRECT_STATISTICS.get(),
+        dictionary_filter: crate::DICTIONARY_FILTER.get(),
+        grouped_distinct_lists: crate::GROUPED_DISTINCT_LISTS.get(),
+        use_grouped_distinct_pairs: crate::USE_GROUPED_DISTINCT_PAIRS.get(),
+        frequency_summary: crate::FREQUENCY_SUMMARY.get(),
+        ordered_prefix: crate::ORDERED_PREFIX.get(),
+        distinct_run_filter: crate::DISTINCT_RUN_FILTER.get(),
+        sealed_distinct: crate::SEALED_DISTINCT.get(),
+        physical_plan_cache: crate::PHYSICAL_PLAN_CACHE.get(),
+        physical_plan_cache_entries: crate::PHYSICAL_PLAN_CACHE_ENTRIES.get() as usize,
     };
     let handle = runtime.spawn(async move {
         let result = execute(&sql, catalog.names, store, options, metadata_cache, profile_execution)
@@ -349,6 +468,7 @@ fn query_inner(sql: &str) -> Result<Output> {
             Ok(Event::Read {
                 table_id,
                 ordinal,
+                count,
                 range,
                 reply,
             }) => {
@@ -356,7 +476,7 @@ fn query_inner(sql: &str) -> Result<Output> {
                     continue;
                 }
                 let read_started = Instant::now();
-                let result = read_range(table_id, ordinal, range).map_err(|e| e.to_string());
+                let result = read_range(table_id, ordinal, count, range).map_err(|e| e.to_string());
                 read_service += read_started.elapsed();
                 if let Ok(bytes) = &result {
                     read_bytes += bytes.len() as u64;
@@ -374,6 +494,10 @@ fn query_inner(sql: &str) -> Result<Output> {
                     cache_usage: execution.cache_usage,
                     packed_spill_sort: execution.packed_spill_sort,
                     condition_cache: execution.condition_cache,
+                    exact_top_count: execution.exact_top_count,
+                    integer_prepass: execution.integer_prepass,
+                    encoded_counts: execution.encoded_counts,
+                    physical_plan_cache: execution.physical_plan_cache,
                     rows: execution.rows,
                     read_bytes,
                     read_requests,
@@ -394,11 +518,15 @@ fn query_inner(sql: &str) -> Result<Output> {
 
 #[derive(Debug)]
 struct ExecutionOptions {
+    workers: usize,
+    use_file_ordering: bool,
     packed_spill_sort: bool,
     row_group_scan: bool,
     condition_cache: bool,
     cache_limited_scans: bool,
     condition_count_cache: bool,
+    row_selection_cache: bool,
+    decoded_selection_cache: bool,
     batch_size: usize,
     partial_aggregation_probe_rows: usize,
     partial_aggregation_probe_percent: u32,
@@ -408,6 +536,24 @@ struct ExecutionOptions {
     regex_reuse: bool,
     plan_cache: bool,
     late_materialization: bool,
+    grouped_byte_lengths: bool,
+    timestamp_window: bool,
+    parent_bucket_topk: bool,
+    exact_top_count: bool,
+    integer_prepass: bool,
+    integer_prepass_cache: bool,
+    integer_prepass_min_rows: usize,
+    encoded_counts: bool,
+    direct_statistics: bool,
+    dictionary_filter: bool,
+    grouped_distinct_lists: bool,
+    use_grouped_distinct_pairs: bool,
+    frequency_summary: bool,
+    ordered_prefix: bool,
+    distinct_run_filter: bool,
+    sealed_distinct: bool,
+    physical_plan_cache: bool,
+    physical_plan_cache_entries: usize,
 }
 
 fn execution_pool(pool: impl MemoryPool + 'static) -> Arc<dyn MemoryPool> {
@@ -424,6 +570,7 @@ async fn execute(
     metadata_cache: QueryCaches,
     profile_execution: bool,
 ) -> std::result::Result<Execution, Box<dyn std::error::Error + Send + Sync>> {
+    if !options.integer_prepass || !options.integer_prepass_cache {metadata_cache.integer_keys.clear();}
     let mut phases = serde_json::Map::new();
     let started = Instant::now();
     let memory_pool: Arc<dyn MemoryPool> = if options.fair_spill {
@@ -441,7 +588,7 @@ async fn execute(
         .build()?;
     environment.register_object_store(&url::Url::parse("memory://analytics")?, store.clone());
     let mut config = SessionConfig::new()
-        .with_target_partitions(4)
+        .with_target_partitions(options.workers)
         .with_batch_size(options.batch_size);
     config.options_mut().extensions.insert(
         datafusion::physical_plan::sorts::packed::PackedSortConfig::new(options.packed_spill_sort),
@@ -474,6 +621,7 @@ async fn execute(
         ));
     }
     let mut sources = crate::plan_cache::Sources::new();
+    let use_file_ordering = options.use_file_ordering;
     for name in names {
         let path = ListingTableUrl::parse(format!("memory://analytics/{name}/"))?;
         let mut options = ParquetReadOptions::default()
@@ -503,7 +651,7 @@ async fn execute(
                     .sort(true, false),
                 );
             }
-            if !ordering.is_empty() {
+            if use_file_ordering && !ordering.is_empty() {
                 options = options.with_file_sort_order(vec![ordering]);
             }
         }
@@ -525,7 +673,9 @@ async fn execute(
         json!(started.elapsed().as_secs_f64() * 1000.0),
     );
     let started = Instant::now();
-    let plan_cache_key = options.plan_cache.then(|| format!("{options:?}\n{sql}"));
+    metadata_cache.physical_plans.configure(if options.physical_plan_cache { options.physical_plan_cache_entries } else { 0 });
+    let mut physical_key = format!("{options:?}\n{sql}");
+    let plan_cache_key = (options.plan_cache && !options.dictionary_filter).then(|| format!("{options:?}\n{sql}"));
     if !options.plan_cache {
         metadata_cache.plans.clear();
     }
@@ -537,11 +687,25 @@ async fn execute(
         .as_ref()
         .and_then(|key| metadata_cache.plans.get(key, &ctx, &sources));
     let plan_cache_hit = cached.is_some();
+    let mut grouped_memory = None;
     let df = if let Some(plan) = cached {
         sql_options.verify_plan(&plan)?;
         DataFrame::new(ctx.state(), plan)
     } else {
-        ctx.sql_with_options(sql, sql_options).await?
+        let df = ctx.sql_with_options(sql, sql_options).await?;
+        let grouped_plan = if options.grouped_byte_lengths && sources.values().any(|s| { let schema=s.schema(); schema.metadata().contains_key(crate::grouped_lengths::KEY) || schema.metadata().contains_key(crate::grouped_lengths::text::KEY) }) {
+            crate::grouped_lengths::prepare(&ctx,df.logical_plan(),&sources,&store).await?
+        } else { None };
+        if let Some((plan, reservation)) = grouped_plan {
+            grouped_memory = Some(reservation);
+            phases.insert("grouped_byte_lengths".into(), json!(started.elapsed().as_secs_f64()*1000.0));
+            DataFrame::new(ctx.state(),plan)
+        } else if sources.values().any(|s| crate::byte_lengths::configured(&s.schema())) {
+            let (state, plan) = df.into_parts();
+            DataFrame::new(state, crate::byte_lengths::rewrite(plan)?)
+        } else {
+            df
+        }
     };
     phases.insert(
         "logical_plan".into(),
@@ -560,16 +724,198 @@ async fn execute(
     } else {
         df.limit(0, Some(MAX_RESULT_ROWS + 1))?
     };
+    let window = if options.timestamp_window && !options.late_materialization {
+        crate::timestamp_window::rewrite(df.logical_plan(), &sources)?
+    } else { None };
+    let used_window = window.is_some();
+    let df = if let Some(plan) = window {
+        phases.insert("timestamp_window".into(), json!(started.elapsed().as_secs_f64()*1000.0));
+        DataFrame::new(ctx.state(), plan)
+    } else { df };
+    let sealed_plan = if options.sealed_distinct {
+        crate::sealed_distinct::prepare(&ctx, df.logical_plan(), &sources, store.as_ref()).await?
+    } else { None };
+    let sealed_passes = sealed_plan.as_ref().map_or(0, |(_, passes)| *passes);
+    let used_sealed_distinct = sealed_plan.is_some();
+    let started = if used_sealed_distinct {
+        phases.insert("sealed_distinct".into(), json!(started.elapsed().as_secs_f64()*1000.0));
+        Instant::now()
+    } else { started };
+    let df = match sealed_plan {
+        Some((plan, _)) => DataFrame::new(ctx.state(), plan),
+        None => df,
+    };
+    let run_filter = if options.distinct_run_filter && !used_sealed_distinct && !options.late_materialization {
+        crate::sealed_distinct::filter_runs(df.logical_plan(), &sources)?
+    } else { None };
+    let used_run_filter = run_filter.is_some();
+    let df = match run_filter {
+        Some(plan) => DataFrame::new(ctx.state(), plan),
+        None => df,
+    };
+    let has_pairs = options.use_grouped_distinct_pairs && sources.values().any(|s| s.schema().metadata().contains_key(crate::grouped_distinct::pairs::KEY));
+    let grouped = if (options.grouped_distinct_lists || has_pairs) && !used_sealed_distinct && !options.late_materialization {
+        crate::grouped_distinct::prepare(&ctx,df.logical_plan(),&sources,&store,options.grouped_distinct_lists,has_pairs).await?
+    } else { None };
+    let df = match &grouped {
+        Some(result) => DataFrame::new(ctx.state(),result.plan.clone()),
+        None => df,
+    };
+    // Dictionary rewrites need the unoptimized source filter. Keep the ordinary
+    // logical cache separate until it can rebind generated branch providers.
+    let dictionary_attempt = if options.dictionary_filter && !options.late_materialization {
+        Some(crate::dictionary_filter::prepare(&ctx, df.logical_plan().clone(), store.as_ref(), metadata_cache.metadata.as_ref()).await?)
+    } else { None };
+    let dictionary_files = dictionary_attempt.as_ref().map_or(0, |a| a.files);
+    physical_key.push_str(&format!("\ndictionary_files={dictionary_files}"));
+    let df = if let Some(attempt) = &dictionary_attempt {
+        DataFrame::new(ctx.state(), attempt.plan.clone())
+    } else { df };
+    let mut physical_eligible = grouped_memory.is_none() && !used_run_filter && !used_window && grouped.is_none() && !used_sealed_distinct && options.physical_plan_cache
+        && !options.late_materialization
+        && crate::plan_cache::eligible(df.logical_plan())?;
+    if !physical_eligible { metadata_cache.physical_plans.clear(); }
     let state = ctx.state();
-    let optimized = if plan_cache_hit {
+    // The logical cache only accepts immutable pre-optimization plans. Check
+    // fresh plans before stable functions can be folded into literals.
+    let integer_cache_immutable = plan_cache_hit || crate::plan_cache::eligible(df.logical_plan())?;
+    let mut optimized = if plan_cache_hit && !used_run_filter && !used_window {
         df.logical_plan().clone()
     } else {
         let optimized = state.optimize(df.logical_plan())?;
-        if let Some(key) = plan_cache_key {
+        if let Some(key) = plan_cache_key.filter(|_| grouped_memory.is_none() && !used_run_filter && !used_window && !used_sealed_distinct && grouped.is_none()) {
             metadata_cache.plans.put(key, df.logical_plan(), &optimized);
         }
         optimized
     };
+    let mut used_ordered_prefix = false;
+    if options.ordered_prefix && !options.late_materialization && dictionary_files == 0 {
+        if let Some(plan) = crate::ordered_prefix::prepare(&ctx, &optimized, &sources, &store, &metadata_cache.ordered_prefix).await? {
+            optimized = plan;
+            physical_eligible = false;
+            used_ordered_prefix = true;
+        }
+    }
+    let frequency_possible = options.frequency_summary && !options.late_materialization
+        && sources.values().any(|s| s.schema().metadata().contains_key(crate::frequency::format::KEY) || s.schema().metadata().contains_key(crate::frequency::integer::KEY));
+    // An exact summary already answers the query, even when a speculative
+    // encoded aggregate would scan data and eventually decline it.
+    let frequency_start = Instant::now();
+    let frequency = if frequency_possible {
+        crate::frequency::execute(&ctx,&optimized,&sources,&store,&metadata_cache.frequencies).await?
+    } else { None };
+    let frequency_ms = frequency_start.elapsed().as_secs_f64() * 1000.0;
+    let mut encoded_counts = json!({"used":false,"reason":if frequency.is_some() { "frequency summary answered query" } else { "disabled" }});
+    // Keep native input/output reservations alive through final execution and
+    // serialization. Never serialize a histogram-derived plan into the cache.
+    let mut _encoded_owner = None;
+    let started = if options.encoded_counts && !options.late_materialization && frequency.is_none() {
+        phases.insert("encoded_count_plan_setup".into(), json!(started.elapsed().as_secs_f64()*1000.0));
+        let attempt = Instant::now();
+        let mut outcome = crate::encoded_counts::execute(&ctx, &optimized, &sources, store.clone(), metadata_cache.metadata.as_ref(), options.direct_statistics, &metadata_cache.extrema, frequency_possible.then_some(&metadata_cache.frequencies)).await?;
+        encoded_counts = outcome.profile.clone();
+        if let Some(replacement) = outcome.plan.take() {
+            optimized = replacement;
+            // This statement bypasses physical plan lookup and insertion. Other
+            // SQL shapes still belong to the same validated catalog generation.
+            physical_eligible = false;
+        }
+        _encoded_owner = Some(outcome);
+        phases.insert("encoded_count_attempt".into(), json!(attempt.elapsed().as_secs_f64()*1000.0));
+        Instant::now()
+    } else { started };
+    let mut exact_top_count = json!({"used":false,"reason":"disabled"});
+    let parent_eligible = options.parent_bucket_topk && integer_cache_immutable && !options.late_materialization && !options.dictionary_filter;
+    let started = if options.exact_top_count || frequency_possible || parent_eligible {
+        let plan_ms = if frequency.is_some() { frequency_start.duration_since(started).as_secs_f64() * 1000.0 } else { started.elapsed().as_secs_f64() * 1000.0 };
+        let attempt_started = Instant::now();
+        // The admitted input retains the same catalog-backed PgStore provider
+        // for both passes. No SQL text matching or table-name re-resolution.
+        let from_frequency = frequency.is_some();
+        let outcome = match frequency {
+            Some(o) => o,
+            None if parent_eligible => {
+                let candidate = crate::top_count::parent::attempt(&ctx, &optimized, &sources, &physical_key, &metadata_cache.parent_buckets).await?;
+                if candidate.rows.is_none() && options.exact_top_count {
+                    crate::top_count::execute(&ctx,&optimized,Default::default()).await?
+                } else { candidate }
+            }
+            None if options.exact_top_count => crate::top_count::execute(&ctx,&optimized,Default::default()).await?,
+            None => crate::top_count::Outcome {rows:None,profile:json!({"used":false,"reason":"no certified frequency result"})},
+        };
+        let elapsed = attempt_started.elapsed().as_secs_f64() * 1000.0 + if from_frequency { frequency_ms } else { 0.0 };
+        exact_top_count = outcome.profile;
+        if let Some(Value::Array(rows)) = outcome.rows {
+            if rows.len() > MAX_RESULT_ROWS { return Err("top-count output exceeded result limit".into()); }
+            phases.insert("physical_plan".into(), json!(plan_ms));
+            // Internal pass planning, execution and output rendering are included
+            // in this interval; the separate profile exposes both pass timings.
+            phases.insert("execute".into(), json!(elapsed));
+            phases.insert("serialize".into(), json!(0.0));
+            let mut condition_cache = metadata_cache.conditions.profile(metadata_cache.conditions.hits());
+            condition_cache["scan_limits_removed"] = json!(0);
+            return Ok(Execution {
+                execution_plan: profile_execution.then(|| if from_frequency { "Certified segment frequency counts".to_owned() } else if exact_top_count["strategy"]=="parent_bucket_counts" { "Exact top counts from certified parent buckets".to_owned() } else { "ExactTopCount: certified parallel two-pass count/top-K".to_owned() }),
+                cache_usage: metadata_cache.usage(),
+                packed_spill_sort: json!({"attempts":0,"used":0}),
+                condition_cache,
+                exact_top_count,
+                integer_prepass: json!({"used":false,"reason":"native top-count completed"}),
+                encoded_counts,
+                physical_plan_cache: json!({"hit":false,"bypassed":true,"retained_bytes":metadata_cache.physical_plans.retained_bytes()}),
+                rows,
+                phases_ms: phases,
+                plan_cache_hit,
+                plan_cache_bytes: metadata_cache.plans.retained_bytes(),
+                late_materialization: false,
+                late_retained_bytes: 0,
+            });
+        }
+        phases.insert("top_count_attempt".into(), json!(elapsed));
+        Instant::now()
+    } else { started };
+    let mut integer_prepass = json!({"used":false,"reason":"disabled or incompatible execution mode"});
+    // Retain generated predicate reservations until execution and serialization
+    // finish. Data-dependent plans never enter either reusable plan cache.
+    let mut _integer_owner = None;
+    let footer_bound = if options.integer_prepass && !options.late_materialization && !options.dictionary_filter {
+        crate::int_top_count::from_minima(&optimized, &sources, &store, metadata_cache.metadata.as_ref())?
+    } else { None };
+    let started = if let Some((plan, cutoff, pruned_files)) = footer_bound {
+        optimized = state.optimize(&plan)?;
+        physical_eligible = false;
+        integer_prepass = json!({"used":true,"strategy":"group_key_minima","cutoff":cutoff,"pruned_files":pruned_files});
+        started
+    } else if options.integer_prepass && !options.late_materialization && !options.dictionary_filter {
+        phases.insert("integer_prepass_plan_setup".into(), json!(started.elapsed().as_secs_f64()*1000.0));
+        let attempt = Instant::now();
+        let selected_input = |plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, minimum| {
+            let rows = crate::selection_cache::selected_rows(plan.as_ref(), store.as_ref(), &metadata_cache.selections);
+            if rows.is_none_or(|n| n < minimum) { return Ok(None); }
+            // The same complete masks that established cardinality also identify
+            // the exact rows to read. Keep decoded payload capacity for the final aggregate.
+            let (selected, usage) = crate::selection_cache::wrap(plan.clone(), store.as_ref(),
+                metadata_cache.metadata.as_ref(), metadata_cache.selections.clone(), false, None)?;
+            if usage["reuse_files"].as_u64().unwrap_or(0) == 0 { return Ok(Some(plan)); }
+            Ok(Some(selected))
+        };
+        let discovery_options=crate::int_top_count::Options {
+            selected_input: options.row_selection_cache.then_some(&selected_input), min_input_rows: options.integer_prepass_min_rows, ..Default::default() };
+        let (outcome,cache_hit,published)=if options.integer_prepass_cache {
+            let cached=crate::int_top_count::prepare_cached(&ctx,&optimized,&physical_key,
+                &metadata_cache.integer_keys,&discovery_options,integer_cache_immutable).await?;
+            (cached.prepared,cached.cache_hit,cached.published)
+        } else {(crate::int_top_count::prepare(&ctx,&optimized,&discovery_options).await?,false,false)};
+        integer_prepass = json!({"used":outcome.used,"reason":outcome.reason,"cache_hit":cache_hit,"cache_published":published});
+        if outcome.used {
+            optimized = state.optimize(&outcome.plan)?;
+            physical_eligible = false;
+            metadata_cache.physical_plans.clear();
+        }
+        phases.insert("integer_prepass".into(), json!(attempt.elapsed().as_secs_f64()*1000.0));
+        _integer_owner = Some(outcome);
+        Instant::now()
+    } else { started };
     let result_schema = Arc::new(optimized.schema().as_arrow().clone());
     let references = if options.late_materialization {
         crate::late_plan::references(&optimized)?
@@ -581,10 +927,31 @@ async fn execute(
         Some(plan) => state.optimize(&plan)?,
         None => optimized,
     };
-    let plan = state
-        .query_planner()
-        .create_physical_plan(&optimized, &state)
-        .await?;
+    let cached_physical = physical_eligible.then(|| metadata_cache.physical_plans.get(&physical_key, &ctx)).flatten();
+    let mut physical_hit = cached_physical.is_some();
+    let plan = match cached_physical {
+        Some(plan) => {
+            // Restore scan ordering, then reconnect dynamic TopK predicates to
+            // the fresh SortExec nodes created by that rewrite. This is the
+            // same order as DataFusion's final optimizer passes. Sort pushdown
+            // alone leaves scans without the new sort's live pruning bounds.
+            let restored = ["PushdownSort", "FilterPushdown(Post)"]
+                .into_iter()
+                .try_fold(plan, |plan, name| {
+                    state.physical_optimizers().iter()
+                        .find(|rule| rule.name() == name)
+                        .and_then(|rule| rule.optimize(plan, state.config_options()).ok())
+                });
+            match restored {
+                Some(plan) => plan,
+                None => { physical_hit = false; metadata_cache.physical_plans.clear(); state.query_planner().create_physical_plan(&optimized, &state).await? }
+            }
+        },
+        None => state.query_planner().create_physical_plan(&optimized, &state).await?,
+    };
+    if physical_eligible && !physical_hit { metadata_cache.physical_plans.put(physical_key, plan.clone()); }
+    let plan = if dictionary_files > 0 { crate::dictionary_filter::attach(plan)? } else { plan };
+    let physical_plan_cache = json!({"hit":physical_hit,"retained_bytes":metadata_cache.physical_plans.retained_bytes(),"limit_bytes":crate::physical_plan_cache::LIMIT});
     phases.insert(
         "physical_plan".into(),
         json!(started.elapsed().as_secs_f64() * 1000.0),
@@ -597,6 +964,11 @@ async fn execute(
         crate::redundant_scan_limit::rewrite(plan)?
     } else { (plan, 0) };
     let condition_hits = metadata_cache.conditions.hits();
+    if !options.decoded_selection_cache || !options.row_selection_cache {metadata_cache.decoded_selections.clear();}
+    let decoded=options.decoded_selection_cache.then(||metadata_cache.decoded_selections.clone());
+    let (plan, mut row_selections) = if options.row_selection_cache {
+        crate::selection_cache::wrap(plan, store.as_ref(), metadata_cache.metadata.as_ref(), metadata_cache.selections.clone(), options.condition_cache && options.condition_count_cache, decoded)?
+    } else { (plan, json!({"disabled":true})) };
     let plan = if options.condition_cache {
         crate::condition_cache::wrap_with_counts(
             plan,
@@ -654,18 +1026,36 @@ async fn execute(
     });
     let mut condition_cache = metadata_cache.conditions.profile(condition_hits);
     condition_cache["scan_limits_removed"] = json!(scan_limits_removed);
+    let (selection_entries, selection_bytes) = metadata_cache.selections.usage();
+    row_selections["entries"] = json!(selection_entries);
+    row_selections["accounted_bytes"] = json!(selection_bytes);
+    condition_cache["row_selections"] = row_selections;
+    let mut cache_usage = metadata_cache.usage();
+    if let Some(result) = &grouped {
+        cache_usage["grouped_distinct_lists"] = json!({"rows":result.rows,"groups":result.groups});
+        if let Some(timings) = &result.list_timings {
+            if let Some(n) = timings.prepared_pairs { cache_usage["grouped_distinct_lists"]["prepared_pairs"] = json!(n); }
+            cache_usage["grouped_distinct_lists"]["timings_ms"] = json!({
+                "scan_stream": (timings.scan_and_collect - timings.append_lists).as_secs_f64() * 1000.0,
+                "append_lists": timings.append_lists.as_secs_f64() * 1000.0,
+                "sort_and_deduplicate": timings.sort_and_deduplicate.as_secs_f64() * 1000.0,
+            });
+        }
+    }
+    cache_usage["ordered_prefix"] = json!(used_ordered_prefix);
+    cache_usage["distinct_run_filter"] = json!(used_run_filter);
+    cache_usage["sealed_distinct_passes"] = json!(sealed_passes);
+    cache_usage["sealed_distinct"] = json!(used_sealed_distinct);
+    cache_usage["dictionary_filter"] = dictionary_attempt.as_ref().map_or(json!({"disabled":true}), |a| a.profile());
     Ok(Execution {
         execution_plan,
-        cache_usage: json!({
-            "metadata_entries": metadata_cache.metadata.len(),
-            "metadata_bytes": metadata_cache.metadata.memory_used(),
-            "metadata_limit_bytes": metadata_cache.metadata_limit_bytes,
-            "statistics_entries": metadata_cache.statistics.len(),
-            "statistics_bytes": metadata_cache.statistics.memory_used(),
-            "statistics_limit_bytes": metadata_cache.statistics_limit_bytes,
-        }),
+        cache_usage,
         packed_spill_sort: json!({"attempts": packed_after.0.wrapping_sub(packed_before.0), "used": packed_after.1.wrapping_sub(packed_before.1)}),
         condition_cache,
+        exact_top_count,
+        integer_prepass,
+        encoded_counts,
+        physical_plan_cache,
         rows,
         phases_ms: phases,
         plan_cache_hit,

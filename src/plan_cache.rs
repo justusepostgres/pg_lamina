@@ -79,7 +79,7 @@ impl PlanCache {
     }
 }
 
-fn eligible(plan: &LogicalPlan) -> datafusion::error::Result<bool> {
+pub(crate) fn eligible(plan: &LogicalPlan) -> datafusion::error::Result<bool> {
     let mut eligible = true;
     plan.apply_with_subqueries(|node| {
         if !matches!(

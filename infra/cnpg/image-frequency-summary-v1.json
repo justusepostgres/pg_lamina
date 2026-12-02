@@ -1,0 +1,19 @@
+{
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-frequency-40fb8d45@sha256:daf0d8bbfbb8cd8b2b59b99b42b22e36cd66ca0273c35550349dd7361937ddf4",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "runtime_user": "26",
+  "platform": "linux/arm64",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_analytics.so": "40fb8d454ceecd728c4a3a3973e37f751e71fecbbb341adb1eabb150caa31b6c",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_analytics--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_analytics--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
+    "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
+  },
+  "candidate_sha256": "40fb8d454ceecd728c4a3a3973e37f751e71fecbbb341adb1eabb150caa31b6c",
+  "registry_layer": "sha256:9c8dd21222e2cbd6eb388feec468a0c7a910ed98476ab53325ad12e969af75f5",
+  "uncompressed_layer_sha256": "73707123111ebf583ac1f8559d5af73815fc368220c245059abf479a81e7f6f0",
+  "source_digests_sha256": "7e32c92d1d89054ca91f3b79791047202d6b27e7d17efd7d81530b574644e6ef",
+  "cnpg_wal_evidence": "benchmarks/cnpg/frequency-summary-wal-v1.json",
+  "scope": "Separately tagged candidate; Linux binary exercised in both existing CNPG instances. Full-width timing and suite validation queued."
+}

@@ -1,0 +1,35 @@
+{
+  "crate": "datafusion-physical-plan",
+  "version": "55.2.0",
+  "license": "Apache-2.0; LICENSE.txt and NOTICE.txt retained in vendored crate",
+  "scope": "Production Cargo patch: bounded packed aggregate spill sorting and NaN-safe top-K pruning. No experimental aggregate-view compaction.",
+  "changes": [
+    {
+      "file": "src/aggregates/hash_stream.rs",
+      "upstream_sha256": "f3de61e29312169fc2a44f23e63a4a227c329654d2a8c029824a7153cc3ff3f2",
+      "patched_sha256": "9e0bfc41a6f8b6674adb0ab20efea081ffc348b1cebd96357ccfa814dadc571a"
+    },
+    {
+      "file": "src/sorts/mod.rs",
+      "upstream_sha256": "b7043a4e2f0f185517d5245951f50684d508c368f5dddca4e313b712f0d94d91",
+      "patched_sha256": "a5d03ab1108ab1280ae97200472dc22465bb8e36a0b8e47ed5c04e27867c4ba9"
+    },
+    {
+      "file": "src/sorts/packed.rs",
+      "upstream_sha256": null,
+      "patched_sha256": "b9985376001b3cbe83f77f2d088f403d32515e4daeff3f9f6aec6908e9b33079"
+    },
+    {
+      "file": "src/sorts/sort.rs",
+      "upstream_sha256": "e731d6fa1e5d68a36154ba0fd497042af19d010f922c6277c3c5492be70a7cfc",
+      "patched_sha256": "2aa274de51874fb39c5ec67045d0e906667a7b6b564b70c1c7cd38ccefc20a24"
+    },
+    {
+      "file": "src/sorts/stream.rs",
+      "upstream_sha256": "590018b090da4e236b70b485bc56f64f0ed1157aa472ef33d13baac7920ea036",
+      "patched_sha256": "3947bf8f41ff76f5528fdab6e7090f10dd051a32aad84aa57aae3c5932058521"
+    }
+  ],
+  "validated_library_sha256": "3a9ba328bd4519f387c3b477e890c8387608efdc50b0b4929207336c52914489",
+  "vendor_files_match_validated_build": 151
+}

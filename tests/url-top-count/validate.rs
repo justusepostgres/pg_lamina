@@ -2,6 +2,8 @@
 mod heavy_hitter_candidates;
 #[path = "../../experiments/datafusion55/src/initial_url_keys.rs"]
 mod initial_url_keys;
+#[path = "../../src/top_count/mod.rs"]
+mod top_count;
 #[path = "../../experiments/datafusion55/src/url_top_count.rs"]
 mod url_top_count;
 use arrow::{
@@ -234,6 +236,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         checks += 1;
     }
+    // Plan-driven admission must preserve aliases, constants and output order,
+    // and read the registered provider rather than the old hard-coded table.
+    for kind in 0..3 {
+        let (ctx, pool) = partitioned_context(&values, kind, 64 * 1024 * 1024, true);
+        let batches = ctx.table("hits").await?.collect().await?;
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+        ctx.register_batch(
+            "events",
+            RecordBatch::try_from_iter(vec![("category", batch.column(0).clone())])?,
+        )?;
+        for bits in [0, 1, 64] {
+            for sql in [
+                "select category as key_name, count(*) as total from events group by category order by total desc, key_name asc nulls first limit 3",
+                "SELECT 7 AS marker, count(1) AS total, category AS key_name FROM events GROUP BY category ORDER BY total DESC, key_name ASC NULLS FIRST LIMIT 3",
+                "SELECT NULL AS absent, 'quoted 中文' AS label, category, count(*) AS n FROM events GROUP BY category ORDER BY n DESC, category ASC NULLS FIRST LIMIT 3",
+            ] {
+                let expected = baseline(&ctx, sql).await;
+                let r = url_top_count::execute(&ctx, sql, &json!({"generic_top_count":true,"url_candidate_capacity":4,"url_fingerprint_bits":bits})).await?;
+                assert_eq!(r.profile["logical_plan_admission"], true);
+                assert_eq!(r.rows.as_ref(), Some(&expected), "{}", r.profile);
+                drop(r);
+                assert_eq!(pool.reserved(), 0, "generic reservations leaked");
+                checks += 1;
+            }
+        }
+    }
+    let (ctx, pool) = partitioned_context(&values, 2, 64 * 1024, true);
+    let sql = format!(
+        "SELECT '{}' AS label, url, count(*) AS n FROM hits GROUP BY url ORDER BY n DESC, url ASC NULLS FIRST LIMIT 3",
+        "x".repeat(4096)
+    );
+    let r = url_top_count::execute(
+        &ctx,
+        &sql,
+        &json!({"generic_top_count":true,"url_candidate_capacity":4}),
+    )
+    .await?;
+    assert!(
+        r.rows.is_none(),
+        "large output should decline under the small budget"
+    );
+    drop(r);
+    assert_eq!(pool.reserved(), 0);
+    checks += 1;
     println!("{}", json!({"status":"passed","checks":checks}));
     Ok(())
 }

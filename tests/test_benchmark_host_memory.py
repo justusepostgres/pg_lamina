@@ -34,6 +34,22 @@ class HostMemoryTests(unittest.TestCase):
             result = module.linux_memory_observation([], root, root)
             self.assertNotIn('visible_cgroup_memory', result)
 
+    def test_io_bytes_and_pressure_microseconds_remain_distinct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'io.stat').write_text('8:0 rbytes=8192 wbytes=4096 rios=2 wios=1\n')
+            (root/'io.pressure').write_text(
+                'some avg10=1.25 avg60=0.50 avg300=0.10 total=9000001\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=100\n')
+            (root/'memory.pressure').write_text('malformed field\n')
+            result = module.linux_memory_observation([], root, root)
+            activity = result['visible_cgroup_activity']
+            self.assertEqual(activity['io.stat']['8:0']['rbytes'], 8192)
+            self.assertEqual(activity['io.pressure']['some']['avg10'], 1.25)
+            self.assertEqual(activity['io.pressure']['some']['total'], 9000001)
+            self.assertNotIn('memory.pressure', activity)
+            self.assertNotIn('cpu.pressure', activity)
+
 
 if __name__ == '__main__':
     unittest.main()

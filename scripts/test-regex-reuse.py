@@ -12,15 +12,25 @@ ROOT = Path(__file__).resolve().parents[1]
 env = os.environ.copy()
 env.setdefault('PGRX_PG_CONFIG_PATH', '/opt/homebrew/opt/postgresql@17/bin/pg_config')
 env.setdefault('LIBCLANG_PATH', '/Library/Developer/CommandLineTools/usr/lib')
-result = subprocess.run(['cargo', 'build', '--release', '--locked', '-j', '4',
+result = subprocess.run(['cargo', 'build', '--lib', '--release', '--locked', '-j', '4',
                          '--message-format=json'], cwd=ROOT, env=env,
                         stdout=subprocess.PIPE, text=True, check=True)
+metadata = json.loads(subprocess.check_output(
+    ['cargo', 'metadata', '--locked', '--offline', '--format-version', '1'],
+    cwd=ROOT, env=env, text=True))
+package = next(node for node in metadata['resolve']['nodes']
+               if node['id'] == metadata['resolve']['root'])
+names = {'datafusion', 'regex', 'regex_syntax', 'memchr', 'hashbrown', 'ahash'}
+selected = {dep['pkg'] for dep in package['deps'] if dep['name'] in names}
 artifacts = {}
 for line in result.stdout.splitlines():
     message = json.loads(line)
-    if message['reason'] == 'compiler-artifact' and message['target']['name'] in ('datafusion',):
-        artifacts[message['target']['name']] = next(p for p in message['filenames'] if p.endswith('.rlib'))
-assert len(artifacts) == 1, artifacts
+    if (message['reason'] == 'compiler-artifact'
+            and message['package_id'] in selected
+            and 'lib' in message['target']['kind']):
+        artifacts[message['target']['name']] = next(
+            path for path in message['filenames'] if path.endswith('.rlib'))
+assert set(artifacts) == names, artifacts
 binary = ROOT/'.local/regex-reuse-tests'
 binary.parent.mkdir(exist_ok=True)
 command = ['rustc', '--edition=2021', '--test', 'src/regex_reuse.rs',

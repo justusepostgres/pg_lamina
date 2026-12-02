@@ -1,0 +1,10 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata:
+  name: recovery-base-encoded-v1
+  namespace: pg-analytics-cnpg-test
+spec:
+  cluster: {name: pg-analytics}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

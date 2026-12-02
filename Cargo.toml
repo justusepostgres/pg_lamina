@@ -23,11 +23,16 @@ prost = { version = "=0.14.4", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 object_store = "0.13.2"
 bytes = "1"
+memchr = "2"
+regex = "1"
+regex-syntax = "0.8"
 url = "2"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 arrow-json = "59.2.0"
 async-trait = "0.1"
 futures = "0.3"
+ahash = "=0.8.12"
+hashbrown = "=0.17.1"
 
 [profile.dev]
 debug = 0
@@ -35,6 +40,13 @@ debug = 0
 [profile.release]
 debug = 0
 codegen-units = 16
+
+# Portable candidate for measured release tuning. Keep normal release builds
+# fast while testing whether cross-crate optimization improves query execution.
+[profile.performance]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
 
 [[bin]]
 name = "local-parquet-profile"

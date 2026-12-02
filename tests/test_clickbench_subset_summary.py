@@ -8,14 +8,18 @@ SCRIPT = Path(__file__).resolve().parents[1]/'scripts/clickbench-summarize.py'
 
 
 class CoverageTests(unittest.TestCase):
-    def summarize(self, requested, completed, coverage=None):
+    def summarize(self, requested, completed, coverage=None, engines=None):
         report = {'scope': 'test fixture', 'timing': 'test fixture', 'results': []}
+        if engines is not None:
+            report['measured_engines'] = engines
+        else:
+            engines = ('pg_analytics', 'timescaledb', 'clickhouse')
         if coverage is not None:
             report.update(query_coverage=coverage, requested_queries=requested)
         for n in completed:
             report['results'].append({'number': n, 'status': 'executed', 'comparable': n not in (4, 28, 29),
-                'samples_ms': {e: [1, 2, 3] for e in ('pg_analytics', 'timescaledb', 'clickhouse')},
-                'medians_ms': {e: 2 for e in ('pg_analytics', 'timescaledb', 'clickhouse')}})
+                'samples_ms': {e: [1, 2, 3] for e in engines},
+                'medians_ms': {e: 2 for e in engines}})
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'report.json'
             path.write_text(json.dumps(report))
@@ -40,3 +44,19 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(summary['query_coverage'], 'complete_suite')
         self.assertEqual(summary['comparable'], 40)
+
+    def test_two_engine_full_suite_preserves_query_coverage(self):
+        code, summary = self.summarize(list(range(1, 44)), range(1, 44),
+                                       'complete_suite', ['pg_analytics', 'clickhouse'])
+        self.assertEqual(code, 0)
+        self.assertEqual(summary['query_coverage'], 'complete_suite')
+        self.assertEqual(summary['comparison_coverage'], 'two_engine_comparison')
+        self.assertEqual(summary['comparable'], 40)
+        self.assertEqual(set(summary['comparisons']), {'clickhouse'})
+        self.assertEqual(summary['comparable_sum_of_medians_ms'], {'pg_analytics': 80, 'clickhouse': 80})
+        self.assertEqual(summary['comparisons']['clickhouse']['geometric_mean_latency_ratio'], 1)
+
+    def test_two_engine_partial_suite_rejected(self):
+        code, _ = self.summarize(list(range(1, 44)), range(1, 43),
+                                'complete_suite', ['pg_analytics', 'clickhouse'])
+        self.assertNotEqual(code, 0)
