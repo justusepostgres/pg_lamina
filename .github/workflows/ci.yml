@@ -100,7 +100,9 @@ jobs:
           smoke_dir="$RUNNER_TEMP/lamina-tarball-smoke-pg${{ matrix.pg }}-${{ matrix.arch }}"
           rm -rf "$smoke_dir"
           mkdir -p "$smoke_dir/extract" "$smoke_dir/socket"
-          tar -xzf "release-artifacts/pg_lamina-v*-pg${{ matrix.pg }}-ubuntu24.04-${{ matrix.arch }}.tar.gz" -C "$smoke_dir/extract"
+          tarball=(release-artifacts/pg_lamina-v*-pg${{ matrix.pg }}-ubuntu24.04-${{ matrix.arch }}.tar.gz)
+          [[ ${#tarball[@]} -eq 1 && -f "${tarball[0]}" ]]
+          tar -xzf "${tarball[0]}" -C "$smoke_dir/extract"
           pkg_root=$(find "$smoke_dir/extract" -mindepth 1 -maxdepth 1 -type d)
           ldd "$pkg_root/lib/pg_lamina.so"
           ! ldd "$pkg_root/lib/pg_lamina.so" | grep -q 'not found'
