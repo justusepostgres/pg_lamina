@@ -14,7 +14,6 @@ use datafusion::{
     logical_expr::{logical_plan::Aggregate, Expr, LogicalPlan, Operator},
     prelude::SessionContext,
 };
-use object_store::path::Path;
 use std::sync::Arc;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -128,36 +127,16 @@ pub(super) async fn read(
     if memory.try_grow(16 * 1024 * 1024).is_err() {
         return Ok(None);
     }
-    let prefix = Path::from(table);
-    let mut segments: Vec<_> = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some())
-        .map(|(_, s)| s)
-        .collect();
-    segments.sort_unstable_by_key(|s| s.ordinal);
-    let Some(first) = segments.first() else {
-        return Ok(None);
-    };
     let at = text::offset(schema) as u64;
     let end = at + text::SIZE as u64;
-    if segments
-        .iter()
-        .enumerate()
-        .any(|(i, s)| s.ordinal as usize != i || s.table_id != first.table_id || s.meta.size < end)
-    {
+    let Some((table_id, segments)) = store.contiguous_segments(table, end) else {
         return Ok(None);
-    }
+    };
     let (ki, vi) = (schema.index_of(key)?, schema.index_of(value)?);
     let mut totals = text::Totals::default();
     for chunk in segments.chunks(16) {
         let blocks = store
-            .read_ranges(
-                first.table_id,
-                chunk[0].ordinal,
-                chunk.len() as i32,
-                at..end,
-            )
+            .read_ranges(table_id, chunk[0].ordinal, chunk.len() as i32, at..end)
             .await?;
         if blocks.len() != chunk.len() * text::SIZE
             || blocks

@@ -1,6 +1,6 @@
 [package]
 name = "pg_lamina"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.99.1"
 description = "Columnar Parquet analytics inside PostgreSQL 17, 18, and 19 via Apache DataFusion"

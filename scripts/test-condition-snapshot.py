@@ -25,4 +25,5 @@ finally:
     reader.query('ROLLBACK')
     reader.close()
     writer.query("DELETE FROM lamina.tables WHERE name IN ('condition_snapshot_target','condition_snapshot_positive')")
+    writer.query("DROP TABLE IF EXISTS condition_snapshot_source,condition_snapshot_new")
     writer.close()

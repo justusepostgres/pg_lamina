@@ -4,7 +4,7 @@ SET lamina.memory_limit_mb=256;
 SET lamina.encoded_counts=on;
 SET lamina.physical_plan_cache=on;
 DO $$ DECLARE p jsonb; expected record; sql text; BEGIN
- ASSERT to_regclass('encoded_native_source') IS NULL;
+ ASSERT to_regclass('encoded_native_source') IS NOT NULL;
  ASSERT (SELECT count(*) FROM encoded_native_expected)=2;
  ASSERT NOT EXISTS (
   (SELECT s.ordinal,encode(sha256(s.data),'hex') FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id

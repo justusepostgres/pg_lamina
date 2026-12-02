@@ -2,24 +2,20 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) fn projections(source: &Schema) -> Result<BTreeMap<String, String>> {
-    let setting = crate::REGEXP_REPLACE_COLUMNS.get();
-    let json = setting
-        .as_ref()
-        .map(|s| s.to_str())
-        .transpose()?
-        .unwrap_or("{}");
-    let configured: BTreeMap<String, [String; 3]> = serde_json::from_str(json)?;
+pub(super) fn projections_for_config(
+    source: &Schema,
+    configured: &BTreeMap<String, [String; 3]>,
+) -> Result<BTreeMap<String, String>> {
     let mut expressions = BTreeMap::new();
     for (output, [input, pattern, replacement]) in configured {
         if output.is_empty()
             || output.len() > 63
             || output.contains('\0')
-            || source.index_of(&output).is_ok()
+            || source.index_of(output).is_ok()
         {
             return Err("regexp_replace_columns requires a new output name of 1–63 bytes".into());
         }
-        if source.field_with_name(&input)?.data_type() != &DataType::Utf8 {
+        if source.field_with_name(input)?.data_type() != &DataType::Utf8 {
             return Err("regexp_replace_columns requires a text input column".into());
         }
         if pattern.contains('\0') || replacement.contains('\0') {
@@ -33,10 +29,10 @@ pub(super) fn projections(source: &Schema) -> Result<BTreeMap<String, String>> {
             &args,
         )?.ok_or("invalid regexp_replace projection")?;
         expressions.insert(
-            output,
+            output.clone(),
             format!(
                 "pg_catalog.regexp_replace({}::pg_catalog.text, {literals})",
-                identifier(&input)
+                identifier(input)
             ),
         );
     }

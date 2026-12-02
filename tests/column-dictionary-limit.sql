@@ -6,13 +6,16 @@ SELECT md5((i%4096)::text) AS "a.b", md5((i%4096)::text) AS b
 FROM generate_series(1,65536) AS i;
 CREATE TABLE dict_input AS TABLE dict_fixture;
 SELECT lamina.convert_table('dict_input','dict_low');
+DROP TABLE dict_input;
 CREATE TABLE dict_input AS TABLE dict_fixture;
 SET LOCAL lamina.column_dictionary_limit_kb='{"a.b":16384}';
 SELECT lamina.convert_table('dict_input','dict_mixed');
+DROP TABLE dict_input;
 CREATE TABLE dict_input AS TABLE dict_fixture;
 RESET lamina.column_dictionary_limit_kb;
 SET LOCAL lamina.dictionary_limit_kb=16384;
 SELECT lamina.convert_table('dict_input','dict_high');
+DROP TABLE dict_input;
 
 DO $$
 DECLARE sizes bigint[];

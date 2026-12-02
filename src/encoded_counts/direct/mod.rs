@@ -11,7 +11,6 @@ use datafusion::{
     prelude::SessionContext,
 };
 use datafusion_datasource_parquet::metadata::CachedParquetMetaData;
-use object_store::path::Path;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
@@ -25,11 +24,7 @@ pub(super) async fn execute(
     let Some(candidate) = plan::candidate(original, sources) else {
         return Ok(fallback("unsupported logical plan or provider"));
     };
-    let prefix = Path::from(candidate.table.as_str());
-    let files = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some());
+    let files = store.table_segments(&candidate.table);
     let count = files.clone().count();
     if count == 0 {
         return Ok(fallback("no owned segments"));

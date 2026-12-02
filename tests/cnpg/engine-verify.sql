@@ -7,7 +7,7 @@ DO $$
 DECLARE fixture record; profile jsonb; scan_line text;
 BEGIN
  ASSERT (SELECT count(*) FROM engine_expected)=6;
- ASSERT to_regclass('engine_packed_source') IS NULL AND to_regclass('engine_nan_source') IS NULL;
+ ASSERT to_regclass('engine_packed_source') IS NOT NULL AND to_regclass('engine_nan_source') IS NOT NULL;
  ASSERT NOT EXISTS (
   (SELECT t.name,s.ordinal,encode(sha256(s.data),'hex') FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id
    EXCEPT SELECT name,ordinal,sha256 FROM engine_segment_expected)

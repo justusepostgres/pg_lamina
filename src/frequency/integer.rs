@@ -13,7 +13,7 @@ use datafusion::{
     logical_expr::{Expr, LogicalPlan},
     prelude::SessionContext,
 };
-use object_store::{path::Path, ObjectStoreExt};
+use object_store::ObjectStoreExt;
 use std::{collections::HashMap, sync::Arc};
 
 pub const KEY: &str = "pg_lamina.integer_frequency.v1";
@@ -30,16 +30,7 @@ pub const SIZE: usize = 2200;
 const MARKER: usize = 40;
 const BINS: usize = 65536;
 pub fn offset(schema: &datafusion::arrow::datatypes::Schema) -> usize {
-    let m = schema.metadata();
-    if m.contains_key(super::format::KEY) {
-        super::format::OFFSET + super::format::BLOCK
-    } else if m.contains_key(crate::ordered_prefix::format::KEY) {
-        super::format::OFFSET
-    } else if m.contains_key(crate::sealed_distinct::COLUMN_KEY) {
-        4 + crate::sealed_distinct::format::HEADER
-    } else {
-        4
-    }
+    crate::convert::SegmentHeaderLayout::from_schema(schema).integer_frequency_base
 }
 
 pub struct Writer {
@@ -369,11 +360,7 @@ async fn load(
     let proof = if let Some(v) = cached {
         v
     } else {
-        let prefix = Path::from(table);
-        let files = store
-            .segments
-            .iter()
-            .filter(|(p, _)| p.prefix_match(&prefix).is_some());
+        let files = store.table_segments(table);
         let n = files.clone().count();
         let Some((_, first)) = files.clone().next() else {
             return Ok(None);

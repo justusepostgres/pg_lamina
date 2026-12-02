@@ -1,7 +1,6 @@
 //! Per-segment summaries for text groups that can pass HAVING count(*) > N.
 //! Every untracked key hashes to a single residual counter. The largest sum
 //! of corresponding counters across the visible segments bounds every omitted group.
-use crate::frequency::sets;
 use datafusion::arrow::{array::StringArray, datatypes::Schema, record_batch::RecordBatch};
 use std::collections::HashMap;
 
@@ -12,7 +11,7 @@ const BINS: usize = 1024;
 const MAX_WORDS: usize = 128;
 
 pub fn offset(schema: &Schema) -> usize {
-    sets::offset(schema) + usize::from(schema.metadata().contains_key(sets::KEY)) * sets::HEADER
+    crate::convert::SegmentHeaderLayout::from_schema(schema).text_lengths_offset()
 }
 
 #[derive(Default)]

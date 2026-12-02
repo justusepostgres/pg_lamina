@@ -4,7 +4,7 @@ mod discover;
 mod plan;
 mod reuse;
 pub use certificate_cache::Cache;
-pub use discover::{prepare, Options};
+pub use discover::{prepare, Options, Prepared};
 pub use reuse::prepare_optimized as prepare_cached;
 use std::sync::Arc;
 pub const CACHE_LIMIT: usize = 1024 * 1024;

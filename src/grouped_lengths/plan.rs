@@ -18,7 +18,6 @@ use datafusion::{
     },
     prelude::SessionContext,
 };
-use object_store::path::Path;
 use std::sync::Arc;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -95,23 +94,10 @@ pub async fn prepare(
     let Some(averages) = outputs(agg, &text) else {
         return Ok(None);
     };
-    let prefix = Path::from(table);
-    let mut segments = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some())
-        .map(|(_, s)| s)
-        .collect::<Vec<_>>();
-    segments.sort_unstable_by_key(|s| s.ordinal);
-    let Some(first) = segments.first() else {
+    let at = offset(&schema) as u64;
+    let Some((table_id, segments)) = store.contiguous_segments(table, at + SIZE as u64) else {
         return Ok(None);
     };
-    let at = offset(&schema) as u64;
-    if segments.iter().enumerate().any(|(i, s)| {
-        s.table_id != first.table_id || s.ordinal != i as i32 || s.meta.size < at + SIZE as u64
-    }) {
-        return Ok(None);
-    }
     let key_id = schema.index_of(&key)?;
     let text_id = schema.index_of(&text)?;
     let mut groups = Groups::new();
@@ -123,7 +109,7 @@ pub async fn prepare(
     for chunk in segments.chunks(32) {
         let data = store
             .read_ranges(
-                first.table_id,
+                table_id,
                 chunk[0].ordinal,
                 chunk.len() as i32,
                 at..at + SIZE as u64,
@@ -139,7 +125,7 @@ pub async fn prepare(
                 Some(Records::External(range)) => {
                     let expected = (range.end - range.start) as usize;
                     extra = store
-                        .read_ranges(first.table_id, segment.ordinal, 1, range)
+                        .read_ranges(table_id, segment.ordinal, 1, range)
                         .await?;
                     if extra.len() != expected {
                         return Ok(None);

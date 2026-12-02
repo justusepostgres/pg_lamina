@@ -105,6 +105,7 @@ def main():
         check(appended, 'append_warm', True)
         # Reusing a logical table name must not reuse an old physical file list.
         writer.query("BEGIN; DELETE FROM lamina.tables WHERE name='integer_snapshot_target'; "
+            "DROP TABLE IF EXISTS integer_snapshot_source_target; "
             "CREATE TABLE integer_snapshot_source_target AS TABLE integer_snapshot_heap_a; "
             "SELECT lamina.convert_table('integer_snapshot_source_target','integer_snapshot_target'); COMMIT")
         check(old, 'recreated')
@@ -117,7 +118,7 @@ def main():
             writer.query('ROLLBACK')
             if owned:
                 writer.query('DELETE FROM lamina.tables WHERE name IN ' + names)
-                writer.query('DROP TABLE integer_snapshot_heap_a,integer_snapshot_heap_b')
+                writer.query('DROP TABLE IF EXISTS integer_snapshot_heap_a,integer_snapshot_heap_b,integer_snapshot_source_a,integer_snapshot_source_b,integer_snapshot_source_target')
         finally:
             reader.close()
             writer.close()

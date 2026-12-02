@@ -18,7 +18,7 @@ CREATE TABLE smoke_source(id bigint, category text);
 INSERT INTO smoke_source VALUES (1, '\''a'\''), (2, '\''a'\''), (3, NULL);
 SELECT lamina.convert_table('\''smoke_source'\'', '\''smoke'\'');
 DO \$\$ BEGIN
-  ASSERT to_regclass('\''smoke_source'\'') IS NULL;
+  ASSERT to_regclass('\''smoke_source'\'') IS NOT NULL;
   ASSERT (SELECT q->>'\''n'\'' FROM lamina.query('\''SELECT count(*) AS n FROM smoke'\'') q) = '\''3'\'';
 END \$\$;
 SQL

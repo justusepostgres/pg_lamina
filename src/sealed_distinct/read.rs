@@ -24,20 +24,16 @@ pub(super) async fn count(
 ) -> Result<Option<(i64, usize)>, Error> {
     let pool = &ctx.runtime_env().memory_pool;
     let mut directories = MemoryConsumer::new("distinct segment directories").register(pool);
-    let prefix = Path::from(table);
     let mut files = Vec::new();
     let mut total = 0usize;
     let mut largest = 0usize;
-    for (path, segment) in store
-        .segments
-        .iter()
-        .filter(|(path, _)| path.prefix_match(&prefix).is_some())
-    {
-        let end = 4 + format::HEADER as u64;
+    for (path, segment) in store.table_segments(table) {
+        let start = crate::convert::SegmentHeaderLayout::DISTINCT_OFFSET as u64;
+        let end = start + format::HEADER as u64;
         if segment.meta.size < end || directories.try_grow(8192).is_err() {
             return Ok(None);
         }
-        let header = store.get_range(path, 4..end).await?;
+        let header = store.get_range(path, start..end).await?;
         let Some((image, entries)) = format::location(&header, name, column, segment.meta.size)
         else {
             return Ok(None);

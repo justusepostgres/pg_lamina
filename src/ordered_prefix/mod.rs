@@ -16,7 +16,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use format::Row;
-use object_store::{path::Path, ObjectStoreExt};
+use object_store::ObjectStoreExt;
 use std::{
     collections::BinaryHeap,
     sync::{Arc, Mutex},
@@ -158,13 +158,9 @@ async fn read(
     store: &PgStore,
     c: &Candidate<'_>,
 ) -> Result<Option<Index>, Error> {
-    let start = 4 + crate::sealed_distinct::format::HEADER as u64;
+    let start = crate::convert::SegmentHeaderLayout::ORDERED_PREFIX_OFFSET as u64;
     let end = start + format::BLOCK as u64;
-    let prefix = Path::from(c.table);
-    let files = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some());
+    let files = store.table_segments(c.table);
     let num = files.clone().count();
     // One index per catalog, with allowance for Vec capacity, owned strings
     // and reader temporaries. Fall back for larger or constrained workloads.

@@ -2,7 +2,7 @@
 //! wide tables containing variable-length fields.
 use super::*;
 
-pub(super) fn next(
+pub(crate) fn next(
     cursor: &mut pgrx::spi::SpiCursor<'_>,
     schema: &Arc<Schema>,
 ) -> Result<Option<RecordBatch>> {

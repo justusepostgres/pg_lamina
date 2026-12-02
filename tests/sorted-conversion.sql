@@ -7,7 +7,8 @@ FROM generate_series(1,600000) i ORDER BY (i::bigint*7919)%600001;
 CREATE TABLE sorted_expected AS TABLE sorted_source;
 SELECT lamina.convert_table_sorted('sorted_source','sorted_events',ARRAY['k','label']);
 DO $$ DECLARE actual jsonb; expected jsonb; plan text; BEGIN
-  ASSERT to_regclass('sorted_source') IS NULL;
+  ASSERT to_regclass('sorted_source') IS NOT NULL;
+  ASSERT (SELECT count(*) FROM sorted_source) = 600000;
   ASSERT (SELECT count(*) FROM lamina.segments s JOIN lamina.tables t ON t.id=s.table_id WHERE t.name='sorted_events')=5;
   SELECT jsonb_agg(q) INTO actual FROM lamina.query('SELECT k,label FROM sorted_events ORDER BY k ASC NULLS LAST,label ASC NULLS LAST LIMIT 100') q;
   SELECT jsonb_agg(jsonb_strip_nulls(to_jsonb(t))) INTO expected FROM (SELECT k,label FROM sorted_expected ORDER BY k ASC NULLS LAST,label COLLATE "C" ASC NULLS LAST LIMIT 100) t;

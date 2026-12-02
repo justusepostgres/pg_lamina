@@ -1,7 +1,7 @@
 \set ON_ERROR_STOP on
 DO $$ BEGIN
  ASSERT NOT pg_is_in_recovery();
- ASSERT to_regclass('packed_pitr_keep_source') IS NULL;
+ ASSERT to_regclass('packed_pitr_keep_source') IS NOT NULL;
  ASSERT to_regclass('packed_pitr_later_source') IS NULL;
  ASSERT to_regclass('packed_pitr_rollback_source') IS NOT NULL;
  ASSERT (SELECT label FROM packed_pitr_rollback_source WHERE id=9)='rollback remains heap';

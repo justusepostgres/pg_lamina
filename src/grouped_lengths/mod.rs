@@ -2,7 +2,6 @@
 mod plan;
 pub mod text;
 mod text_plan;
-use crate::sealed_distinct::sorted;
 use datafusion::arrow::{
     array::{Int32Array, StringArray},
     datatypes::{DataType, Schema},
@@ -22,7 +21,7 @@ pub const SIZE: usize = HEADER + INLINE_GROUPS * RECORD;
 type Groups = BTreeMap<Option<i32>, (u64, u64)>;
 
 pub fn offset(schema: &Schema) -> usize {
-    sorted::offset(schema) + usize::from(schema.metadata().contains_key(sorted::KEY)) * sorted::SIZE
+    crate::convert::SegmentHeaderLayout::from_schema(schema).grouped_lengths_offset()
 }
 
 pub struct Writer {

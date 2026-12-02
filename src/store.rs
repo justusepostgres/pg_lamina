@@ -13,6 +13,7 @@ pub struct Segment {
     pub tail: Bytes,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     Read {
         table_id: i64,
@@ -21,6 +22,11 @@ pub enum Event {
         range: Range<u64>,
         reply: tokio::sync::oneshot::Sender<std::result::Result<Bytes, String>>,
     },
+    CompactBatch {
+        batch: datafusion::arrow::record_batch::RecordBatch,
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    CompactComplete(std::result::Result<(), String>),
     Complete(std::result::Result<Execution, String>),
 }
 
@@ -47,7 +53,96 @@ pub struct PgStore {
     pub sender: Sender<Event>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContiguousTableInfo {
+    pub table_id: i64,
+    pub count: i32,
+    pub contiguous: bool,
+    pub any_tail_cached: bool,
+}
+
 impl PgStore {
+    /// Iterate visible segments belonging to `table` in BTreeMap path order without heap allocation.
+    pub fn table_segments<'a>(
+        &'a self,
+        table: &str,
+    ) -> impl Iterator<Item = (&'a Path, &'a Segment)> + Clone + 'a {
+        let prefix = Path::from(table);
+        self.segments
+            .iter()
+            .filter(move |(path, _)| path.prefix_match(&prefix).is_some())
+    }
+
+    /// Single-pass zero-allocation check of table contiguity, minimum segment size,
+    /// and whether any segment overlaps the cached tail at `uncached_below`.
+    pub fn contiguous_table_info(
+        &self,
+        table: &str,
+        min_size: u64,
+        uncached_below: Option<u64>,
+    ) -> Option<ContiguousTableInfo> {
+        let mut iter = self.table_segments(table);
+        let (_, first) = iter.next()?;
+        if first.meta.size < min_size {
+            return None;
+        }
+        let table_id = first.table_id;
+        let mut count: i32 = 1;
+        let mut min_ordinal = first.ordinal;
+        let mut max_ordinal = first.ordinal;
+        let mut same_table = true;
+        let mut any_tail_cached = uncached_below
+            .is_some_and(|offset| offset >= first.meta.size - first.tail.len() as u64);
+
+        for (_, segment) in iter {
+            if segment.meta.size < min_size {
+                return None;
+            }
+            count = count.checked_add(1)?;
+            if segment.table_id != table_id {
+                same_table = false;
+            }
+            min_ordinal = min_ordinal.min(segment.ordinal);
+            max_ordinal = max_ordinal.max(segment.ordinal);
+            if let Some(offset) = uncached_below {
+                if offset >= segment.meta.size - segment.tail.len() as u64 {
+                    any_tail_cached = true;
+                }
+            }
+        }
+
+        // Catalog ordinals are unique within a table_id; covering [0, count) with
+        // `count` distinct ordinals proves exact 0..count contiguity with no gaps.
+        let contiguous = same_table && min_ordinal == 0 && max_ordinal == count - 1;
+        Some(ContiguousTableInfo {
+            table_id,
+            count,
+            contiguous,
+            any_tail_cached,
+        })
+    }
+
+    /// Collect visible segments for `table` sorted by `ordinal`, validating `0..n`,
+    /// single `table_id`, and `meta.size >= min_size`.
+    pub fn contiguous_segments<'a>(
+        &'a self,
+        table: &str,
+        min_size: u64,
+    ) -> Option<(i64, Vec<&'a Segment>)> {
+        let mut segments: Vec<_> = self.table_segments(table).map(|(_, s)| s).collect();
+        segments.sort_unstable_by_key(|s| s.ordinal);
+        let first = segments.first()?;
+        let table_id = first.table_id;
+        if segments.iter().enumerate().any(|(i, s)| {
+            s.table_id != table_id
+                || usize::try_from(s.ordinal).ok() != Some(i)
+                || s.meta.size < min_size
+        }) {
+            return None;
+        }
+        Some((table_id, segments))
+    }
+
     /// Read the same byte range from consecutive catalog ordinals, in ordinal order.
     pub async fn read_ranges(
         &self,

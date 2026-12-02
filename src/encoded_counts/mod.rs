@@ -22,7 +22,6 @@ use datafusion::{
 };
 use datafusion_datasource_parquet::metadata::CachedParquetMetaData;
 pub(crate) use multi_plan::scalar::Statistics as IntegerStatistics;
-use object_store::path::Path;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use tokio::task::JoinSet;
@@ -177,11 +176,7 @@ pub async fn execute(
         return multi::execute(ctx, original, sources, store, cache).await;
     };
     let (table, key_name, key_index) = candidate.input();
-    let prefix = Path::from(table);
-    let files = store
-        .segments
-        .iter()
-        .filter(|(path, _)| path.prefix_match(&prefix).is_some());
+    let files = store.table_segments(table);
     let count = files.clone().count();
     if count == 0 {
         return Ok(fallback("no owned segments"));

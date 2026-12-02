@@ -46,6 +46,9 @@ __pycache__/
 !/scripts/test-dictionary-snapshot.py
 !/scripts/test-integer-prepass-snapshot.py
 !/scripts/test-decoded-selection-snapshot.py
+!/scripts/test-append-concurrency.py
+!/scripts/test-compact-concurrency.py
+!/scripts/test-hybrid-concurrency.py
 !/scripts/clickbench_aligned.py
 !/vendor/production-patches.json
 
