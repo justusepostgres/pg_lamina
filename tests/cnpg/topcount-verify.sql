@@ -3,7 +3,7 @@ LOAD 'pg_lamina';
 SET lamina.memory_limit_mb=64;
 SET lamina.exact_top_count=on;
 DO $$ DECLARE p jsonb; BEGIN
- ASSERT to_regclass('topcount_source') IS NULL;
+ ASSERT to_regclass('topcount_source') IS NOT NULL;
  ASSERT (SELECT count(*) FROM topcount_expected)=1;
  ASSERT NOT EXISTS (
   (SELECT t.name,s.ordinal,encode(sha256(s.data),'hex') FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id

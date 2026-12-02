@@ -19,7 +19,7 @@ use datafusion::{
     logical_expr::{Expr, LogicalPlan, Operator},
     prelude::SessionContext,
 };
-use object_store::{path::Path, ObjectStoreExt};
+use object_store::ObjectStoreExt;
 use std::sync::{Arc, Mutex};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 struct Cached {
@@ -184,33 +184,20 @@ async fn load(
         entry
     } else {
         let mut totals = format::Totals::default();
-        let prefix = Path::from(table);
         let start = format::OFFSET as u64;
         let end = start + format::BLOCK as u64;
-        let segments = store
-            .segments
-            .iter()
-            .filter(|(p, _)| p.prefix_match(&prefix).is_some());
-        let Some((_, first)) = segments.clone().next() else {
+        let Some(info) = store.contiguous_table_info(table, end, Some(start)) else {
             return Ok(None);
         };
-        let table_id = first.table_id;
-        let count = i32::try_from(segments.clone().count())?;
-        if segments.clone().any(|(_, segment)| segment.meta.size < end) {
-            return Ok(None);
-        }
         // Catalog ordinals are unique within a table. Only combine reads when
         // the visible ordinals fill the interval and every block needs storage I/O.
-        let contiguous = segments.clone().all(|(_, segment)| {
-            segment.table_id == table_id
-                && (0..count).contains(&segment.ordinal)
-                && start < segment.meta.size - segment.tail.len() as u64
-        });
-        if contiguous {
+        if info.contiguous && !info.any_tail_cached {
             const PER_READ: i32 = 8;
-            for ordinal in (0..count).step_by(PER_READ as usize) {
-                let n = PER_READ.min(count - ordinal);
-                let bytes = store.read_ranges(table_id, ordinal, n, start..end).await?;
+            for ordinal in (0..info.count).step_by(PER_READ as usize) {
+                let n = PER_READ.min(info.count - ordinal);
+                let bytes = store
+                    .read_ranges(info.table_id, ordinal, n, start..end)
+                    .await?;
                 if bytes.len() != n as usize * format::BLOCK
                     || bytes
                         .chunks_exact(format::BLOCK)
@@ -220,7 +207,7 @@ async fn load(
                 }
             }
         } else {
-            for (path, _) in segments {
+            for (path, _) in store.table_segments(table) {
                 if totals
                     .merge(key, &store.get_range(path, start..end).await?)
                     .is_none()
@@ -268,24 +255,8 @@ async fn ordered_words(
     {
         return Ok(first.winners(k).map(|words| (words.to_vec(), true)));
     }
-    let prefix = Path::from(table);
-    let segments = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some());
-    let Some((_, first_segment)) = segments.clone().next() else {
-        return Ok(None);
-    };
-    let table_id = first_segment.table_id;
-    let count = i32::try_from(segments.clone().count())?;
     let start = format::OFFSET as u64;
     let end = start + format::BLOCK as u64;
-    // Ordinals are unique per table, so these bounds prove there are no gaps.
-    if segments.clone().any(|(_, s)| {
-        s.table_id != table_id || !(0..count).contains(&s.ordinal) || s.meta.size < end
-    }) {
-        return Ok(None);
-    }
     let mut header = b"FQC2".to_vec();
     let Ok(len) = u8::try_from(key.len()) else {
         return Ok(None);
@@ -294,12 +265,15 @@ async fn ordered_words(
     header.extend_from_slice(key.as_bytes());
     let header_range = start..start + header.len() as u64;
     let suffix_range = end - lexical::BYTES as u64..end;
+    let Some(info) = store.contiguous_table_info(table, end, Some(suffix_range.start)) else {
+        return Ok(None);
+    };
+    if !info.contiguous {
+        return Ok(None);
+    }
     let mut first = lexical::First::default();
-    if segments
-        .clone()
-        .any(|(_, s)| suffix_range.start >= s.meta.size - s.tail.len() as u64)
-    {
-        for (path, _) in segments {
+    if info.any_tail_cached {
+        for (path, _) in store.table_segments(table) {
             if store.get_range(path, header_range.clone()).await?.as_ref() != header.as_slice()
                 || first
                     .merge(&store.get_range(path, suffix_range.clone()).await?)
@@ -309,10 +283,10 @@ async fn ordered_words(
             }
         }
     } else {
-        for ordinal in (0..count).step_by(64) {
-            let batch = (count - ordinal).min(64);
+        for ordinal in (0..info.count).step_by(64) {
+            let batch = (info.count - ordinal).min(64);
             let headers = store
-                .read_ranges(table_id, ordinal, batch, header_range.clone())
+                .read_ranges(info.table_id, ordinal, batch, header_range.clone())
                 .await?;
             if headers
                 .chunks_exact(header.len())
@@ -321,7 +295,7 @@ async fn ordered_words(
                 return Ok(None);
             }
             let suffixes = store
-                .read_ranges(table_id, ordinal, batch, suffix_range.clone())
+                .read_ranges(info.table_id, ordinal, batch, suffix_range.clone())
                 .await?;
             if suffixes
                 .chunks_exact(lexical::BYTES)

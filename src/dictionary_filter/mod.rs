@@ -74,12 +74,7 @@ pub async fn prepare(
     let Some((table, schema)) = source else {
         return Ok(result);
     };
-    let prefix = format!("{table}/");
-    let files = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.as_ref().starts_with(&prefix))
-        .collect::<Vec<_>>();
+    let files = store.table_segments(&table).collect::<Vec<_>>();
     if files.is_empty() {
         return Ok(result);
     }

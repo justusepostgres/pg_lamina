@@ -1,5 +1,7 @@
 mod allocator;
+mod append;
 mod byte_lengths;
+mod compact;
 mod condition_cache;
 mod convert;
 mod dictionary_filter;
@@ -8,6 +10,7 @@ mod engine;
 mod frequency;
 mod grouped_distinct;
 mod grouped_lengths;
+mod ingest;
 mod int_top_count;
 mod late_fetch;
 mod late_plan;
@@ -34,9 +37,17 @@ use pgrx::JsonB;
 pgrx::pg_module_magic!();
 
 #[derive(pgrx::PostgresGucEnum, Copy, Clone)]
-enum StorageCompression {
+pub(crate) enum StorageCompression {
     Zstd,
     Lz4,
+}
+impl StorageCompression {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Lz4 => "lz4",
+        }
+    }
 }
 static STORAGE_COMPRESSION: GucSetting<StorageCompression> =
     GucSetting::<StorageCompression>::new(StorageCompression::Zstd);
@@ -120,6 +131,7 @@ static PLAN_CACHE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 static PREPARED_READS: GucSetting<bool> = GucSetting::<bool>::new(true);
 static REGEX_REUSE: GucSetting<bool> = GucSetting::<bool>::new(true);
 static FAIR_SPILL_POOL: GucSetting<bool> = GucSetting::<bool>::new(false);
+static INGEST_BATCH_ROWS: GucSetting<i32> = GucSetting::<i32>::new(131_072);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -617,6 +629,16 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
+    GucRegistry::define_int_guc(
+        c"lamina.ingest_batch_rows",
+        c"Delta row threshold for automatic statement-trigger flushing",
+        c"0 flushes every non-empty INSERT/COPY statement immediately; -1 buffers without auto-flush.",
+        &INGEST_BATCH_ROWS,
+        -1,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
 }
 
 fn require_superuser() {
@@ -647,6 +669,58 @@ fn convert_table_sorted(
     }
     convert::convert(source, destination, &sort_keys)
         .unwrap_or_else(|e| error!("conversion failed: {e}"))
+}
+
+#[pg_extern]
+fn append_table(source: pg_sys::Oid, destination: &str, cleanup: &str) -> i64 {
+    require_superuser();
+    append::append(source, destination, cleanup).unwrap_or_else(|e| error!("append failed: {e}"))
+}
+
+#[pg_extern]
+fn compact_table(destination: &str) -> i64 {
+    require_superuser();
+    compact::compact(destination).unwrap_or_else(|e| error!("compaction failed: {e}"))
+}
+
+#[pg_extern]
+fn attach_staging_table(source: pg_sys::Oid, destination: &str) {
+    require_superuser();
+    ingest::attach_staging_table(source, destination)
+        .unwrap_or_else(|e| error!("attach staging table failed: {e}"))
+}
+
+#[pg_extern]
+fn detach_staging_table(source: pg_sys::Oid, destination: &str) {
+    require_superuser();
+    ingest::detach_staging_table(source, destination)
+        .unwrap_or_else(|e| error!("detach staging table failed: {e}"))
+}
+
+#[pg_extern]
+fn flush_table(destination: &str) -> i64 {
+    require_superuser();
+    ingest::flush_table(destination).unwrap_or_else(|e| error!("flush failed: {e}"))
+}
+
+#[pg_trigger]
+fn _ingest_trigger<'a>(
+    trigger: &'a pgrx::PgTrigger<'a>,
+) -> std::result::Result<
+    Option<PgHeapTuple<'a, pgrx::AllocatedByPostgres>>,
+    Box<dyn std::error::Error>,
+> {
+    ingest::handle_ingest_trigger(trigger)
+}
+
+#[pg_trigger]
+fn _cleanup_table_trigger<'a>(
+    trigger: &'a pgrx::PgTrigger<'a>,
+) -> std::result::Result<
+    Option<PgHeapTuple<'a, pgrx::AllocatedByPostgres>>,
+    Box<dyn std::error::Error>,
+> {
+    ingest::handle_cleanup_table_trigger(trigger)
 }
 
 #[pg_extern]

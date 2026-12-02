@@ -9,7 +9,7 @@ BEGIN;
 SELECT lamina.convert_table('cnpg_pitr_rollback_source','cnpg_pitr_rolled_back');
 ROLLBACK;
 DO $$ BEGIN
- ASSERT to_regclass('cnpg_pitr_keep_source') IS NULL;
+ ASSERT to_regclass('cnpg_pitr_keep_source') IS NOT NULL;
  ASSERT to_regclass('cnpg_pitr_rollback_source') IS NOT NULL;
  ASSERT NOT EXISTS(SELECT FROM lamina.tables WHERE name='cnpg_pitr_rolled_back');
  ASSERT (SELECT q->>'label' FROM lamina.query('SELECT label FROM cnpg_pitr_keep WHERE id=1') q)='復元-世界';

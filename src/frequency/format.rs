@@ -4,8 +4,8 @@ use super::lexical;
 use std::collections::HashMap;
 pub const KEY: &str = "pg_lamina.frequency_column.v1";
 pub const BLOCK: usize = 32768;
-pub const OFFSET: usize =
-    4 + crate::sealed_distinct::format::HEADER + crate::ordered_prefix::format::BLOCK;
+pub(crate) const COUNTS_BYTES: usize = BLOCK - lexical::BYTES;
+pub const OFFSET: usize = crate::convert::SegmentHeaderLayout::FREQUENCY_OFFSET;
 const BINS: usize = 4096;
 const LANES: usize = 8;
 const MAGIC: &[u8; 4] = b"FQC2";

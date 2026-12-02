@@ -1,5 +1,5 @@
 //! Exact scalar extrema for converted columns, derived from visible Parquet footers.
-use super::{CachedParquetMetaData, FileMetadataCache, Outcome, Path, PgStore};
+use super::{CachedParquetMetaData, FileMetadataCache, Outcome, PgStore};
 use crate::plan_cache::Sources;
 use datafusion::{
     arrow::datatypes::DataType,
@@ -30,14 +30,9 @@ fn read_bounds(
     store: &PgStore,
     cache: &FileMetadataCache,
 ) -> Option<ColumnBounds> {
-    let prefix = Path::from(table);
     let mut range: Option<(i64, i64)> = None;
     let mut files = 0;
-    for (path, segment) in store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some())
-    {
+    for (path, segment) in store.table_segments(table) {
         let entry = cache.get(path)?;
         if !entry.is_valid_for(&segment.meta) {
             return None;

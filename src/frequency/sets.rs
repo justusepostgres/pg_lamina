@@ -1,6 +1,6 @@
 //! Optional per-segment exact integer sets for sampled, nonempty text groups.
 use super::{format, Error};
-use crate::{grouped_lengths, store::PgStore, top_count::plan::Candidate};
+use crate::{store::PgStore, top_count::plan::Candidate};
 use datafusion::{
     arrow::{
         array::{Int64Array, StringArray},
@@ -9,7 +9,7 @@ use datafusion::{
     },
     execution::memory_pool::MemoryReservation,
 };
-use object_store::{path::Path, ObjectStoreExt};
+use object_store::ObjectStoreExt;
 
 pub const KEY: &str = "pg_lamina.frequency_distinct.v1";
 const MAX_NAME: usize = 63;
@@ -18,8 +18,7 @@ const MAGIC: &[u8; 8] = b"LAMFSET1";
 const MAX_PAIRS: usize = 65536;
 
 pub(crate) fn offset(schema: &Schema) -> usize {
-    grouped_lengths::offset(schema)
-        + usize::from(schema.metadata().contains_key(grouped_lengths::KEY)) * grouped_lengths::SIZE
+    crate::convert::SegmentHeaderLayout::from_schema(schema).frequency_sets_offset()
 }
 
 pub struct Builder {
@@ -146,18 +145,13 @@ pub(super) async fn query(
     let header = offset(schema) as u64;
     let key_index = schema.index_of(key)? as u32;
     let value_index = schema.index_of(value)? as u32;
-    let prefix = Path::from(table);
     // On fallback all temporary reservations must be released before the normal scan.
     let mut scratch = memory.new_empty();
     let after = header + HEADER as u64;
-    let segments = store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some());
-    let n = segments.clone().count();
-    let Some((_, first)) = segments.clone().next() else {
+    let Some(info) = store.contiguous_table_info(table, after, Some(header)) else {
         return Ok(None);
     };
+    let n = info.count as usize;
     // Header positions are fixed. Use ordinal-addressed reads when every
     // segment needs storage I/O. A sparse catalog or cached tail keeps its
     // usual per-segment read path.
@@ -165,19 +159,15 @@ pub(super) async fn query(
     let mut headers = Vec::new();
     if n <= 1024 * 1024 / HEADER
         && n > 1
-        && segments.clone().all(|(_, s)| {
-            s.table_id == first.table_id
-                && (0..n as i32).contains(&s.ordinal)
-                && after <= s.meta.size
-                && header < s.meta.size - s.tail.len() as u64
-        })
+        && info.contiguous
+        && !info.any_tail_cached
         && scratch.try_grow(n * HEADER + 64 * HEADER).is_ok()
     {
         headers.reserve_exact(n * HEADER);
         for ordinal in (0..n).step_by(64) {
             let count = (n - ordinal).min(64);
             let chunk = store
-                .read_ranges(first.table_id, ordinal as i32, count as i32, range.clone())
+                .read_ranges(info.table_id, ordinal as i32, count as i32, range.clone())
                 .await?;
             if chunk.len() != count * HEADER {
                 return Ok(None);
@@ -185,7 +175,7 @@ pub(super) async fn query(
             headers.extend_from_slice(&chunk);
         }
     }
-    for (path, seg) in segments {
+    for (path, seg) in store.table_segments(table) {
         if after > seg.meta.size {
             return Ok(None);
         }

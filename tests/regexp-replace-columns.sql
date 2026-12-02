@@ -21,7 +21,7 @@ BEGIN
        (SELECT *,octet_length(domain) AS domain_bytes FROM regex_expected) x;
     actual:=lamina.profile_query('SELECT id,domain,"other.key",domain_bytes FROM projected ORDER BY id')->'rows';
     ASSERT actual IS NOT DISTINCT FROM expected, actual::text;
-    ASSERT to_regclass('regex_heap') IS NULL;
+    ASSERT to_regclass('regex_heap') IS NOT NULL;
     SET LOCAL lamina.frequency_summary=on;
     actual:=lamina.profile_query('SELECT count(*) AS n FROM projected WHERE id=4');
     ASSERT actual->'rows'='[{"n":1}]'::jsonb AND actual#>>'{exact_top_count,strategy}'='integer_frequency_filtered_count',actual::text;

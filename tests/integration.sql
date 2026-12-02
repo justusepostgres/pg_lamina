@@ -5,7 +5,8 @@ INSERT INTO original VALUES (1, 10, 'hello', 1.25, true), (2, NULL, 'quoted '' t
 SELECT lamina.convert_table('original', 'events');
 ALTER EXTENSION pg_lamina UPDATE TO '0.2.0';
 DO $$ BEGIN
-  ASSERT to_regclass('original') IS NULL;
+  ASSERT to_regclass('original') IS NOT NULL;
+  ASSERT (SELECT count(*) FROM original) = 4;
   ASSERT (SELECT row_count FROM lamina.tables WHERE name='events') = 4;
   ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM events') q) = '4';
   ASSERT (SELECT q->>'total' FROM lamina.query('SELECT sum(n) AS total FROM events') q) = '6';
@@ -56,14 +57,12 @@ END $$;
 CREATE TABLE depended_on (id integer);
 INSERT INTO depended_on VALUES (1);
 CREATE VIEW dependent_view AS SELECT * FROM depended_on;
+SELECT lamina.convert_table('depended_on', 'dependent');
 DO $$ BEGIN
-  BEGIN
-    PERFORM lamina.convert_table('depended_on', 'dependent');
-    RAISE EXCEPTION 'expected dependency failure';
-  EXCEPTION WHEN dependent_objects_still_exist THEN NULL;
-  END;
+  ASSERT to_regclass('depended_on') IS NOT NULL;
   ASSERT (SELECT count(*) FROM dependent_view) = 1;
-  ASSERT NOT EXISTS (SELECT FROM lamina.tables WHERE name='dependent');
+  ASSERT (SELECT row_count FROM lamina.tables WHERE name='dependent') = 1;
+  ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM dependent') q) = '1';
 END $$;
 
 CREATE TABLE empty_source (id integer, label text);

@@ -79,6 +79,7 @@ def main():
             writer.query('ROLLBACK')
             if owned:
                 writer.query('DELETE FROM lamina.tables WHERE name IN '+names)
+                writer.query('DROP TABLE IF EXISTS count_snapshot_source,count_snapshot_replacement,count_snapshot_recreated')
         finally:
             reader.close()
             writer.close()

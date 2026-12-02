@@ -109,8 +109,9 @@ pub(super) fn image_location(
     let bytes = u64::from_le_bytes(h[20..28].try_into().ok()?);
     let entries = u32::from_le_bytes(h[28..32].try_into().ok()?) as usize;
     let end = offset.checked_add(bytes)?;
-    (offset >= (4 + HEADER) as u64 && end <= file_size.checked_sub(8)?)
-        .then_some((offset..end, entries))
+    (offset >= (crate::convert::SegmentHeaderLayout::DISTINCT_OFFSET + HEADER) as u64
+        && end <= file_size.checked_sub(8)?)
+    .then_some((offset..end, entries))
 }
 
 pub fn count<T: AsRef<[u8]>>(images: &[(T, usize)], workers: usize) -> Option<i64> {

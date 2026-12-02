@@ -1,11 +1,10 @@
 //! Exact segment-local run counts for the first signed integer sort key.
 use super::Error;
-use crate::{frequency::integer, store::PgStore};
+use crate::store::PgStore;
 use datafusion::arrow::{
     array::{ArrayRef, Int16Array, Int32Array, Int64Array, StringArray},
     datatypes::Schema,
 };
-use object_store::path::Path;
 
 pub const KEY: &str = "pg_lamina.sorted_distinct.v1";
 const MAGIC: &[u8; 8] = b"LAMSRUN1";
@@ -13,14 +12,7 @@ const TEXT_MAGIC: &[u8; 8] = b"LAMSTR01";
 pub const SIZE: usize = 104;
 
 pub fn offset(schema: &Schema) -> usize {
-    let slots = (0..integer::MAX_COLUMNS)
-        .take_while(|slot| {
-            schema
-                .metadata()
-                .contains_key(&integer::metadata_key(*slot))
-        })
-        .count();
-    integer::offset(schema) + slots * integer::SIZE
+    crate::convert::SegmentHeaderLayout::from_schema(schema).sorted_distinct_offset()
 }
 
 #[derive(Default)]
@@ -143,27 +135,13 @@ pub async fn count(
     at: usize,
     text: bool,
 ) -> Result<Option<(i64, usize)>, Error> {
-    let prefix = Path::from(table);
-    let mut segments: Vec<_> = store
-        .segments
-        .iter()
-        .filter(|(path, _)| path.prefix_match(&prefix).is_some())
-        .map(|(_, segment)| segment)
-        .collect();
-    segments.sort_unstable_by_key(|segment| segment.ordinal);
-    let Some(first) = segments.first() else {
-        return Ok(None);
-    };
-    let id = first.table_id;
     let end = (at + SIZE) as u64;
-    if name.len() > 63
-        || segments
-            .iter()
-            .enumerate()
-            .any(|(i, s)| s.ordinal as usize != i || s.table_id != id || s.meta.size < end)
-    {
+    if name.len() > 63 {
         return Ok(None);
     }
+    let Some((id, segments)) = store.contiguous_segments(table, end) else {
+        return Ok(None);
+    };
     let mut total = 0i64;
     let mut previous = None;
     let mut token: Option<[u8; 16]> = None;

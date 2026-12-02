@@ -32,6 +32,7 @@ def main():
         assert count(reader,False)==5, 'metadata stale after concurrent commit'
         assert count(reader,True)==5
         writer.query("DELETE FROM lamina.tables WHERE name IN ('snapshot_a','snapshot_b')")
+        writer.query("DROP TABLE IF EXISTS snapshot_source_a,snapshot_source_b")
         print('Concurrent commit and repeatable-read metadata/plan-cache tests passed.')
     finally:
         reader.close()

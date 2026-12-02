@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-const LENGTH_FIELD: &str = "pg_lamina.byte_length_field.v1";
+pub(crate) const LENGTH_FIELD: &str = "pg_lamina.byte_length_field.v1";
 
 pub fn layout(source: &Schema, columns: BTreeMap<String, String>) -> Result<(Schema, Vec<usize>)> {
     let mut fields = source.fields().to_vec();

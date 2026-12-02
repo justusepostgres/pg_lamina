@@ -6,9 +6,9 @@ SET lamina.physical_plan_cache=on;
 SET lamina.direct_statistics=on;
 -- No writes: this same verifier must run on primary, standby and recovered data.
 DO $$ DECLARE p jsonb; expected record; sql text; BEGIN
- ASSERT to_regclass('direct_native_source') IS NULL;
- ASSERT to_regclass('direct_native_nulls') IS NULL;
- ASSERT to_regclass('direct_native_empty') IS NULL;
+ ASSERT to_regclass('direct_native_source') IS NOT NULL;
+ ASSERT to_regclass('direct_native_nulls') IS NOT NULL;
+ ASSERT to_regclass('direct_native_empty') IS NOT NULL;
  ASSERT (SELECT count(*) FROM direct_native_expected)=3;
  ASSERT NOT EXISTS (
   (SELECT t.name,s.ordinal,encode(sha256(s.data),'hex')

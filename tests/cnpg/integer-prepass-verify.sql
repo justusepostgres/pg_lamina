@@ -6,7 +6,7 @@ SET lamina.integer_prepass_min_rows=0;
 SET lamina.physical_plan_cache=on;
 -- This verifier performs no writes, so it can also run on a standby or restore.
 DO $$ DECLARE p jsonb; expected jsonb; sql text; BEGIN
- ASSERT to_regclass('integer_cnpg_source') IS NULL;
+ ASSERT to_regclass('integer_cnpg_source') IS NOT NULL;
  ASSERT (SELECT count(*) FROM integer_cnpg_expected)=1;
  ASSERT (SELECT count(*) FROM integer_cnpg_segments)=2;
  ASSERT NOT EXISTS (

@@ -14,7 +14,6 @@ use datafusion::{
     prelude::lit,
 };
 use datafusion_datasource_parquet::metadata::CachedParquetMetaData;
-use object_store::path::Path;
 use std::sync::Arc;
 
 pub fn from_minima(
@@ -44,14 +43,9 @@ pub fn from_minima(
     // incomplete footer always keeps that file in the final scan.
     let track_files = store.segments.len() <= 4096;
     let mut files = Vec::new();
-    let prefix = Path::from(table);
     let mut minima = [0i64; 64];
     let mut n = 0;
-    for (path, segment) in store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some())
-    {
+    for (path, segment) in store.table_segments(table) {
         if track_files {
             files.push((path, None));
         }

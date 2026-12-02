@@ -7,7 +7,7 @@ use datafusion::{
     execution::memory_pool::MemoryConsumer,
     prelude::SessionContext,
 };
-use object_store::{path::Path, ObjectStoreExt};
+use object_store::ObjectStoreExt;
 
 const MAGIC: &[u8; 8] = b"LMIS0001";
 const BUCKETS: usize = 256;
@@ -163,13 +163,9 @@ pub async fn count(
 ) -> Result<Option<(i64, usize)>, Error> {
     let memory =
         MemoryConsumer::new("integer distinct sets").register(&ctx.runtime_env().memory_pool);
-    let prefix = Path::from(table);
     let mut files = Vec::new();
     let mut largest = 0usize;
-    let segments = store
-        .segments
-        .iter()
-        .filter(|(path, _)| path.prefix_match(&prefix).is_some());
+    let segments = store.table_segments(table);
     let n = segments.clone().count();
     if n.checked_mul(8192)
         .is_none_or(|bytes| memory.try_grow(bytes).is_err())
@@ -178,7 +174,8 @@ pub async fn count(
     }
     let mut segments: Vec<_> = segments.collect();
     segments.sort_unstable_by_key(|(_, seg)| seg.ordinal);
-    let end = 4 + format::HEADER as u64;
+    let start = crate::convert::SegmentHeaderLayout::DISTINCT_OFFSET as u64;
+    let end = start + format::HEADER as u64;
     for chunk in segments.chunks(64) {
         let first = chunk[0].1;
         if chunk.iter().enumerate().any(|(offset, (_, seg))| {
@@ -189,7 +186,12 @@ pub async fn count(
             return Ok(None);
         }
         let headers = store
-            .read_ranges(first.table_id, first.ordinal, chunk.len() as i32, 4..end)
+            .read_ranges(
+                first.table_id,
+                first.ordinal,
+                chunk.len() as i32,
+                start..end,
+            )
             .await?;
         if headers.len() != chunk.len() * format::HEADER {
             return Ok(None);

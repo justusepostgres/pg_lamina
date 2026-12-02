@@ -9,7 +9,7 @@ BEGIN;
 SELECT lamina.convert_table('topcount_pitr_rollback_source','topcount_pitr_rolled_back');
 ROLLBACK;
 DO $$ BEGIN
- ASSERT to_regclass('topcount_pitr_keep_source') IS NULL;
+ ASSERT to_regclass('topcount_pitr_keep_source') IS NOT NULL;
  ASSERT to_regclass('topcount_pitr_rollback_source') IS NOT NULL;
  ASSERT NOT EXISTS(SELECT FROM lamina.tables WHERE name='topcount_pitr_rolled_back');
  ASSERT (SELECT q->>'label' FROM lamina.query('SELECT label FROM topcount_pitr_keep WHERE id=1') q)='復元-世界';

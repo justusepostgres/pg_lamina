@@ -20,6 +20,10 @@ rustc --edition 2021 --test "$ROOT/tests/condition-cache-state.rs" -o "$ROOT/.lo
 "$PG_BIN/createdb" pg_lamina_test
 "$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/integration.sql"
 "$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/sorted-conversion.sql"
+"$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/metadata-upgrade.sql"
+"$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/append.sql"
+"$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/compact.sql"
+"$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/hybrid-ingestion.sql"
 "$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/byte-lengths.sql"
 "$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/grouped-byte-lengths.sql"
 "$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/frequent-text-lengths.sql"
@@ -95,3 +99,6 @@ python3 "$ROOT/scripts/test-dictionary-snapshot.py"
 python3 "$ROOT/scripts/test-integer-prepass-snapshot.py"
 python3 "$ROOT/scripts/test-integer-prepass-snapshot.py" --cache
 python3 "$ROOT/scripts/test-decoded-selection-snapshot.py"
+python3 "$ROOT/scripts/test-append-concurrency.py"
+python3 "$ROOT/scripts/test-compact-concurrency.py"
+python3 "$ROOT/scripts/test-hybrid-concurrency.py"

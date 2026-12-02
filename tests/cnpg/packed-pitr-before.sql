@@ -9,7 +9,7 @@ BEGIN;
 SELECT lamina.convert_table('packed_pitr_rollback_source','packed_pitr_rolled_back');
 ROLLBACK;
 DO $$ BEGIN
- ASSERT to_regclass('packed_pitr_keep_source') IS NULL;
+ ASSERT to_regclass('packed_pitr_keep_source') IS NOT NULL;
  ASSERT to_regclass('packed_pitr_rollback_source') IS NOT NULL;
  ASSERT NOT EXISTS(SELECT FROM lamina.tables WHERE name='packed_pitr_rolled_back');
  ASSERT (SELECT q->>'label' FROM lamina.query('SELECT label FROM packed_pitr_keep WHERE id=1') q)='復元-世界';

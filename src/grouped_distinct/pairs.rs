@@ -1,6 +1,6 @@
 //! Exact segment-local pairs for an unfiltered GROUP BY key, COUNT(DISTINCT value).
 use super::{Error, Lists};
-use crate::{grouped_lengths::text, store::PgStore};
+use crate::store::PgStore;
 use datafusion::arrow::{
     array::{Int32Array, Int64Array},
     datatypes::{DataType, Schema},
@@ -8,7 +8,7 @@ use datafusion::arrow::{
 };
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::prelude::SessionContext;
-use object_store::{path::Path, ObjectStoreExt};
+use object_store::ObjectStoreExt;
 use std::time::{Duration, Instant};
 
 pub(crate) const KEY: &str = "pg_lamina.grouped_distinct_pairs.v1";
@@ -16,8 +16,8 @@ const MAGIC: &[u8; 8] = b"LMPAIR01";
 pub(crate) const HEADER: usize = 152;
 const MAX_ROWS: usize = 131_072;
 
-fn offset(schema: &Schema) -> usize {
-    text::offset(schema) + usize::from(schema.metadata().contains_key(text::KEY)) * text::SIZE
+pub(crate) fn offset(schema: &Schema) -> usize {
+    crate::convert::SegmentHeaderLayout::from_schema(schema).grouped_pairs_offset()
 }
 
 fn signature(key: &str, value: &str) -> [u8; 136] {
@@ -151,16 +151,11 @@ pub(super) async fn collect(
     let expected = signature(names[0], names[1]);
     let at = offset(schema) as u64;
     let end = at + HEADER as u64;
-    let prefix = Path::from(table);
     let buffer =
         MemoryConsumer::new("grouped distinct pair input").register(&ctx.runtime_env().memory_pool);
     let (mut rows, mut pairs, mut append_time) = (0, 0, Duration::ZERO);
     let mut seen = false;
-    for (path, segment) in store
-        .segments
-        .iter()
-        .filter(|(p, _)| p.prefix_match(&prefix).is_some())
-    {
+    for (path, segment) in store.table_segments(table) {
         seen = true;
         if segment.meta.size < end {
             return Ok(None);

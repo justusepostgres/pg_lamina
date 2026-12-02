@@ -44,6 +44,7 @@ try:
     setup.query("CREATE TABLE physical_race_source_b AS SELECT timestamp '2020-01-01'+(1000000-i)*interval '1 second' AS eventtime,i::bigint AS watchid,'new-group-'||(i%3)::text AS url,repeat('new-',70)||i::text AS payload FROM generate_series(1,1000000) i ORDER BY i DESC")
     setup.query('CREATE TABLE physical_race_source_target AS TABLE physical_race_source_a')
     for suffix in ['a','b','target']:setup.query(f"SELECT lamina.convert_table('physical_race_source_{suffix}','physical_race_{suffix}')")
+    setup.query("DROP TABLE IF EXISTS physical_race_source_a,physical_race_source_b,physical_race_source_target")
     reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; SET lamina.physical_plan_cache=on; SET lamina.exact_top_count=off; SET lamina.statistics_cache_mb=64")
     expected={}
     for source in ['physical_race_a','physical_race_b']:
@@ -84,5 +85,7 @@ finally:
     brackets=[c['after']-c['before'] for c in commits]
     print({'reads':len(durations),'commits':len(commits),'median_read_seconds':statistics.median(durations) if durations else None,'median_commit_bracket_seconds':statistics.median(brackets) if brackets else None})
     reader.close()
-    try:setup.query("DELETE FROM lamina.tables WHERE name IN ('physical_race_a','physical_race_b','physical_race_target')")
+    try:
+        setup.query("DELETE FROM lamina.tables WHERE name IN ('physical_race_a','physical_race_b','physical_race_target')")
+        setup.query("DROP TABLE IF EXISTS physical_race_source_a,physical_race_source_b,physical_race_source_target")
     finally:setup.close()
