@@ -11,7 +11,7 @@ CREATE EXTENSION pg_lamina;
 
 ## 1. Convert a table transactionally
 
-Conversion reads an existing logged heap table into WAL-logged Parquet segments and drops the source table on `COMMIT`. Use `ROLLBACK` to discard the conversion and keep the original heap untouched.
+Conversion reads an existing logged heap table into WAL-logged Parquet segments, preserves the source heap table on `COMMIT`, and attaches an `AFTER INSERT` ingestion trigger so subsequent heap inserts stay in sync. Use `ROLLBACK` to discard the conversion and leave the original heap untouched.
 
 ```sql
 CREATE TABLE public.events_source (
@@ -44,7 +44,37 @@ SELECT lamina.convert_table_sorted(
 );
 ```
 
-## 2. Query and profile
+## 2. Ingest, append, and compact
+
+New `INSERT` or `COPY` rows written to the preserved heap table are buffered into an internal delta table and visible immediately in `lamina.query(...)` (auto-flushing once buffered rows reach `lamina.ingest_batch_rows`, or on demand via `lamina.flush_table`):
+
+```sql
+-- Live inserts into the preserved heap table are immediately queryable without duplicates
+INSERT INTO public.events_source VALUES
+    (4, 'north', 30.0, '2026-01-03 08:30:00');
+
+SELECT * FROM lamina.query('SELECT COUNT(*) AS row_count FROM events'); -- 4
+
+-- Flush buffered delta rows into Parquet segments manually if desired
+SELECT lamina.flush_table('events');
+```
+
+For ClickHouse-style batch loading, stage rows in a matching heap table and call `lamina.append_table(source, destination, cleanup)` (`'drop'`, `'truncate'`, or `'keep'`), then periodically compact small or overlapping segments into 131,072-row sorted segments with rebuilt whole-table summaries:
+
+```sql
+CREATE TABLE public.events_batch (LIKE public.events_source);
+INSERT INTO public.events_batch VALUES (5, 'south', 50.0, '2026-01-04 12:00:00');
+
+-- Append batch using stored sort_keys, encodings, and vocabularies, then drop staging table
+SELECT lamina.append_table('public.events_batch', 'events', 'drop');
+
+-- Merge small/overlapping segments and rebuild whole-table summaries
+SELECT lamina.compact_table('events');
+```
+
+Use `lamina.attach_staging_table(source, destination)` and `lamina.detach_staging_table(source, destination)` to manage automatic statement-trigger ingestion on any schema-compatible staging table.
+
+## 3. Query and profile
 
 Analytical tables live in the `lamina` catalog (not as PostgreSQL relations). Run DataFusion SQL through `lamina.query`, which returns `SETOF jsonb`:
 

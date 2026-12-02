@@ -32,7 +32,8 @@
 
 `pg_lamina` brings OLAP-class columnar storage and vectorized query execution into PostgreSQL 17, 18, and 19 without introducing an external database, ETL pipeline, or separate storage engine to operate.
 
-- **Native PostgreSQL storage & transactions** — Columnar Parquet segments are stored directly inside PostgreSQL (`lamina.segments`), so conversions are atomic (`COMMIT` / `ROLLBACK`), MVCC snapshot-isolated, WAL-logged, and compatible with `pg_dump`/`pg_restore`, streaming replication, and CloudNativePG failover/PITR.
+- **Native PostgreSQL storage & transactions** — Columnar Parquet segments are stored directly inside PostgreSQL (`lamina.segments`), so conversions, appends, and compactions are atomic (`COMMIT` / `ROLLBACK`), MVCC snapshot-isolated, WAL-logged, and compatible with `pg_dump`/`pg_restore`, streaming replication, and CloudNativePG failover/PITR.
+- **Heap preservation, hybrid ingestion & compaction** — Converting a table keeps the source heap table intact and attaches automatic `AFTER INSERT` statement-trigger ingestion (`lamina.ingest_batch_rows`) alongside explicit batch appends (`lamina.append_table`) and global compaction (`lamina.compact_table`).
 - **Vectorized execution via Apache DataFusion** — Analytical queries run on parallel Rust worker threads over Arrow batches, while the PostgreSQL backend safely services snapshot-consistent segment I/O.
 - **Certified segment summaries & multi-tier caching** — Optional conversion-time summaries (exact distinct counts, frequency heavy hitters, ordered prefixes, grouped byte lengths, Parquet Bloom filters) and per-backend caches accelerate point lookups, top-K, and aggregations with automatic fallback to exact scans whenever bounds are inconclusive.
 - **No external infrastructure** — Install the extension (or deploy the published CloudNativePG image) and query columnar tables from any PostgreSQL client.
@@ -71,7 +72,7 @@ CREATE EXTENSION pg_lamina;
 
 ### 1. Convert a table transactionally
 
-Conversion reads an existing logged heap table into WAL-logged Parquet segments and drops the source table on `COMMIT`. Use `ROLLBACK` to discard the conversion and keep the original heap untouched.
+Conversion reads an existing logged heap table into WAL-logged Parquet segments, preserves the source heap table on `COMMIT`, and attaches an `AFTER INSERT` ingestion trigger so subsequent heap inserts stay in sync. Use `ROLLBACK` to discard the conversion and leave the original heap untouched.
 
 ```sql
 CREATE TABLE public.events_source (
@@ -104,7 +105,37 @@ SELECT lamina.convert_table_sorted(
 );
 ```
 
-### 2. Query and profile
+### 2. Ingest, append, and compact
+
+New `INSERT` or `COPY` rows written to the preserved heap table are buffered into an internal delta table and visible immediately in `lamina.query(...)` (auto-flushing once buffered rows reach `lamina.ingest_batch_rows`, or on demand via `lamina.flush_table`):
+
+```sql
+-- Live inserts into the preserved heap table are immediately queryable without duplicates
+INSERT INTO public.events_source VALUES
+    (4, 'north', 30.0, '2026-01-03 08:30:00');
+
+SELECT * FROM lamina.query('SELECT COUNT(*) AS row_count FROM events'); -- 4
+
+-- Flush buffered delta rows into Parquet segments manually if desired
+SELECT lamina.flush_table('events');
+```
+
+For ClickHouse-style batch loading, stage rows in a matching heap table and call `lamina.append_table(source, destination, cleanup)` (`'drop'`, `'truncate'`, or `'keep'`), then periodically compact small or overlapping segments into 131,072-row sorted segments with rebuilt whole-table summaries:
+
+```sql
+CREATE TABLE public.events_batch (LIKE public.events_source);
+INSERT INTO public.events_batch VALUES (5, 'south', 50.0, '2026-01-04 12:00:00');
+
+-- Append batch using stored sort_keys, encodings, and vocabularies, then drop staging table
+SELECT lamina.append_table('public.events_batch', 'events', 'drop');
+
+-- Merge small/overlapping segments and rebuild whole-table summaries
+SELECT lamina.compact_table('events');
+```
+
+Use `lamina.attach_staging_table(source, destination)` and `lamina.detach_staging_table(source, destination)` to manage automatic statement-trigger ingestion on any schema-compatible staging table.
+
+### 3. Query and profile
 
 Analytical tables live in the `lamina` catalog (not as PostgreSQL relations). Run DataFusion SQL through `lamina.query`, which returns `SETOF jsonb`:
 
@@ -220,7 +251,13 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 
 ## Configuration & Tuning
 
-All settings are standard PostgreSQL session/transaction GUCs under the `lamina.*` prefix. Conversion settings apply to newly created segments and never rewrite existing tables; query settings take effect immediately in the current session.
+All settings are standard PostgreSQL session/transaction GUCs under the `lamina.*` prefix. Conversion settings are persisted on `lamina.tables` and reused automatically by `append_table`, `flush_table`, and `compact_table` (never rewriting existing segments until compacted); query and ingestion settings take effect immediately in the current session.
+
+### Automatic Ingestion
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `lamina.ingest_batch_rows` | `131072` | Delta row threshold for automatic statement-trigger flushing (`-1`–`2147483647`). Set `0` to flush every non-empty `INSERT`/`COPY` immediately into Parquet segments, or `-1` to buffer in the delta table until `lamina.flush_table` or `lamina.compact_table`. |
 
 ### Conversion: Storage & Encodings
 
@@ -315,8 +352,8 @@ SET lamina.direct_statistics = on;
 
 - **Supported PostgreSQL types:** `boolean`, `smallint`, `integer`, `bigint`, `double precision`, `text`, `varchar`, `char`, `date`, and `timestamp without time zone`.
 - **Unsupported types:** `numeric`, `timestamptz`, arrays, domains, and infinite dates/timestamps (cast or transform prior to conversion).
-- **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, drops the source table on commit, and does not transfer indexes, constraints, triggers, defaults, or permissions.
-- **Read-only tables:** `INSERT`, `UPDATE`, and `DELETE` are not yet supported on converted analytical tables.
+- **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, preserves the source heap table on commit with an `AFTER INSERT` ingestion trigger, and does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog.
+- **Append-only analytical tables:** New rows are ingested via `INSERT`/`COPY` on the preserved/attached heap table, `lamina.append_table`, and `lamina.flush_table`. `UPDATE` and `DELETE` on converted tables (or on the preserved heap table) are not replicated to columnar segments.
 - **Query interface:** SQL inside `lamina.query` follows DataFusion SQL semantics, is read-only, returns at most 10,000 rows per call (use aggregation or `LIMIT`), and currently requires a PostgreSQL superuser.
 
 ---
@@ -325,17 +362,17 @@ SET lamina.direct_statistics = on;
 
 ### Extension upgrades
 
-To upgrade an existing `0.1.0` installation after installing the new library and SQL files:
+To upgrade an existing `0.1.0` or `0.2.0` installation after installing the new library and SQL files:
 
 ```sql
-ALTER EXTENSION pg_lamina UPDATE TO '0.2.0';
+ALTER EXTENSION pg_lamina UPDATE TO '0.3.0';
 ```
 
-Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Existing converted segments remain readable without rewriting.
+Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Existing converted segments remain readable without rewriting, and `append_table`, `compact_table`, and `attach_staging_table` work on upgraded tables.
 
 ### Backup & replication
 
-Because `lamina.tables` and `lamina.segments` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, standard PostgreSQL tools (`pg_dump`/`pg_restore`, `pg_basebackup`, physical streaming replication, and Barman/CloudNativePG PITR) back up and replicate analytical data natively. Install matching `pg_lamina` binaries on replicas and restore targets before restoring.
+Because `lamina.tables` and `lamina.segments` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, and preserved heap tables plus `lamina._delta_<id>` delta tables are standard logged PostgreSQL tables, standard PostgreSQL tools (`pg_dump`/`pg_restore`, `pg_basebackup`, physical streaming replication, and Barman/CloudNativePG PITR) back up and replicate analytical and delta data natively. Install matching `pg_lamina` binaries on replicas and restore targets before restoring.
 
 ---
 

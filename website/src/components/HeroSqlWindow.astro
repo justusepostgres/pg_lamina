@@ -12,6 +12,16 @@ SELECT lamina.convert_table_sorted(
 COMMIT;`,
   },
   {
+    id: 'ingest',
+    label: 'Append',
+    code: `-- Inserts into preserved heap auto-ingest
+INSERT INTO public.events_source VALUES (4, 'north', 30.0, now());
+
+-- Or batch-append & compact into 131k-row sorted segments
+SELECT lamina.append_table('public.events_batch', 'events', 'drop');
+SELECT lamina.compact_table('events');`,
+  },
+  {
     id: 'query',
     label: 'Query',
     code: `SELECT * FROM lamina.query($$
