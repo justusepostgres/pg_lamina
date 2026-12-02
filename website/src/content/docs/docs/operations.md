@@ -28,7 +28,7 @@ Install matching `pg_lamina` binaries on replicas and restore targets before res
 
 ## Development & Testing
 
-Run formatting, release builds, and the isolated local PostgreSQL 17 integration and recovery suites:
+Run formatting, release builds, and the isolated local PostgreSQL integration and recovery suites (PostgreSQL 17, 18, or 19 via `PG_MAJOR`):
 
 ```sh
 # Format and build
@@ -36,7 +36,7 @@ cargo fmt --all -- --check
 bash scripts/cargo-local.sh build --release --locked
 bash scripts/install-local.sh
 
-# Start an isolated local PostgreSQL 17 test cluster and run integration + recovery suites
+# Start an isolated local PostgreSQL test cluster (PG_MAJOR=17 by default) and run integration + recovery suites
 bash scripts/dev-cluster.sh start
 bash scripts/test.sh
 bash scripts/recovery-test.sh

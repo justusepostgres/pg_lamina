@@ -3,7 +3,7 @@ title: Quick Start
 description: Enable pg_lamina, convert a PostgreSQL heap table transactionally, and run vectorized analytical queries.
 ---
 
-Connect to PostgreSQL 17 as a superuser and enable the extension:
+Connect to PostgreSQL (17, 18, or 19) as a superuser and enable the extension:
 
 ```sql
 CREATE EXTENSION pg_lamina;

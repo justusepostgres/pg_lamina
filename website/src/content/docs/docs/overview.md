@@ -1,9 +1,9 @@
 ---
 title: Overview
-description: Columnar analytics inside PostgreSQL 17 with transactional Parquet segments and Apache DataFusion.
+description: Columnar analytics inside PostgreSQL 17, 18, and 19 with transactional Parquet segments and Apache DataFusion.
 ---
 
-`pg_lamina` brings OLAP-class columnar storage and vectorized query execution into **PostgreSQL 17** without introducing an external database, ETL pipeline, or separate storage engine to operate.
+`pg_lamina` brings OLAP-class columnar storage and vectorized query execution into **PostgreSQL 17, 18, and 19** without introducing an external database, ETL pipeline, or separate storage engine to operate.
 
 ## Why `pg_lamina`?
 
