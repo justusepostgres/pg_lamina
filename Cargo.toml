@@ -2,8 +2,8 @@
 name = "pg_lamina"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.94"
-description = "Columnar Parquet analytics inside PostgreSQL 17 via Apache DataFusion"
+rust-version = "1.99.1"
+description = "Columnar Parquet analytics inside PostgreSQL 17, 18, and 19 via Apache DataFusion"
 license = "MIT"
 repository = "https://github.com/justusepostgres/pg_lamina"
 homepage = "https://github.com/justusepostgres/pg_lamina"
@@ -17,11 +17,13 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["pg17"]
 pg17 = ["pgrx/pg17"]
+pg18 = ["pgrx/pg18"]
+pg19 = ["pgrx/pg19"]
 pg_test = []
 diagnostics = []
 
 [dependencies]
-pgrx = { version = "=0.16.1", default-features = false }
+pgrx = { version = "=0.20.1", default-features = false }
 datafusion = { version = "=55.0.0", default-features = false, features = ["parquet", "string_expressions", "datetime_expressions", "regex_expressions", "sql"] }
 datafusion-proto = "=55.0.0"
 datafusion-datasource = { version = "=55.2.0", default-features = false }

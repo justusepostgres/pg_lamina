@@ -683,7 +683,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
         let mut ordinal = 0;
         let mut total = 0;
         loop {
-            pgrx::check_for_interrupts!();
+            pgrx::check_for_interrupts();
             // A fresh SPI session per fetch frees PostgreSQL's batch allocations.
             let batch = Spi::connect(|client| -> Result<Option<RecordBatch>> {
                 let mut cursor = client.find_cursor(&cursor_name)?;

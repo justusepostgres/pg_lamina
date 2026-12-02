@@ -261,7 +261,7 @@ fn load_catalog(sql: &str) -> Result<Catalog> {
             let mut remaining = signature.as_slice();
             let mut matches = true;
             for row in rows {
-                pgrx::check_for_interrupts!();
+                pgrx::check_for_interrupts();
                 let name = row.get::<String>(1)?.ok_or("missing table name")?;
                 let id = row.get::<i64>(2)?.ok_or("missing table id")?;
                 let relation = row.get::<Vec<u8>>(3)?.ok_or("missing relation identity")?;
@@ -318,7 +318,7 @@ fn read_catalog(
     let mut signature = Vec::with_capacity(rows.len());
     let mut footer_bytes_read = 0;
     for row in rows {
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         let name = row.get::<String>(1)?.ok_or("missing name")?;
         let table_id = row.get::<i64>(2)?.ok_or("missing table id")?;
         let ordinal = row.get::<i32>(3)?.ok_or("missing segment ordinal")?;
@@ -503,7 +503,7 @@ fn query_inner(sql: &str) -> Result<Output> {
     let mut read_requests = 0;
     let mut read_service = std::time::Duration::ZERO;
     loop {
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         match receiver.recv_timeout(std::time::Duration::from_millis(10)) {
             Ok(Event::Read {
                 table_id,

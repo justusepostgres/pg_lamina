@@ -4,6 +4,12 @@ set -Eeuo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+PG_MAJOR=${PG_MAJOR:-17}
+case "$PG_MAJOR" in
+  17|18|19) ;;
+  *) echo "ERROR: Unsupported PG_MAJOR=$PG_MAJOR (expected 17, 18, or 19)" >&2; exit 1 ;;
+esac
+
 if [[ -n "${RELEASE_TAG:-}" ]]; then
   VERSION=$(python3 ci/release-version.py "$RELEASE_TAG")
 elif [[ -n "${VERSION:-}" ]]; then
@@ -17,7 +23,7 @@ BUILD_TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
 LIB_PATH="$BUILD_TARGET/release/libpg_lamina.so"
 
 if [[ ! -f "$LIB_PATH" ]]; then
-  cargo build --release --locked
+  cargo build --release --locked --no-default-features --features "pg${PG_MAJOR}"
 fi
 [[ -f "$LIB_PATH" ]] || { echo "Missing compiled library: $LIB_PATH" >&2; exit 1; }
 [[ -f "$ROOT/LICENSE" ]] || { echo "Missing LICENSE file" >&2; exit 1; }
@@ -31,10 +37,10 @@ if grep -q 'not found' <<<"$ldd_output"; then
   exit 1
 fi
 
-pkg_name="pg_lamina-v${VERSION}-pg17-ubuntu24.04-${ARCH}"
+pkg_name="pg_lamina-v${VERSION}-pg${PG_MAJOR}-ubuntu24.04-${ARCH}"
 tarball="${pkg_name}.tar.gz"
 out_dir="$ROOT/release-artifacts"
-stage_parent="$out_dir/.stage-${ARCH}"
+stage_parent="$out_dir/.stage-pg${PG_MAJOR}-${ARCH}"
 pkg_dir="$stage_parent/$pkg_name"
 
 rm -rf "$stage_parent"
@@ -55,40 +61,46 @@ for sql in "${sql_files[@]}"; do
   install -m 644 "$sql" "$pkg_dir/share/extension/$(basename "$sql")"
 done
 
-cat > "$pkg_dir/install.sh" <<'INSTALL_SH'
+cat > "$pkg_dir/install.sh" <<INSTALL_SH
 #!/usr/bin/env bash
 set -euo pipefail
 
-PKG_ROOT=$(cd "$(dirname "$0")" && pwd)
+TARGET_PG_MAJOR=${PG_MAJOR}
+PKG_ROOT=\$(cd "\$(dirname "\$0")" && pwd)
 
 PG_CONFIG=""
-if [[ -n "${PGRX_PG_CONFIG_PATH:-}" ]]; then
-  PG_CONFIG="$PGRX_PG_CONFIG_PATH"
-elif [[ -x /usr/lib/postgresql/17/bin/pg_config ]]; then
-  PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
-elif [[ -x /opt/homebrew/opt/postgresql@17/bin/pg_config ]]; then
-  PG_CONFIG=/opt/homebrew/opt/postgresql@17/bin/pg_config
+if [[ -n "\${PGRX_PG_CONFIG_PATH:-}" ]]; then
+  PG_CONFIG="\$PGRX_PG_CONFIG_PATH"
+elif [[ -x "/usr/lib/postgresql/\${TARGET_PG_MAJOR}/bin/pg_config" ]]; then
+  PG_CONFIG="/usr/lib/postgresql/\${TARGET_PG_MAJOR}/bin/pg_config"
+elif [[ -x "/opt/homebrew/opt/postgresql@\${TARGET_PG_MAJOR}/bin/pg_config" ]]; then
+  PG_CONFIG="/opt/homebrew/opt/postgresql@\${TARGET_PG_MAJOR}/bin/pg_config"
 elif command -v pg_config >/dev/null 2>&1; then
-  PG_CONFIG=$(command -v pg_config)
+  PG_CONFIG=\$(command -v pg_config)
 fi
 
-if [[ -n "$PG_CONFIG" ]]; then
-  PKGLIBDIR=$("$PG_CONFIG" --pkglibdir)
-  SHAREDIR=$("$PG_CONFIG" --sharedir)
-elif [[ -x /usr/lib/postgresql/17/bin/postgres && -d /usr/lib/postgresql/17/lib && -d /usr/share/postgresql/17 ]]; then
-  PKGLIBDIR=/usr/lib/postgresql/17/lib
-  SHAREDIR=/usr/share/postgresql/17
+if [[ -n "\$PG_CONFIG" ]]; then
+  pg_ver=\$("\$PG_CONFIG" --version)
+  if [[ "\$pg_ver" != "PostgreSQL \${TARGET_PG_MAJOR}"* ]]; then
+    echo "ERROR: Package targets PostgreSQL \${TARGET_PG_MAJOR}, but \$PG_CONFIG reported '\$pg_ver'. Set PGRX_PG_CONFIG_PATH." >&2
+    exit 1
+  fi
+  PKGLIBDIR=\$("\$PG_CONFIG" --pkglibdir)
+  SHAREDIR=\$("\$PG_CONFIG" --sharedir)
+elif [[ -x "/usr/lib/postgresql/\${TARGET_PG_MAJOR}/bin/postgres" && -d "/usr/lib/postgresql/\${TARGET_PG_MAJOR}/lib" && -d "/usr/share/postgresql/\${TARGET_PG_MAJOR}" ]]; then
+  PKGLIBDIR="/usr/lib/postgresql/\${TARGET_PG_MAJOR}/lib"
+  SHAREDIR="/usr/share/postgresql/\${TARGET_PG_MAJOR}"
 else
-  echo "ERROR: pg_config not found and default PostgreSQL 17 directories do not exist. Set PGRX_PG_CONFIG_PATH." >&2
+  echo "ERROR: pg_config not found and default PostgreSQL \${TARGET_PG_MAJOR} directories do not exist. Set PGRX_PG_CONFIG_PATH." >&2
   exit 1
 fi
-[[ "$PKGLIBDIR" == /* && "$PKGLIBDIR" != / && "$SHAREDIR" == /* && "$SHAREDIR" != / ]]
+[[ "\$PKGLIBDIR" == /* && "\$PKGLIBDIR" != / && "\$SHAREDIR" == /* && "\$SHAREDIR" != / ]]
 
-install -d -m 755 "$PKGLIBDIR" "$SHAREDIR/extension"
-install -m 755 "$PKG_ROOT/lib/pg_lamina.so" "$PKGLIBDIR/pg_lamina.so"
-install -m 644 "$PKG_ROOT/share/extension/pg_lamina.control" "$SHAREDIR/extension/pg_lamina.control"
-for sql in "$PKG_ROOT"/share/extension/pg_lamina--*.sql; do
-  install -m 644 "$sql" "$SHAREDIR/extension/$(basename "$sql")"
+install -d -m 755 "\$PKGLIBDIR" "\$SHAREDIR/extension"
+install -m 755 "\$PKG_ROOT/lib/pg_lamina.so" "\$PKGLIBDIR/pg_lamina.so"
+install -m 644 "\$PKG_ROOT/share/extension/pg_lamina.control" "\$SHAREDIR/extension/pg_lamina.control"
+for sql in "\$PKG_ROOT"/share/extension/pg_lamina--*.sql; do
+  install -m 644 "\$sql" "\$SHAREDIR/extension/\$(basename "\$sql")"
 done
 INSTALL_SH
 chmod 755 "$pkg_dir/install.sh"
