@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PG_CONFIG=${PGRX_PG_CONFIG_PATH:-/opt/homebrew/opt/postgresql@17/bin/pg_config}
+if [[ -n "${PGRX_PG_CONFIG_PATH:-}" ]]; then
+  PG_CONFIG="$PGRX_PG_CONFIG_PATH"
+elif [[ -x /usr/lib/postgresql/17/bin/pg_config ]]; then
+  PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
+elif [[ -x /opt/homebrew/opt/postgresql@17/bin/pg_config ]]; then
+  PG_CONFIG=/opt/homebrew/opt/postgresql@17/bin/pg_config
+else
+  PG_CONFIG=$(command -v pg_config)
+fi
 # Resolve both destinations before copying anything: a failed command substitution
 # inside an install argument otherwise leaves a path rooted at /.
 PKGLIBDIR=$("$PG_CONFIG" --pkglibdir)

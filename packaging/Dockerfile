@@ -16,7 +16,7 @@ USER root
 RUN mkdir -p /extension && cp target/release/libpg_lamina.so /extension/pg_lamina.so \
     && cp pg_lamina.control sql/pg_lamina--*.sql /extension/
 
-FROM ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee
+FROM ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:fef8075b97b11a1fc12b387b9576809dbcda26a8fc68cb9416581f16856920f3
 ARG REVISION
 ARG VERSION
 LABEL org.opencontainers.image.source="https://github.com/justusepostgres/pg_lamina" \

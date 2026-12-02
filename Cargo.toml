@@ -3,6 +3,13 @@ name = "pg_lamina"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.94"
+description = "Columnar Parquet analytics inside PostgreSQL 17 via Apache DataFusion"
+license = "MIT"
+repository = "https://github.com/justusepostgres/pg_lamina"
+homepage = "https://github.com/justusepostgres/pg_lamina"
+readme = "README.md"
+keywords = ["postgresql", "postgres", "columnar", "parquet", "datafusion"]
+categories = ["database"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
