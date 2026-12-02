@@ -1,0 +1,322 @@
+{
+  "expression_and_ranking": {
+    "rows": 99997497,
+    "build": "0fde3c06028f10c3a941c9a02103cc884016a810dbfa482044a0ed42b9914dd1",
+    "segment_identity": "e60d008582a068ceda570eccd09a82d1998e901ecf9f4ea322c4621105323d1e",
+    "method": "Same converted table and published reader as full suite. Deterministic tie breaks. Timings are client wall across a persistent local PostgreSQL or ClickHouse connection, including every subquery and reference serialization. Four measurements per mode, alternate order, first run excluded. All timed outputs checked against ClickHouse. Single shared warm session per engine.",
+    "queries": {
+      "29": {
+        "samples_ms": {
+          "lamina_expression": [
+            9867.696287110448,
+            9631.346853915602,
+            9041.586216073483,
+            9000.364108011127
+          ],
+          "lamina_stored": [
+            324.10883205011487,
+            36.950447130948305,
+            53.742683958262205,
+            36.17372503504157
+          ],
+          "clickhouse_expression": [
+            6871.326521970332,
+            6547.257608734071,
+            6408.044737298042,
+            6464.113072026521
+          ],
+          "clickhouse_stored": [
+            6557.753656990826,
+            6275.9965769946575,
+            6337.659057695419,
+            6366.97418987751
+          ]
+        },
+        "warm_ms": {
+          "lamina_expression": 9041.586216073483,
+          "lamina_stored": 36.950447130948305,
+          "clickhouse_expression": 6464.113072026521,
+          "clickhouse_stored": 6337.659057695419
+        },
+        "verified_rows": 25
+      },
+      "10": {
+        "samples_ms": {
+          "lamina_original": [
+            11505.281802732497,
+            2785.268326755613,
+            2752.9351408593357,
+            2733.9320150204003
+          ],
+          "lamina_rank_first": [
+            2733.7107728235424,
+            2619.091372936964,
+            2605.243950150907,
+            2610.791014973074
+          ],
+          "clickhouse_original": [
+            1496.369794011116,
+            1577.536922879517,
+            1468.8822701573372,
+            1486.4482302218676
+          ]
+        },
+        "warm_ms": {
+          "lamina_original": 2752.9351408593357,
+          "lamina_rank_first": 2610.791014973074,
+          "clickhouse_original": 1486.4482302218676
+        },
+        "verified_rows": 10
+      },
+      "24": {
+        "samples_ms": {
+          "lamina_original": [
+            22739.673055242747,
+            21085.816065315157,
+            21194.580839946866,
+            21080.399366095662
+          ],
+          "lamina_first_hour": [
+            21788.73533802107,
+            21557.83636914566,
+            21816.118221729994,
+            22148.52968696505
+          ],
+          "clickhouse_original": [
+            207.4053417891264,
+            214.3259341828525,
+            216.18986222893,
+            215.87625984102488
+          ]
+        },
+        "warm_ms": {
+          "lamina_original": 21085.816065315157,
+          "lamina_first_hour": 21816.118221729994,
+          "clickhouse_original": 215.87625984102488
+        },
+        "verified_rows": 10
+      }
+    },
+    "q29_key_mismatches": 0,
+    "q10_leaders_sql": "SELECT regionid AS id,count(*) AS c FROM phrase_model_hits_v1 GROUP BY regionid ORDER BY c DESC,id LIMIT 10"
+  },
+  "regional_metrics": {
+    "rows": 99997497,
+    "build": "0fde3c06028f10c3a941c9a02103cc884016a810dbfa482044a0ed42b9914dd1",
+    "segment_identity": "e60d008582a068ceda570eccd09a82d1998e901ecf9f4ea322c4621105323d1e",
+    "method": "Same converted table and published reader as full suite. Deterministic tie breaks. Timings are client wall across a persistent local PostgreSQL or ClickHouse connection, including every subquery and reference serialization. Four measurements per mode, alternate order, first run excluded. All timed outputs checked against ClickHouse. Single shared warm session per engine.",
+    "queries": {
+      "10": {
+        "samples_ms": {
+          "lamina_original": [
+            2750.4150653257966,
+            2755.596009083092,
+            2767.878344748169,
+            2800.7339742034674
+          ],
+          "lamina_split": [
+            2593.6185531318188,
+            1767.5015958957374,
+            1804.743805900216,
+            1772.2976179793477
+          ],
+          "lamina_prepared_metrics": [
+            675.453991163522,
+            676.0808741673827,
+            678.7230060435832,
+            692.6758699119091
+          ],
+          "clickhouse_original": [
+            1498.7944946624339,
+            1466.878549195826,
+            1498.8060952164233,
+            1454.7982141375542
+          ],
+          "clickhouse_prepared_metrics": [
+            863.3288447745144,
+            769.1095359623432,
+            833.1147083081305,
+            770.2052621170878
+          ]
+        },
+        "warm_ms": {
+          "lamina_original": 2767.878344748169,
+          "lamina_split": 1772.2976179793477,
+          "lamina_prepared_metrics": 678.7230060435832,
+          "clickhouse_original": 1466.878549195826,
+          "clickhouse_prepared_metrics": 770.2052621170878
+        },
+        "verified_rows": 10
+      }
+    },
+    "pg_preparation_s": 1.7108965790830553,
+    "region_count": 9040,
+    "ch_preparation_s": 0.413754481356591
+  },
+  "filter_and_batch": {
+    "rows": 99997497,
+    "build": "0fde3c06028f10c3a941c9a02103cc884016a810dbfa482044a0ed42b9914dd1",
+    "segment_identity": "e60d008582a068ceda570eccd09a82d1998e901ecf9f4ea322c4621105323d1e",
+    "method": "Same converted table and published reader as full suite. Deterministic tie breaks. Timings are client wall across a persistent local PostgreSQL or ClickHouse connection, including every subquery and reference serialization. Four measurements per mode, alternate order, first run excluded. All timed outputs checked against ClickHouse. Single shared warm session per engine.",
+    "queries": {
+      "31": {
+        "samples_ms": {
+          "baseline": [
+            1958.98022595793,
+            855.4838090203702,
+            857.7370601706207,
+            900.2610528841615
+          ],
+          "native": [
+            481.53058905154467,
+            512.7872917801142,
+            490.6248701736331,
+            507.21882563084364
+          ],
+          "range_filter": [
+            1381.9354041479528,
+            1126.8477640114725,
+            1080.4050317965448,
+            1081.954759079963
+          ],
+          "declared_order": [
+            1078.8230248726904,
+            875.3975001163781,
+            884.981743991375,
+            919.7835018858314
+          ],
+          "ordered_range": [
+            1085.1153740659356,
+            1119.510930031538,
+            1120.5240148119628,
+            1084.7300118766725
+          ],
+          "small_batch": [
+            932.0718781091273,
+            879.8763197846711,
+            929.2329452000558,
+            864.0907281078398
+          ],
+          "large_batch": [
+            896.8473579734564,
+            869.7027550078928,
+            891.2294120527804,
+            858.1337411887944
+          ]
+        },
+        "warm_ms": {
+          "baseline": 857.7370601706207,
+          "native": 507.21882563084364,
+          "range_filter": 1081.954759079963,
+          "declared_order": 884.981743991375,
+          "ordered_range": 1119.510930031538,
+          "small_batch": 879.8763197846711,
+          "large_batch": 869.7027550078928
+        },
+        "verified_rows": 10
+      },
+      "26": {
+        "samples_ms": {
+          "baseline": [
+            66.41278229653835,
+            60.781557112932205,
+            47.52645594999194,
+            67.50822672620416
+          ],
+          "native": [
+            4.206179175525904,
+            4.449500236660242,
+            4.298820160329342,
+            4.115539137274027
+          ],
+          "range_filter": [
+            61.56060006469488,
+            60.58559473603964,
+            50.88123073801398,
+            77.07611098885536
+          ],
+          "declared_order": [
+            64.85321512445807,
+            45.1492047868669,
+            66.27594167366624,
+            47.62769630178809
+          ],
+          "ordered_range": [
+            65.92126004397869,
+            51.91587610170245,
+            62.77192523702979,
+            48.462541308254
+          ]
+        },
+        "warm_ms": {
+          "baseline": 60.781557112932205,
+          "native": 4.298820160329342,
+          "range_filter": 60.58559473603964,
+          "declared_order": 47.62769630178809,
+          "ordered_range": 51.91587610170245
+        },
+        "verified_rows": 10
+      }
+    }
+  },
+  "wide_top_k": {
+    "rows": 99997497,
+    "build": "0fde3c06028f10c3a941c9a02103cc884016a810dbfa482044a0ed42b9914dd1",
+    "segment_identity": "e60d008582a068ceda570eccd09a82d1998e901ecf9f4ea322c4621105323d1e",
+    "method": "Original single-key Q24 sort and all 105 fields. Five alternating-order executions per mode, omit first for medians. Client wall time includes finding the minimum timestamp and retrying without a bound when a candidate window yields fewer than ten rows. Every full row and timestamp verified against the multiset of native matches through the tenth timestamp.",
+    "queries": {
+      "24": {
+        "samples_ms": {
+          "lamina_original": [
+            1348.950854036957,
+            659.5667591318488,
+            635.2627682499588,
+            653.0843297950923,
+            620.0440600514412
+          ],
+          "lamina_60min": [
+            1232.8111650422215,
+            1226.8203780986369,
+            1170.5462420359254,
+            1189.3102480098605,
+            1169.4873981177807
+          ],
+          "lamina_5min": [
+            1134.5843188464642,
+            1152.6224808767438,
+            1141.1366681568325,
+            1122.8701048530638,
+            1183.7905417196453
+          ],
+          "clickhouse_original": [
+            147.01198926195502,
+            150.49020387232304,
+            149.87888233736157,
+            141.83804392814636,
+            154.14658095687628
+          ]
+        },
+        "warm_ms": {
+          "lamina_original": 644.1735490225255,
+          "lamina_60min": 1179.928245022893,
+          "lamina_5min": 1146.8795745167881,
+          "clickhouse_original": 150.1845431048423
+        },
+        "reference_rows_including_ties": 10,
+        "original_sql": "SELECT \"watchid\",\"javaenable\",\"title\",\"goodevent\",\"eventtime\",\"eventdate\",\"counterid\",\"clientip\",\"regionid\",\"userid\",\"counterclass\",\"os\",\"useragent\",\"url\",\"referer\",\"isrefresh\",\"referercategoryid\",\"refererregionid\",\"urlcategoryid\",\"urlregionid\",\"resolutionwidth\",\"resolutionheight\",\"resolutiondepth\",\"flashmajor\",\"flashminor\",\"flashminor2\",\"netmajor\",\"netminor\",\"useragentmajor\",\"useragentminor\",\"cookieenable\",\"javascriptenable\",\"ismobile\",\"mobilephone\",\"mobilephonemodel\",\"params\",\"ipnetworkid\",\"traficsourceid\",\"searchengineid\",\"searchphrase\",\"advengineid\",\"isartifical\",\"windowclientwidth\",\"windowclientheight\",\"clienttimezone\",\"clienteventtime\",\"silverlightversion1\",\"silverlightversion2\",\"silverlightversion3\",\"silverlightversion4\",\"pagecharset\",\"codeversion\",\"islink\",\"isdownload\",\"isnotbounce\",\"funiqid\",\"originalurl\",\"hid\",\"isoldcounter\",\"isevent\",\"isparameter\",\"dontcounthits\",\"withhash\",\"hitcolor\",\"localeventtime\",\"age\",\"sex\",\"income\",\"interests\",\"robotness\",\"remoteip\",\"windowname\",\"openername\",\"historylength\",\"browserlanguage\",\"browsercountry\",\"socialnetwork\",\"socialaction\",\"httperror\",\"sendtiming\",\"dnstiming\",\"connecttiming\",\"responsestarttiming\",\"responseendtiming\",\"fetchtiming\",\"socialsourcenetworkid\",\"socialsourcepage\",\"paramprice\",\"paramorderid\",\"paramcurrency\",\"paramcurrencyid\",\"openstatservicename\",\"openstatcampaignid\",\"openstatadid\",\"openstatsourceid\",\"utmsource\",\"utmmedium\",\"utmcampaign\",\"utmcontent\",\"utmterm\",\"fromtag\",\"hasgclid\",\"refererhash\",\"urlhash\",\"clid\" FROM phrase_model_hits_v1 WHERE \"url\" LIKE '%google%' ORDER BY eventtime LIMIT 10",
+        "expected_timestamps": [
+          "2013-07-01 20:01:09",
+          "2013-07-01 20:01:29",
+          "2013-07-01 20:02:11",
+          "2013-07-01 20:12:01",
+          "2013-07-01 20:32:24",
+          "2013-07-01 20:44:29",
+          "2013-07-01 21:01:46",
+          "2013-07-01 21:19:23",
+          "2013-07-01 21:22:40",
+          "2013-07-01 21:22:53"
+        ]
+      }
+    }
+  }
+}

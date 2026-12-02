@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from test_support import normal_driver_scheduling
+from benchmark_host import normal_driver_scheduling
 
 normal_driver_scheduling()
 

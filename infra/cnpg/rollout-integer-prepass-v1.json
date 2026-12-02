@@ -1,0 +1,17 @@
+[
+  {
+    "op": "test",
+    "path": "/metadata/uid",
+    "value": "f16c6755-f9cc-4700-adc9-3d51555d2e75"
+  },
+  {
+    "op": "test",
+    "path": "/spec/imageName",
+    "value": "ghcr.io/justusepostgres/pg_lamina:17.11-encoded-sum-3a9ba328@sha256:63c0f40604ee085a1818a914ff85ff98b1bfa3ef3ce68093a7192fdec58c4189"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/imageName",
+    "value": "ghcr.io/justusepostgres/pg_lamina:17.11-integer-prepass-305c3e12@sha256:488d0861b1ef86eb6bbfd5c76b9174ee25065a31413c5ac82e74df23f966a51e"
+  }
+]

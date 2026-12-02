@@ -1,0 +1,11 @@
+# Install chart 0.8.1 into the CNPG operator namespace.
+fullnameOverride: pg-lamina-barman
+image:
+  tag: v0.15.1
+sidecarImage:
+  tag: v0.15.1
+nodeSelector:
+  kubernetes.io/hostname: '10.0.1.244'
+resources:
+  requests: {cpu: 10m, memory: 64Mi}
+  limits: {cpu: 300m, memory: 256Mi}

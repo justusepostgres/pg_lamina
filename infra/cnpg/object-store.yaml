@@ -1,0 +1,18 @@
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: recovery-test
+  namespace: pg-lamina-cnpg-test
+spec:
+  instanceSidecarConfiguration:
+    resources:
+      requests: {cpu: 5m, memory: 64Mi}
+      limits: {cpu: 300m, memory: 256Mi}
+  configuration:
+    destinationPath: s3://pg-lamina-backups/
+    endpointURL: http://backup-store:9000
+    s3Credentials:
+      accessKeyId: {name: backup-store, key: ACCESS_KEY_ID}
+      secretAccessKey: {name: backup-store, key: ACCESS_SECRET_KEY}
+    wal:
+      compression: gzip

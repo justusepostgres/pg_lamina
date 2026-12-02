@@ -22,14 +22,14 @@ class Postgres:
             env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def query(self, statement):
-        self.process.stdin.write(statement.rstrip(';') + ';\n\\echo __PG_ANALYTICS_DONE__\n')
+        self.process.stdin.write(statement.rstrip(';') + ';\n\\echo __PG_LAMINA_DONE__\n')
         self.process.stdin.flush()
         lines = []
         while True:
             line = self.process.stdout.readline()
             if not line:
                 raise RuntimeError('psql exited during query')
-            if line.strip() == '__PG_ANALYTICS_DONE__':
+            if line.strip() == '__PG_LAMINA_DONE__':
                 return ''.join(lines).strip()
             lines.append(line)
 

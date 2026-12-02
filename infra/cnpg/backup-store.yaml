@@ -1,0 +1,69 @@
+# Temporary, private recovery-test store. Credentials are created separately.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-store
+  namespace: pg-lamina-cnpg-test
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backup-store
+  namespace: pg-lamina-cnpg-test
+spec:
+  selector: {app: pg-lamina-backup-store}
+  ports:
+    - {name: s3, port: 9000, targetPort: 9000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backup-store
+  namespace: pg-lamina-cnpg-test
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: pg-lamina-backup-store}
+  template:
+    metadata:
+      labels: {app: pg-lamina-backup-store}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: '10.0.1.244'
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: store
+          image: ghcr.io/rustfs/rustfs:1.0.1-glibc@sha256:e7d7884add1903f76a07db59fce39a95c5dec4ec1e840112c6decf15d6c7c874
+          args: [/data]
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: backup-store, key: ACCESS_KEY_ID}
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef: {name: backup-store, key: ACCESS_SECRET_KEY}
+            - {name: RUSTFS_CONSOLE_ENABLE, value: 'false'}
+            - {name: RUSTFS_OBS_LOGGER_LEVEL, value: error}
+          resources:
+            requests: {cpu: 50m, memory: 256Mi}
+            limits: {cpu: 500m, memory: 768Mi}
+          ports:
+            - {containerPort: 9000, name: s3}
+          readinessProbe:
+            httpGet: {path: /health, port: s3}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: backup-store}

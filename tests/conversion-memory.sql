@@ -10,13 +10,13 @@ BEGIN
   FROM pg_backend_memory_contexts WHERE name='ExprContext';
   RETURN NEW;
 END $$;
-CREATE TRIGGER observe_conversion_memory BEFORE INSERT ON analytics.segments
+CREATE TRIGGER observe_conversion_memory BEFORE INSERT ON lamina.segments
 FOR EACH ROW EXECUTE FUNCTION pg_temp.observe_conversion_memory();
 CREATE TABLE conversion_memory_source AS
 SELECT i::bigint AS id,
        md5(i::text) || md5((i+1)::text) || md5((i+2)::text) || md5((i+3)::text) AS payload
 FROM generate_series(1,524288) i;
-SELECT analytics.convert_table('conversion_memory_source','conversion_memory_events');
+SELECT lamina.convert_table('conversion_memory_source','conversion_memory_events');
 TABLE conversion_memory_samples;
 DO $$ BEGIN
   ASSERT (SELECT count(*) FROM conversion_memory_samples)=4, 'test must span four segments';
@@ -24,7 +24,7 @@ DO $$ BEGIN
     'test requires enough encoded data to expose retained arguments';
   ASSERT (SELECT max(expression_bytes) FROM conversion_memory_samples)<4*1024*1024,
     'segment bytea arguments retained in the caller expression context';
-  ASSERT (SELECT q->>'n' FROM analytics.query('SELECT count(*) AS n FROM conversion_memory_events') q)='524288';
+  ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM conversion_memory_events') q)='524288';
 END $$;
 ROLLBACK;
 SELECT 'conversion memory tests passed';

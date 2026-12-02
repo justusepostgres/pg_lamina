@@ -1,0 +1,48 @@
+# ARM64 CNPG test cluster; image pinned to the uploaded candidate digest.
+# Requires a namespace-scoped CNPG operator and private-registry pull secret.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-lamina
+  namespace: pg-lamina-cnpg-test
+spec:
+  instances: 2
+  imageName: ghcr.io/justusepostgres/pg_lamina:17.11-q10-pair-runs-0fde3c06@sha256:ae0ab480e409980e27b18a792a3fdc9b403341b8ff3e86c383d0b76522681881
+  imagePullSecrets:
+    - name: registry-pull
+  primaryUpdateStrategy: supervised
+  enableSuperuserAccess: false
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: recovery-test
+  resources:
+    requests:
+      cpu: 50m
+      memory: 512Mi
+    limits:
+      cpu: '1'
+      memory: 2Gi
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: ['10.0.1.220', '10.0.1.244']
+  storage:
+    size: 50Gi
+  postgresql:
+    parameters:
+      shared_buffers: 128MB
+      max_connections: '30'
+  bootstrap:
+    initdb:
+      database: analytics_test
+      owner: analytics_owner
+      postInitApplicationSQL:
+        - CREATE EXTENSION pg_lamina;

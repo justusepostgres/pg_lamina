@@ -1,0 +1,24 @@
+{
+  "rows": 99997497,
+  "columns": 105,
+  "segment_identity": "e60d008582a068ceda570eccd09a82d1998e901ecf9f4ea322c4621105323d1e",
+  "build": "0fde3c06028f10c3a941c9a02103cc884016a810dbfa482044a0ed42b9914dd1",
+  "query": "SELECT grouping(MobilePhone) AS rollup,MobilePhone AS brand,MobilePhoneModel AS model,count(DISTINCT UserID) AS users FROM clickbench_full.phrase_model_hits_v1 WHERE MobilePhoneModel<>'' GROUP BY GROUPING SETS ((MobilePhoneModel),(MobilePhoneModel,MobilePhone))",
+  "groups": 467,
+  "all_groups_match": true,
+  "build_s": {
+    "lamina": [
+      2.001194,
+      4.761608
+    ],
+    "clickhouse": [
+      0.31245790515094995,
+      0.33255323488265276
+    ],
+    "timescaledb": [
+      27.167615,
+      10.942108000000001
+    ]
+  },
+  "method": "Two reversed builds per engine on the same Oracle worker after the mixed suite completed. Lamina uses an existing 105-source-column conversion and a transaction-local logged staging heap. ClickHouse writes a MergeTree, elapsed HTTP request time. TimescaleDB scans its compressed hypertable into a temporary PG table, command time. Each build verified against native all-group results."
+}

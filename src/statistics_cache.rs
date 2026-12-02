@@ -1,10 +1,12 @@
 //! Bounded upstream statistics cache. The engine invalidates it on catalog changes.
 use datafusion::execution::cache::{
-    cache_manager::FileStatisticsCache, default_cache::DefaultCache,
+    cache_manager::CachedFileMetadata, default_cache::DefaultCache, TableScopedPath,
 };
 use std::sync::Arc;
 
-pub fn new_cache(limit: usize) -> Arc<FileStatisticsCache> {
+pub type StatisticsCache = DefaultCache<TableScopedPath, CachedFileMetadata>;
+
+pub fn new_cache(limit: usize) -> Arc<StatisticsCache> {
     Arc::new(DefaultCache::new(limit))
 }
 

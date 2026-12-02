@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """Concurrent segment replacement while same-statement two-pass reads execute."""
-import argparse,hashlib,json,subprocess,threading,time,platform,statistics
+import argparse,hashlib,importlib.util,json,subprocess,threading,time,platform,statistics
 from pathlib import Path
-from test_support import ROOT,PG_BIN,literal
-import test_support as persistent
+from benchmark import ROOT,PG_BIN,literal
+spec=importlib.util.spec_from_file_location('persistent',ROOT/'scripts/persistent-compare.py')
+persistent=importlib.util.module_from_spec(spec);spec.loader.exec_module(persistent)
 parser=argparse.ArgumentParser();parser.add_argument('--label');args=parser.parse_args()
 assert args.label is None or (args.label and all(c.isalnum() or c in '-_' for c in args.label))
-output=ROOT/'.local/test-results'/f'late-snapshot-{args.label}.json' if args.label else None
+output=ROOT/'benchmarks/clickbench'/f'late-snapshot-{args.label}.json' if args.label else None
 assert output is None or not output.exists()
-if output is not None:output.parent.mkdir(parents=True,exist_ok=True)
 reader=persistent.Postgres('pg_lamina_test');setup=persistent.Postgres('pg_lamina_test')
 stop=threading.Event();ready=threading.Event();commits=[];errors=[];thread=None
 names=['late_race_a','late_race_b','late_race_target']
 query="SELECT * FROM late_race_target WHERE url LIKE '%google%' ORDER BY eventtime,watchid LIMIT 10"
 def replace(client,source):
-    return client.query("UPDATE analytics.segments dst SET data=src.data FROM analytics.segments src WHERE dst.table_id=(SELECT id FROM analytics.tables WHERE name='late_race_target') AND src.table_id=(SELECT id FROM analytics.tables WHERE name="+literal(source)+") AND src.ordinal=dst.ordinal")
+    return client.query("UPDATE lamina.segments dst SET data=src.data FROM lamina.segments src WHERE dst.table_id=(SELECT id FROM lamina.tables WHERE name='late_race_target') AND src.table_id=(SELECT id FROM lamina.tables WHERE name="+literal(source)+") AND src.ordinal=dst.ordinal")
 def profile():
-    return json.loads(reader.query("WITH started AS MATERIALIZED (SELECT extract(epoch FROM clock_timestamp()) AS t), run AS MATERIALIZED (SELECT t,analytics.profile_query("+literal(query)+") AS p FROM started) SELECT json_build_object('started',t,'finished',extract(epoch FROM clock_timestamp()),'profile',p) FROM run"))
+    return json.loads(reader.query("WITH started AS MATERIALIZED (SELECT extract(epoch FROM clock_timestamp()) AS t), run AS MATERIALIZED (SELECT t,lamina.profile_query("+literal(query)+") AS p FROM started) SELECT json_build_object('started',t,'finished',extract(epoch FROM clock_timestamp()),'profile',p) FROM run"))
 def writer():
     client=persistent.Postgres('pg_lamina_test')
     try:
@@ -43,12 +43,12 @@ try:
     setup.query("SET statement_timeout='120s'; CREATE TABLE late_race_source_a AS SELECT timestamp '2020-01-01'+i*interval '1 second' AS eventtime,i::bigint AS watchid,'google/'||i::text AS url,repeat('old-',50)||i::text AS payload FROM generate_series(1,1000000) i ORDER BY i")
     setup.query("CREATE TABLE late_race_source_b AS SELECT timestamp '2020-01-01'+(1000000-i)*interval '1 second' AS eventtime,i::bigint AS watchid,'google/'||i::text AS url,repeat('new-',70)||i::text AS payload FROM generate_series(1,1000000) i ORDER BY i DESC")
     setup.query('CREATE TABLE late_race_source_target AS TABLE late_race_source_a')
-    for suffix in ['a','b','target']:setup.query(f"SELECT analytics.convert_table('late_race_source_{suffix}','late_race_{suffix}')")
-    reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; SET analytics.late_materialization=on; SET analytics.statistics_cache_mb=64")
+    for suffix in ['a','b','target']:setup.query(f"SELECT lamina.convert_table('late_race_source_{suffix}','late_race_{suffix}')")
+    reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; SET lamina.late_materialization=on; SET lamina.statistics_cache_mb=64")
     expected={}
     for source in ['late_race_a','late_race_b']:
         sql=query.replace('late_race_target',source)
-        expected[source]=json.loads(reader.query('SELECT analytics.profile_query('+literal(sql)+')'))['rows']
+        expected[source]=json.loads(reader.query('SELECT lamina.profile_query('+literal(sql)+')'))['rows']
     assert expected['late_race_a']!=expected['late_race_b']
     reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
     frozen=profile();assert frozen['profile']['rows']==expected['late_race_a']
@@ -82,5 +82,5 @@ finally:
     brackets=[c['after']-c['before'] for c in commits]
     print({'reads':len(durations),'commits':len(commits),'median_read_seconds':statistics.median(durations) if durations else None,'median_commit_bracket_seconds':statistics.median(brackets) if brackets else None})
     reader.close()
-    try:setup.query("DELETE FROM analytics.tables WHERE name IN ('late_race_a','late_race_b','late_race_target')")
+    try:setup.query("DELETE FROM lamina.tables WHERE name IN ('late_race_a','late_race_b','late_race_target')")
     finally:setup.close()
