@@ -2176,7 +2176,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pg_analytics"
+name = "pg_lamina"
 version = "0.2.0"
 dependencies = [
  "ahash",

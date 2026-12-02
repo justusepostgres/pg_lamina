@@ -17,7 +17,7 @@
     {
       "file": "src/sorts/packed.rs",
       "upstream_sha256": null,
-      "patched_sha256": "b9985376001b3cbe83f77f2d088f403d32515e4daeff3f9f6aec6908e9b33079"
+      "patched_sha256": "f3e2c70d6cdd870151e5029a7bacb2a19af9d7c70dead4795369d744f309dd19"
     },
     {
       "file": "src/sorts/sort.rs",

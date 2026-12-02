@@ -57,14 +57,14 @@ class ClickHouse:
         return json.loads(body) if body.strip() else None
 
 
-def pg(sql, database='pg_analytics_clickbench', memory_mb=None, timeout_seconds=60, work_mem_mb=None):
+def pg(sql, database='pg_lamina_clickbench', memory_mb=None, timeout_seconds=60, work_mem_mb=None):
     if timeout_seconds < 1 or (memory_mb is not None and not 1 <= memory_mb <= 65536):
         raise ValueError('invalid query limits')
     if work_mem_mb is not None and not 1 <= work_mem_mb <= 65536:
         raise ValueError('invalid PostgreSQL work_mem')
     settings = f"SET statement_timeout='{timeout_seconds}s'; "
     if memory_mb is not None:
-        settings += f'SET analytics.memory_limit_mb={memory_mb}; '
+        settings += f'SET lamina.memory_limit_mb={memory_mb}; '
     if work_mem_mb is not None:
         settings += f"SET work_mem='{work_mem_mb}MB'; "
     result = subprocess.run([str(PG_BIN/'psql'), '-XAtq', '-v', 'ON_ERROR_STOP=1',
@@ -123,17 +123,17 @@ def main():
             # Explicit aliases preserve result-column position through JSONB key sorting.
             aliases = ['c'+str(i) for i in range(len(expected['meta']))]
             aq = positioned_query(entry['number'], entry['executed_sql'], aliases)
-            actual = [json.loads(line) for line in pg('SELECT * FROM analytics.query('+literal(aq)+')').splitlines()]
+            actual = [json.loads(line) for line in pg('SELECT * FROM lamina.query('+literal(aq)+')').splitlines()]
             actual = [[row.get('c'+str(i)) for i in range(len(expected['meta']))] for row in actual]
             item.update(expected=expected['data'], actual=actual, status='match' if equal(actual,expected['data']) else 'mismatch')
-            samples = {'pg_analytics': [], 'clickhouse': []}
+            samples = {'pg_lamina': [], 'clickhouse': []}
             for repeat in range(args.repeats+1):
-                engines = ['pg_analytics','clickhouse'] if repeat % 2 else ['clickhouse','pg_analytics']
+                engines = ['pg_lamina','clickhouse'] if repeat % 2 else ['clickhouse','pg_lamina']
                 for engine in engines:
                     if engine == 'clickhouse':
                         ms = ch.query(cq+' FORMAT JSONCompact')['statistics']['elapsed']*1000
                     else:
-                        plan = json.loads(pg('EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM analytics.query('+literal(entry['executed_sql'])+')'))[0]
+                        plan = json.loads(pg('EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM lamina.query('+literal(entry['executed_sql'])+')'))[0]
                         ms = plan['Planning Time']+plan['Execution Time']
                     if repeat:
                         samples[engine].append(ms)

@@ -22,17 +22,17 @@ kubectl -n "$namespace" get pods -l "cnpg.io/cluster=$cluster" \
   -o 'custom-columns=INSTANCE:.metadata.name,IMAGE:.spec.containers[?(@.name=="postgres")].image,READY:.status.containerStatuses[?(@.name=="postgres")].ready'
 ```
 
-Once every PostgreSQL instance reports the target image and is ready, connect to the application database through the primary service. Install the extension and convert the selected heap. Conversion replaces that heap at commit. Applications then query the analytical table through `analytics.query`.
+Once every PostgreSQL instance reports the target image and is ready, connect to the application database through the primary service. Install the extension and convert the selected heap. Conversion replaces that heap at commit. Applications then query the analytical table through `lamina.query`.
 
 ```sql
-CREATE EXTENSION pg_analytics;
+CREATE EXTENSION pg_lamina;
 BEGIN;
-SELECT analytics.convert_table('public.events', 'events');
-SELECT * FROM analytics.query('SELECT count(*) AS rows FROM events');
+SELECT lamina.convert_table('public.events', 'events');
+SELECT * FROM lamina.query('SELECT count(*) AS rows FROM events');
 COMMIT;
 ```
 
-The earlier mixed-physical image converted a 300,000-row heap on Oracle ARM64. Both instances matched the original PostgreSQL results for indexed and unindexed distinct counts, grouped URL lengths, alternating filtered aggregates, and ordered queries with file ordering enabled and disabled before and after a managed switchover. On each instance, alternating two grouped queries reused both cached candidate sets after the first execution of each query. On both instances, the frequent-phrase distinct counts matched the heap. Resizing the row-selection cache preserved results. A repeated filtered count and minimum read zero bytes with the decoded cache enabled, and read data again after disabling it. The promoted primary then converted another 20,000 rows. Both instances returned 2,001 distinct values after WAL replay. With `analytics.parent_bucket_topk = on`, both instances also returned the same top group before and after promotion. [Switchover verification](../../benchmarks/cnpg/mixed-physical-switchover-v1.json)
+The earlier mixed-physical image converted a 300,000-row heap on Oracle ARM64. Both instances matched the original PostgreSQL results for indexed and unindexed distinct counts, grouped URL lengths, alternating filtered aggregates, and ordered queries with file ordering enabled and disabled before and after a managed switchover. On each instance, alternating two grouped queries reused both cached candidate sets after the first execution of each query. On both instances, the frequent-phrase distinct counts matched the heap. Resizing the row-selection cache preserved results. A repeated filtered count and minimum read zero bytes with the decoded cache enabled, and read data again after disabling it. The promoted primary then converted another 20,000 rows. Both instances returned 2,001 distinct values after WAL replay. With `lamina.parent_bucket_topk = on`, both instances also returned the same top group before and after promotion. [Switchover verification](../../benchmarks/cnpg/mixed-physical-switchover-v1.json)
 
 In an earlier image upgrade, a two-instance stock cluster held a two-million-row heap before the rollout. Both instances preserved its PostgreSQL relation identity and data checksum across the image update. After conversion, both the primary and the WAL standby reproduced the original counts, sum and average from the 16 columnar segments. [Migration verification](../../benchmarks/cnpg/integer-totals-image-wal-v1.json)
 
@@ -93,7 +93,7 @@ groups as the heap. [WAL replay verification](../../benchmarks/cnpg/group-limit-
 
 The [group-limit image manifest](image-group-limit-minima-v1.json) pins the
 PostgreSQL 17.11 ARM64 build with exact row-group minima. Set
-`analytics.integer_prepass = on` in the analytical session to enable it.
+`lamina.integer_prepass = on` in the analytical session to enable it.
 On a 99,997,497-row converted table, original ClickBench Q18 returned ten
 fully counted groups in 273 ms warm. Native ClickHouse took 162 ms on the
 same worker. [Full-width Q18 measurements](../../benchmarks/research/q18-unordered-footer-cnpg-100m-v1.json)
@@ -185,7 +185,7 @@ package destination. The user subsequently authorized this repository's package.
 A separate task's namespace-scoped CNPG installation existed during initial
 inspection, but was subsequently removed along with its CRDs. This test now
 uses its own CNPG 1.30.1 operator (Helm chart 0.29.1) in
-`pg-analytics-cnpg-test`, watching only that namespace. The release owns its CRDs
+`pg-lamina-cnpg-test`, watching only that namespace. The release owns its CRDs
 and admission webhooks. Do not delete shared CRDs while any other CNPG clusters
 exist. The initial 1.28.4/chart 0.27.1 combination lacked EndpointSlice watch
 permissions; it was replaced with the matched current release.
@@ -207,7 +207,7 @@ These low-request resources are for correctness validation, not performance
 comparison. Check actual capacity and health before interpreting any results.
 
 Recovery-test infrastructure is now installed: cert-manager v1.21.3 in
-`pg-analytics-cert-manager`, Barman plugin v0.15.1 (chart 0.8.1) alongside the
+`pg-lamina-cert-manager`, Barman plugin v0.15.1 (chart 0.8.1) alongside the
 operator, and the digest-pinned ARM64 RustFS test store in `backup-store.yaml`.
 The store uses a separate 50 GiB PVC and a ClusterIP service; random credentials
 exist only in the `backup-store` Kubernetes Secret. Run
@@ -239,7 +239,7 @@ controlled switchover, and PUBLIC cannot execute the new function. Reports:
 `upgrade-sql-v1.json` and `upgrade-after-switchover-v1.json`. Both SQL versions
 use the current binary: this does not establish compatibility with data created
 by an older binary or validate an image replacement. The source cluster is now
-healthy with `pg-analytics-1` primary. Retain this database for image-rollout tests.
+healthy with `pg-lamina-1` primary. Retain this database for image-rollout tests.
 Enabling the plugin on the existing supervised cluster exposed an integration
 issue: the old primary's instance manager reported `Unknown plugin` until its
 pod was recreated with the sidecar. Promotion also encountered repeated status
@@ -310,8 +310,8 @@ completed the switchover and recreated the former primary with the new image.
 Both instances passed `upgrade-binary-rollout-v1.json` against the pre-rollout
 reference. No performance conclusion follows from this correctness test.
 
-The packed-sort image automatic failover passed: the verified `pg-analytics-2` test primary
-was force-deleted, CNPG promoted `pg-analytics-1`, and recreated the removed pod
+The packed-sort image automatic failover passed: the verified `pg-lamina-2` test primary
+was force-deleted, CNPG promoted `pg-lamina-1`, and recreated the removed pod
 as a replica with a new UID. Both instances passed unchanged engine and upgrade
 fixture hashes, packed-sort and NaN checks, and a fresh conversion with rollback,
 Unicode, and null checks. See `benchmarks/cnpg/summary-v7.json`. The fresh-conversion
@@ -321,7 +321,7 @@ restore evidence is unchanged.
 
 The packed-sort image backup/PITR passed with backup `20261104T062425` on timeline 9
 and target `lamina_packed_before_later_v1`. A separate cluster,
-`pg-analytics-packed-pitr`, restored the committed conversion and rolled-back
+`pg-lamina-packed-pitr`, restored the committed conversion and rolled-back
 heap, excluded the later conversion, and undid the later deletion. All target
 segment hashes and the packed-sort/NaN engine oracle checks passed. PostgreSQL
 timeline history independently records the named restore point; CNPG removed
@@ -376,7 +376,7 @@ cache per backend when enabled. [Image manifest](image-smallint-selection-v1.jso
 ### PostgreSQL 17 ARM64 image with a configurable decoded-column cache
 
 Set `spec.imageName` to `ghcr.io/justusepostgres/pg_lamina:17.11-q31-budget-guc-c5e2d85a@sha256:4505e5734ca4f9fc941c9d1d6398427426edd49d0e4d67425ca35ef00adc2105`.
-When decoded-column caching is enabled, `analytics.decoded_selection_cache_mb`
+When decoded-column caching is enabled, `lamina.decoded_selection_cache_mb`
 sets its budget per PostgreSQL backend. The default is 64 MiB. A fresh cluster
 converted 300,000 rows and applied a 256 MiB setting. The same extension binary
 returned identical results on a primary and its WAL standby after a 900,000-row
@@ -420,7 +420,7 @@ this image is queued behind the preceding build's timing run.
 ## Multiple integer frequency summaries
 
 The PostgreSQL 17 ARM64 candidate accepts
-`SET LOCAL analytics.integer_frequency_columns = '["userid","clientip"]'`
+`SET LOCAL lamina.integer_frequency_columns = '["userid","clientip"]'`
 before converting an existing heap. A fresh two-instance CNPG cluster
 converted 2 million rows. On separate nodes, both the primary and the WAL
 standby returned the original heap's top ten for each column and reused

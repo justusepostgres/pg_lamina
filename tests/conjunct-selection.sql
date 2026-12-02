@@ -20,15 +20,15 @@ DO $$ DECLARE r record; result jsonb; BEGIN
  END LOOP;
 END $$;
 CREATE TEMP TABLE dense_count AS SELECT count(*) AS n FROM conjunct_source WHERE marker LIKE '%hay%';
-SELECT analytics.convert_table('conjunct_source','conjunct_fixture');
-SET LOCAL analytics.row_selection_cache=on;
-SET LOCAL analytics.condition_cache=on;
-SET LOCAL analytics.condition_count_cache=off;
+SELECT lamina.convert_table('conjunct_source','conjunct_fixture');
+SET LOCAL lamina.row_selection_cache=on;
+SET LOCAL lamina.condition_cache=on;
+SET LOCAL lamina.condition_count_cache=off;
 DO $$ DECLARE p jsonb; r record; BEGIN
- PERFORM analytics.profile_query('SELECT count(*) FROM conjunct_fixture WHERE marker LIKE ''%needle%''');
+ PERFORM lamina.profile_query('SELECT count(*) FROM conjunct_fixture WHERE marker LIKE ''%needle%''');
  FOR r IN SELECT * FROM conjunct_expected ORDER BY narrowed DESC,clause LOOP
   FOR i IN 1..2 LOOP
-   p:=analytics.profile_query(r.query);
+   p:=lamina.profile_query(r.query);
    ASSERT p->'rows'=r.expected,r.query;
    IF i=1 THEN
     ASSERT ((p#>>'{condition_cache,row_selections,conjunct_files}')::int>0)=r.narrowed,p::text;
@@ -37,10 +37,10 @@ DO $$ DECLARE p jsonb; r record; BEGIN
  END LOOP;
 END $$;
 -- Replay a dense, zero-column scan across multiple output batches.
-SET LOCAL analytics.profile_execution=on;
+SET LOCAL lamina.profile_execution=on;
 DO $$ DECLARE p jsonb; query text:='SELECT count(*) AS n FROM conjunct_fixture WHERE marker LIKE ''%hay%'''; BEGIN
- PERFORM analytics.profile_query(query);
- p:=analytics.profile_query(query);
+ PERFORM lamina.profile_query(query);
+ p:=lamina.profile_query(query);
  ASSERT (p->'rows'->0->>'n')::bigint=(SELECT n FROM dense_count);
  ASSERT (p#>>'{condition_cache,row_selections,reuse_files}')::int>0,p::text;
  ASSERT p->>'execution_plan' LIKE '%file_streams_opened=0%',p::text;

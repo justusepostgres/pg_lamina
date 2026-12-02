@@ -129,7 +129,7 @@ pub fn from_minima(
         if let Some(listing) = provider.downcast_ref::<ListingTable>() {
             let mut paths = Vec::with_capacity(count);
             for (path, _) in retained {
-                let url = ListingTableUrl::parse(format!("memory://analytics/{path}"))?;
+                let url = ListingTableUrl::parse(format!("memory://lamina/{path}"))?;
                 if url.prefix() != *path {
                     break;
                 }

@@ -586,7 +586,7 @@ async fn execute(
         )
         .with_memory_pool(memory_pool)
         .build()?;
-    environment.register_object_store(&url::Url::parse("memory://analytics")?, store.clone());
+    environment.register_object_store(&url::Url::parse("memory://lamina")?, store.clone());
     let mut config = SessionConfig::new()
         .with_target_partitions(options.workers)
         .with_batch_size(options.batch_size);
@@ -623,7 +623,7 @@ async fn execute(
     let mut sources = crate::plan_cache::Sources::new();
     let use_file_ordering = options.use_file_ordering;
     for name in names {
-        let path = ListingTableUrl::parse(format!("memory://analytics/{name}/"))?;
+        let path = ListingTableUrl::parse(format!("memory://lamina/{name}/"))?;
         let mut options = ParquetReadOptions::default()
             .to_listing_options(&ctx.copied_config(), ctx.copied_table_options());
         // Schema inference merges metadata from every segment. Retain the

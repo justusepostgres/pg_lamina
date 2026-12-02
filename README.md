@@ -140,8 +140,8 @@ and [645 server timings](benchmarks/research/selection-schema-mixed-43-100m-v1.j
 ### Planning short queries
 
 The pinned CNPG image can reuse physical plans for alternating analytical queries.
-Set `analytics.physical_plan_cache = on` and
-`analytics.physical_plan_cache_entries = 4` in the session. The default
+Set `lamina.physical_plan_cache = on` and
+`lamina.physical_plan_cache_entries = 4` in the session. The default
 entry count is one. Entries share a 64 MiB budget and belong to the visible
 segment catalog. Each execution creates fresh operators. On the 99,997,497-row
 Oracle table, rotating through Q1, Q2, Q7 and Q20 produced 40 hits in 40
@@ -186,12 +186,12 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 Connect to your database as a PostgreSQL superuser and enable the extension:
 
 ```sql
-CREATE EXTENSION pg_analytics;
+CREATE EXTENSION pg_lamina;
 ```
 
-The project is named **pg_lamina**; its SQL extension name is `pg_analytics`,
-and its functions are in the `analytics` schema. Install it in each database
-where you want to use it. The current API requires a superuser.
+The SQL extension name is `pg_lamina`, and its functions are in the `lamina`
+schema. Install it in each database where you want to use it. The current API
+requires a superuser.
 
 ### CloudNativePG
 
@@ -208,7 +208,7 @@ ghcr.io/justusepostgres/pg_lamina:17.11-mixed-physical-bf9df7e5@sha256:5b9d6e55b
 
 Set your CloudNativePG Cluster's `spec.imageName` to this image. The package is
 private, so configure `spec.imagePullSecrets` with a registry credential that has
-pull access. Schedule the cluster on ARM64 nodes, and enable `pg_analytics` in
+pull access. Schedule the cluster on ARM64 nodes, and enable `pg_lamina` in
 your database after deployment.
 
 See the [CloudNativePG deployment guide](infra/cnpg/README.md) for configuration
@@ -239,10 +239,10 @@ INSERT INTO public.events_source VALUES
 
 BEGIN;
 
-SELECT analytics.convert_table('public.events_source', 'events');
+SELECT lamina.convert_table('public.events_source', 'events');
 
 -- Check the converted data before committing.
-SELECT * FROM analytics.query('SELECT COUNT(*) AS row_count FROM events');
+SELECT * FROM lamina.query('SELECT COUNT(*) AS row_count FROM events');
 
 COMMIT;
 ```
@@ -251,7 +251,7 @@ After commit, `public.events_source` no longer exists. Use `ROLLBACK` instead of
 `COMMIT` to discard the conversion and retain the source table.
 
 The destination name, `events`, belongs to the analytical catalog; it is not a
-PostgreSQL relation. Access it through `analytics.query`, rather than directly
+PostgreSQL relation. Access it through `lamina.query`, rather than directly
 with `SELECT ... FROM events` in PostgreSQL. Destination names must be lowercase
 ASCII identifiers of at most 63 bytes.
 
@@ -268,32 +268,32 @@ column to 4.4% higher latency on the small compressed-text fixture.
 ### Exact distinct counts on a text column
 
 Source builds support an optional per-segment index for `COUNT(DISTINCT column)`.
-To build it, set `analytics.distinct_column` to the source column name in the
+To build it, set `lamina.distinct_column` to the source column name in the
 conversion transaction. This example uses an existing heap named `page_views`.
 
 ```sql
 BEGIN;
-SET LOCAL analytics.distinct_column = 'searchphrase';
-SELECT analytics.convert_table('public.page_views', 'views');
-SELECT * FROM analytics.query('SELECT count(DISTINCT searchphrase) AS n FROM views');
+SET LOCAL lamina.distinct_column = 'searchphrase';
+SELECT lamina.convert_table('public.page_views', 'views');
+SELECT * FROM lamina.query('SELECT count(DISTINCT searchphrase) AS n FROM views');
 COMMIT;
 ```
 
 Conversion stores the index inside each WAL-logged Parquet segment. The index
 adds storage and conversion work. A filtered count or a table with any missing
-index uses the ordinary scan. Set `analytics.sealed_distinct = off` to measure
+index uses the ordinary scan. Set `lamina.sealed_distinct = off` to measure
 the ordinary scan on the same converted data. The pinned CNPG image includes this feature.
 
 ### Exact distinct counts on a leading integer sort key
 
-Source builds of `analytics.convert_table_sorted` record the first value, last
+Source builds of `lamina.convert_table_sorted` record the first value, last
 value, and distinct count for each segment when the first sort key is a
 PostgreSQL `smallint`, `integer`, or `bigint`. For example, converting with
 `ARRAY['userid','eventtime']` enables the summary for `COUNT(DISTINCT userid)`.
 The summary occupies 104 bytes per segment, in addition to the schema marker.
 Queries skip NULLs and count a value shared by adjacent segments once.
 Filtered counts, overlapping ranges, and older conversions use ordinary query
-execution. Set `analytics.sealed_distinct = off` for a same-table comparison.
+execution. Set `lamina.sealed_distinct = off` for a same-table comparison.
 
 Source builds also summarize a leading text sort key. The conversion counts changes
 between successive non-null strings in byte order, including across segment boundaries.
@@ -319,7 +319,7 @@ conversion time above includes sorting and writing the table itself.
 
 ### Exact distinct counts on an unsorted integer column
 
-Set `analytics.distinct_column` to a PostgreSQL `smallint`, `integer`, or
+Set `lamina.distinct_column` to a PostgreSQL `smallint`, `integer`, or
 `bigint` column before converting the heap. This preserves the chosen row
 order. Each segment stores its non-null distinct integers, partitioned by high
 byte. At query time Lamina takes the union across the segments visible to the
@@ -328,10 +328,10 @@ missing indexes, and queries with insufficient workspace use the ordinary scan.
 
 ```sql
 BEGIN;
-SET LOCAL analytics.distinct_column = 'userid';
-SELECT analytics.convert_table('public.hits_heap', 'hits');
+SET LOCAL lamina.distinct_column = 'userid';
+SELECT lamina.convert_table('public.hits_heap', 'hits');
 COMMIT;
-SELECT * FROM analytics.query('SELECT count(DISTINCT userid) FROM hits');
+SELECT * FROM lamina.query('SELECT count(DISTINCT userid) FROM hits');
 ```
 
 On a local ARM64 machine, a 99,997,497-row heap containing ClickBench UserID
@@ -354,8 +354,8 @@ optimization in the querying session. It works with existing segments and
 requires no additional storage or table conversion.
 
 ```sql
-SET analytics.distinct_run_filter = on;
-SELECT * FROM analytics.query('SELECT count(DISTINCT userid) FROM hits');
+SET lamina.distinct_run_filter = on;
+SELECT * FROM lamina.query('SELECT count(DISTINCT userid) FROM hits');
 ```
 
 For a single unfiltered bigint distinct count, Lamina samples each batch and
@@ -381,11 +381,11 @@ Source builds can store an additional timestamp and text ordering during convers
 
 ```sql
 BEGIN;
-SET LOCAL analytics.ordered_prefix_columns = '["eventtime","searchphrase"]';
-SELECT analytics.convert_table('public.page_views', 'views');
+SET LOCAL lamina.ordered_prefix_columns = '["eventtime","searchphrase"]';
+SELECT lamina.convert_table('public.page_views', 'views');
 COMMIT;
 
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT searchphrase FROM views WHERE searchphrase <> ''
     ORDER BY eventtime, searchphrase LIMIT 10
 $$);
@@ -400,8 +400,8 @@ loads the summaries into a bounded backend-local cache. Source builds also suppo
 tables above 1,024 segments by retaining the earliest qualifying rows for the
 requested filter and limit. Smaller limits can reuse those rows in the same
 snapshot. Limits above 1,024 rows use the ordinary scan. Check
-`cache_usage.ordered_prefix` in `analytics.profile_query` to see which path ran.
-Set `analytics.ordered_prefix = off` to measure the same table with ordinary scans.
+`cache_usage.ordered_prefix` in `lamina.profile_query` to see which path ran.
+Set `lamina.ordered_prefix = off` to measure the same table with ordinary scans.
 For this feature on ARM64 PostgreSQL 17, set `spec.imageName` in your CNPG Cluster to the candidate below.
 
 ```yaml
@@ -416,11 +416,11 @@ Choose a text column during conversion to accelerate exact top-frequency queries
 
 ```sql
 BEGIN;
-SET LOCAL analytics.frequency_column = 'searchphrase';
-SELECT analytics.convert_table('public.page_views', 'views');
+SET LOCAL lamina.frequency_column = 'searchphrase';
+SELECT lamina.convert_table('public.page_views', 'views');
 COMMIT;
 
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT searchphrase, count(*) AS n FROM views WHERE searchphrase <> ''
     GROUP BY searchphrase ORDER BY n DESC, searchphrase LIMIT 10
 $$);
@@ -434,15 +434,15 @@ in the bucket and can be merged with earlier segment summaries. If the tenth
 candidate has a higher count than every residual bucket across the visible segments, the ten winners are exact. A tie
 at that boundary, missing summaries, or an unsupported query triggers a scan.
 The summary occupies 32 KiB within each indexed segment. Inspect
-`exact_top_count.strategy` in `analytics.profile_query` for
-`frequency_summary`. Use `SET analytics.frequency_summary = off` to time a scan
+`exact_top_count.strategy` in `lamina.profile_query` for
+`frequency_summary`. Use `SET lamina.frequency_summary = off` to time a scan
 on the same table.
 
 The [text distinct ARM64 image](infra/cnpg/image-text-distinct-v1.json) and
 source builds also use this summary for top groups ranked by distinct users.
 
 ```sql
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT searchphrase, count(DISTINCT userid) AS visitors
     FROM views WHERE searchphrase <> ''
     GROUP BY searchphrase ORDER BY visitors DESC, searchphrase LIMIT 10
@@ -457,10 +457,10 @@ profile reports `text_frequency_distinct` when the proof succeeds.
 
 The [ARM64 CNPG candidate](infra/cnpg/image-decoded-owner-v1.json) and source
 builds can also store the distinct user IDs for frequent phrases. Set
-`analytics.frequency_distinct_column = 'userid'` alongside
-`analytics.frequency_column = 'searchphrase'` before converting the heap.
+`lamina.frequency_distinct_column = 'userid'` alongside
+`lamina.frequency_column = 'searchphrase'` before converting the heap.
 The distinct column must be a PostgreSQL `bigint`. When
-`analytics.frequency_summary = on`, the reader merges the sets across segments
+`lamina.frequency_summary = on`, the reader merges the sets across segments
 and uses them when the winners exceed the upper bound for omitted groups.
 The query profile reports `frequent_group_distinct_sets` on this path.
 
@@ -488,7 +488,7 @@ New conversions also use the frequency column for ascending lexical top-N
 queries on nonempty text.
 
 ```sql
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT searchphrase FROM views WHERE searchphrase <> ''
     ORDER BY searchphrase LIMIT 10
 $$);
@@ -513,7 +513,7 @@ spec:
 ```
 
 In development builds after the pinned CNPG release, for a three-key `GROUP BY` ordered by descending `COUNT(*)`, the experimental
-`analytics.parent_bucket_topk` setting can reduce how many text values are
+`lamina.parent_bucket_topk` setting can reduce how many text values are
 read. It accepts a leading bigint, a signed integer or a minute extracted from
 a timestamp, and a text key. On first use it counts buckets of the first two
 keys with a 24 MiB histogram. It then executes the requested grouping and
@@ -529,18 +529,18 @@ the [CloudNativePG deployment guide](infra/cnpg/README.md#signed-integer-frequen
 
 ```sql
 BEGIN;
-SET LOCAL analytics.integer_frequency_column = 'user_id';
-SELECT analytics.convert_table('visits', 'visits');
+SET LOCAL lamina.integer_frequency_column = 'user_id';
+SELECT lamina.convert_table('visits', 'visits');
 COMMIT;
 
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT user_id, count(*) AS visits FROM visits
     GROUP BY user_id ORDER BY visits DESC, user_id LIMIT 10
 $$);
 ```
 
 The [multi-column CNPG candidate](infra/cnpg/image-multi-frequency-v1.json) and source builds also accept a JSON array of up to eight distinct signed integer
-columns. For example, set `analytics.integer_frequency_columns` to
+columns. For example, set `lamina.integer_frequency_columns` to
 `'["user_id","client_ip"]'` before conversion to accelerate independent top
 counts on either column. Use one of the singular and plural settings per
 conversion. Each additional column reserves 2,200 bytes per segment and uses
@@ -560,14 +560,14 @@ ClickHouse timings use server elapsed time. [Query entry-point measurements](ben
 
 Source builds can answer unfiltered `MIN` and `MAX` on one date or signed
 integer column from exact Parquet row-group bounds. Enable both
-`analytics.encoded_counts` and `analytics.direct_statistics` in the query
+`lamina.encoded_counts` and `lamina.direct_statistics` in the query
 session. Existing converted tables need no new metadata. If any required
 footer is unavailable or inexact, the ordinary plan runs. One column's bounds
 can be reused within a backend while its catalog snapshot identity matches.
 [Concurrent replacement checks](benchmarks/research/footer-extrema-snapshot-v1.json) · [CNPG image manifest](infra/cnpg/image-footer-extrema-v1.json) · [Two-instance switchover](benchmarks/cnpg/footer-extrema-switchover-v1.json)
 
 On all 99,997,497 ClickBench UserIDs in a one-column conversion, a warm
-`SELECT min(userid), max(userid)` through `analytics.query` took **1.09 ms**
+`SELECT min(userid), max(userid)` through `lamina.query` took **1.09 ms**
 with this path and **2.47 ms** with it disabled. Native ClickHouse took
 **0.99 ms**. On two 105-column, million-row conversions, official Q7 over
 `EventDate` took **0.68 and 0.66 ms** in the Lamina profiler, compared with
@@ -606,8 +606,8 @@ the shared sample required more temporary-file I/O and the median change was
 smaller, from 7.37 to 7.31 seconds. [Low-memory conversion](benchmarks/research/shared-frequency-conversion-low-memory-partition-57-v1.json)
 
 Source builds also record exact positive and negative totals in the existing
-integer summary space. With `analytics.encoded_counts = on` and
-`analytics.frequency_summary = on`, unfiltered queries can combine
+integer summary space. With `lamina.encoded_counts = on` and
+`lamina.frequency_summary = on`, unfiltered queries can combine
 `SUM`, `COUNT`, and `AVG` on configured `smallint` and `integer` columns.
 For example, a conversion configured with `["advengineid","resolutionwidth"]`
 can answer `SELECT sum(advengineid), count(*), avg(resolutionwidth) FROM hits`
@@ -624,7 +624,7 @@ conversion identifier and ordinal of every visible segment before reusing
 the result within that catalog snapshot.
 
 The plan reports `integer_frequency_summary` and `residual_upper_bound` in
-`analytics.profile_query`. Existing conversions without this index continue
+`lamina.profile_query`. Existing conversions without this index continue
 to use the ordinary aggregator. Text and integer indexes can coexist on the
 same table. For a narrow integer key, the query can also return projections
 that widen the key to bigint and add or subtract a constant. The summary
@@ -654,14 +654,14 @@ group and count checked. [Full-width Q17 results](benchmarks/research/q17-subgro
 
 ### Query parallelism
 
-Source builds accept `SET analytics.query_workers = 2` to run analytical operators
+Source builds accept `SET lamina.query_workers = 2` to run analytical operators
 with two worker threads and a target of two partitions. The default is four.
 Each concurrent analytical query gets its own workers and execution-memory budget.
 The setting can be changed per session on a CNPG cluster to suit its CPU limit.
 
 ### Wide chronological queries
 
-Source builds support the experimental session setting `analytics.timestamp_window = on`.
+Source builds support the experimental session setting `lamina.timestamp_window = on`.
 For eligible wide queries with a literal LIKE filter and a small ascending timestamp limit,
 Lamina first finds the timestamp cutoff using a narrow scan. The wide scan keeps all rows
 tied at that timestamp and handles NULLs before applying the requested order and limit.
@@ -673,7 +673,7 @@ The setting defaults to off. [Full-scale on/off measurements](benchmarks/researc
 
 ## Limited groups on existing columnar tables
 
-With `SET analytics.integer_prepass = on`, Lamina can use exact Parquet
+With `SET lamina.integer_prepass = on`, Lamina can use exact Parquet
 row-group minima already present in a converted table to answer queries such as
 
 ```sql
@@ -701,15 +701,15 @@ following session setting enables a specialized aggregate. It works on
 existing conversions and requires no additional index.
 
 ```sql
-SET analytics.grouped_distinct_lists = on;
-SELECT * FROM analytics.query($$
+SET lamina.grouped_distinct_lists = on;
+SELECT * FROM lamina.query($$
     SELECT region_id, COUNT(DISTINCT user_id) AS n
     FROM views GROUP BY region_id ORDER BY n DESC, region_id LIMIT 10
 $$);
 ```
 
 A supported scan reports the number of rows and groups under
-`cache_usage.grouped_distinct_lists` in `analytics.profile_query`.
+`cache_usage.grouped_distinct_lists` in `lamina.profile_query`.
 Filtered scans, mixed aggregates and queries that exceed the operator's memory
 reservation use the ordinary executor. The setting defaults to off.
 
@@ -719,10 +719,10 @@ grouped count. For example, configure an existing heap before converting it:
 
 ```sql
 BEGIN;
-SET LOCAL analytics.grouped_distinct_pairs = '["region_id","user_id"]';
-SELECT analytics.convert_table('public.views', 'views');
+SET LOCAL lamina.grouped_distinct_pairs = '["region_id","user_id"]';
+SELECT lamina.convert_table('public.views', 'views');
 COMMIT;
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT region_id, count(DISTINCT user_id) AS n
     FROM views GROUP BY region_id ORDER BY n DESC, region_id LIMIT 10
 $$);
@@ -733,16 +733,16 @@ The reader merges users across segments, including users present in more than
 one segment. A group containing only NULL users returns zero. Matching
 unfiltered counts use the prepared data automatically. Filters on source rows
 and aggregates that need row multiplicity can still read the ordinary columns.
-Set `analytics.use_grouped_distinct_pairs = off` to compare the same query on
+Set `lamina.use_grouped_distinct_pairs = off` to compare the same query on
 the same table. A successful prepared read reports `prepared_pairs` under
 `cache_usage.grouped_distinct_lists`.
 
 ## Query your data
 
-Pass analytical SQL to `analytics.query`. Each result row is returned as JSONB.
+Pass analytical SQL to `lamina.query`. Each result row is returned as JSONB.
 
 ```sql
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     SELECT region, COUNT(*) AS event_count, SUM(amount) AS total
     FROM events
     GROUP BY region
@@ -759,14 +759,14 @@ List converted tables:
 
 ```sql
 SELECT name, row_count, created_at
-FROM analytics.tables
+FROM lamina.tables
 ORDER BY name;
 ```
 
 Inspect a query plan:
 
 ```sql
-SELECT * FROM analytics.query($$
+SELECT * FROM lamina.query($$
     EXPLAIN SELECT region, SUM(amount) FROM events GROUP BY region
 $$);
 ```
@@ -777,7 +777,7 @@ For a table that benefits from a known sort order, use sorted conversion instead
 of `convert_table`:
 
 ```sql
-SELECT analytics.convert_table_sorted(
+SELECT lamina.convert_table_sorted(
     'public.raw_events',
     'ordered_events',
     ARRAY['occurred_at', 'event_id']
@@ -785,7 +785,7 @@ SELECT analytics.convert_table_sorted(
 ```
 
 Sort keys are exact source column names or text columns derived during conversion
-with `analytics.regexp_replace_columns`. Sorting is ascending with nulls last.
+with `lamina.regexp_replace_columns`. Sorting is ascending with nulls last.
 Sorted conversion also replaces the source table and may require extra time and
 temporary disk space.
 
@@ -795,8 +795,8 @@ UTF-8 byte length of each URL and preserves nulls:
 
 ```sql
 BEGIN;
-SET LOCAL analytics.byte_length_columns = '{"url":"url_bytes"}';
-SELECT analytics.convert_table('public.raw_hits', 'hits');
+SET LOCAL lamina.byte_length_columns = '{"url":"url_bytes"}';
+SELECT lamina.convert_table('public.raw_hits', 'hits');
 COMMIT;
 ```
 
@@ -810,11 +810,11 @@ can store the byte sum and count for each group inside each Parquet segment.
 
 ```sql
 BEGIN;
-SET LOCAL analytics.grouped_byte_lengths = '["counterid","url"]';
-SELECT analytics.convert_table('public.raw_hits', 'hits');
+SET LOCAL lamina.grouped_byte_lengths = '["counterid","url"]';
+SELECT lamina.convert_table('public.raw_hits', 'hits');
 COMMIT;
 
-SELECT * FROM analytics.query($q$
+SELECT * FROM lamina.query($q$
     SELECT counterid, avg(octet_length(url)) AS avg_bytes, count(*) AS visits
     FROM hits WHERE url <> ''
     GROUP BY counterid HAVING count(*) > 100000
@@ -831,7 +831,7 @@ Readers that predate the larger format also scan when they encounter it.
 
 Lamina combines summaries when every segment has one, the whole table has at
 most 8,192 qualifying keys, and byte totals fit the exact precision bound.
-Toggle `analytics.use_grouped_byte_lengths` to compare both paths on the
+Toggle `lamina.use_grouped_byte_lengths` to compare both paths on the
 same converted table.
 
 On Oracle CloudNativePG with two CPUs and a 1 GiB query budget, the configured
@@ -849,8 +849,8 @@ the two Lamina builds, scan, and ordinary ClickHouse all matched the reference,
 as did ten reads from the prepared aggregate. [Full-width Q28 comparison](benchmarks/research/q28-overflow-sorted-oracle-100m-v1.json)
 
 If the same workload also ranks integer keys by frequency, set
-`analytics.integer_frequency_column` to the key name in that conversion
-transaction. For example, `SET LOCAL analytics.integer_frequency_column = 'clientip'`
+`lamina.integer_frequency_column` to the key name in that conversion
+transaction. For example, `SET LOCAL lamina.integer_frequency_column = 'clientip'`
 adds an IP frequency summary alongside the URL lengths. The engine can answer a
 top-IP query from this summary when it can prove the requested ranks are exact.
 
@@ -861,12 +861,12 @@ replacement. This example keeps the original referrer and adds `ref_key`.
 
 ```sql
 BEGIN;
-SET LOCAL analytics.regexp_replace_columns =
+SET LOCAL lamina.regexp_replace_columns =
   $json${"ref_key":["referer","(?s)^https?://(?:www[.])?([^/]+)/.*$","\\1"]}$json$;
-SELECT analytics.convert_table('public.raw_hits', 'hits');
+SELECT lamina.convert_table('public.raw_hits', 'hits');
 COMMIT;
 
-SELECT * FROM analytics.query(
+SELECT * FROM lamina.query(
   'SELECT ref_key, count(*) AS visits FROM hits GROUP BY ref_key'
 );
 ```
@@ -881,11 +881,11 @@ and `Xb` during analytical execution. [Row-by-row comparison](benchmarks/researc
 
 For reports that discard small groups with `HAVING count(*) > N`, source builds can
 also summarize counts, total byte lengths, and minimum strings. Set
-`analytics.frequent_text_lengths` to `'["ref_key","referer"]'` in the same
+`lamina.frequent_text_lengths` to `'["ref_key","referer"]'` in the same
 conversion transaction as the regular-expression setting above. For example:
 
 ```sql
-SELECT * FROM analytics.query($query$
+SELECT * FROM lamina.query($query$
   SELECT ref_key, count(*) AS visits, avg(octet_length(referer)) AS mean_bytes,
          min(referer) AS first_referrer
   FROM hits WHERE referer <> ''
@@ -898,7 +898,7 @@ Conversion reserves 32 KiB in each segment for frequently occurring keys and
 counts of the remaining keys in 1,024 hash buckets. The executor combines
 these counts across visible segments. If any omitted key could pass the
 threshold, or a segment's summary exceeded its space, it scans the original
-rows. `analytics.use_grouped_byte_lengths = off` runs the same query without
+rows. `lamina.use_grouped_byte_lengths = off` runs the same query without
 summaries.
 
 On an Oracle ARM64 conversion of 99,997,497 referrers, the stored-key query
@@ -914,20 +914,20 @@ measured **39.3 ms** warm for that layout.
 Choose compression before converting a table:
 
 ```sql
-SET analytics.storage_compression = 'zstd'; -- default; 'lz4' is also supported
-SET analytics.column_compression = '{"region":"lz4"}'; -- optional overrides
+SET lamina.storage_compression = 'zstd'; -- default; 'lz4' is also supported
+SET lamina.column_compression = '{"region":"lz4"}'; -- optional overrides
 ```
 
 Compression changes apply to new conversions. They do not rewrite existing data.
-Use `RESET analytics.column_compression` to clear column overrides.
+Use `RESET lamina.column_compression` to clear column overrides.
 
 In development builds after the pinned CNPG release, to give a frequently scanned text column a larger dictionary during conversion,
-set its limit in KiB. Unlisted columns use `analytics.dictionary_limit_kb`.
+set its limit in KiB. Unlisted columns use `lamina.dictionary_limit_kb`.
 A larger limit can retain repeated strings in dictionary encoding at the cost
 of additional writer memory.
 
 ```sql
-SET LOCAL analytics.column_dictionary_limit_kb = '{"referer":16384}'; -- inside the conversion transaction
+SET LOCAL lamina.column_dictionary_limit_kb = '{"referer":16384}'; -- inside the conversion transaction
 ```
 
 Signed integer columns can use a specific Parquet encoding during conversion.
@@ -936,11 +936,11 @@ and stores `sequence_number` as packed differences between consecutive values.
 Compression still applies to both columns.
 
 ```sql
-SET analytics.integer_encodings = '{"userid":"plain","sequence_number":"delta"}';
+SET lamina.integer_encodings = '{"userid":"plain","sequence_number":"delta"}';
 ```
 
 The setting accepts `smallint`, `integer`, and `bigint` columns. Omit a column
-to keep the writer's dictionary policy. Use `RESET analytics.integer_encodings`
+to keep the writer's dictionary policy. Use `RESET lamina.integer_encodings`
 to restore the default for subsequent conversions.
 
 For equality and IN lookups on existing data, source builds can write a Parquet
@@ -950,8 +950,8 @@ a value is absent and checks qualifying rows normally.
 
 ```sql
 BEGIN;
-SET LOCAL analytics.bloom_columns = '["userid"]';
-SELECT analytics.convert_table('public.page_views', 'views');
+SET LOCAL lamina.bloom_columns = '["userid"]';
+SELECT lamina.convert_table('public.page_views', 'views');
 COMMIT;
 ```
 
@@ -967,7 +967,7 @@ and [ClickHouse layouts](benchmarks/research/q20-clickhouse-persistent-layouts-1
 Set the tracked execution-memory budget for subsequent queries in your session:
 
 ```sql
-SET analytics.memory_limit_mb = 2048;
+SET lamina.memory_limit_mb = 2048;
 ```
 
 The default is 256 MiB. This controls the analytical execution pool, not total
@@ -978,11 +978,11 @@ that issued the query. For example, to divide 2 GiB between query execution
 and retained selections on a build with the configurable cache:
 
 ```sql
-SET analytics.condition_cache = on;
-SET analytics.row_selection_cache = on;
-SET analytics.decoded_selection_cache = on;
-SET analytics.memory_limit_mb = 1760;
-SET analytics.decoded_selection_cache_mb = 256;
+SET lamina.condition_cache = on;
+SET lamina.row_selection_cache = on;
+SET lamina.decoded_selection_cache = on;
+SET lamina.memory_limit_mb = 1760;
+SET lamina.decoded_selection_cache_mb = 256;
 ```
 
 The example leaves 32 MiB for the default row-selection cache. The
@@ -1004,7 +1004,7 @@ for 9,137 file/predicate pairs. Both Lamina builds had 512 MiB for decoded
 selections. All 360 query results matched. [Timings and settings](benchmarks/research/decoded-owner-budget-mixed-100m-v1.json)
 
 Source builds and the [ARM64 PostgreSQL 17 candidate image](infra/cnpg/image-selection-budget-v1.json)
-support `analytics.row_selection_cache_mb` for the row positions retained by
+support `lamina.row_selection_cache_mb` for the row positions retained by
 completed filters. The default is 32 MiB per backend.
 Setting it to zero releases resident selections on the next analytics query.
 This budget is separate from both the decoded-column cache and the query
@@ -1030,7 +1030,7 @@ added 37.21 MB across 763 segments and increased conversion time from 158
 to 202 seconds. [CNPG layout comparison](benchmarks/cnpg/q20-point-bloom-100m-v1.json)
 
 The [ARM64 file-ordering candidate](infra/cnpg/image-certificate-recency-v1.json)
-supports `SET LOCAL analytics.use_file_ordering = off`
+supports `SET LOCAL lamina.use_file_ordering = off`
 inside a transaction. For a table converted with `convert_table_sorted`, this
 lets the planner use unordered scans and reuse predicate selections. The setting
 defaults to `on`, so queries such as an ordered LIMIT can take advantage of the
@@ -1043,7 +1043,7 @@ All three queries used the same stored segments and extension binary.
 [Measurements and native ClickHouse controls](benchmarks/research/phrase-order-integrated-control-v1.json)
 
 Source builds retain up to 32 exact integer key sets per visible catalog when
-`analytics.integer_prepass` and `analytics.integer_prepass_cache` are enabled.
+`lamina.integer_prepass` and `lamina.integer_prepass_cache` are enabled.
 The 1 MiB budget is shared across live catalog generations in each backend.
 This lets grouped top-count queries reuse their own key sets when they alternate
 in a session. On ClickBench partition 57 with one million rows and the
@@ -1090,7 +1090,7 @@ For an existing 0.1.0 installation, install the updated library and SQL files,
 then update the extension in each database:
 
 ```sql
-ALTER EXTENSION pg_analytics UPDATE TO '0.2.0';
+ALTER EXTENSION pg_lamina UPDATE TO '0.2.0';
 ```
 
 The SQL upgrade adds sorted conversion without rewriting existing converted

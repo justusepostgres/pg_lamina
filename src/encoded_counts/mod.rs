@@ -1,5 +1,5 @@
 //! Exact integer group counts over immutable, statement-owned PostgreSQL bytes.
-//! Enabled only by the experimental, default-off analytics.encoded_counts GUC.
+//! Enabled only by the experimental, default-off lamina.encoded_counts GUC.
 mod chunk;
 mod direct;
 mod extrema;

@@ -46,11 +46,11 @@ def statement(number, table, clickhouse=False):
             'ORDER BY l DESC, k ASC LIMIT 25')
 
 
-def verify(pg, ch, analytical_sql, timescale_sql, native_sql, profile_function='analytics.profile_query'):
+def verify(pg, ch, analytical_sql, timescale_sql, native_sql, profile_function='lamina.profile_query'):
     native = ch.query(native_sql + ' SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSON')
     expected = native['data']
     analytical = json.loads(pg.query(f'SELECT {profile_function}(' + literal(analytical_sql) + ')'))['rows']
-    outputs = {'pg_analytics': analytical}
+    outputs = {'pg_lamina': analytical}
     if timescale_sql is not None:
         outputs['timescaledb'] = [json.loads(line) for line in pg.query(
             f'SELECT row_to_json(t) FROM ({timescale_sql}) AS t').splitlines()]

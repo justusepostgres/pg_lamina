@@ -23,7 +23,7 @@ case "${1:-build}" in
       mkdir -p "$MIRROR/$directory"
       rsync -a --delete "$ROOT/$directory/" "$MIRROR/$directory/"
     done
-    rsync -a "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/pg_analytics.control" "$MIRROR/"
+    rsync -a "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/pg_lamina.control" "$MIRROR/"
     ;;
 esac
 cd "$MIRROR"

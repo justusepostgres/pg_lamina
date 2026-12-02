@@ -15,7 +15,7 @@ persistent.ENV.update({key: os.environ[key] for key in ('PGHOST', 'PGPORT', 'PGU
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--database', default='pg_analytics_test')
+    parser.add_argument('--database', default='pg_lamina_test')
     args = parser.parse_args()
     reader, writer = persistent.Postgres(args.database), persistent.Postgres(args.database)
     names = "('dict_snapshot_a','dict_snapshot_b','dict_snapshot_target')"
@@ -29,7 +29,7 @@ def main():
             "WHERE url LIKE '%needle%' GROUP BY category) t"))
 
     def check(rows, phase, warm=False):
-        p = json.loads(reader.query('SELECT analytics.profile_query(' + persistent.literal(sql) + ')'))
+        p = json.loads(reader.query('SELECT lamina.profile_query(' + persistent.literal(sql) + ')'))
         assert p['rows'] == rows, (phase, p)
         if warm:
             assert p['physical_plan_cache']['hit'], (phase, p)
@@ -39,13 +39,13 @@ def main():
                        'dictionary': p['cache_usage']['dictionary_filter'], 'rows': p['rows']})
 
     def replace(source):
-        writer.query("UPDATE analytics.segments dst SET data=src.data FROM analytics.segments src "
-            "WHERE dst.table_id=(SELECT id FROM analytics.tables WHERE name='dict_snapshot_target') "
-            "AND src.table_id=(SELECT id FROM analytics.tables WHERE name=" + persistent.literal(source) + ") "
+        writer.query("UPDATE lamina.segments dst SET data=src.data FROM lamina.segments src "
+            "WHERE dst.table_id=(SELECT id FROM lamina.tables WHERE name='dict_snapshot_target') "
+            "AND src.table_id=(SELECT id FROM lamina.tables WHERE name=" + persistent.literal(source) + ") "
             "AND src.ordinal=dst.ordinal")
 
     try:
-        assert writer.query('SELECT count(*) FROM analytics.tables WHERE name IN ' + names) == '0'
+        assert writer.query('SELECT count(*) FROM lamina.tables WHERE name IN ' + names) == '0'
         writer.query("BEGIN; SET LOCAL statement_timeout='60s'; "
             "CREATE TABLE dict_snapshot_heap_a AS SELECT i::bigint id, "
             "CASE WHEN i%7=0 THEN NULL WHEN i%3=0 THEN 'needle 東京' ELSE 'plain' END::text url, "
@@ -56,17 +56,17 @@ def main():
             "CREATE TABLE dict_snapshot_source_a AS TABLE dict_snapshot_heap_a; "
             "CREATE TABLE dict_snapshot_source_b AS TABLE dict_snapshot_heap_b; "
             "CREATE TABLE dict_snapshot_source_target AS TABLE dict_snapshot_heap_a; "
-            "SELECT analytics.convert_table('dict_snapshot_source_a','dict_snapshot_a'); "
-            "SELECT analytics.convert_table('dict_snapshot_source_b','dict_snapshot_b'); "
-            "SELECT analytics.convert_table('dict_snapshot_source_target','dict_snapshot_target'); COMMIT")
+            "SELECT lamina.convert_table('dict_snapshot_source_a','dict_snapshot_a'); "
+            "SELECT lamina.convert_table('dict_snapshot_source_b','dict_snapshot_b'); "
+            "SELECT lamina.convert_table('dict_snapshot_source_target','dict_snapshot_target'); COMMIT")
         owned = True
         old = expected('SELECT * FROM dict_snapshot_heap_a')
         new = expected('SELECT * FROM dict_snapshot_heap_b')
         appended = expected('SELECT * FROM dict_snapshot_heap_b UNION ALL SELECT * FROM dict_snapshot_heap_b WHERE id<=131072')
         assert old != new and new != appended
-        reader.query("LOAD 'pg_analytics'; SET statement_timeout='30s'; "
-            "SET analytics.dictionary_filter=on; SET analytics.physical_plan_cache=on; "
-            "SET analytics.row_selection_cache=on; SET analytics.condition_cache=on; SET analytics.condition_count_cache=on")
+        reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; "
+            "SET lamina.dictionary_filter=on; SET lamina.physical_plan_cache=on; "
+            "SET lamina.row_selection_cache=on; SET lamina.condition_cache=on; SET lamina.condition_count_cache=on")
         check(old, 'initial')
         check(old, 'initial_warm', True)
         reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
@@ -80,7 +80,7 @@ def main():
         check(new, 'replacement_visible')
         check(new, 'replacement_warm', True)
         # Same-session changes invalidate the catalog, and rollback rebinds it.
-        reader.query("BEGIN; UPDATE analytics.segments SET data=data WHERE table_id=(SELECT id FROM analytics.tables WHERE name='dict_snapshot_target')")
+        reader.query("BEGIN; UPDATE lamina.segments SET data=data WHERE table_id=(SELECT id FROM lamina.tables WHERE name='dict_snapshot_target')")
         check(new, 'own_update')
         check(new, 'own_update_warm', True)
         reader.query('ROLLBACK')
@@ -88,17 +88,17 @@ def main():
         check(new, 'rollback_warm', True)
         reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
         check(new, 'before_append', True)
-        writer.query("INSERT INTO analytics.segments(table_id,ordinal,data) "
-            "SELECT (SELECT id FROM analytics.tables WHERE name='dict_snapshot_target'),2,data "
-            "FROM analytics.segments WHERE table_id=(SELECT id FROM analytics.tables WHERE name='dict_snapshot_b') AND ordinal=0")
+        writer.query("INSERT INTO lamina.segments(table_id,ordinal,data) "
+            "SELECT (SELECT id FROM lamina.tables WHERE name='dict_snapshot_target'),2,data "
+            "FROM lamina.segments WHERE table_id=(SELECT id FROM lamina.tables WHERE name='dict_snapshot_b') AND ordinal=0")
         check(new, 'append_committed_old_snapshot', True)
         reader.query('COMMIT')
         check(appended, 'append_visible')
         check(appended, 'append_warm', True)
         # Reusing a logical table name must not reuse an old physical file list.
-        writer.query("BEGIN; DELETE FROM analytics.tables WHERE name='dict_snapshot_target'; "
+        writer.query("BEGIN; DELETE FROM lamina.tables WHERE name='dict_snapshot_target'; "
             "CREATE TABLE dict_snapshot_source_target AS TABLE dict_snapshot_heap_a; "
-            "SELECT analytics.convert_table('dict_snapshot_source_target','dict_snapshot_target'); COMMIT")
+            "SELECT lamina.convert_table('dict_snapshot_source_target','dict_snapshot_target'); COMMIT")
         check(old, 'recreated')
         check(old, 'recreated_warm', True)
         print(json.dumps({'status': 'passed', 'checks': checks,
@@ -108,7 +108,7 @@ def main():
             reader.query('ROLLBACK')
             writer.query('ROLLBACK')
             if owned:
-                writer.query('DELETE FROM analytics.tables WHERE name IN ' + names)
+                writer.query('DELETE FROM lamina.tables WHERE name IN ' + names)
                 writer.query('DROP TABLE dict_snapshot_heap_a,dict_snapshot_heap_b')
         finally:
             reader.close()

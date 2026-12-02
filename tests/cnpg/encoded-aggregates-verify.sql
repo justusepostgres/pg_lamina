@@ -1,17 +1,17 @@
 \set ON_ERROR_STOP on
-LOAD 'pg_analytics';
-SET analytics.memory_limit_mb=256;
-SET analytics.encoded_counts=on;
-SET analytics.physical_plan_cache=on;
+LOAD 'pg_lamina';
+SET lamina.memory_limit_mb=256;
+SET lamina.encoded_counts=on;
+SET lamina.physical_plan_cache=on;
 DO $$ DECLARE p jsonb; expected record; sql text; BEGIN
  ASSERT to_regclass('encoded_native_source') IS NULL;
  ASSERT (SELECT count(*) FROM encoded_native_expected)=2;
  ASSERT NOT EXISTS (
-  (SELECT s.ordinal,encode(sha256(s.data),'hex') FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id
+  (SELECT s.ordinal,encode(sha256(s.data),'hex') FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id
    WHERE t.name='encoded_native_fixture' EXCEPT SELECT ordinal,sha256 FROM encoded_native_segments)
   UNION ALL
   (SELECT ordinal,sha256 FROM encoded_native_segments EXCEPT
-   SELECT s.ordinal,encode(sha256(s.data),'hex') FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id
+   SELECT s.ordinal,encode(sha256(s.data),'hex') FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id
    WHERE t.name='encoded_native_fixture')
  );
  FOR expected IN SELECT * FROM encoded_native_expected LOOP
@@ -19,7 +19,7 @@ DO $$ DECLARE p jsonb; expected record; sql text; BEGIN
    'SELECT SUM(k) AS total,COUNT(k) AS nonnull,COUNT(*) AS n FROM encoded_native_fixture'
    ELSE 'SELECT k,COUNT(*) AS n FROM encoded_native_fixture GROUP BY k ORDER BY n DESC,k ASC NULLS FIRST' END;
   FOR attempt IN 1..3 LOOP
-   p:=analytics.profile_query(sql);
+   p:=lamina.profile_query(sql);
    ASSERT p->'rows'=expected.rows;
    IF attempt>1 THEN
     ASSERT (p->'encoded_counts'->>'used')::boolean;

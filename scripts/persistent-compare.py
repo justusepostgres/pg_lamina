@@ -11,20 +11,20 @@ from benchmark import ROOT, PG_BIN, ENV, literal
 
 
 class Postgres:
-    def __init__(self, database='pg_analytics_bench'):
+    def __init__(self, database='pg_lamina_bench'):
         self.process = subprocess.Popen(
             [str(PG_BIN/'psql'), '-XAtq', '-v', 'ON_ERROR_STOP=1', '-d', database],
             env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def query(self, statement):
-        self.process.stdin.write(statement.rstrip(';') + ';\n\\echo __PG_ANALYTICS_DONE__\n')
+        self.process.stdin.write(statement.rstrip(';') + ';\n\\echo __PG_LAMINA_DONE__\n')
         self.process.stdin.flush()
         lines = []
         while True:
             line = self.process.stdout.readline()
             if not line:
                 raise RuntimeError('psql exited during query')
-            if line.strip() == '__PG_ANALYTICS_DONE__':
+            if line.strip() == '__PG_LAMINA_DONE__':
                 return ''.join(lines).strip()
             lines.append(line)
 
@@ -72,7 +72,7 @@ def main():
         for name, template in queries.items():
             expected = json.loads(pg.query('SELECT json_agg(t) FROM ('+template.format(table='heap_events')+') t'))
             aq = template.format(table='events')
-            statement = 'SELECT * FROM analytics.query('+literal(aq)+')'
+            statement = 'SELECT * FROM lamina.query('+literal(aq)+')'
             ts = template.format(table='timescale_events')
             assert [json.loads(line) for line in pg.query(statement).splitlines()] == expected, name
             assert json.loads(pg.query('SELECT json_agg(t) FROM ('+ts+') t')) == expected, name
@@ -84,11 +84,11 @@ def main():
                     return dict(server_ms=result['statistics']['elapsed']*1000,
                                 client_ms=(time.perf_counter()-started)*1000,
                                 read_rows=result['statistics']['rows_read'], read_bytes=result['statistics']['bytes_read'])
-                plan = json.loads(pg.query('EXPLAIN (ANALYZE, FORMAT JSON) '+(statement if engine=='pg_analytics' else ts)))[0]
+                plan = json.loads(pg.query('EXPLAIN (ANALYZE, FORMAT JSON) '+(statement if engine=='pg_lamina' else ts)))[0]
                 return dict(server_ms=plan['Planning Time']+plan['Execution Time'],
                             client_ms=(time.perf_counter()-started)*1000,
                             planning_ms=plan['Planning Time'], execution_ms=plan['Execution Time'])
-            engines = ['pg_analytics', 'timescaledb', 'clickhouse']
+            engines = ['pg_lamina', 'timescaledb', 'clickhouse']
             for engine in engines:
                 for _ in range(2): run(engine)
             samples = {engine: [] for engine in engines}
@@ -96,7 +96,7 @@ def main():
                 for engine in engines[i % 3:]+engines[:i % 3]:
                     samples[engine].append(run(engine))
             medians = {engine: statistics.median(v['server_ms'] for v in values) for engine, values in samples.items()}
-            profile = json.loads(pg.query('SELECT analytics.profile_query('+literal(aq)+')'))
+            profile = json.loads(pg.query('SELECT lamina.profile_query('+literal(aq)+')'))
             profile.pop('rows')
             results.append(dict(query=name, sql=aq, medians_ms=medians, samples=samples, results_match=True, io_profile=profile))
             print(name, medians, flush=True)
@@ -106,7 +106,7 @@ def main():
                       clickhouse=ch.query('SELECT version() AS version FORMAT JSON')['data'][0]['version'],
                       clickhouse_settings=ch.query("SELECT name,value FROM system.settings WHERE name IN ('max_threads','max_threads_min_free_memory_per_thread','max_memory_usage','use_query_cache') FORMAT JSON")['data'],
                       clickhouse_scan_pipeline=ch.query('EXPLAIN PIPELINE SELECT sum(amount) FROM events FORMAT JSON')['data'],
-                      extension_settings=json.loads(pg.query("SELECT json_build_object('batch_size',current_setting('analytics.batch_size'),'pushdown',current_setting('analytics.parquet_filter_pushdown'))")),
+                      extension_settings=json.loads(pg.query("SELECT json_build_object('batch_size',current_setting('lamina.batch_size'),'pushdown',current_setting('lamina.parquet_filter_pushdown'))")),
                       source_sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT/'src').glob('*.rs'))},
                       limitations=['Persistent psql and HTTP connection, both servers already running',
                                    'PG planning plus execution vs ClickHouse elapsed; client samples use EXPLAIN output on PG so not equivalent end-to-end result latency',

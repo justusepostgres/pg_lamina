@@ -7,7 +7,7 @@ use datafusion::arrow::{
 };
 use object_store::path::Path;
 
-pub const KEY: &str = "pg_analytics.sorted_distinct.v1";
+pub const KEY: &str = "pg_lamina.sorted_distinct.v1";
 const MAGIC: &[u8; 8] = b"LAMSRUN1";
 const TEXT_MAGIC: &[u8; 8] = b"LAMSTR01";
 pub const SIZE: usize = 104;

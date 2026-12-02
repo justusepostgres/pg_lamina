@@ -20,7 +20,7 @@ macro_rules! catalog_query {
     ($before:literal, $after:literal) => {
         concat!($before,
             "pg_catalog.xidsend(s.xmin)||pg_catalog.tidsend(s.ctid)||pg_catalog.int4send(s.ordinal)||pg_catalog.int4send(octet_length(s.data)) AS token ",
-            "FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id WHERE t.name=ANY($1)", $after)
+            "FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id WHERE t.name=ANY($1)", $after)
     };
 }
 const CATALOG_SQL: &str = catalog_query!(
@@ -31,9 +31,9 @@ const CATALOG_SQL: &str = catalog_query!(
 const CATALOG_IDENTITIES_SQL: &str = catalog_query!(
     "SELECT name,id,pg_catalog.oidsend(rel)||pg_catalog.oidsend(pg_catalog.pg_relation_filenode(rel)),string_agg(token,''::bytea ORDER BY ordinal) FROM (SELECT t.name,t.id,s.tableoid AS rel,s.ordinal,",
     " LIMIT $2) visible GROUP BY name,id,rel ORDER BY name,id,rel");
-const RANGE_SQL: &str = "SELECT substring(data FROM $3 FOR $4) FROM analytics.segments WHERE table_id=$1 AND ordinal=$2";
+const RANGE_SQL: &str = "SELECT substring(data FROM $3 FOR $4) FROM lamina.segments WHERE table_id=$1 AND ordinal=$2";
 
-const RANGES_SQL: &str = "SELECT string_agg(substring(data FROM $3 FOR $4), ''::bytea ORDER BY ordinal) FROM analytics.segments WHERE table_id=$1 AND ordinal BETWEEN $2 AND $5";
+const RANGES_SQL: &str = "SELECT string_agg(substring(data FROM $3 FOR $4), ''::bytea ORDER BY ordinal) FROM lamina.segments WHERE table_id=$1 AND ordinal BETWEEN $2 AND $5";
 
 thread_local! {
     static PLANS: RefCell<[Option<OwnedPreparedStatement>; 4]> = const { RefCell::new([None, None, None, None]) };

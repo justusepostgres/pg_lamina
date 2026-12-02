@@ -18,9 +18,9 @@ def fixtures():
                         'extension_binary_sha256': 'a' * 64 if mode == 'baseline' else 'b' * 64,
                         'segment_identity_sha256': 'c' * 64, 'pg_settings': {'work_mem': '262144'},
                         'query_memory_mb': 2048, 'expected_rows': 99997497, 'repeats': 3,
-                        'measured_engines': ['pg_analytics'], 'query_coverage': 'complete_suite',
+                        'measured_engines': ['pg_lamina'], 'query_coverage': 'complete_suite',
                         'results': [{'number': n, 'pg_sql': f'query {n}', 'status': 'executed',
-                                     'comparable': n not in (4, 28, 29), 'samples_ms': {'pg_analytics': values[:]}}
+                                     'comparable': n not in (4, 28, 29), 'samples_ms': {'pg_lamina': values[:]}}
                                     for n in range(1, 44)]})
     return reports
 
@@ -46,8 +46,8 @@ class SummaryTest(unittest.TestCase):
         for mutate in [lambda r: r[1]['results'].pop(),
                        lambda r: r[1]['results'][0].update(status='error'),
                        lambda r: r[1]['results'][0].update(pg_sql='changed'),
-                       lambda r: r[1]['results'][0]['samples_ms']['pg_analytics'].__setitem__(0, float('nan')),
-                       lambda r: r[1]['results'][0]['samples_ms']['pg_analytics'].__setitem__(0, -1)]:
+                       lambda r: r[1]['results'][0]['samples_ms']['pg_lamina'].__setitem__(0, float('nan')),
+                       lambda r: r[1]['results'][0]['samples_ms']['pg_lamina'].__setitem__(0, -1)]:
             reports = fixtures()
             mutate(reports)
             with self.assertRaises(ValueError):

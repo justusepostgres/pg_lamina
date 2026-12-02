@@ -2,8 +2,8 @@
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: pg-analytics-pitr
-  namespace: pg-analytics-cnpg-test
+  name: pg-lamina-pitr
+  namespace: pg-lamina-cnpg-test
 spec:
   instances: 1
   imageName: ghcr.io/justusepostgres/pg_lamina:17.11-column-codecs-bd861625@sha256:3ce35525f8dc8f10c3476df3f6db2aecafb32484f3f2c2ad095ce43efe0151ce
@@ -34,4 +34,4 @@ spec:
         name: barman-cloud.cloudnative-pg.io
         parameters:
           barmanObjectName: recovery-test
-          serverName: pg-analytics
+          serverName: pg-lamina

@@ -9,18 +9,18 @@ parser=argparse.ArgumentParser();parser.add_argument('--label');parser.add_argum
 assert args.label is None or (args.label and all(c.isalnum() or c in '-_' for c in args.label))
 output=ROOT/'benchmarks/clickbench'/f'encoded-count-snapshot-{args.label}.json' if args.label else None
 assert output is None or not output.exists()
-reader=persistent.Postgres('pg_analytics_test');setup=persistent.Postgres('pg_analytics_test')
+reader=persistent.Postgres('pg_lamina_test');setup=persistent.Postgres('pg_lamina_test')
 stop=threading.Event();ready=threading.Event();commits=[];errors=[];thread=None
 names=['encoded_race_a','encoded_race_b','encoded_race_target']
 query="SELECT url,count(*) AS n FROM encoded_race_target GROUP BY url ORDER BY n DESC,url ASC NULLS FIRST LIMIT 3"
 if args.aggregate=='scalar':
     query='SELECT SUM(url) AS total,COUNT(url) AS nonnull,COUNT(*) AS n FROM encoded_race_target'
 def replace(client,source):
-    return client.query("UPDATE analytics.segments dst SET data=src.data FROM analytics.segments src WHERE dst.table_id=(SELECT id FROM analytics.tables WHERE name='encoded_race_target') AND src.table_id=(SELECT id FROM analytics.tables WHERE name="+literal(source)+") AND src.ordinal=dst.ordinal")
+    return client.query("UPDATE lamina.segments dst SET data=src.data FROM lamina.segments src WHERE dst.table_id=(SELECT id FROM lamina.tables WHERE name='encoded_race_target') AND src.table_id=(SELECT id FROM lamina.tables WHERE name="+literal(source)+") AND src.ordinal=dst.ordinal")
 def profile():
-    return json.loads(reader.query("WITH started AS MATERIALIZED (SELECT extract(epoch FROM clock_timestamp()) AS t), run AS MATERIALIZED (SELECT t,analytics.profile_query("+literal(query)+") AS p FROM started) SELECT json_build_object('started',t,'finished',extract(epoch FROM clock_timestamp()),'profile',p) FROM run"))
+    return json.loads(reader.query("WITH started AS MATERIALIZED (SELECT extract(epoch FROM clock_timestamp()) AS t), run AS MATERIALIZED (SELECT t,lamina.profile_query("+literal(query)+") AS p FROM started) SELECT json_build_object('started',t,'finished',extract(epoch FROM clock_timestamp()),'profile',p) FROM run"))
 def writer():
-    client=persistent.Postgres('pg_analytics_test')
+    client=persistent.Postgres('pg_lamina_test')
     try:
         # Test visibility, not crash durability: slow WAL flushes otherwise make
         # the commit timestamp bracket longer than a complete analytical read.
@@ -45,15 +45,15 @@ try:
     setup.query("SET statement_timeout='120s'; CREATE TABLE encoded_race_source_a AS SELECT timestamp '2020-01-01'+i*interval '1 second' AS eventtime,i::bigint AS watchid,(i%3)::smallint AS url,repeat('old-',2)||i::text AS payload FROM generate_series(1,1000000) i ORDER BY i")
     setup.query("CREATE TABLE encoded_race_source_b AS SELECT timestamp '2020-01-01'+(1000000-i)*interval '1 second' AS eventtime,i::bigint AS watchid,(9+i%3)::smallint AS url,repeat('new-',2)||i::text AS payload FROM generate_series(1,1000000) i ORDER BY i DESC")
     setup.query('CREATE TABLE encoded_race_source_target AS TABLE encoded_race_source_a')
-    for suffix in ['a','b','target']:setup.query(f"SELECT analytics.convert_table('encoded_race_source_{suffix}','encoded_race_{suffix}')")
-    reader.query("LOAD 'pg_analytics'; SET statement_timeout='30s'; SET analytics.physical_plan_cache=on; SET analytics.encoded_counts=on; SET analytics.exact_top_count=off; SET analytics.statistics_cache_mb=64")
-    reader.query('SET analytics.encoded_counts=off')
+    for suffix in ['a','b','target']:setup.query(f"SELECT lamina.convert_table('encoded_race_source_{suffix}','encoded_race_{suffix}')")
+    reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; SET lamina.physical_plan_cache=on; SET lamina.encoded_counts=on; SET lamina.exact_top_count=off; SET lamina.statistics_cache_mb=64")
+    reader.query('SET lamina.encoded_counts=off')
     expected={}
     for source in ['encoded_race_a','encoded_race_b']:
         sql=query.replace('encoded_race_target',source)
-        expected[source]=json.loads(reader.query('SELECT analytics.profile_query('+literal(sql)+')'))['rows']
+        expected[source]=json.loads(reader.query('SELECT lamina.profile_query('+literal(sql)+')'))['rows']
     assert expected['encoded_race_a']!=expected['encoded_race_b']
-    reader.query('SET analytics.encoded_counts=on')
+    reader.query('SET lamina.encoded_counts=on')
     reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
     frozen=profile();assert frozen['profile']['rows']==expected['encoded_race_a']
     thread=threading.Thread(target=writer);thread.start();assert ready.wait(10)
@@ -81,7 +81,7 @@ try:
     report['overlapping_statements']={level:sum(r['commits_fully_inside_statement']>0 for r in report['reads'] if r['isolation']==level) for level in ['repeatable_read','read_committed']}
     assert all(n>=3 for n in report['overlapping_statements'].values()),report['overlapping_statements']
     report['commits']=commits;report['status']='passed'
-    library=Path(subprocess.check_output([str(PG_BIN/'pg_config'),'--pkglibdir'],text=True).strip())/('pg_analytics.dylib' if platform.system()=='Darwin' else 'pg_analytics.so')
+    library=Path(subprocess.check_output([str(PG_BIN/'pg_config'),'--pkglibdir'],text=True).strip())/('pg_lamina.dylib' if platform.system()=='Darwin' else 'pg_lamina.so')
     report['library_sha256']=hashlib.sha256(library.read_bytes()).hexdigest()
     if output is not None:output.write_text(json.dumps(report,indent=2)+'\n')
     print(report['overlapping_statements'],len(commits),'commits')
@@ -92,5 +92,5 @@ finally:
     brackets=[c['after']-c['before'] for c in commits]
     print({'reads':len(durations),'commits':len(commits),'median_read_seconds':statistics.median(durations) if durations else None,'median_commit_bracket_seconds':statistics.median(brackets) if brackets else None})
     reader.close()
-    try:setup.query("DELETE FROM analytics.tables WHERE name IN ('encoded_race_a','encoded_race_b','encoded_race_target')")
+    try:setup.query("DELETE FROM lamina.tables WHERE name IN ('encoded_race_a','encoded_race_b','encoded_race_target')")
     finally:setup.close()

@@ -16,7 +16,7 @@ use datafusion::{
 use object_store::{path::Path, ObjectStoreExt};
 use std::{collections::HashMap, sync::Arc};
 
-pub const KEY: &str = "pg_analytics.integer_frequency.v1";
+pub const KEY: &str = "pg_lamina.integer_frequency.v1";
 // Slot zero keeps the original metadata key and byte offset for v1 readers.
 pub const MAX_COLUMNS: usize = 8;
 pub fn metadata_key(slot: usize) -> String {

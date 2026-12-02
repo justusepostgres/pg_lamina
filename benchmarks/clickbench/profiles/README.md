@@ -2,7 +2,7 @@
 
 The Oracle trial used PostgreSQL 17 on ARM64, four CPUs and a 16 GiB container limit. Its original PostgreSQL heap had 99,997,497 rows and 105 ClickBench columns. Start with a loaded, logged ClickBench heap in a database with the extension installed. Connect as a PostgreSQL superuser.
 
-The following command converts the named heap. At commit the source heap is dropped and the analytical table becomes available through `analytics.query`. Allow enough disk space for the heap, index, columnar segments and WAL to coexist during conversion.
+The following command converts the named heap. At commit the source heap is dropped and the analytical table becomes available through `lamina.query`. Allow enough disk space for the heap, index, columnar segments and WAL to coexist during conversion.
 
 ```sh
 psql "$DATABASE_URL" -X -v source=public.hits -v destination=hits \
@@ -14,7 +14,7 @@ Load the query settings in the same session that executes the workload. For exam
 ```sh
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 \
   -f benchmarks/clickbench/profiles/phrase-model-query.sql \
-  -c "SELECT * FROM analytics.query('SELECT regionid, COUNT(DISTINCT userid) AS users FROM hits GROUP BY regionid ORDER BY users DESC, regionid LIMIT 10')"
+  -c "SELECT * FROM lamina.query('SELECT regionid, COUNT(DISTINCT userid) AS users FROM hits GROUP BY regionid ORDER BY users DESC, regionid LIMIT 10')"
 ```
 
 Conversion adds a visible derived column named `ref_key`. The benchmark's Q24 projects the original 105 columns. The timed Q29 applies its original expression to the referrer. The complete SQL for both engines, query order, settings and per-execution measurements are in the [three-engine trial](../../research/phrase-model-wide-43-oracle-100m-v1.json.gz) and the [published reader replay](../../research/q10-pair-runs-paired-three-engine-oracle-100m-v1.json.gz).

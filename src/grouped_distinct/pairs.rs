@@ -11,7 +11,7 @@ use datafusion::prelude::SessionContext;
 use object_store::{ObjectStoreExt, path::Path};
 use std::time::{Duration, Instant};
 
-pub(crate) const KEY: &str = "pg_analytics.grouped_distinct_pairs.v1";
+pub(crate) const KEY: &str = "pg_lamina.grouped_distinct_pairs.v1";
 const MAGIC: &[u8; 8] = b"LMPAIR01";
 pub(crate) const HEADER: usize = 152;
 const MAX_ROWS: usize = 131_072;

@@ -23,7 +23,7 @@ class SingleEngineTest(unittest.TestCase):
                 self.check_binary_screen(policy)
 
     def test_three_engine_blocks_keep_profile_outside_samples(self):
-        self.check_binary_screen('engine-blocks', ['pg_analytics', 'timescaledb', 'clickhouse'])
+        self.check_binary_screen('engine-blocks', ['pg_lamina', 'timescaledb', 'clickhouse'])
 
     def test_per_execution_host_observations_are_optional_and_paired(self):
         for policy in ('rotated-samples', 'engine-blocks'):
@@ -33,7 +33,7 @@ class SingleEngineTest(unittest.TestCase):
         self.check_binary_screen('engine-blocks', candidate=True)
 
     def check_binary_screen(self, policy, engines=None, observations=False, candidate=False):
-        engines = engines or ['pg_analytics']
+        engines = engines or ['pg_lamina']
         statements = []
         executions = []
         snapshots = []
@@ -52,11 +52,11 @@ class SingleEngineTest(unittest.TestCase):
                 if sql == 'SELECT count(*) FROM timescale_hits':
                     return '1000000'
                 if sql.startswith('EXPLAIN'):
-                    executions.append('timescaledb' if 'timescale_hits' in sql else 'pg_analytics')
+                    executions.append('timescaledb' if 'timescale_hits' in sql else 'pg_lamina')
                     return json.dumps([{'Planning Time': 1, 'Execution Time': 2}])
-                if sql.startswith(('SELECT * FROM analytics.query', 'SELECT * FROM pg_temp.query')):
+                if sql.startswith(('SELECT * FROM lamina.query', 'SELECT * FROM pg_temp.query')):
                     return '{"n":1000000}'
-                if sql.startswith(('SELECT analytics.profile_query', 'SELECT pg_temp.profile_query')):
+                if sql.startswith(('SELECT lamina.profile_query', 'SELECT pg_temp.profile_query')):
                     if 'FROM hits' in sql:
                         executions.append('profile')
                     return '{"rows":[]}'
@@ -99,7 +99,7 @@ class SingleEngineTest(unittest.TestCase):
             (root/'vendor').mkdir()
             (root/'vendor/patch-manifest.json').write_text('{}')
             (root/'Cargo.lock').write_text('fixture')
-            (root/'pg_analytics.so').write_bytes(b'fixture library')
+            (root/'pg_lamina.so').write_bytes(b'fixture library')
             candidate_path = root/"candidate's library.so"
             if candidate:
                 candidate_path.write_bytes(b'candidate')
@@ -119,7 +119,7 @@ class SingleEngineTest(unittest.TestCase):
                 self.assertEqual(report['extension_binary_sha256'], hashlib.sha256(b'candidate').hexdigest())
                 self.assertIn("LOAD '" + str(candidate_path.resolve()).replace("'", "''") + "'", statements)
                 self.assertEqual(sum(x.startswith('CREATE FUNCTION pg_temp.') for x in statements), 2)
-                self.assertFalse(any('analytics.query(' in x or 'analytics.profile_query(' in x for x in statements))
+                self.assertFalse(any('lamina.query(' in x or 'lamina.profile_query(' in x for x in statements))
             self.assertEqual(report['results'][0]['samples_ms'], {engine: [3, 3, 3] for engine in engines})
             self.assertEqual(report['results'][0]['status'], 'executed')
             self.assertEqual(report['measured_engines'], engines)
@@ -140,7 +140,7 @@ class SingleEngineTest(unittest.TestCase):
             self.assertEqual(sum(sql.startswith('EXPLAIN') for sql in statements),
                              10 if 'timescaledb' in engines else 5)
             if len(engines) == 3:
-                self.assertEqual(executions, ['pg_analytics'] * 5 + ['profile']
+                self.assertEqual(executions, ['pg_lamina'] * 5 + ['profile']
                                  + ['timescaledb'] * 5 + ['clickhouse'] * 5)
 
 

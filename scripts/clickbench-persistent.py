@@ -55,15 +55,15 @@ def main():
     parser.add_argument('--statistics-cache-mb', type=int)
     parser.add_argument('--pg-work-mem-mb', type=int, help='Per-operation PostgreSQL budget; full mode defaults to 256 MiB')
     parser.add_argument('--timeout-seconds', type=int, default=60)
-    parser.add_argument('--engines', nargs='+', choices=['pg_analytics','timescaledb','clickhouse'],
-                        default=['pg_analytics','timescaledb','clickhouse'],
+    parser.add_argument('--engines', nargs='+', choices=['pg_lamina','timescaledb','clickhouse'],
+                        default=['pg_lamina','timescaledb','clickhouse'],
                         help='Engines to measure; query coverage is controlled separately by --queries')
     args = parser.parse_args()
     if args.queries is not None and (len(set(args.queries)) != len(args.queries) or any(n < 1 or n > 43 for n in args.queries)):
         parser.error('queries must be distinct ClickBench numbers 1 through 43')
     requested_queries = sorted(args.queries) if args.queries is not None else list(range(1, 44))
-    if len(set(args.engines)) != len(args.engines) or 'pg_analytics' not in args.engines:
-        parser.error('choose distinct engines including pg_analytics')
+    if len(set(args.engines)) != len(args.engines) or 'pg_lamina' not in args.engines:
+        parser.error('choose distinct engines including pg_lamina')
     if args.align_semantics and 'clickhouse' not in args.engines:
         parser.error('--align-semantics requires clickhouse as the reference')
     if not 1 <= args.query_memory_mb <= 65536 or args.timeout_seconds < 1:
@@ -85,7 +85,7 @@ def main():
     normal_driver_scheduling()
     persistent = module('persistent', 'persistent-compare.py')
     compare = module('compare', 'clickbench-compare.py')
-    database = 'pg_analytics_clickbench_full' if args.full else 'pg_analytics_clickbench'
+    database = 'pg_lamina_clickbench_full' if args.full else 'pg_lamina_clickbench'
     ch_database = 'clickbench_full' if args.full else 'clickbench'
     out = ROOT/'benchmarks/clickbench'
     output = out/'full'/f'persistent-{args.label}.json' if args.full else out/f'persistent-partition-0-{args.label}.json'
@@ -96,7 +96,7 @@ def main():
         parser.error('full-input conversion must be complete with the expected row count')
     expected_rows = load['rows'] if load else 1000000
     candidate = args.candidate_library.resolve(strict=True) if args.candidate_library else None
-    functions = 'pg_temp' if candidate else 'analytics'
+    functions = 'pg_temp' if candidate else 'lamina'
     pg = persistent.Postgres(database)
     ch = compare.ClickHouse(args.query_memory_mb, args.timeout_seconds, external_spill=args.full)
     def configure_pg():
@@ -109,10 +109,10 @@ def main():
                 pg.query(f"CREATE FUNCTION pg_temp.{name}(text) RETURNS {returns} "
                          f"AS {literal(str(candidate))}, '{name}_wrapper' LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE")
         pg.query(f"SELECT {functions}.profile_query('SELECT 1')")
-        pg.query(f"SET analytics.memory_limit_mb={analytics_memory_mb}")
+        pg.query(f"SET lamina.memory_limit_mb={analytics_memory_mb}")
         if args.statistics_cache_mb is not None:
-            pg.query(f"SET analytics.statistics_cache_mb={args.statistics_cache_mb}")
-            assert pg.query('SHOW analytics.statistics_cache_mb') == str(args.statistics_cache_mb)
+            pg.query(f"SET lamina.statistics_cache_mb={args.statistics_cache_mb}")
+            assert pg.query('SHOW lamina.statistics_cache_mb') == str(args.statistics_cache_mb)
     input_queries = json.loads((out/'compatibility-partition-0.json').read_text())['queries']
     ts_queries = (out/'upstream/postgresql/queries.sql').read_text().splitlines()
     ch_queries = (out/'upstream/clickhouse/queries.sql').read_text().splitlines()
@@ -162,11 +162,11 @@ def main():
         if platform.system() == 'Darwin' and any(p['priority'] <= 4 for p in report['engine_scheduling'].values()):
             raise RuntimeError('Benchmark server still has background priority; normalize local server scheduling after timing')
         report['versions'] = dict(postgres=pg.query('SELECT version()'),
-                                  pg_analytics=pg.query("SELECT extversion FROM pg_extension WHERE extname='pg_analytics'"),
+                                  pg_lamina=pg.query("SELECT extversion FROM pg_extension WHERE extname='pg_lamina'"),
                                   timescaledb=pg.query("SELECT extversion FROM pg_extension WHERE extname='timescaledb'") if 'timescaledb' in args.engines else None,
                                   clickhouse=ch.query('SELECT version() FORMAT JSONCompact')['data'][0][0] if 'clickhouse' in args.engines else None)
         library_directory = Path(subprocess.check_output([str(PG_BIN/'pg_config'), '--pkglibdir'], text=True).strip())
-        installed_library = library_directory/('pg_analytics.dylib' if platform.system() == 'Darwin' else 'pg_analytics.so')
+        installed_library = library_directory/('pg_lamina.dylib' if platform.system() == 'Darwin' else 'pg_lamina.so')
         measured_library = candidate or installed_library
         report['extension_library_scope'] = 'session-private benchmark functions' if candidate else 'installed extension'
         report['extension_binary_sha256'] = hashlib.sha256(measured_library.read_bytes()).hexdigest()
@@ -233,7 +233,7 @@ def main():
                     if phase == 'sample':
                         samples[engine].append(elapsed_ms)
                         print(f'progress query={entry["number"]} engine={engine} sample={i+1}/{args.repeats} elapsed_ms={elapsed_ms}', flush=True)
-                        if args.schedule == 'engine-blocks' and engine == 'pg_analytics' and i == args.repeats-1:
+                        if args.schedule == 'engine-blocks' and engine == 'pg_lamina' and i == args.repeats-1:
                             profile = json.loads(pg.query(f'SELECT {functions}.profile_query('+literal(aq)+')'))
                 if profile is None:
                     profile = json.loads(pg.query(f'SELECT {functions}.profile_query('+literal(aq)+')'))

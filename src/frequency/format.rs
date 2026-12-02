@@ -2,7 +2,7 @@
 //! Summing each bucket across segments bounds every residual group in it.
 use super::lexical;
 use std::collections::HashMap;
-pub const KEY: &str = "pg_analytics.frequency_column.v1";
+pub const KEY: &str = "pg_lamina.frequency_column.v1";
 pub const BLOCK: usize = 32768;
 pub const OFFSET: usize =
     4 + crate::sealed_distinct::format::HEADER + crate::ordered_prefix::format::BLOCK;

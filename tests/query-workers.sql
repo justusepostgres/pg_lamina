@@ -1,11 +1,11 @@
 \set ON_ERROR_STOP on
 BEGIN;
-LOAD 'pg_analytics';
+LOAD 'pg_lamina';
 CREATE TABLE worker_source AS
 SELECT (i % 3001)::integer AS k, i AS v FROM generate_series(1,150000) i;
-SELECT analytics.convert_table('worker_source','worker_fixture');
-SET LOCAL analytics.profile_execution=on;
-SET LOCAL analytics.physical_plan_cache=on;
+SELECT lamina.convert_table('worker_source','worker_fixture');
+SET LOCAL lamina.profile_execution=on;
+SET LOCAL lamina.physical_plan_cache=on;
 DO $test$
 DECLARE
  workers integer;
@@ -14,8 +14,8 @@ DECLARE
  q text := 'SELECT k,sum(v) AS n FROM worker_fixture GROUP BY k ORDER BY n DESC,k LIMIT 10';
 BEGIN
  FOREACH workers IN ARRAY ARRAY[4,1,2,4] LOOP
-   PERFORM set_config('analytics.query_workers', workers::text, true);
-   profile := analytics.profile_query(q);
+   PERFORM set_config('lamina.query_workers', workers::text, true);
+   profile := lamina.profile_query(q);
    IF expected IS NULL THEN expected := profile->'rows'; END IF;
    ASSERT jsonb_array_length(expected)=10 AND profile->'rows'=expected;
    IF workers>1 THEN

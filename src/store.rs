@@ -78,7 +78,7 @@ impl fmt::Display for PgStore {
 
 fn failure(message: impl ToString) -> Error {
     Error::Generic {
-        store: "pg_analytics",
+        store: "pg_lamina",
         source: message.to_string().into(),
     }
 }

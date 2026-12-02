@@ -3,8 +3,8 @@
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: pg-analytics
-  namespace: pg-analytics-cnpg-test
+  name: pg-lamina
+  namespace: pg-lamina-cnpg-test
 spec:
   instances: 2
   imageName: ghcr.io/justusepostgres/pg_lamina:17.11-q10-pair-runs-0fde3c06@sha256:ae0ab480e409980e27b18a792a3fdc9b403341b8ff3e86c383d0b76522681881
@@ -45,4 +45,4 @@ spec:
       database: analytics_test
       owner: analytics_owner
       postInitApplicationSQL:
-        - CREATE EXTENSION pg_analytics;
+        - CREATE EXTENSION pg_lamina;

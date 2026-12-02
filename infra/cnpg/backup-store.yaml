@@ -3,7 +3,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: backup-store
-  namespace: pg-analytics-cnpg-test
+  namespace: pg-lamina-cnpg-test
 spec:
   accessModes: [ReadWriteOnce]
   resources:
@@ -14,7 +14,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: backup-store
-  namespace: pg-analytics-cnpg-test
+  namespace: pg-lamina-cnpg-test
 spec:
   selector: {app: pg-lamina-backup-store}
   ports:
@@ -24,7 +24,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: backup-store
-  namespace: pg-analytics-cnpg-test
+  namespace: pg-lamina-cnpg-test
 spec:
   replicas: 1
   strategy: {type: Recreate}

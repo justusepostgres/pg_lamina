@@ -58,7 +58,7 @@ pub fn selected_rows(
     }
     let scan = whole_files::normalize(plan.downcast_ref::<DataSourceExec>()?)?;
     let config = scan.data_source().downcast_ref::<FileScanConfig>()?;
-    if config.object_store_url.as_str().trim_end_matches('/') != "memory://analytics" {
+    if config.object_store_url.as_str().trim_end_matches('/') != "memory://lamina" {
         return None;
     }
     let predicate = admission::static_predicate_key(&scan)?;
@@ -135,7 +135,7 @@ pub fn wrap(
                 return Ok(Transformed::no(node.clone()));
             };
             let config = scan.data_source().downcast_ref::<FileScanConfig>().unwrap();
-            if config.object_store_url.as_str().trim_end_matches('/') != "memory://analytics" {
+            if config.object_store_url.as_str().trim_end_matches('/') != "memory://lamina" {
                 return Ok(Transformed::no(node.clone()));
             }
             let files = config.file_groups.iter().map(|g| g.len()).sum::<usize>();

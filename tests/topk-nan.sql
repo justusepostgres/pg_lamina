@@ -1,6 +1,6 @@
 \set ON_ERROR_STOP on
 BEGIN;
-SET LOCAL analytics.profile_execution=on;
+SET LOCAL lamina.profile_execution=on;
 CREATE TABLE topk_nan_source AS
  SELECT i::bigint AS id,
         CASE WHEN i%11=0 THEN NULL ELSE i%7-3 END::integer AS k0,
@@ -11,7 +11,7 @@ CREATE TABLE topk_nan_source AS
              ELSE (i%13-6)::double precision END AS kf
  FROM generate_series(0,131071) i;
 CREATE TEMP TABLE topk_nan_reference AS SELECT * FROM topk_nan_source;
-SELECT analytics.convert_table('topk_nan_source','topk_nan_fixture');
+SELECT lamina.convert_table('topk_nan_source','topk_nan_fixture');
 DO $$
 DECLARE direction text; nulls_position text; statement text; expected jsonb; result jsonb;
         scan_line text;
@@ -20,7 +20,7 @@ BEGIN
   FOREACH nulls_position IN ARRAY ARRAY['FIRST','LAST'] LOOP
    statement:=format('SELECT id FROM topk_nan_fixture ORDER BY kf %s NULLS %s,k0 ASC NULLS FIRST,id LIMIT 100 OFFSET 37',direction,nulls_position);
    EXECUTE 'SELECT jsonb_agg(to_jsonb(q)) FROM ('||replace(statement,'topk_nan_fixture','topk_nan_reference')||') q' INTO expected;
-   result:=analytics.profile_query(statement);
+   result:=lamina.profile_query(statement);
    ASSERT result->'rows'=expected, 'NaN TopK differs from native PostgreSQL';
    FOR scan_line IN SELECT regexp_split_to_table(result->>'execution_plan',E'\n') LOOP
     IF scan_line LIKE '%DataSourceExec:%' THEN

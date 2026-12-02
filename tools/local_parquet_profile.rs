@@ -48,7 +48,7 @@ fn main() -> Result<(), Error> {
             let url = ListingTableUrl::parse(&path)?;
             let mut options = ParquetReadOptions::default().to_listing_options(&ctx.copied_config(), ctx.copied_table_options());
             let schema = options.infer_schema(&ctx.state(), &url).await?;
-            if let Some(encoded) = schema.metadata().get("pg_analytics.sort_columns.v1") {
+            if let Some(encoded) = schema.metadata().get("pg_lamina.sort_columns.v1") {
                 let keys: Vec<String> = serde_json::from_str(encoded)?;
                 options = options.with_file_sort_order(vec![keys.into_iter().map(|k| col(k).sort(true, false)).collect()]);
             }

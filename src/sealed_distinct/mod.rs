@@ -19,7 +19,7 @@ use datafusion::{
 };
 use std::sync::Arc;
 
-pub const COLUMN_KEY: &str = "pg_analytics.distinct_column.v1";
+pub const COLUMN_KEY: &str = "pg_lamina.distinct_column.v1";
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub enum Values {

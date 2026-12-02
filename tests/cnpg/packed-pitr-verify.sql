@@ -5,10 +5,10 @@ DO $$ BEGIN
  ASSERT to_regclass('packed_pitr_later_source') IS NULL;
  ASSERT to_regclass('packed_pitr_rollback_source') IS NOT NULL;
  ASSERT (SELECT label FROM packed_pitr_rollback_source WHERE id=9)='rollback remains heap';
- ASSERT NOT EXISTS(SELECT FROM analytics.tables WHERE name IN ('packed_pitr_rolled_back','packed_pitr_later'));
- ASSERT (SELECT q->>'n' FROM analytics.query('SELECT count(*) AS n FROM packed_pitr_keep') q)='3';
- ASSERT (SELECT q->>'label' FROM analytics.query('SELECT label FROM packed_pitr_keep WHERE id=1') q)='復元-世界';
- ASSERT (SELECT q->>'n' FROM analytics.query('SELECT count(*) AS n FROM packed_pitr_keep WHERE label IS NULL') q)='1';
+ ASSERT NOT EXISTS(SELECT FROM lamina.tables WHERE name IN ('packed_pitr_rolled_back','packed_pitr_later'));
+ ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM packed_pitr_keep') q)='3';
+ ASSERT (SELECT q->>'label' FROM lamina.query('SELECT label FROM packed_pitr_keep WHERE id=1') q)='復元-世界';
+ ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM packed_pitr_keep WHERE label IS NULL') q)='1';
 END $$;
 SELECT json_agg(json_build_object('name',t.name,'ordinal',s.ordinal,'sha256',encode(sha256(s.data),'hex')) ORDER BY t.name,s.ordinal)
-FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id;
+FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id;

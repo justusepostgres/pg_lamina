@@ -5,7 +5,7 @@ use crate::frequency::sets;
 use datafusion::arrow::{array::StringArray, datatypes::Schema, record_batch::RecordBatch};
 use std::collections::HashMap;
 
-pub const KEY: &str = "pg_analytics.frequent_text_lengths.v1";
+pub const KEY: &str = "pg_lamina.frequent_text_lengths.v1";
 pub const SIZE: usize = 32768;
 const MAGIC: &[u8; 8] = b"LAMTLEN1";
 const BINS: usize = 1024;

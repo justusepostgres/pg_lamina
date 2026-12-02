@@ -2,7 +2,7 @@ apiVersion: barmancloud.cnpg.io/v1
 kind: ObjectStore
 metadata:
   name: recovery-test
-  namespace: pg-analytics-cnpg-test
+  namespace: pg-lamina-cnpg-test
 spec:
   instanceSidecarConfiguration:
     resources:

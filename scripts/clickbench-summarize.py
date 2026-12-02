@@ -22,9 +22,9 @@ assert len(rows) == len(expected) and {r['number'] for r in rows} == set(expecte
 errors = [r['number'] for r in rows if r['status'] != 'executed']
 assert not errors, f'failed queries: {errors}'
 comparable = [r for r in rows if r['comparable']]
-engines = report.get('measured_engines', ['pg_analytics', 'timescaledb', 'clickhouse'])
-assert len(set(engines))==len(engines) and 'pg_analytics' in engines and len(engines)>=2
-assert set(engines)<= {'pg_analytics','timescaledb','clickhouse'}
+engines = report.get('measured_engines', ['pg_lamina', 'timescaledb', 'clickhouse'])
+assert len(set(engines))==len(engines) and 'pg_lamina' in engines and len(engines)>=2
+assert set(engines)<= {'pg_lamina','timescaledb','clickhouse'}
 assert all(set(r['medians_ms'])==set(r['samples_ms'])==set(engines) for r in rows), 'inconsistent engine coverage'
 summary = dict(scope=report['scope'], timing=report['timing'],
                schedule=report.get('schedule', 'unspecified_in_report'),
@@ -39,8 +39,8 @@ summary = dict(scope=report['scope'], timing=report['timing'],
 summary['comparable_sum_of_medians_ms'] = {
     engine: sum(r['medians_ms'][engine] for r in comparable) for engine in engines
 }
-for engine in (e for e in engines if e != 'pg_analytics'):
-    ratios = [r['medians_ms']['pg_analytics']/r['medians_ms'][engine] for r in comparable]
+for engine in (e for e in engines if e != 'pg_lamina'):
+    ratios = [r['medians_ms']['pg_lamina']/r['medians_ms'][engine] for r in comparable]
     summary['comparisons'][engine] = dict(faster_queries=sum(r < 1 for r in ratios),
                                          median_latency_ratio=statistics.median(ratios),
                                          geometric_mean_latency_ratio=statistics.geometric_mean(ratios) if all(r > 0 for r in ratios) else None)

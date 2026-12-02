@@ -12,7 +12,7 @@ spec.loader.exec_module(harness)
 
 class ScheduleTests(unittest.TestCase):
     def test_no_other_engine_between_warmup_and_measured_block(self):
-        engines = ['pg_analytics', 'timescaledb', 'clickhouse']
+        engines = ['pg_lamina', 'timescaledb', 'clickhouse']
         first = []
         for query in range(1, 7):
             schedule = harness.execution_schedule(engines, 3, query, 'engine-blocks')

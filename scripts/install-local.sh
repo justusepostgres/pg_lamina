@@ -8,11 +8,11 @@ PKGLIBDIR=$("$PG_CONFIG" --pkglibdir)
 SHAREDIR=$("$PG_CONFIG" --sharedir)
 [[ "$PKGLIBDIR" == /* && "$PKGLIBDIR" != / && "$SHAREDIR" == /* && "$SHAREDIR" != / ]]
 BUILD_TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
-LIB="$BUILD_TARGET/release/libpg_analytics.so"
+LIB="$BUILD_TARGET/release/libpg_lamina.so"
 SUFFIX=so
-if [[ "$(uname -s)" == Darwin ]]; then LIB="$BUILD_TARGET/release/libpg_analytics.dylib"; SUFFIX=dylib; fi
-install -m 755 "$LIB" "$PKGLIBDIR/pg_analytics.$SUFFIX"
-install -m 644 "$ROOT/pg_analytics.control" "$SHAREDIR/extension/pg_analytics.control"
-for sql in "$ROOT"/sql/pg_analytics--*.sql; do
+if [[ "$(uname -s)" == Darwin ]]; then LIB="$BUILD_TARGET/release/libpg_lamina.dylib"; SUFFIX=dylib; fi
+install -m 755 "$LIB" "$PKGLIBDIR/pg_lamina.$SUFFIX"
+install -m 644 "$ROOT/pg_lamina.control" "$SHAREDIR/extension/pg_lamina.control"
+for sql in "$ROOT"/sql/pg_lamina--*.sql; do
   install -m 644 "$sql" "$SHAREDIR/extension/$(basename "$sql")"
 done

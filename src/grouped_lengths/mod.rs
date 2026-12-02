@@ -11,7 +11,7 @@ use datafusion::arrow::{
 pub use plan::prepare;
 use std::collections::BTreeMap;
 
-pub const KEY: &str = "pg_analytics.grouped_lengths.v1";
+pub const KEY: &str = "pg_lamina.grouped_lengths.v1";
 const MAGIC: &[u8; 8] = b"LAMGLEN1";
 const OVERFLOW_MAGIC: &[u8; 8] = b"LAMGLEN2";
 const INLINE_GROUPS: usize = 128;

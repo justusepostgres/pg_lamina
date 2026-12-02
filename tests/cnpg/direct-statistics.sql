@@ -1,5 +1,5 @@
 \set ON_ERROR_STOP on
-CREATE EXTENSION IF NOT EXISTS pg_analytics;
+CREATE EXTENSION IF NOT EXISTS pg_lamina;
 BEGIN;
 CREATE TABLE direct_native_source AS
  SELECT CASE WHEN i%7=0 THEN NULL ELSE (i%23-7)::smallint END a,
@@ -24,11 +24,11 @@ CREATE TABLE direct_native_expected AS
  jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
  'sa',sum(a),'sb',sum(b),'ca',count(a),'cb',count(b),'n',count(*),'avgb',avg(b))))
  FROM direct_native_empty;
-SELECT analytics.convert_table('direct_native_source','direct_native_fixture');
-SELECT analytics.convert_table('direct_native_nulls','direct_native_nulls');
-SELECT analytics.convert_table('direct_native_empty','direct_native_empty');
+SELECT lamina.convert_table('direct_native_source','direct_native_fixture');
+SELECT lamina.convert_table('direct_native_nulls','direct_native_nulls');
+SELECT lamina.convert_table('direct_native_empty','direct_native_empty');
 CREATE TABLE direct_native_segments AS
  SELECT t.name,s.ordinal,encode(sha256(s.data),'hex') AS sha256
- FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id
+ FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id
  WHERE t.name IN ('direct_native_fixture','direct_native_nulls','direct_native_empty');
 COMMIT;

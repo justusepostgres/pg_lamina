@@ -46,7 +46,7 @@ class AlignedComparisonTest(unittest.TestCase):
         pg.query.return_value = json.dumps({'rows': [{'l': 2.5}]})
         ch.query.return_value = {'data': [{'l': 2.5}]}
         result = verify(pg, ch, 'SELECT a', None, 'SELECT c')
-        self.assertEqual(result['checked_engines'], ['pg_analytics', 'clickhouse'])
+        self.assertEqual(result['checked_engines'], ['pg_lamina', 'clickhouse'])
         pg.query.assert_called_once()
 
     def test_empty_or_truncated_results_do_not_qualify(self):

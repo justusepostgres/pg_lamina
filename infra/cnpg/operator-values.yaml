@@ -7,7 +7,7 @@ config:
   name: pg-lamina-cnpg-config
   clusterWide: false
   data:
-    WATCH_NAMESPACE: pg-analytics-cnpg-test
+    WATCH_NAMESPACE: pg-lamina-cnpg-test
 webhook:
   mutating:
     create: true

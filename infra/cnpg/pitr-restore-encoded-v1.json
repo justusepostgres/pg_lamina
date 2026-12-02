@@ -2,8 +2,8 @@
   "apiVersion": "postgresql.cnpg.io/v1",
   "kind": "Cluster",
   "metadata": {
-    "name": "pg-analytics-encoded-pitr",
-    "namespace": "pg-analytics-cnpg-test"
+    "name": "pg-lamina-encoded-pitr",
+    "namespace": "pg-lamina-cnpg-test"
   },
   "spec": {
     "instances": 1,
@@ -54,7 +54,7 @@
           "name": "barman-cloud.cloudnative-pg.io",
           "parameters": {
             "barmanObjectName": "recovery-test",
-            "serverName": "pg-analytics"
+            "serverName": "pg-lamina"
           }
         }
       }

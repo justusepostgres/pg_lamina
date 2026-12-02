@@ -4,11 +4,11 @@
   "runtime_user": "26",
   "platform": "linux/arm64",
   "files": {
-    "usr/lib/postgresql/17/lib/pg_analytics.so": "6f01db7275292c431ec55134f6a6b97de23d7c8af3a7c54940d286a784d87043",
-    "usr/share/postgresql/17/extension/pg_analytics--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
-    "usr/share/postgresql/17/extension/pg_analytics--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
-    "usr/share/postgresql/17/extension/pg_analytics--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
-    "usr/share/postgresql/17/extension/pg_analytics.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
+    "usr/lib/postgresql/17/lib/pg_lamina.so": "6f01db7275292c431ec55134f6a6b97de23d7c8af3a7c54940d286a784d87043",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_lamina--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
+    "usr/share/postgresql/17/extension/pg_lamina.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
   },
   "candidate_sha256": "6f01db7275292c431ec55134f6a6b97de23d7c8af3a7c54940d286a784d87043",
   "registry_layer": "sha256:2c5125c03dfb2e800e77a84cde453e23126b0ebb515fe9bc83ac5b856bfa342e",

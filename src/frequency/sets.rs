@@ -11,7 +11,7 @@ use datafusion::{
 };
 use object_store::{path::Path, ObjectStoreExt};
 
-pub const KEY: &str = "pg_analytics.frequency_distinct.v1";
+pub const KEY: &str = "pg_lamina.frequency_distinct.v1";
 const MAX_NAME: usize = 63;
 pub const HEADER: usize = 29 + MAX_NAME;
 const MAGIC: &[u8; 8] = b"LAMFSET1";
@@ -42,7 +42,7 @@ impl Builder {
             return Err("frequency distinct column name exceeds 63 bytes".into());
         }
         if schema.field(value).data_type() != &DataType::Int64 {
-            return Err("analytics.frequency_distinct_column requires a bigint column".into());
+            return Err("lamina.frequency_distinct_column requires a bigint column".into());
         }
         schema.metadata.insert(KEY.into(), name.into());
         Ok(Self {

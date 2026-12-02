@@ -13,7 +13,7 @@ class CoverageTests(unittest.TestCase):
         if engines is not None:
             report['measured_engines'] = engines
         else:
-            engines = ('pg_analytics', 'timescaledb', 'clickhouse')
+            engines = ('pg_lamina', 'timescaledb', 'clickhouse')
         if coverage is not None:
             report.update(query_coverage=coverage, requested_queries=requested)
         for n in completed:
@@ -47,16 +47,16 @@ class CoverageTests(unittest.TestCase):
 
     def test_two_engine_full_suite_preserves_query_coverage(self):
         code, summary = self.summarize(list(range(1, 44)), range(1, 44),
-                                       'complete_suite', ['pg_analytics', 'clickhouse'])
+                                       'complete_suite', ['pg_lamina', 'clickhouse'])
         self.assertEqual(code, 0)
         self.assertEqual(summary['query_coverage'], 'complete_suite')
         self.assertEqual(summary['comparison_coverage'], 'two_engine_comparison')
         self.assertEqual(summary['comparable'], 40)
         self.assertEqual(set(summary['comparisons']), {'clickhouse'})
-        self.assertEqual(summary['comparable_sum_of_medians_ms'], {'pg_analytics': 80, 'clickhouse': 80})
+        self.assertEqual(summary['comparable_sum_of_medians_ms'], {'pg_lamina': 80, 'clickhouse': 80})
         self.assertEqual(summary['comparisons']['clickhouse']['geometric_mean_latency_ratio'], 1)
 
     def test_two_engine_partial_suite_rejected(self):
         code, _ = self.summarize(list(range(1, 44)), range(1, 43),
-                                'complete_suite', ['pg_analytics', 'clickhouse'])
+                                'complete_suite', ['pg_lamina', 'clickhouse'])
         self.assertNotEqual(code, 0)

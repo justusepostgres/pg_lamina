@@ -15,7 +15,7 @@ persistent.ENV.update({key: os.environ[key] for key in ('PGHOST', 'PGPORT', 'PGU
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--database', default='pg_analytics_test')
+    parser.add_argument('--database', default='pg_lamina_test')
     parser.add_argument('--cache', action='store_true', help='Require warm exact-key reuse in every visibility phase')
     args = parser.parse_args()
     reader, writer = persistent.Postgres(args.database), persistent.Postgres(args.database)
@@ -31,7 +31,7 @@ def main():
 
     def check(rows, phase, warm=False):
         for iteration in range(3 if args.cache else 1):
-            p = json.loads(reader.query('SELECT analytics.profile_query(' + persistent.literal(sql) + ')'))
+            p = json.loads(reader.query('SELECT lamina.profile_query(' + persistent.literal(sql) + ')'))
             assert p['rows'] == rows, (phase, p)
             assert p['integer_prepass']['used'] is True, (phase, p)
             assert p['physical_plan_cache']['hit'] is False, (phase, p)
@@ -41,13 +41,13 @@ def main():
                            'prepass': p['integer_prepass'], 'rows': p['rows']})
 
     def replace(source):
-        writer.query("UPDATE analytics.segments dst SET data=src.data FROM analytics.segments src "
-            "WHERE dst.table_id=(SELECT id FROM analytics.tables WHERE name='integer_snapshot_target') "
-            "AND src.table_id=(SELECT id FROM analytics.tables WHERE name=" + persistent.literal(source) + ") "
+        writer.query("UPDATE lamina.segments dst SET data=src.data FROM lamina.segments src "
+            "WHERE dst.table_id=(SELECT id FROM lamina.tables WHERE name='integer_snapshot_target') "
+            "AND src.table_id=(SELECT id FROM lamina.tables WHERE name=" + persistent.literal(source) + ") "
             "AND src.ordinal=dst.ordinal")
 
     try:
-        assert writer.query('SELECT count(*) FROM analytics.tables WHERE name IN ' + names) == '0'
+        assert writer.query('SELECT count(*) FROM lamina.tables WHERE name IN ' + names) == '0'
         def heap(name, key_base, value_base):
             return (f"CREATE TABLE {name} AS SELECT i::bigint id, "
                 f"CASE WHEN i=131073 THEN {key_base}::bigint WHEN i%19=0 THEN NULL "
@@ -60,19 +60,19 @@ def main():
             + "CREATE TABLE integer_snapshot_source_a AS TABLE integer_snapshot_heap_a; "
             "CREATE TABLE integer_snapshot_source_b AS TABLE integer_snapshot_heap_b; "
             "CREATE TABLE integer_snapshot_source_target AS TABLE integer_snapshot_heap_a; "
-            "SELECT analytics.convert_table('integer_snapshot_source_a','integer_snapshot_a'); "
-            "SELECT analytics.convert_table('integer_snapshot_source_b','integer_snapshot_b'); "
-            "SELECT analytics.convert_table('integer_snapshot_source_target','integer_snapshot_target'); COMMIT")
+            "SELECT lamina.convert_table('integer_snapshot_source_a','integer_snapshot_a'); "
+            "SELECT lamina.convert_table('integer_snapshot_source_b','integer_snapshot_b'); "
+            "SELECT lamina.convert_table('integer_snapshot_source_target','integer_snapshot_target'); COMMIT")
         owned = True
         old = expected('SELECT * FROM integer_snapshot_heap_a')
         new = expected('SELECT * FROM integer_snapshot_heap_b')
         appended = expected('SELECT * FROM integer_snapshot_heap_b UNION ALL SELECT * FROM integer_snapshot_heap_b WHERE id=131073')
         assert old != new and new != appended
-        reader.query("LOAD 'pg_analytics'; SET statement_timeout='30s'; "
-            "SET analytics.integer_prepass=on; SET analytics.integer_prepass_min_rows=0; SET analytics.physical_plan_cache=on; "
-            "SET analytics.row_selection_cache=on; SET analytics.condition_cache=on; SET analytics.condition_count_cache=on")
+        reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; "
+            "SET lamina.integer_prepass=on; SET lamina.integer_prepass_min_rows=0; SET lamina.physical_plan_cache=on; "
+            "SET lamina.row_selection_cache=on; SET lamina.condition_cache=on; SET lamina.condition_count_cache=on")
         if args.cache:
-            reader.query('SET analytics.integer_prepass_cache=on')
+            reader.query('SET lamina.integer_prepass_cache=on')
         check(old, 'initial')
         check(old, 'initial_warm', True)
         reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
@@ -86,9 +86,9 @@ def main():
         check(new, 'replacement_visible')
         check(new, 'replacement_warm', True)
         # Same-session changes invalidate the catalog, and rollback rebinds it.
-        reader.query("BEGIN; UPDATE analytics.segments dst SET data=src.data FROM analytics.segments src "
-            "WHERE dst.table_id=(SELECT id FROM analytics.tables WHERE name='integer_snapshot_target') "
-            "AND src.table_id=(SELECT id FROM analytics.tables WHERE name='integer_snapshot_a') AND dst.ordinal=src.ordinal")
+        reader.query("BEGIN; UPDATE lamina.segments dst SET data=src.data FROM lamina.segments src "
+            "WHERE dst.table_id=(SELECT id FROM lamina.tables WHERE name='integer_snapshot_target') "
+            "AND src.table_id=(SELECT id FROM lamina.tables WHERE name='integer_snapshot_a') AND dst.ordinal=src.ordinal")
         check(old, 'own_update')
         check(old, 'own_update_warm', True)
         reader.query('ROLLBACK')
@@ -96,17 +96,17 @@ def main():
         check(new, 'rollback_warm', True)
         reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
         check(new, 'before_append', True)
-        writer.query("INSERT INTO analytics.segments(table_id,ordinal,data) "
-            "SELECT (SELECT id FROM analytics.tables WHERE name='integer_snapshot_target'),2,data "
-            "FROM analytics.segments WHERE table_id=(SELECT id FROM analytics.tables WHERE name='integer_snapshot_b') AND ordinal=1")
+        writer.query("INSERT INTO lamina.segments(table_id,ordinal,data) "
+            "SELECT (SELECT id FROM lamina.tables WHERE name='integer_snapshot_target'),2,data "
+            "FROM lamina.segments WHERE table_id=(SELECT id FROM lamina.tables WHERE name='integer_snapshot_b') AND ordinal=1")
         check(new, 'append_committed_old_snapshot', True)
         reader.query('COMMIT')
         check(appended, 'append_visible')
         check(appended, 'append_warm', True)
         # Reusing a logical table name must not reuse an old physical file list.
-        writer.query("BEGIN; DELETE FROM analytics.tables WHERE name='integer_snapshot_target'; "
+        writer.query("BEGIN; DELETE FROM lamina.tables WHERE name='integer_snapshot_target'; "
             "CREATE TABLE integer_snapshot_source_target AS TABLE integer_snapshot_heap_a; "
-            "SELECT analytics.convert_table('integer_snapshot_source_target','integer_snapshot_target'); COMMIT")
+            "SELECT lamina.convert_table('integer_snapshot_source_target','integer_snapshot_target'); COMMIT")
         check(old, 'recreated')
         check(old, 'recreated_warm', True)
         print(json.dumps({'status': 'passed', 'checks': checks,
@@ -116,7 +116,7 @@ def main():
             reader.query('ROLLBACK')
             writer.query('ROLLBACK')
             if owned:
-                writer.query('DELETE FROM analytics.tables WHERE name IN ' + names)
+                writer.query('DELETE FROM lamina.tables WHERE name IN ' + names)
                 writer.query('DROP TABLE integer_snapshot_heap_a,integer_snapshot_heap_b')
         finally:
             reader.close()

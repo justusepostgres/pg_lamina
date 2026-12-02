@@ -3,7 +3,7 @@
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 CREATE TEMP TABLE region_metrics ON COMMIT DROP AS
-SELECT x.* FROM analytics.query(format($q$
+SELECT x.* FROM lamina.query(format($q$
     SELECT regionid AS id, sum(advengineid) AS s, count(*) AS c,
            avg(resolutionwidth) AS a FROM %I GROUP BY regionid
 $q$, :'source')) j
@@ -12,7 +12,7 @@ CROSS JOIN LATERAL jsonb_to_record(j) x(id integer,s bigint,c bigint,a double pr
 WITH leaders AS MATERIALIZED (
     SELECT * FROM region_metrics ORDER BY c DESC,id LIMIT 10
 ), distinct_users AS (
-    SELECT x.* FROM analytics.query(format($q$
+    SELECT x.* FROM lamina.query(format($q$
         SELECT regionid AS id,count(DISTINCT userid) AS n FROM %I GROUP BY regionid
     $q$, :'source')) j CROSS JOIN LATERAL jsonb_to_record(j) x(id integer,n bigint)
 )

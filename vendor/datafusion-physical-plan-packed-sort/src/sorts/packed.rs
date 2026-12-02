@@ -24,7 +24,7 @@ impl PackedSortConfig {
     }
 }
 impl ConfigExtension for PackedSortConfig {
-    const PREFIX: &'static str = "pg_analytics_packed_sort";
+    const PREFIX: &'static str = "pg_lamina_packed_sort";
 }
 impl ExtensionOptions for PackedSortConfig {
     fn as_any(&self) -> &dyn Any {
@@ -49,7 +49,7 @@ impl ExtensionOptions for PackedSortConfig {
     }
     fn entries(&self) -> Vec<ConfigEntry> {
         vec![ConfigEntry {
-            key: "pg_analytics_packed_sort.enabled".into(),
+            key: "pg_lamina_packed_sort.enabled".into(),
             value: Some(self.enabled.to_string()),
             description: "Use reserved fixed-width keys for eligible final aggregate spill sorts",
         }]

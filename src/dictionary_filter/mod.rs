@@ -64,7 +64,7 @@ pub async fn prepare(ctx: &SessionContext, plan: LogicalPlan, store: &PgStore, c
         let Some(entry)=cache.get(path) else {result.reason="metadata cache miss";return Ok(result)};
         if !entry.is_valid_for(&segment.meta) {result.reason="metadata identity mismatch";return Ok(result)}
         let Some(parquet)=entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>() else {result.reason="unsupported metadata";return Ok(result)};
-        urls.push(format!("memory://analytics/{path}"));
+        urls.push(format!("memory://lamina/{path}"));
         metadata.push(parquet.parquet_metadata().clone());
     }
     let (plan,files)=grouped::prepare(ctx,normalized,&urls,&metadata,&schema,Arc::new(ScalarUDF::new_from_shared_impl(result.udf.clone()))).await?;

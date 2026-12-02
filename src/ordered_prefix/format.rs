@@ -1,7 +1,7 @@
 //! Fixed-offset secondary ordering in an otherwise ordinary Parquet file.
 use std::collections::BinaryHeap;
 
-pub const KEY: &str = "pg_analytics.ordered_prefix.v1";
+pub const KEY: &str = "pg_lamina.ordered_prefix.v1";
 pub const BLOCK: usize = 2048;
 const CAPACITY: usize = 32;
 const MAGIC: &[u8] = b"OPX1";

@@ -1,5 +1,5 @@
 \set ON_ERROR_STOP on
-CREATE EXTENSION pg_analytics;
+CREATE EXTENSION pg_lamina;
 CREATE TABLE engine_expected (name text PRIMARY KEY, statement text NOT NULL, result jsonb NOT NULL);
 CREATE TABLE engine_packed_source AS
  SELECT (i%1024)::integer AS regionid,
@@ -17,7 +17,7 @@ BEGIN
   INSERT INTO engine_expected VALUES ('packed-'||n,replace(q,'engine_packed_source','engine_packed'),expected);
  END LOOP;
 END $$;
-SELECT analytics.convert_table('engine_packed_source','engine_packed');
+SELECT lamina.convert_table('engine_packed_source','engine_packed');
 CREATE TABLE engine_nan_source AS
  SELECT i::bigint AS id, CASE WHEN i%11=0 THEN NULL ELSE i%7-3 END::integer AS k0,
         CASE WHEN i%17=0 THEN NULL WHEN i%23=0 THEN 'NaN'::double precision
@@ -35,7 +35,7 @@ BEGIN
   END LOOP;
  END LOOP;
 END $$;
-SELECT analytics.convert_table('engine_nan_source','engine_nan');
+SELECT lamina.convert_table('engine_nan_source','engine_nan');
 CREATE TABLE engine_segment_expected AS
  SELECT t.name,s.ordinal,encode(sha256(s.data),'hex') AS sha256
- FROM analytics.tables t JOIN analytics.segments s ON s.table_id=t.id;
+ FROM lamina.tables t JOIN lamina.segments s ON s.table_id=t.id;

@@ -24,7 +24,7 @@ use crate::ordered_prefix::format as prefix;
 use crate::sealed_distinct::{format as distinct, sorted, Values, COLUMN_KEY};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub const SORT_COLUMNS_METADATA: &str = "pg_analytics.sort_columns.v1";
+pub const SORT_COLUMNS_METADATA: &str = "pg_lamina.sort_columns.v1";
 const BATCH_ROWS: i64 = 8192;
 const SEGMENT_ROWS: usize = 131_072;
 
@@ -77,7 +77,7 @@ fn store_segment(id: i64, ordinal: i32, data: Vec<u8>) -> Result<()> {
     Spi::connect_mut(|client| {
         client
             .update(
-                "INSERT INTO analytics.segments(table_id, ordinal, data) VALUES ($1, $2, $3)",
+                "INSERT INTO lamina.segments(table_id, ordinal, data) VALUES ($1, $2, $3)",
                 None,
                 &[id.into(), ordinal.into(), data.into()],
             )
@@ -118,7 +118,7 @@ fn writer_properties(schema: &Schema) -> Result<WriterProperties> {
     )?;
     let overrides = overrides
         .as_object()
-        .ok_or("analytics.column_compression must be a JSON object")?;
+        .ok_or("lamina.column_compression must be a JSON object")?;
     for (name, codec) in overrides {
         schema
             .field_with_name(name)
@@ -262,7 +262,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
     }
     let source_oid = source.to_u32();
     let source_name = Spi::get_one::<String>(&format!(
-        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid={source_oid} AND n.nspname NOT IN ('analytics','pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
+        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid={source_oid} AND n.nspname NOT IN ('lamina','pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
     ))?.ok_or("source table does not exist or is in a reserved schema")?;
 
     Spi::run(&format!(
@@ -344,7 +344,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
         match schema.field(index).data_type() {
             DataType::Utf8 => {},
             DataType::Int16 | DataType::Int32 | DataType::Int64 => distinct_values = Values::Integer(Default::default()),
-            _ => return Err("analytics.distinct_column requires a text or signed integer column".into()),
+            _ => return Err("lamina.distinct_column requires a text or signed integer column".into()),
         }
         let mut metadata = schema.metadata().clone();
         metadata.insert(COLUMN_KEY.to_owned(), name.to_owned());
@@ -375,7 +375,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
     if let Some(name) = text_name {
         let index = schema.index_of(name)?;
         if schema.field(index).data_type() != &DataType::Utf8 {
-            return Err("analytics.frequency_column requires a text column".into());
+            return Err("lamina.frequency_column requires a text column".into());
         }
         let expression = regex_columns.get(name).cloned().unwrap_or_else(|| identifier(name));
         text_column = Some((index, name, expression));
@@ -432,7 +432,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
         .map(|s| crate::grouped_lengths::Writer::configure(&mut schema,s)).transpose()?;
     let set_value = crate::FREQUENCY_DISTINCT_COLUMN.get();
     let mut frequency_sets = if let Some(value) = set_value.as_ref().map(|s| s.to_str()).transpose()?.filter(|s| !s.is_empty()) {
-        let counts = frequency.as_ref().ok_or("analytics.frequency_distinct_column requires analytics.frequency_column")?;
+        let counts = frequency.as_ref().ok_or("lamina.frequency_distinct_column requires lamina.frequency_column")?;
         Some(crate::frequency::sets::Builder::configure(&mut schema, counts, value)?)
     } else { None };
     let mut text_lengths = None;
@@ -470,7 +470,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
     let id = Spi::connect_mut(|client| {
         client
             .update(
-                "INSERT INTO analytics.tables(name, source_name) VALUES ($1, $2) RETURNING id",
+                "INSERT INTO lamina.tables(name, source_name) VALUES ($1, $2) RETURNING id",
                 None,
                 &[destination.into(), source_name.as_str().into()],
             )?
@@ -569,7 +569,7 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
         total
     };
     Spi::run_with_args(
-        "UPDATE analytics.tables SET row_count=$1 WHERE id=$2",
+        "UPDATE lamina.tables SET row_count=$1 WHERE id=$2",
         &[total.into(), id.into()],
     )?;
     // No external files are published; both catalog writes and DROP roll back together.
