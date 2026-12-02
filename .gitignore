@@ -73,3 +73,8 @@ __pycache__/
 .DS_Store
 !/benchmarks/research/clickbench-gap-probes-oracle-100m-v1.json
 !/scripts/blaze-local.sh
+
+# Website build artifacts and dependencies
+/website/node_modules/
+/website/dist/
+/website/.astro/

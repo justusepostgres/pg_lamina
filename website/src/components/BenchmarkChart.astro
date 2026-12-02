@@ -1,0 +1,96 @@
+---
+import { withBase } from '../utils/paths';
+---
+
+<section class="section" id="benchmarks">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">ClickBench · 99,997,497 Rows · 105 Columns</span>
+      <h2 class="section-title">Columnar speed without leaving PostgreSQL</h2>
+      <p class="section-desc">
+        Evaluated on a 4-CPU Oracle ARM64 worker across all 43 ClickBench queries (PostgreSQL 17.11,
+        five shuffled passes per engine, every result independently verified).
+      </p>
+    </div>
+
+    <div class="bench-card" data-reveal>
+      <div class="bench-top">
+        <div class="bench-tabs" role="tablist" aria-label="Benchmark view">
+          <button
+            type="button"
+            role="tab"
+            class="bench-tab"
+            data-bench-mode="warm"
+            aria-selected="true"
+          >
+            Warm Medians (Sum of 43)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="bench-tab"
+            data-bench-mode="first"
+            aria-selected="false"
+          >
+            First Shuffled Pass
+          </button>
+        </div>
+
+        <span class="mono" style="font-size:0.78rem;color:var(--text-subtle);">
+          Lower is faster · Sorted on (searchphrase, mobilephonemodel)
+        </span>
+      </div>
+
+      <div class="bench-rows" id="bench-chart">
+        <div class="bench-row" data-engine="lamina">
+          <div class="bench-engine">
+            pg_lamina
+            <small id="bench-sub-lamina">27 / 43 wins vs ClickHouse · 13.43 GB</small>
+          </div>
+          <div class="bench-track" aria-hidden="true">
+            <div class="bench-fill lamina" data-width-warm="36" data-width-first="75"></div>
+          </div>
+          <div class="bench-stat">
+            <strong id="bench-val-lamina">41.17 s</strong>
+            <span id="bench-note-lamina">0.422× median ratio</span>
+          </div>
+        </div>
+
+        <div class="bench-row" data-engine="clickhouse">
+          <div class="bench-engine">
+            ClickHouse
+            <small>Baseline · 9.73 GB</small>
+          </div>
+          <div class="bench-track" aria-hidden="true">
+            <div class="bench-fill clickhouse" data-width-warm="78" data-width-first="83"></div>
+          </div>
+          <div class="bench-stat">
+            <strong id="bench-val-clickhouse">90.42 s</strong>
+            <span>1.000× baseline</span>
+          </div>
+        </div>
+
+        <div class="bench-row" id="bench-row-timescale" data-engine="timescale">
+          <div class="bench-engine">
+            TimescaleDB 2.31.0
+            <small>Compressed · 73 chunks</small>
+          </div>
+          <div class="bench-track" aria-hidden="true">
+            <div class="bench-fill timescale" data-width-warm="100" data-width-first="0"></div>
+          </div>
+          <div class="bench-stat">
+            <strong>3,609.52 s</strong>
+            <span>scale-broken bar (87.7×)</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="bench-foot">
+        <span>All 43 query outputs verified against reference results.</span>
+        <a class="bench-link" href={withBase('/docs/benchmarks/')}>
+          Methodology &amp; reproduction artifacts →
+        </a>
+      </div>
+    </div>
+  </div>
+</section>

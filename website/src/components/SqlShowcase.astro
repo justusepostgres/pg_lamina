@@ -1,0 +1,62 @@
+---
+import { withBase } from '../utils/paths';
+---
+
+<section class="section" id="quickstart">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <span class="eyebrow">Three-Step Workflow</span>
+      <h2 class="section-title">From PostgreSQL heap to vectorized Parquet in one transaction</h2>
+      <p class="section-desc">
+        Convert existing logged tables atomically with full rollback safety, then query the
+        <code class="mono">lamina</code> catalog from any PostgreSQL client.
+      </p>
+    </div>
+
+    <div class="steps-grid">
+      <article class="step-card" data-reveal>
+        <span class="step-num">01 / ENABLE</span>
+        <h3>Install the extension</h3>
+        <pre><code>CREATE EXTENSION pg_lamina;</code></pre>
+      </article>
+
+      <article class="step-card" data-reveal>
+        <span class="step-num">02 / CONVERT</span>
+        <h3>Convert transactionally</h3>
+        <pre><code>BEGIN;
+SELECT lamina.convert_table(
+    'public.events_source',
+    'events'
+);
+COMMIT;</code></pre>
+      </article>
+
+      <article class="step-card" data-reveal>
+        <span class="step-num">03 / QUERY</span>
+        <h3>Run analytical SQL</h3>
+        <pre><code>SELECT * FROM lamina.query($$
+    SELECT region, COUNT(*)
+    FROM events
+    GROUP BY region
+$$);</code></pre>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="section" style="padding-top:1.5rem;">
+  <div class="container">
+    <div class="cta-card" data-reveal>
+      <div>
+        <h2>Ready to run OLAP inside PostgreSQL 17?</h2>
+        <p>
+          Install the Ubuntu 24.04 prebuilt package, deploy the multi-arch CloudNativePG image, or build from source in minutes.
+        </p>
+      </div>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href={withBase('/docs/quick-start/')}>Get Started</a>
+        <a class="btn btn-secondary" href={withBase('/docs/installation/')}>Installation Guide</a>
+      </div>
+    </div>
+  </div>
+</section>

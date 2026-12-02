@@ -1,0 +1,95 @@
+/* pg_lamina Starlight theme customization */
+
+:root {
+  --sl-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme='dark'],
+:root:not([data-theme='light']) {
+  --sl-color-accent-low: #101e38;
+  --sl-color-accent: #4381ff;
+  --sl-color-accent-high: #b8d0ff;
+  --sl-color-white: #f5faff;
+  --sl-color-gray-1: #e6eef8;
+  --sl-color-gray-2: #b8c4d4;
+  --sl-color-gray-3: #8392a8;
+  --sl-color-gray-4: #4d5b70;
+  --sl-color-gray-5: #242e3e;
+  --sl-color-gray-6: #111824;
+  --sl-color-black: #090d14;
+  --sl-color-bg: #090d14;
+  --sl-color-bg-nav: rgba(9, 13, 20, 0.86);
+  --sl-color-bg-sidebar: #0c111a;
+  --sl-color-hairline-light: rgba(245, 250, 255, 0.08);
+  --sl-color-hairline: rgba(245, 250, 255, 0.12);
+  --sl-color-hairline-shade: rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #e8f0fe;
+  --sl-color-accent: #1261f3;
+  --sl-color-accent-high: #0c3d99;
+  --sl-color-white: #142b3d;
+  --sl-color-gray-1: #1f364a;
+  --sl-color-gray-2: #435568;
+  --sl-color-gray-3: #64748b;
+  --sl-color-gray-4: #94a3b8;
+  --sl-color-gray-5: #e2e8f0;
+  --sl-color-gray-6: #f1f5f9;
+  --sl-color-black: #fafbfd;
+  --sl-color-bg: #fafbfd;
+  --sl-color-bg-nav: rgba(250, 251, 253, 0.88);
+  --sl-color-bg-sidebar: #f4f7fb;
+  --sl-color-hairline-light: rgba(20, 43, 61, 0.08);
+  --sl-color-hairline: rgba(20, 43, 61, 0.13);
+  --sl-color-hairline-shade: rgba(20, 43, 61, 0.06);
+}
+
+header.header {
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+.site-title img {
+  height: 2rem;
+  width: auto;
+}
+
+.sl-markdown-content table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.92rem;
+}
+
+.sl-markdown-content th {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-color: var(--sl-color-hairline);
+}
+
+.sl-markdown-content pre {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.75rem;
+}
+
+.sl-markdown-content code:not(pre code) {
+  border-radius: 0.35rem;
+  padding: 0.15em 0.4em;
+  font-size: 0.86em;
+  border: 1px solid var(--sl-color-hairline-light);
+}
+
+.sidebar-content a[aria-current='page'] {
+  font-weight: 600;
+  border-radius: 0.5rem;
+}
+
+a {
+  transition: color 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}

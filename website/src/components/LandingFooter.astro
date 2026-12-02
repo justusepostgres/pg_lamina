@@ -1,0 +1,45 @@
+---
+import { withBase } from '../utils/paths';
+---
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <a
+      class="footer-brand"
+      href="https://github.com/justusepostgres"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      <span class="footer-symbol">
+        <img
+          src={withBase('/brand/justusepostgres-symbol.svg')}
+          alt="justusepostgres"
+          width="20"
+          height="20"
+        />
+      </span>
+      <span>A <strong>justusepostgres</strong> project · pg_lamina v0.2.0 · MIT License</span>
+    </a>
+
+    <div class="footer-links">
+      <a href={withBase('/docs/overview/')}>Overview</a>
+      <a href={withBase('/docs/configuration/')}>Configuration</a>
+      <a href={withBase('/docs/sql-reference/')}>SQL Reference</a>
+      <a href={withBase('/docs/benchmarks/')}>Benchmarks</a>
+      <a
+        href="https://github.com/justusepostgres/pg_lamina/blob/main/LICENSE"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        License
+      </a>
+      <a
+        href="https://github.com/justusepostgres/pg_lamina"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        GitHub
+      </a>
+    </div>
+  </div>
+</footer>

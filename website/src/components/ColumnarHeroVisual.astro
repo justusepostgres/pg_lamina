@@ -1,0 +1,106 @@
+---
+const snippets = [
+  {
+    id: 'convert',
+    label: 'Convert',
+    code: `BEGIN;
+SELECT lamina.convert_table_sorted(
+    'public.events_source',
+    'events',
+    ARRAY['occurred_at', 'event_id']
+);
+COMMIT;`,
+  },
+  {
+    id: 'query',
+    label: 'Query',
+    code: `SELECT * FROM lamina.query($$
+    SELECT region, COUNT(*) AS events, SUM(amount) AS total
+    FROM events
+    GROUP BY region
+    ORDER BY total DESC
+$$);`,
+  },
+  {
+    id: 'profile',
+    label: 'Profile',
+    code: `SELECT lamina.profile_query(
+    'SELECT region, COUNT(*) FROM events GROUP BY region'
+);`,
+  },
+];
+---
+
+<div class="hero-visual-col">
+  <div class="pipeline-card" aria-label="PostgreSQL heap to DataFusion columnar pipeline">
+    <div class="pipeline-header">
+      <span>In-Postgres Columnar Pipeline</span>
+      <span class="pipeline-live">MVCC + WAL</span>
+    </div>
+
+    <div class="pipeline-flow">
+      <div class="stage-box">
+        <span class="stage-label">PG Heap</span>
+        <div class="heap-rows" aria-hidden="true">
+          <div class="heap-row"></div>
+          <div class="heap-row"></div>
+          <div class="heap-row"></div>
+        </div>
+      </div>
+
+      <div class="flow-connector" aria-hidden="true"></div>
+
+      <div class="stage-box">
+        <span class="stage-label">lamina.segments</span>
+        <div class="lamina-segments" aria-hidden="true">
+          <div class="lamina-col"></div>
+          <div class="lamina-col"></div>
+          <div class="lamina-col"></div>
+        </div>
+      </div>
+
+      <div class="flow-connector" aria-hidden="true"></div>
+
+      <div class="stage-box">
+        <span class="stage-label">DataFusion</span>
+        <div class="worker-lanes" aria-hidden="true">
+          <div class="worker-lane"></div>
+          <div class="worker-lane"></div>
+          <div class="worker-lane"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="terminal-card">
+    <div class="terminal-bar">
+      <div class="term-tabs" role="tablist" aria-label="SQL examples">
+        {snippets.map((item, idx) => (
+          <button
+            type="button"
+            role="tab"
+            class="term-tab"
+            data-term-tab={item.id}
+            aria-selected={idx === 0 ? 'true' : 'false'}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      <button type="button" class="copy-btn" id="hero-copy-btn" aria-label="Copy SQL snippet">
+        Copy SQL
+      </button>
+    </div>
+
+    <div class="term-body">
+      {snippets.map((item, idx) => (
+        <pre
+          class:list={['term-panel', { active: idx === 0 }]}
+          data-term-panel={item.id}
+          style="margin:0;white-space:pre-wrap;"
+        ><code>{item.code}</code></pre>
+      ))}
+    </div>
+  </div>
+</div>
