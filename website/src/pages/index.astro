@@ -89,39 +89,13 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
         <HeroSqlWindow />
       </section>
 
-      <!-- Section 2: Aave-Style 3-KPI Hairline Card -->
-      <section class="kpi-band" aria-label="ClickBench highlights" data-reveal>
-        <h2 class="kpi-heading">Verified on 100M-row ClickBench</h2>
-
-        <div class="kpi-grid">
-          <div class="kpi-cell">
-            <div class="kpi-num" data-count-to="41.17" data-decimals="2" data-suffix="s">41.17s</div>
-            <div class="kpi-label">Sum of 43 warm queries</div>
-          </div>
-
-          <div class="kpi-cell">
-            <div class="kpi-num" data-count-to="27" data-decimals="0" data-suffix=" / 43">27 / 43</div>
-            <div class="kpi-label">Wins vs. ClickHouse</div>
-          </div>
-
-          <div class="kpi-cell">
-            <div class="kpi-num">0</div>
-            <div class="kpi-label">External services required</div>
-          </div>
-        </div>
-
-        <div class="kpi-footer">
-          <a href={withBase('/docs/benchmarks/')}>Read full benchmark methodology →</a>
-        </div>
-      </section>
-
-      <!-- Section 3: High-Contrast Obsidian Dark Band -->
+      <!-- Section 2: High-Contrast Obsidian Dark Band -->
       <SqlShowcase />
 
-      <!-- Section 4: Compact Benchmark & Quick Install Band -->
+      <!-- Section 3: Compact Benchmark & Quick Install Band -->
       <BenchmarkChart />
 
-      <!-- Section 5: Soft-Tinted Rounded Footer -->
+      <!-- Section 4: Soft-Tinted Rounded Footer -->
       <LandingFooter />
     </main>
 
@@ -171,7 +145,7 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
           });
         }
 
-        // 3. Scroll reveal, KPI count-up, and benchmark bar fill
+        // 3. Scroll reveal and benchmark bar fill
         const revealEls = document.querySelectorAll('[data-reveal]');
         const benchFills = document.querySelectorAll('.bench-fill');
 
@@ -180,27 +154,6 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
             const w = fill.getAttribute('data-width') || '0';
             fill.style.width = `${w}%`;
           });
-        }
-
-        function animateCount(el) {
-          if (el.dataset.counted === '1') return;
-          el.dataset.counted = '1';
-          const target = parseFloat(el.getAttribute('data-count-to') || '0');
-          const decimals = parseInt(el.getAttribute('data-decimals') || '0', 10);
-          const suffix = el.getAttribute('data-suffix') || '';
-          if (reducedMotion) {
-            el.textContent = `${target.toFixed(decimals)}${suffix}`;
-            return;
-          }
-          const duration = 680;
-          const start = performance.now();
-          function tick(now) {
-            const p = Math.min(1, (now - start) / duration);
-            const eased = 1 - Math.pow(1 - p, 3);
-            el.textContent = `${(target * eased).toFixed(decimals)}${suffix}`;
-            if (p < 1) requestAnimationFrame(tick);
-          }
-          requestAnimationFrame(tick);
         }
 
         if (reducedMotion || !('IntersectionObserver' in window)) {
@@ -215,7 +168,6 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
                 if (entry.target.id === 'benchmarks' || entry.target.querySelector('#bench-chart')) {
                   fillBars();
                 }
-                entry.target.querySelectorAll('[data-count-to]').forEach(animateCount);
                 observer.unobserve(entry.target);
               });
             },

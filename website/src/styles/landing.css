@@ -435,69 +435,7 @@ pre,
   }
 }
 
-/* Section 2: Aave-Style 3-KPI Hairline Card */
-.kpi-band {
-  border-radius: 24px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  padding: 2.5rem 2rem 1.75rem;
-  text-align: center;
-}
-
-.kpi-heading {
-  margin: 0 0 2rem;
-  font-size: 1.2rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--text);
-}
-
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  padding-bottom: 2rem;
-}
-
-.kpi-cell {
-  padding: 0.35rem 1.5rem;
-  border-right: 1px solid var(--border);
-}
-
-.kpi-cell:last-child {
-  border-right: 0;
-}
-
-.kpi-num {
-  font-size: clamp(2.1rem, 3.6vw, 2.9rem);
-  font-weight: 700;
-  letter-spacing: -0.04em;
-  line-height: 1.1;
-  color: var(--coral);
-  margin-bottom: 0.45rem;
-}
-
-.kpi-label {
-  font-size: 0.9rem;
-  color: var(--text-muted);
-}
-
-.kpi-footer {
-  padding-top: 1.35rem;
-  border-top: 1px solid var(--border);
-  font-size: 0.88rem;
-  color: var(--text-muted);
-}
-
-.kpi-footer a {
-  color: var(--coral);
-  font-weight: 500;
-}
-
-.kpi-footer a:hover {
-  text-decoration: underline;
-}
-
-/* Section 3: High-Contrast Obsidian Dark Band */
+/* High-Contrast Obsidian Dark Band */
 .dark-band {
   border-radius: 28px;
   background: var(--dark-band-bg);
@@ -784,17 +722,8 @@ pre,
 
 /* Responsive */
 @media (max-width: 900px) {
-  .kpi-grid,
   .dark-cards {
     grid-template-columns: 1fr;
-  }
-  .kpi-cell {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    padding: 1.15rem 0;
-  }
-  .kpi-cell:last-child {
-    border-bottom: 0;
   }
   .bench-item {
     grid-template-columns: 1fr;
@@ -814,7 +743,6 @@ pre,
     border-radius: 22px;
   }
   .dark-band,
-  .kpi-band,
   .summary-band,
   .footer-band {
     padding-inline: 1.25rem;
