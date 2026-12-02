@@ -1,0 +1,63 @@
+{
+  "apiVersion": "postgresql.cnpg.io/v1",
+  "kind": "Cluster",
+  "metadata": {
+    "name": "pg-lamina-cache-reuse-pitr",
+    "namespace": "pg-lamina-cnpg-test"
+  },
+  "spec": {
+    "instances": 1,
+    "imageName": "ghcr.io/justusepostgres/pg_lamina:17.11-cache-reuse-b0ce814c@sha256:d070cdbd4030c3d3b9be57c6ed1a7bbd4c35264392abd2a74bb5a2e2cf8bd4d6",
+    "imagePullSecrets": [
+      {
+        "name": "registry-pull"
+      }
+    ],
+    "enableSuperuserAccess": false,
+    "resources": {
+      "requests": {
+        "cpu": "50m",
+        "memory": "512Mi"
+      },
+      "limits": {
+        "cpu": "1",
+        "memory": "2Gi"
+      }
+    },
+    "affinity": {
+      "nodeSelector": {
+        "kubernetes.io/hostname": "10.0.1.220"
+      }
+    },
+    "storage": {
+      "size": "50Gi"
+    },
+    "postgresql": {
+      "parameters": {
+        "shared_buffers": "128MB",
+        "max_connections": "30"
+      }
+    },
+    "bootstrap": {
+      "recovery": {
+        "source": "original",
+        "recoveryTarget": {
+          "backupID": "20261128T071809",
+          "targetName": "lamina_cache_reuse_v1"
+        }
+      }
+    },
+    "externalClusters": [
+      {
+        "name": "original",
+        "plugin": {
+          "name": "barman-cloud.cloudnative-pg.io",
+          "parameters": {
+            "barmanObjectName": "recovery-test",
+            "serverName": "pg-lamina"
+          }
+        }
+      }
+    ]
+  }
+}

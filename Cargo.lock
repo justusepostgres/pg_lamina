@@ -1181,8 +1181,6 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1451d6817e5ac0dd21819b19949d1c420ab51d748f55dd9a96ecb5418a24c97"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -2181,14 +2179,22 @@ dependencies = [
 name = "pg_lamina"
 version = "0.2.0"
 dependencies = [
+ "ahash",
  "arrow-json",
  "async-trait",
  "bytes",
  "datafusion",
+ "datafusion-datasource",
+ "datafusion-datasource-parquet",
  "datafusion-proto",
  "futures",
+ "hashbrown 0.17.1",
+ "memchr",
  "object_store",
  "pgrx",
+ "prost",
+ "regex",
+ "regex-syntax",
  "serde_json",
  "tokio",
  "url",

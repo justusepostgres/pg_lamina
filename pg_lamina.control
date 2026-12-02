@@ -3,3 +3,4 @@ default_version = '0.2.0'
 module_pathname = '$libdir/pg_lamina'
 relocatable = false
 superuser = true
+

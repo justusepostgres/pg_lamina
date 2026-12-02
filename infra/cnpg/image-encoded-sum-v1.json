@@ -1,0 +1,33 @@
+{
+  "status": "published; ARM64 CNPG rollout, failover, post-promotion conversion, fresh backup and named-point recovery passed",
+  "platform": "linux/arm64",
+  "postgres_major": 17,
+  "extension_sha256": "3a9ba328bd4519f387c3b477e890c8387608efdc50b0b4929207336c52914489",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "layer": "/Users/salah/Documents/ChatGPT/pg-lamina/.local/cnpg-encoded-sum-v1/extension-layer.tar",
+  "layer_sha256": "53f0ea52832f95568f199920171c4052c06bcff11a2468dd276150c3c9aeacdb",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_lamina.so": "3a9ba328bd4519f387c3b477e890c8387608efdc50b0b4929207336c52914489",
+    "usr/share/postgresql/17/extension/pg_lamina.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_lamina--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3"
+  },
+  "build_manifest": "/Users/salah/Documents/ChatGPT/pg-lamina/.local/cnpg-encoded-sum-v1/build-manifest.json",
+  "build_manifest_sha256": "b465ae38fc86bccd6696c6a1f75066ec6e161f6ecaf320f91a09311d01f324c5",
+  "validation": "benchmarks/clickbench/oracle-arm64-full/encoded-sum-validation-v1.json",
+  "validation_sha256": "b10a94cd54c7bd8e52f1e187b09db312d9b222536e7f7955ec421e25b6ab6dc6",
+  "validation_comparisons": 129,
+  "performance_gate": "Full three-engine comparison pending; do not infer ClickHouse parity",
+  "deployment_gate": "Passed for tested ARM64 topology; AMD64 and other failure modes untested",
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-encoded-sum-3a9ba328@sha256:63c0f40604ee085a1818a914ff85ff98b1bfa3ef3ce68093a7192fdec58c4189",
+  "runtime_user": "26",
+  "registry_layer_sha256": "sha256:de2dc8179af988b99c0823f6b2884e441bc622162214bf835ea35860de61751f",
+  "registry_readback": {
+    "status": "metadata-and-uncompressed-layer-identity-verified",
+    "files_in_running_pod": "library SHA256 verified on primary and replica"
+  },
+  "fresh_backup": "benchmarks/cnpg/base-backup-encoded-completed-v1.json",
+  "recovery_target": "benchmarks/cnpg/encoded-pitr-target-v1.json",
+  "recovery_verification": "benchmarks/cnpg/encoded-pitr-verification-v1.json"
+}

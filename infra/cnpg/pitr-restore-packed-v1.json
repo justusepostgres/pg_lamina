@@ -1,0 +1,63 @@
+{
+  "apiVersion": "postgresql.cnpg.io/v1",
+  "kind": "Cluster",
+  "metadata": {
+    "name": "pg-lamina-packed-pitr",
+    "namespace": "pg-lamina-cnpg-test"
+  },
+  "spec": {
+    "instances": 1,
+    "imageName": "ghcr.io/justusepostgres/pg_lamina:17.11-packed-sort-5353ddc2@sha256:498b1b631162d126d67da2ec6cc7a2076acd3d5d079fdc4e7797fe8ba3751ffa",
+    "imagePullSecrets": [
+      {
+        "name": "registry-pull"
+      }
+    ],
+    "enableSuperuserAccess": false,
+    "resources": {
+      "requests": {
+        "cpu": "50m",
+        "memory": "512Mi"
+      },
+      "limits": {
+        "cpu": "1",
+        "memory": "2Gi"
+      }
+    },
+    "affinity": {
+      "nodeSelector": {
+        "kubernetes.io/hostname": "10.0.1.220"
+      }
+    },
+    "storage": {
+      "size": "50Gi"
+    },
+    "postgresql": {
+      "parameters": {
+        "shared_buffers": "128MB",
+        "max_connections": "30"
+      }
+    },
+    "bootstrap": {
+      "recovery": {
+        "source": "original",
+        "recoveryTarget": {
+          "backupID": "20261104T062425",
+          "targetName": "lamina_packed_before_later_v1"
+        }
+      }
+    },
+    "externalClusters": [
+      {
+        "name": "original",
+        "plugin": {
+          "name": "barman-cloud.cloudnative-pg.io",
+          "parameters": {
+            "barmanObjectName": "recovery-test",
+            "serverName": "pg-lamina"
+          }
+        }
+      }
+    ]
+  }
+}

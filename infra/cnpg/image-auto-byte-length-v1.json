@@ -1,0 +1,19 @@
+{
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-auto-byte-length-6c944a4a@sha256:b7b0322ab3a3ce995e3f9017e0918fefd7d8ce90b85443a85b53894067936d5c",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "runtime_user": "26",
+  "platform": "linux/arm64",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_lamina.so": "6c944a4ac2bee092480385534737696b29237a38bfac278fc34485423b800a52",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_lamina--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
+    "usr/share/postgresql/17/extension/pg_lamina.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
+  },
+  "candidate_sha256": "6c944a4ac2bee092480385534737696b29237a38bfac278fc34485423b800a52",
+  "registry_layer": "sha256:560ee2cfd131fadbf6801d8365c80cb9d6ccf4ed8dcc9a92d29da78eae576c25",
+  "uncompressed_layer_sha256": "56ad79a79cd193d19652edf1c9fccdf772d7a32cd52fdfcc116f91a8bffc0146",
+  "source_manifest_sha256": "d0debfc24b2a7e56a80e9f04f39246ae76d1809c21476ec3848e8eb53dd48e74",
+  "benchmark": "benchmarks/research/q28-automatic-length-projection-v1.json",
+  "benchmark_platform": "local Apple ARM64"
+}

@@ -1,0 +1,10 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata:
+  name: recovery-base-cache-reuse-v1
+  namespace: pg-lamina-cnpg-test
+spec:
+  cluster: {name: pg-lamina}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

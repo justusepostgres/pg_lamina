@@ -11,10 +11,10 @@ psql -X -v ON_ERROR_STOP=1 -d postgres <<SQL
 CREATE EXTENSION pg_lamina;
 CREATE TABLE smoke_source(id bigint, category text);
 INSERT INTO smoke_source VALUES (1, '\''a'\''), (2, '\''a'\''), (3, NULL);
-SELECT analytics.convert_table('\''smoke_source'\'', '\''smoke'\'');
+SELECT lamina.convert_table('\''smoke_source'\'', '\''smoke'\'');
 DO \$\$ BEGIN
   ASSERT to_regclass('\''smoke_source'\'') IS NULL;
-  ASSERT (SELECT q->>'\''n'\'' FROM analytics.query('\''SELECT count(*) AS n FROM smoke'\'') q) = '\''3'\'';
+  ASSERT (SELECT q->>'\''n'\'' FROM lamina.query('\''SELECT count(*) AS n FROM smoke'\'') q) = '\''3'\'';
 END \$\$;
 SQL
 '

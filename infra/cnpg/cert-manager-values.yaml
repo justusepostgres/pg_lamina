@@ -1,0 +1,26 @@
+# Temporary recovery-test dependency, chart v1.21.3.
+crds:
+  enabled: true
+nodeSelector:
+  kubernetes.io/hostname: '10.0.1.244'
+resources:
+  requests: {cpu: 5m, memory: 64Mi}
+  limits: {cpu: 200m, memory: 256Mi}
+webhook:
+  nodeSelector:
+    kubernetes.io/hostname: '10.0.1.244'
+  resources:
+    requests: {cpu: 5m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 128Mi}
+cainjector:
+  nodeSelector:
+    kubernetes.io/hostname: '10.0.1.244'
+  resources:
+    requests: {cpu: 5m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+startupapicheck:
+  nodeSelector:
+    kubernetes.io/hostname: '10.0.1.244'
+  resources:
+    requests: {cpu: 5m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 128Mi}

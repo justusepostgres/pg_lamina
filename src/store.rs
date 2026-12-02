@@ -17,6 +17,7 @@ pub enum Event {
     Read {
         table_id: i64,
         ordinal: i32,
+        count: i32,
         range: Range<u64>,
         reply: tokio::sync::oneshot::Sender<std::result::Result<Bytes, String>>,
     },
@@ -24,6 +25,14 @@ pub enum Event {
 }
 
 pub struct Execution {
+    pub execution_plan: Option<String>,
+    pub cache_usage: serde_json::Value,
+    pub packed_spill_sort: serde_json::Value,
+    pub condition_cache: serde_json::Value,
+    pub physical_plan_cache: serde_json::Value,
+    pub exact_top_count: serde_json::Value,
+    pub integer_prepass: serde_json::Value,
+    pub encoded_counts: serde_json::Value,
     pub rows: Vec<serde_json::Value>,
     pub phases_ms: serde_json::Map<String, serde_json::Value>,
     pub plan_cache_hit: bool,
@@ -34,8 +43,31 @@ pub struct Execution {
 
 #[derive(Debug)]
 pub struct PgStore {
-    pub segments: BTreeMap<Path, Segment>,
+    pub segments: std::sync::Arc<BTreeMap<Path, Segment>>,
     pub sender: Sender<Event>,
+}
+
+impl PgStore {
+    /// Read the same byte range from consecutive catalog ordinals, in ordinal order.
+    pub async fn read_ranges(
+        &self,
+        table_id: i64,
+        ordinal: i32,
+        count: i32,
+        range: Range<u64>,
+    ) -> Result<Bytes> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(Event::Read {
+                table_id,
+                ordinal,
+                count,
+                range,
+                reply,
+            })
+            .map_err(failure)?;
+        response.await.map_err(failure)?.map_err(failure)
+    }
 }
 
 impl fmt::Display for PgStore {
@@ -80,16 +112,8 @@ impl ObjectStore for PgStore {
                 .tail
                 .slice((range.start - tail_start) as usize..(range.end - tail_start) as usize)
         } else {
-            let (reply, response) = tokio::sync::oneshot::channel();
-            self.sender
-                .send(Event::Read {
-                    table_id: segment.table_id,
-                    ordinal: segment.ordinal,
-                    range: range.clone(),
-                    reply,
-                })
-                .map_err(failure)?;
-            response.await.map_err(failure)?.map_err(failure)?
+            self.read_ranges(segment.table_id, segment.ordinal, 1, range.clone())
+                .await?
         };
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream::once(async move { Ok(bytes) }).boxed()),

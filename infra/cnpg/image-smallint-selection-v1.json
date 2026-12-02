@@ -1,0 +1,19 @@
+{
+  "image": "ghcr.io/justusepostgres/pg_lamina:17.11-smallint-selection-a66445a4@sha256:ccbf659639f40d45736816841a93805262af0870e88f83893f33043c55f9160c",
+  "base_image": "ghcr.io/cloudnative-pg/postgresql:17.11-202610260819-standard-bookworm@sha256:7fa62ca10aa0b5537b198d82954c919509f31dc8c7b09c4815fad86a556967ee",
+  "runtime_user": "26",
+  "platform": "linux/arm64",
+  "files": {
+    "usr/lib/postgresql/17/lib/pg_lamina.so": "a66445a435d251c5e38f6c31efc5d6241b6b491d5c5f089c4064076beca9d7a5",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0--0.2.0.sql": "07fd84491daa11657b3789bcd1b68383fc0b3e7f1b50a85de21ff340c59f3641",
+    "usr/share/postgresql/17/extension/pg_lamina--0.1.0.sql": "c9e1a73e51031af952e96b29d361c4c159627975a49a027c553beadfaaa672fd",
+    "usr/share/postgresql/17/extension/pg_lamina--0.2.0.sql": "37d0bb607fbd4cd912e78373fd0812858eb751770227df4d42cf8d1013578fd3",
+    "usr/share/postgresql/17/extension/pg_lamina.control": "7368de95fa0c58ec250ff8878105706eda2fd09f9c2dd1a403c09742c600b2b2"
+  },
+  "candidate_sha256": "a66445a435d251c5e38f6c31efc5d6241b6b491d5c5f089c4064076beca9d7a5",
+  "registry_layer": "sha256:6ea42de2a1b5b8958d78259c616d4931df61ad0ab41fd6a80302debcb2c0726f",
+  "uncompressed_layer_sha256": "5ba683737cf696895c5cf6abd525ce64327168bb6dc3ff6b508c654c2bbbbc3e",
+  "source_digests_sha256": "e32f9e9365b5fcb58925d7fc26a254a4f280064cd71ffee9b94dd4b0d880062f",
+  "cnpg_wal_evidence": "benchmarks/cnpg/smallint-selection-wal-v1.json",
+  "scope": "Separately tagged candidate; Linux binary exercised in both existing CNPG instances. Full-width timing and suite validation queued."
+}
