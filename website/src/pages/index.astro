@@ -2,9 +2,9 @@
 import '../styles/landing.css';
 import { withBase } from '../utils/paths';
 import LandingNav from '../components/LandingNav.astro';
-import ColumnarHeroVisual from '../components/ColumnarHeroVisual.astro';
-import BenchmarkChart from '../components/BenchmarkChart.astro';
+import HeroSqlWindow from '../components/HeroSqlWindow.astro';
 import SqlShowcase from '../components/SqlShowcase.astro';
+import BenchmarkChart from '../components/BenchmarkChart.astro';
 import LandingFooter from '../components/LandingFooter.astro';
 
 const siteUrl = Astro.site ? Astro.site.toString().replace(/\/+$/, '') : 'https://justusepostgres.github.io';
@@ -13,14 +13,14 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
 ---
 
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>pg_lamina — Columnar analytics inside PostgreSQL</title>
     <meta
       name="description"
-      content="Convert PostgreSQL heap tables into transactional Parquet segments and run vectorized analytical SQL directly from your PostgreSQL connection via Apache DataFusion."
+      content="Transactional Parquet segments and vectorized SQL via Apache DataFusion inside PostgreSQL 17."
     />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="icon" type="image/svg+xml" href={withBase('/brand/pg-lamina-avatar.svg')} />
@@ -29,7 +29,7 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
     <meta property="og:title" content="pg_lamina — Columnar analytics inside PostgreSQL" />
     <meta
       property="og:description"
-      content="Transactional Parquet segments inside PostgreSQL 17 with Apache DataFusion vectorized execution."
+      content="Transactional Parquet segments and vectorized SQL via Apache DataFusion inside PostgreSQL 17."
     />
     <meta property="og:url" content={canonicalUrl} />
     <meta property="og:image" content={ogImage} />
@@ -48,207 +48,93 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
       (() => {
         try {
           const saved = localStorage.getItem('starlight-theme');
-          const theme = saved === 'light' || saved === 'dark' ? saved : 'dark';
+          const theme = saved === 'dark' || saved === 'light' ? saved : 'light';
           document.documentElement.dataset.theme = theme;
         } catch {
-          document.documentElement.dataset.theme = 'dark';
+          document.documentElement.dataset.theme = 'light';
         }
       })();
     </script>
   </head>
 
   <body>
-    <div class="page-backdrop" aria-hidden="true">
-      <div class="backdrop-grid"></div>
-      <div class="backdrop-glow"></div>
-    </div>
-
     <LandingNav />
 
-    <main>
-      <section class="hero">
-        <div class="container">
-          <div class="hero-pills">
-            <span class="pill">
-              <span class="pill-dot" aria-hidden="true"></span>
-              PostgreSQL 17 · Apache DataFusion · v0.2.0
-            </span>
-            <a
-              class="pill suite-pill"
-              href="https://github.com/justusepostgres"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <img
-                src={withBase('/brand/justusepostgres-symbol.svg')}
-                alt=""
-                width="16"
-                height="16"
-              />
-              justusepostgres suite
-            </a>
+    <main class="wrap bands">
+      <!-- Section 1: Clean, Centered First-Fold Hero -->
+      <section class="hero-band">
+        <div class="hero-eyebrow">
+          <img
+            src={withBase('/brand/pg-lamina-avatar.svg')}
+            alt=""
+            width="22"
+            height="22"
+          />
+          <span>pg_lamina</span>
+        </div>
+
+        <h1 class="hero-title">Columnar analytics inside PostgreSQL.</h1>
+
+        <p class="hero-sub">
+          Transactional Parquet segments and vectorized SQL via Apache DataFusion.
+        </p>
+
+        <div class="hero-actions">
+          <a class="pill-btn pill-coral" href={withBase('/docs/overview/')}>Read Docs</a>
+          <a class="pill-btn pill-tint" href={withBase('/docs/quick-start/')}>Quick Start</a>
+        </div>
+
+        <p class="hero-caption">PostgreSQL 17 · Linux amd64 &amp; arm64 · MIT License</p>
+
+        <HeroSqlWindow />
+      </section>
+
+      <!-- Section 2: Aave-Style 3-KPI Hairline Card -->
+      <section class="kpi-band" aria-label="ClickBench highlights" data-reveal>
+        <h2 class="kpi-heading">Verified on 100M-row ClickBench</h2>
+
+        <div class="kpi-grid">
+          <div class="kpi-cell">
+            <div class="kpi-num" data-count-to="41.17" data-decimals="2" data-suffix="s">41.17s</div>
+            <div class="kpi-label">Sum of 43 warm queries</div>
           </div>
 
-          <div class="hero-grid">
-            <div>
-              <h1 class="hero-title">
-                Columnar analytics, <span>natively inside PostgreSQL.</span>
-              </h1>
-              <p class="hero-sub">
-                Convert PostgreSQL heap tables into WAL-logged Parquet segments and run vectorized
-                analytical SQL via Apache DataFusion directly from your existing PostgreSQL
-                connection — zero ETL pipelines or external engines.
-              </p>
-
-              <div class="hero-actions">
-                <a class="btn btn-primary" href={withBase('/docs/overview/')}>
-                  Read the Docs →
-                </a>
-                <a class="btn btn-secondary" href={withBase('/docs/quick-start/')}>
-                  Quick Start
-                </a>
-                <a
-                  class="btn btn-ghost"
-                  href="https://github.com/justusepostgres/pg_lamina"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  GitHub ↗
-                </a>
-              </div>
-            </div>
-
-            <ColumnarHeroVisual />
+          <div class="kpi-cell">
+            <div class="kpi-num" data-count-to="27" data-decimals="0" data-suffix=" / 43">27 / 43</div>
+            <div class="kpi-label">Wins vs. ClickHouse</div>
           </div>
+
+          <div class="kpi-cell">
+            <div class="kpi-num">0</div>
+            <div class="kpi-label">External services required</div>
+          </div>
+        </div>
+
+        <div class="kpi-footer">
+          <a href={withBase('/docs/benchmarks/')}>Read full benchmark methodology →</a>
         </div>
       </section>
 
-      <section class="metrics-strip" aria-label="Key ClickBench metrics">
-        <div class="container">
-          <div class="metrics-grid" data-reveal>
-            <div class="metric-cell">
-              <div class="metric-value accent" data-count-to="41.17" data-decimals="2" data-suffix=" s">
-                41.17 s
-              </div>
-              <div class="metric-label">43 ClickBench warm queries (100M rows)</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-value" data-count-to="27" data-decimals="0" data-suffix=" / 43">
-                27 / 43
-              </div>
-              <div class="metric-label">Query wins vs. ClickHouse</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-value" data-count-to="43" data-decimals="0" data-suffix=" / 43">
-                43 / 43
-              </div>
-              <div class="metric-label">Query wins vs. TimescaleDB</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-value accent" data-count-to="0.422" data-decimals="3" data-suffix="×">
-                0.422×
-              </div>
-              <div class="metric-label">Median query time ratio vs. ClickHouse</div>
-            </div>
-            <div class="metric-cell">
-              <div class="metric-value">0</div>
-              <div class="metric-label">External databases or ETL services</div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="section" id="architecture">
-        <div class="container">
-          <div class="section-head" data-reveal>
-            <span class="eyebrow">Architecture</span>
-            <h2 class="section-title">Everything stays inside PostgreSQL</h2>
-            <p class="section-desc">
-              OLAP-class columnar storage and vectorized execution built around PostgreSQL’s own
-              transactions, storage, and operational tooling.
-            </p>
-          </div>
-
-          <div class="bento-grid">
-            <article class="bento-card" data-reveal>
-              <div class="bento-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
-                  <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"></path>
-                  <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"></path>
-                </svg>
-              </div>
-              <h3>Native PostgreSQL Storage &amp; Transactions</h3>
-              <p>
-                Parquet segments live directly in <code class="mono">lamina.segments</code>, so
-                conversions are atomic (<code class="mono">COMMIT</code> /{' '}
-                <code class="mono">ROLLBACK</code>), MVCC snapshot-isolated, WAL-logged, and
-                compatible with <code class="mono">pg_dump</code>, streaming replication, and
-                CloudNativePG failover/PITR.
-              </p>
-            </article>
-
-            <article class="bento-card" data-reveal>
-              <div class="bento-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                </svg>
-              </div>
-              <h3>Vectorized Execution via Apache DataFusion</h3>
-              <p>
-                Analytical queries execute on parallel Rust worker threads over Apache Arrow
-                batches, while the PostgreSQL backend services snapshot-consistent segment reads.
-              </p>
-            </article>
-
-            <article class="bento-card" data-reveal>
-              <div class="bento-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                </svg>
-              </div>
-              <h3>Certified Segment Summaries &amp; Caches</h3>
-              <p>
-                Optional conversion-time summaries — exact distinct counts, frequency heavy
-                hitters, ordered prefixes, grouped byte lengths, and Parquet Bloom filters — paired
-                with per-backend caches accelerate queries with automatic fallback to exact scans.
-              </p>
-            </article>
-
-            <article class="bento-card" data-reveal>
-              <div class="bento-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="2" y="3" width="20" height="14" rx="2"></rect>
-                  <path d="M8 21h8M12 17v4"></path>
-                </svg>
-              </div>
-              <h3>Zero External Infrastructure</h3>
-              <p>
-                Install the Ubuntu 24.04 prebuilt package (<code class="mono">amd64</code> &amp;{' '}
-                <code class="mono">arm64</code>) or deploy the multi-arch CloudNativePG container
-                image and query columnar tables from any PostgreSQL client.
-              </p>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <BenchmarkChart />
+      <!-- Section 3: High-Contrast Obsidian Dark Band -->
       <SqlShowcase />
-    </main>
 
-    <LandingFooter />
+      <!-- Section 4: Compact Benchmark & Quick Install Band -->
+      <BenchmarkChart />
+
+      <!-- Section 5: Soft-Tinted Rounded Footer -->
+      <LandingFooter />
+    </main>
 
     <script is:inline>
       (() => {
         const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-        // 1. Theme toggle synced with Starlight
+        // 1. Light/Dark theme toggle synced with Starlight
         const themeBtn = document.getElementById('theme-toggle');
         if (themeBtn) {
           themeBtn.addEventListener('click', () => {
-            const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-            const next = current === 'dark' ? 'light' : 'dark';
+            const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+            const next = current === 'light' ? 'dark' : 'light';
             document.documentElement.dataset.theme = next;
             try {
               localStorage.setItem('starlight-theme', next);
@@ -279,52 +165,22 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
               await navigator.clipboard.writeText(active.textContent || '');
               copyBtn.textContent = 'Copied';
               setTimeout(() => {
-                copyBtn.textContent = 'Copy SQL';
+                copyBtn.textContent = 'Copy';
               }, 1600);
             } catch {}
           });
         }
 
-        // 3. Benchmark mode switch & bar animations
-        let benchMode = 'warm';
-        let benchVisible = false;
-        const benchTabs = document.querySelectorAll('[data-bench-mode]');
+        // 3. Scroll reveal, KPI count-up, and benchmark bar fill
+        const revealEls = document.querySelectorAll('[data-reveal]');
         const benchFills = document.querySelectorAll('.bench-fill');
-        const rowTimescale = document.getElementById('bench-row-timescale');
-        const valLamina = document.getElementById('bench-val-lamina');
-        const noteLamina = document.getElementById('bench-note-lamina');
-        const subLamina = document.getElementById('bench-sub-lamina');
-        const valClickhouse = document.getElementById('bench-val-clickhouse');
 
-        function renderBars() {
-          const isWarm = benchMode === 'warm';
-          if (rowTimescale) rowTimescale.style.display = isWarm ? '' : 'none';
-          if (valLamina) valLamina.textContent = isWarm ? '41.17 s' : '86.96 s';
-          if (noteLamina) noteLamina.textContent = isWarm ? '0.422× median ratio' : '1.64× median ratio';
-          if (subLamina) {
-            subLamina.textContent = isWarm
-              ? '27 / 43 wins vs ClickHouse · 13.43 GB'
-              : 'OS page cache not reset · 43 queries';
-          }
-          if (valClickhouse) valClickhouse.textContent = isWarm ? '90.42 s' : '95.87 s';
-
+        function fillBars() {
           benchFills.forEach((fill) => {
-            const target = fill.getAttribute(isWarm ? 'data-width-warm' : 'data-width-first') || '0';
-            fill.style.width = benchVisible || reducedMotion ? `${target}%` : '0%';
+            const w = fill.getAttribute('data-width') || '0';
+            fill.style.width = `${w}%`;
           });
         }
-
-        benchTabs.forEach((tab) => {
-          tab.addEventListener('click', () => {
-            benchMode = tab.getAttribute('data-bench-mode') || 'warm';
-            benchTabs.forEach((t) => t.setAttribute('aria-selected', t === tab ? 'true' : 'false'));
-            renderBars();
-          });
-        });
-
-        // 4. IntersectionObserver for reveal, count-up, and bars
-        const revealEls = document.querySelectorAll('[data-reveal]');
-        const countEls = document.querySelectorAll('[data-count-to]');
 
         function animateCount(el) {
           if (el.dataset.counted === '1') return;
@@ -336,7 +192,7 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
             el.textContent = `${target.toFixed(decimals)}${suffix}`;
             return;
           }
-          const duration = 700;
+          const duration = 680;
           const start = performance.now();
           function tick(now) {
             const p = Math.min(1, (now - start) / duration);
@@ -349,17 +205,15 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
 
         if (reducedMotion || !('IntersectionObserver' in window)) {
           revealEls.forEach((el) => el.classList.add('revealed'));
-          benchVisible = true;
-          renderBars();
+          fillBars();
         } else {
           const observer = new IntersectionObserver(
             (entries) => {
               entries.forEach((entry) => {
                 if (!entry.isIntersecting) return;
                 entry.target.classList.add('revealed');
-                if (entry.target.querySelector && entry.target.querySelector('#bench-chart')) {
-                  benchVisible = true;
-                  renderBars();
+                if (entry.target.id === 'benchmarks' || entry.target.querySelector('#bench-chart')) {
+                  fillBars();
                 }
                 entry.target.querySelectorAll('[data-count-to]').forEach(animateCount);
                 observer.unobserve(entry.target);
@@ -369,9 +223,6 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
           );
 
           revealEls.forEach((el) => observer.observe(el));
-          countEls.forEach((el) => {
-            if (!el.closest('[data-reveal]')) observer.observe(el);
-          });
         }
       })();
     </script>
