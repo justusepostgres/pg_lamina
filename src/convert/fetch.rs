@@ -126,11 +126,11 @@ pub(super) fn next(
                             output.append_null();
                             continue;
                         }
-                        let ptr = datums[i].cast_mut_ptr();
+                        let ptr = datums[i].cast_mut_ptr::<pg_sys::varlena>();
                         // Arrow copies inline text immediately. For external or compressed
                         // text the owned conversion releases the detoasted allocation.
                         if unsafe {
-                            pgrx::varlena::varatt_is_1b_e(ptr) || pgrx::varlena::varatt_is_4b_c(ptr)
+                            pg_sys::VARATT_IS_EXTERNAL!(ptr) || pg_sys::VARATT_IS_COMPRESSED!(ptr)
                         } {
                             output.append_option(read!(String, i));
                         } else {
