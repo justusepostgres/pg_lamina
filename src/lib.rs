@@ -58,7 +58,7 @@ static STORAGE_COMPRESSION: GucSetting<StorageCompression> =
 static ROW_GROUP_ROWS: GucSetting<i32> = GucSetting::<i32>::new(131072);
 static PROFILE_EXECUTION: GucSetting<bool> = GucSetting::<bool>::new(false);
 static USE_FILE_ORDERING: GucSetting<bool> = GucSetting::<bool>::new(true);
-static PACKED_SPILL_SORT: GucSetting<bool> = GucSetting::<bool>::new(false);
+static PACKED_SPILL_SORT: GucSetting<bool> = GucSetting::<bool>::new(true);
 static ROW_GROUP_SCAN: GucSetting<bool> = GucSetting::<bool>::new(false);
 static DICTIONARY_LIMIT_KB: GucSetting<i32> = GucSetting::<i32>::new(1024);
 static DISTINCT_RUN_FILTER: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -118,22 +118,22 @@ static DECODED_SELECTION_CACHE_ENABLED: GucSetting<bool> = GucSetting::<bool>::n
 const DEFAULT_SELECTION_MB: i32 = 32;
 static ROW_SELECTION_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(DEFAULT_SELECTION_MB);
 static ROW_SELECTION_CACHE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(false);
-static TIMESTAMP_WINDOW: GucSetting<bool> = GucSetting::<bool>::new(false);
+static TIMESTAMP_WINDOW: GucSetting<bool> = GucSetting::<bool>::new(true);
 static LATE_MATERIALIZATION: GucSetting<bool> = GucSetting::<bool>::new(false);
 static PHYSICAL_PLAN_CACHE_ENTRIES: GucSetting<i32> = GucSetting::<i32>::new(1);
 static PHYSICAL_PLAN_CACHE: GucSetting<bool> = GucSetting::<bool>::new(false);
 static DICTIONARY_FILTER: GucSetting<bool> = GucSetting::<bool>::new(false);
-static DIRECT_STATISTICS: GucSetting<bool> = GucSetting::<bool>::new(false);
-static ENCODED_COUNTS: GucSetting<bool> = GucSetting::<bool>::new(false);
-static PARENT_BUCKET_TOPK: GucSetting<bool> = GucSetting::<bool>::new(false);
-static EXACT_TOP_COUNT: GucSetting<bool> = GucSetting::<bool>::new(false);
+static DIRECT_STATISTICS: GucSetting<bool> = GucSetting::<bool>::new(true);
+static ENCODED_COUNTS: GucSetting<bool> = GucSetting::<bool>::new(true);
+static PARENT_BUCKET_TOPK: GucSetting<bool> = GucSetting::<bool>::new(true);
+static EXACT_TOP_COUNT: GucSetting<bool> = GucSetting::<bool>::new(true);
 static INTEGER_PREPASS_CACHE: GucSetting<bool> = GucSetting::<bool>::new(false);
-static INTEGER_PREPASS: GucSetting<bool> = GucSetting::<bool>::new(false);
+static INTEGER_PREPASS: GucSetting<bool> = GucSetting::<bool>::new(true);
 static INTEGER_PREPASS_MIN_ROWS: GucSetting<i32> = GucSetting::<i32>::new(8_000_000);
 static PLAN_CACHE_ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 static PREPARED_READS: GucSetting<bool> = GucSetting::<bool>::new(true);
 static REGEX_REUSE: GucSetting<bool> = GucSetting::<bool>::new(true);
-static FAIR_SPILL_POOL: GucSetting<bool> = GucSetting::<bool>::new(false);
+static FAIR_SPILL_POOL: GucSetting<bool> = GucSetting::<bool>::new(true);
 static INGEST_BATCH_ROWS: GucSetting<i32> = GucSetting::<i32>::new(131_072);
 
 #[pg_guard]
@@ -141,7 +141,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.integer_prepass",
         c"Use exact integer-key admission before supported count/top-K aggregates",
-        c"Experimental and disabled by default; bound snapshot input, reserved key discovery, ordinary execution fallback.",
+        c"Enabled by default; bound snapshot input, reserved key discovery, ordinary execution fallback.",
         &INTEGER_PREPASS, GucContext::Userset, GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
@@ -169,13 +169,13 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.direct_statistics",
         c"Compute supported integer aggregates directly during decoding",
-        c"Experimental, disabled by default; requires encoded_counts. Uses snapshot-owned reads and bounded reservations.",
+        c"Enabled by default; requires encoded_counts. Uses snapshot-owned reads and bounded reservations.",
         &DIRECT_STATISTICS, GucContext::Userset, GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
         c"lamina.encoded_counts",
         c"Use encoded integer frequencies for supported COUNT and SUM aggregates",
-        c"Experimental, disabled by default. Snapshot-owned reads, query-pool reservations, ordinary execution fallback.",
+        c"Enabled by default. Snapshot-owned reads, query-pool reservations, ordinary execution fallback.",
         &ENCODED_COUNTS, GucContext::Userset, GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
@@ -197,7 +197,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.parent_bucket_topk",
         c"Count bounded buckets for multi-key top counts",
-        c"Experimental. Execute the original grouping if an excluded bucket could tie the cutoff.",
+        c"Enabled by default. Execute the original grouping if an excluded bucket could tie the cutoff.",
         &PARENT_BUCKET_TOPK,
         GucContext::Userset,
         GucFlags::default(),
@@ -205,7 +205,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.exact_top_count",
         c"Use certified two-pass execution for supported count/top-K plans",
-        c"Experimental and disabled by default; exact results or ordinary execution fallback under the same catalog snapshot.",
+        c"Enabled by default; exact results or ordinary execution fallback under the same catalog snapshot.",
         &EXACT_TOP_COUNT, GucContext::Userset, GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
@@ -521,7 +521,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.fair_spill_pool",
         c"Share execution memory fairly between spillable operators",
-        c"Experimental memory scheduling within lamina.memory_limit_mb.",
+        c"Enabled by default; fair memory scheduling within lamina.memory_limit_mb.",
         &FAIR_SPILL_POOL,
         GucContext::Userset,
         GucFlags::default(),
@@ -545,7 +545,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.packed_spill_sort",
         c"Pack fixed-width keys when sorting aggregate spills",
-        c"Experimental; reserves scratch memory and falls back to ordinary sorting when unsupported.",
+        c"Enabled by default; reserves scratch memory and falls back to ordinary sorting when unsupported.",
         &PACKED_SPILL_SORT, GucContext::Userset, GucFlags::default(),
     );
     GucRegistry::define_bool_guc(

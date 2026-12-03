@@ -2,7 +2,7 @@
 LOAD 'pg_lamina';
 BEGIN;
 DO $$ BEGIN
- ASSERT current_setting('lamina.exact_top_count')='off';
+ ASSERT current_setting('lamina.exact_top_count')='on';
 END $$;
 SET LOCAL lamina.memory_limit_mb=64;
 CREATE TABLE exact_count_source AS

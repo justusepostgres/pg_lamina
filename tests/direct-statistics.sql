@@ -1,6 +1,6 @@
 \set ON_ERROR_STOP on
 LOAD 'pg_lamina';
-DO $$ BEGIN ASSERT current_setting('lamina.direct_statistics')='off'; END $$;
+DO $$ BEGIN ASSERT current_setting('lamina.direct_statistics')='on'; END $$;
 BEGIN;
 CREATE TABLE direct_statistics_original AS
  SELECT CASE WHEN i%7=0 THEN NULL ELSE (i%23-7)::smallint END a,

@@ -47,7 +47,7 @@ try:
     setup.query('CREATE TABLE encoded_race_source_target AS TABLE encoded_race_source_a')
     for suffix in ['a','b','target']:setup.query(f"SELECT lamina.convert_table('encoded_race_source_{suffix}','encoded_race_{suffix}')")
     setup.query("DROP TABLE IF EXISTS encoded_race_source_a,encoded_race_source_b,encoded_race_source_target")
-    reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; SET lamina.physical_plan_cache=on; SET lamina.encoded_counts=on; SET lamina.exact_top_count=off; SET lamina.statistics_cache_mb=64")
+    reader.query("LOAD 'pg_lamina'; SET statement_timeout='30s'; SET lamina.physical_plan_cache=on; SET lamina.encoded_counts=on; SET lamina.direct_statistics=off; SET lamina.exact_top_count=off; SET lamina.statistics_cache_mb=64")
     reader.query('SET lamina.encoded_counts=off')
     expected={}
     for source in ['encoded_race_a','encoded_race_b']:

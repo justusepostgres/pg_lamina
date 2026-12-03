@@ -635,11 +635,7 @@ fn query_inner(sql: &str) -> Result<Output> {
     let metadata_bytes = catalog.footer_bytes_read;
     let has_deltas = catalog.has_deltas();
     let profile_execution = crate::PROFILE_EXECUTION.get();
-    if !has_deltas
-        && catalog.names.len() == 1
-        && !profile_execution
-        && !(crate::ENCODED_COUNTS.get() && crate::DIRECT_STATISTICS.get())
-    {
+    if !has_deltas && catalog.names.len() == 1 && !profile_execution {
         let table_name = &catalog.names[0];
         if let Some((schema_bytes, schema_hash)) = catalog.table_schemas.get(table_name) {
             let prefix = Path::from(table_name.as_str());
