@@ -42,6 +42,70 @@ pub(crate) fn store_segment(id: i64, ordinal: i32, data: Vec<u8>) -> Result<()> 
     Ok(())
 }
 
+pub(crate) fn store_segment_with_meta(
+    id: i64,
+    ordinal: i32,
+    data: Vec<u8>,
+    meta: &crate::segment_meta::SegmentMeta,
+) -> Result<()> {
+    Spi::connect_mut(|client| {
+        client
+            .update(
+                "INSERT INTO lamina.segments(table_id, ordinal, data, byte_size, row_count, footer_len, schema_hash, zone_map, footer) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                None,
+                &[
+                    id.into(),
+                    ordinal.into(),
+                    data.into(),
+                    meta.byte_size.into(),
+                    meta.row_count.into(),
+                    meta.footer_len.into(),
+                    meta.schema_hash.into(),
+                    meta.zone_map.as_slice().into(),
+                    meta.footer.as_slice().into(),
+                ],
+            )
+            .map(|_| ())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn store_segment_for_schema(
+    id: i64,
+    ordinal: i32,
+    data: Vec<u8>,
+    schema: &Schema,
+    schema_hash: i64,
+    persist_meta: bool,
+) -> Result<()> {
+    if persist_meta {
+        let meta = crate::segment_meta::extract_segment_meta(&data, schema, schema_hash)?;
+        store_segment_with_meta(id, ordinal, data, &meta)
+    } else {
+        store_segment(id, ordinal, data)
+    }
+}
+
+pub(crate) fn update_table_schema_meta(id: i64, schema: &Schema) -> Result<i64> {
+    let (schema_bytes, schema_hash) = crate::segment_meta::encode_parquet_schema(schema)?;
+    if schema::has_v030_segment_meta_columns()? {
+        Spi::connect_mut(|client| {
+            client
+                .update(
+                    "UPDATE lamina.tables SET parquet_schema = $1, schema_hash = $2 WHERE id = $3",
+                    None,
+                    &[
+                        schema_bytes.as_slice().into(),
+                        schema_hash.into(),
+                        id.into(),
+                    ],
+                )
+                .map(|_| ())
+        })?;
+    }
+    Ok(schema_hash)
+}
+
 pub(crate) fn generate_integer_tokens(count: usize) -> Result<Vec<[u8; 32]>> {
     let mut tokens = Vec::with_capacity(count);
     for _ in 0..count {
@@ -168,6 +232,8 @@ pub(crate) fn stream_source_into_pipeline(
             .detach_into_name())
     })?;
 
+    let persist_meta = schema::has_v030_segment_meta_columns()?;
+    let (_, schema_hash) = crate::segment_meta::encode_parquet_schema(pipeline.schema())?;
     loop {
         pgrx::check_for_interrupts();
         // A fresh SPI session per fetch frees PostgreSQL's batch allocations.
@@ -188,7 +254,7 @@ pub(crate) fn stream_source_into_pipeline(
             crate::byte_lengths::append(&batch, schema.clone(), &target.length_indices)?
         };
         pipeline.push_batch(batch, &mut |ordinal, bytes| {
-            store_segment(table_id, ordinal, bytes)
+            store_segment_for_schema(table_id, ordinal, bytes, &schema, schema_hash, persist_meta)
         })?;
     }
     Ok(())
@@ -252,9 +318,21 @@ pub fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> 
     )?;
 
     let id = insert_table_row(destination, &inspected, sort_keys, &config)?;
+    let pipeline_schema = pipeline.schema().clone();
+    let persist_meta = schema::has_v030_segment_meta_columns()?;
+    let schema_hash = update_table_schema_meta(id, &pipeline_schema)?;
     stream_source_into_pipeline(id, &inspected, &target, &mut pipeline)?;
 
-    let total = pipeline.finish(&mut |ordinal, bytes| store_segment(id, ordinal, bytes))?;
+    let total = pipeline.finish(&mut |ordinal, bytes| {
+        store_segment_for_schema(
+            id,
+            ordinal,
+            bytes,
+            &pipeline_schema,
+            schema_hash,
+            persist_meta,
+        )
+    })?;
     Spi::run_with_args(
         "UPDATE lamina.tables SET row_count=$1 WHERE id=$2",
         &[total.into(), id.into()],

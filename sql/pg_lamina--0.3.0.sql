@@ -12,12 +12,20 @@ CREATE TABLE lamina.tables (
     source_schema jsonb,
     config jsonb,
     source_relid oid,
-    delta_table text
+    delta_table text,
+    parquet_schema bytea,
+    schema_hash bigint
 );
 CREATE TABLE lamina.segments (
     table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
     ordinal integer NOT NULL,
     data bytea NOT NULL,
+    byte_size bigint,
+    row_count bigint,
+    footer_len integer,
+    schema_hash bigint,
+    zone_map bytea,
+    footer bytea,
     PRIMARY KEY (table_id, ordinal)
 );
 -- Parquet already compresses its payload. Avoid a second TOAST compression pass.
@@ -84,3 +92,25 @@ REVOKE ALL ON FUNCTION lamina._cleanup_table_trigger() FROM PUBLIC;
 CREATE TRIGGER _lamina_tables_cleanup
 AFTER DELETE ON lamina.tables
 FOR EACH ROW EXECUTE FUNCTION lamina._cleanup_table_trigger();
+
+CREATE FUNCTION lamina._invalidate_segment_meta_trigger()
+RETURNS trigger AS $$
+BEGIN
+    IF NEW.schema_hash IS NOT DISTINCT FROM OLD.schema_hash
+       AND NEW.zone_map IS NOT DISTINCT FROM OLD.zone_map
+       AND NEW.footer IS NOT DISTINCT FROM OLD.footer THEN
+        NEW.byte_size := NULL;
+        NEW.row_count := NULL;
+        NEW.footer_len := NULL;
+        NEW.schema_hash := NULL;
+        NEW.zone_map := NULL;
+        NEW.footer := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+REVOKE ALL ON FUNCTION lamina._invalidate_segment_meta_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_segments_invalidate_meta
+BEFORE UPDATE OF data ON lamina.segments
+FOR EACH ROW EXECUTE FUNCTION lamina._invalidate_segment_meta_trigger();

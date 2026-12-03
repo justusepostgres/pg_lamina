@@ -368,8 +368,12 @@ where
             )
             .into());
         }
-        let meta = decode_segment_metadata_with_reader(segment, &mut read_range)?;
-        let seg_rows = meta.file_metadata().num_rows();
+        let seg_rows = if let Some(rows) = segment.row_count {
+            rows
+        } else {
+            let meta = decode_segment_metadata_with_reader(segment, &mut read_range)?;
+            meta.file_metadata().num_rows()
+        };
         if seg_rows < 0 {
             return Err("invalid negative segment row count in Parquet footer".into());
         }
@@ -826,8 +830,18 @@ pub fn compact(destination: &str) -> Result<i64> {
             true,
         )?;
         let table_id = spec.table.id;
+        let pipeline_schema = pipeline.schema().clone();
+        let persist_meta = schema::has_v030_segment_meta_columns()?;
+        let schema_hash = convert::update_table_schema_meta(table_id, &pipeline_schema)?;
         let written = pipeline.finish(&mut |ordinal, bytes| {
-            convert::store_segment(table_id, -1_i32 - ordinal, bytes)
+            convert::store_segment_for_schema(
+                table_id,
+                -1_i32 - ordinal,
+                bytes,
+                &pipeline_schema,
+                schema_hash,
+                persist_meta,
+            )
         })?;
         if written != 0 {
             return Err(
@@ -917,6 +931,29 @@ pub fn compact(destination: &str) -> Result<i64> {
                         .map_err(|e| e.to_string());
                     let _ = reply.send(result);
                 }
+                Ok(Event::ReadFooter {
+                    table_id,
+                    ordinal,
+                    reply,
+                }) => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = engine::read_footer(table_id, ordinal).map_err(|e| e.to_string());
+                    let _ = reply.send(result);
+                }
+                Ok(Event::ReadFootersBatch {
+                    table_id,
+                    ordinals,
+                    reply,
+                }) => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result =
+                        engine::read_footers_batch(table_id, &ordinals).map_err(|e| e.to_string());
+                    let _ = reply.send(result);
+                }
                 Ok(Event::CompactBatch { .. } | Event::CompactComplete(_)) => {
                     unreachable!("sampling pass does not emit compaction batches");
                 }
@@ -989,6 +1026,8 @@ pub fn compact(destination: &str) -> Result<i64> {
         let _ = complete_sender.send(Event::CompactComplete(result));
     });
 
+    let persist_meta = schema::has_v030_segment_meta_columns()?;
+    let schema_hash = convert::update_table_schema_meta(table_id, &batch_schema)?;
     let mut runtime_opt = Some(runtime);
     let mut task = Some(AbortOnDrop(handle));
     loop {
@@ -1008,10 +1047,40 @@ pub fn compact(destination: &str) -> Result<i64> {
                     engine::read_range(table_id, ordinal, count, range).map_err(|e| e.to_string());
                 let _ = reply.send(result);
             }
+            Ok(Event::ReadFooter {
+                table_id,
+                ordinal,
+                reply,
+            }) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = engine::read_footer(table_id, ordinal).map_err(|e| e.to_string());
+                let _ = reply.send(result);
+            }
+            Ok(Event::ReadFootersBatch {
+                table_id,
+                ordinals,
+                reply,
+            }) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result =
+                    engine::read_footers_batch(table_id, &ordinals).map_err(|e| e.to_string());
+                let _ = reply.send(result);
+            }
             Ok(Event::CompactBatch { batch, ack }) => {
                 let aligned = RecordBatch::try_new(batch_schema.clone(), batch.columns().to_vec())?;
                 pipeline.push_batch(aligned, &mut |ordinal, bytes| {
-                    convert::store_segment(table_id, -1_i32 - ordinal, bytes)
+                    convert::store_segment_for_schema(
+                        table_id,
+                        -1_i32 - ordinal,
+                        bytes,
+                        &batch_schema,
+                        schema_hash,
+                        persist_meta,
+                    )
                 })?;
                 let _ = ack.send(());
             }
@@ -1030,8 +1099,16 @@ pub fn compact(destination: &str) -> Result<i64> {
     drop(task.take());
     drop(runtime_opt.take());
 
-    let written = pipeline
-        .finish(&mut |ordinal, bytes| convert::store_segment(table_id, -1_i32 - ordinal, bytes))?;
+    let written = pipeline.finish(&mut |ordinal, bytes| {
+        convert::store_segment_for_schema(
+            table_id,
+            -1_i32 - ordinal,
+            bytes,
+            &batch_schema,
+            schema_hash,
+            persist_meta,
+        )
+    })?;
     if written != pre_compaction_total_rows {
         return Err(format!(
             "compaction row count mismatch: expected {pre_compaction_total_rows}, wrote {written}"
@@ -1679,6 +1756,10 @@ mod tests {
                         version: None,
                     },
                     tail: bytes,
+                    row_count: None,
+                    footer_len: None,
+                    schema_hash: None,
+                    zone_map: None,
                 },
             );
         }
@@ -1755,6 +1836,10 @@ mod tests {
                         version: None,
                     },
                     tail: bytes,
+                    row_count: None,
+                    footer_len: None,
+                    schema_hash: None,
+                    zone_map: None,
                 },
             );
         }

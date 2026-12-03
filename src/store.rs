@@ -11,6 +11,10 @@ pub struct Segment {
     pub ordinal: i32,
     pub meta: ObjectMeta,
     pub tail: Bytes,
+    pub row_count: Option<i64>,
+    pub footer_len: Option<u32>,
+    pub schema_hash: Option<i64>,
+    pub zone_map: Option<Bytes>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -21,6 +25,16 @@ pub enum Event {
         count: i32,
         range: Range<u64>,
         reply: tokio::sync::oneshot::Sender<std::result::Result<Bytes, String>>,
+    },
+    ReadFooter {
+        table_id: i64,
+        ordinal: i32,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<Option<Bytes>, String>>,
+    },
+    ReadFootersBatch {
+        table_id: i64,
+        ordinals: Vec<i32>,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<Vec<(i32, Bytes)>, String>>,
     },
     CompactBatch {
         batch: datafusion::arrow::record_batch::RecordBatch,
@@ -163,6 +177,36 @@ impl PgStore {
             .map_err(failure)?;
         response.await.map_err(failure)?.map_err(failure)
     }
+
+    /// Read the persisted Parquet footer bytes for a single segment.
+    pub async fn read_footer(&self, table_id: i64, ordinal: i32) -> Result<Option<Bytes>> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(Event::ReadFooter {
+                table_id,
+                ordinal,
+                reply,
+            })
+            .map_err(failure)?;
+        response.await.map_err(failure)?.map_err(failure)
+    }
+
+    /// Batch-read persisted Parquet footers for a set of ordinals in one SPI query.
+    pub async fn read_footers_batch(
+        &self,
+        table_id: i64,
+        ordinals: Vec<i32>,
+    ) -> Result<Vec<(i32, Bytes)>> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(Event::ReadFootersBatch {
+                table_id,
+                ordinals,
+                reply,
+            })
+            .map_err(failure)?;
+        response.await.map_err(failure)?.map_err(failure)
+    }
 }
 
 impl fmt::Display for PgStore {
@@ -206,6 +250,30 @@ impl ObjectStore for PgStore {
             segment
                 .tail
                 .slice((range.start - tail_start) as usize..(range.end - tail_start) as usize)
+        } else if let Some(flen) = segment.footer_len {
+            let footer_total = u64::from(flen).saturating_add(8);
+            let footer_start = segment.meta.size.saturating_sub(footer_total);
+            if segment.meta.size >= footer_total && range.start >= footer_start {
+                if let Some(footer_bytes) =
+                    self.read_footer(segment.table_id, segment.ordinal).await?
+                {
+                    if footer_bytes.len() as u64 == footer_total {
+                        footer_bytes.slice(
+                            (range.start - footer_start) as usize
+                                ..(range.end - footer_start) as usize,
+                        )
+                    } else {
+                        self.read_ranges(segment.table_id, segment.ordinal, 1, range.clone())
+                            .await?
+                    }
+                } else {
+                    self.read_ranges(segment.table_id, segment.ordinal, 1, range.clone())
+                        .await?
+                }
+            } else {
+                self.read_ranges(segment.table_id, segment.ordinal, 1, range.clone())
+                    .await?
+            }
         } else {
             self.read_ranges(segment.table_id, segment.ordinal, 1, range.clone())
                 .await?
