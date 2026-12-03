@@ -23,7 +23,7 @@ expect_four() {
 
 expect_sorted() {
   local result
-  result=$("${PSQL[@]}" -c "SELECT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM sorted_events') q)='600000' AND (SELECT string_agg(q->>'plan',' ') LIKE '%SortPreservingMergeExec:%' AND string_agg(q->>'plan',' ') NOT LIKE '%SortExec:%' FROM lamina.query('EXPLAIN SELECT k,label FROM sorted_events ORDER BY k ASC NULLS LAST,label ASC NULLS LAST LIMIT 10') q)")
+  result=$("${PSQL[@]}" -c "SELECT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM sorted_events') q)='600000' AND (SELECT (lamina.profile_query('SELECT count(*) AS n FROM sorted_events')->>'read_requests')::bigint = 0) AND (SELECT string_agg(q->>'plan',' ') LIKE '%SortPreservingMergeExec:%' AND string_agg(q->>'plan',' ') NOT LIKE '%SortExec:%' FROM lamina.query('EXPLAIN SELECT k,label FROM sorted_events ORDER BY k ASC NULLS LAST,label ASC NULLS LAST LIMIT 10') q)")
   [[ "$result" == t ]] || { echo "Sorted metadata did not survive recovery" >&2; exit 1; }
 }
 

@@ -591,6 +591,9 @@ fn coerce_batch_to_schema(
     Ok(RecordBatch::try_new(target_schema.clone(), columns)?)
 }
 
+type EncodedSegment = (i32, i64, Vec<u8>, SegmentMeta);
+
+#[allow(clippy::too_many_arguments)]
 fn encode_single_segment(
     ordinal: i32,
     chunks: Vec<RecordBatch>,
@@ -600,7 +603,7 @@ fn encode_single_segment(
     vocabs: SummaryVocabularies,
     text_run_token: Option<[u8; 16]>,
     schema_hash: i64,
-) -> std::result::Result<(i32, i64, Vec<u8>, SegmentMeta), AsyncError> {
+) -> std::result::Result<EncodedSegment, AsyncError> {
     let mut pipeline = SegmentWriterPipeline::new(
         parquet_schema,
         &config,
@@ -950,9 +953,7 @@ pub fn ingest_file(
                 let mut current_batches: Vec<RecordBatch> = Vec::new();
                 let mut current_rows: usize = 0;
                 let mut in_flight: VecDeque<
-                    tokio::task::JoinHandle<
-                        std::result::Result<(i32, i64, Vec<u8>, SegmentMeta), AsyncError>,
-                    >,
+                    tokio::task::JoinHandle<std::result::Result<EncodedSegment, AsyncError>>,
                 > = VecDeque::new();
 
                 while let Some(batch) = stream.next().await {
