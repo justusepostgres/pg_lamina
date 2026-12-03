@@ -5,6 +5,7 @@ mod compact;
 mod condition_cache;
 mod convert;
 mod dictionary_filter;
+mod direct_ingest;
 mod encoded_counts;
 mod engine;
 mod frequency;
@@ -703,6 +704,92 @@ fn detach_staging_table(source: pg_sys::Oid, destination: &str) {
 fn flush_table(destination: &str) -> i64 {
     require_superuser();
     ingest::flush_table(destination).unwrap_or_else(|e| error!("flush failed: {e}"))
+}
+
+fn parse_optional_sort_keys(sort_keys: Option<Vec<Option<String>>>) -> Vec<String> {
+    match sort_keys {
+        None => Vec::new(),
+        Some(keys) => keys
+            .into_iter()
+            .map(|k| k.unwrap_or_else(|| error!("sort keys cannot contain NULL")))
+            .collect(),
+    }
+}
+
+#[pg_extern]
+fn ingest_parquet(
+    path: Option<&str>,
+    destination: Option<&str>,
+    sort_keys: Option<Vec<Option<String>>>,
+    schema_table: Option<pg_sys::Oid>,
+) -> i64 {
+    require_superuser();
+    let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
+    let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
+    let keys = parse_optional_sort_keys(sort_keys);
+    direct_ingest::ingest_file(
+        path,
+        destination,
+        &keys,
+        schema_table,
+        direct_ingest::IngestFormat::Parquet,
+    )
+    .unwrap_or_else(|e| error!("direct parquet ingest failed: {e}"))
+}
+
+#[pg_extern]
+fn ingest_csv(
+    path: Option<&str>,
+    destination: Option<&str>,
+    sort_keys: Option<Vec<Option<String>>>,
+    schema_table: Option<pg_sys::Oid>,
+    has_header: Option<bool>,
+    delimiter: Option<&str>,
+) -> i64 {
+    require_superuser();
+    let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
+    let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
+    let keys = parse_optional_sort_keys(sort_keys);
+    let has_header = has_header.unwrap_or(true);
+    let delim_str = delimiter.unwrap_or(",");
+    let delim_bytes = delim_str.as_bytes();
+    if delim_bytes.len() != 1 || !delim_bytes[0].is_ascii() {
+        error!("delimiter must be a single ASCII character");
+    }
+    direct_ingest::ingest_file(
+        path,
+        destination,
+        &keys,
+        schema_table,
+        direct_ingest::IngestFormat::Csv {
+            has_header,
+            delimiter: delim_bytes[0],
+        },
+    )
+    .unwrap_or_else(|e| error!("direct csv ingest failed: {e}"))
+}
+
+#[pg_extern]
+fn ingest_tsv(
+    path: Option<&str>,
+    destination: Option<&str>,
+    sort_keys: Option<Vec<Option<String>>>,
+    schema_table: Option<pg_sys::Oid>,
+    has_header: Option<bool>,
+) -> i64 {
+    require_superuser();
+    let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
+    let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
+    let keys = parse_optional_sort_keys(sort_keys);
+    let has_header = has_header.unwrap_or(false);
+    direct_ingest::ingest_file(
+        path,
+        destination,
+        &keys,
+        schema_table,
+        direct_ingest::IngestFormat::Tsv { has_header },
+    )
+    .unwrap_or_else(|e| error!("direct tsv ingest failed: {e}"))
 }
 
 #[pg_trigger]

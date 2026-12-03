@@ -249,6 +249,61 @@ pub(crate) fn lock_and_inspect_source(source: pg_sys::Oid) -> Result<InspectedSo
     })
 }
 
+/// Inspect a PostgreSQL relation's column names and types as a read-only schema
+/// template (using `ACCESS SHARE` lock, without reading any heap rows).
+pub(crate) fn inspect_schema_template(source: pg_sys::Oid) -> Result<InspectedSource> {
+    let source_oid = source.to_u32();
+    let source_name = Spi::get_one::<String>(&format!(
+        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid={source_oid} AND n.nspname NOT IN ('lamina','pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
+    ))?.ok_or("schema_table does not exist or is in a reserved schema")?;
+
+    Spi::run(&format!("LOCK TABLE {source_name} IN ACCESS SHARE MODE"))?;
+    let valid_kind = Spi::get_one::<bool>(&format!(
+        "SELECT c.relkind IN ('r','p','v','m','f') FROM pg_catalog.pg_class c WHERE c.oid={source_oid}"
+    ))?
+    .unwrap_or(false);
+    if !valid_kind {
+        return Err(
+            "schema_table must be a table, partitioned table, view, or foreign table".into(),
+        );
+    }
+
+    let columns: Vec<SourceColumn> = Spi::connect(|client| -> Result<_> {
+        let rows = client.select(
+            &format!(
+                "SELECT attname::text, atttypid::bigint FROM pg_catalog.pg_attribute WHERE attrelid={source_oid} AND attnum>0 AND NOT attisdropped ORDER BY attnum"
+            ),
+            None,
+            &[],
+        )?;
+        rows.map(|row| {
+            let name = row.get::<String>(1)?.ok_or("missing column name")?;
+            let oid = row.get::<i64>(2)?.ok_or("missing type OID")?;
+            let type_oid = u32::try_from(oid).map_err(|_| "invalid type OID")?;
+            let dt = field_type(type_oid)?;
+            Ok(SourceColumn {
+                name,
+                type_oid,
+                arrow_type: arrow_type_name(&dt)?.to_owned(),
+            })
+        })
+        .collect()
+    })?;
+    if columns.is_empty() {
+        return Err("zero-column schema_table is unsupported".into());
+    }
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|c| Ok(Field::new(&c.name, field_type(c.type_oid)?, true)))
+        .collect::<Result<_>>()?;
+    Ok(InspectedSource {
+        oid: source,
+        qualified_name: source_name,
+        columns,
+        arrow_schema: Arc::new(Schema::new(fields)),
+    })
+}
+
 pub(crate) fn has_v030_catalog_columns() -> Result<bool> {
     Ok(Spi::get_one::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('lamina.tables') AND attname = 'source_schema' AND NOT attisdropped)",
