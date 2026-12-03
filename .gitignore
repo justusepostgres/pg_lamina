@@ -49,6 +49,7 @@ __pycache__/
 !/scripts/test-append-concurrency.py
 !/scripts/test-compact-concurrency.py
 !/scripts/test-hybrid-concurrency.py
+!/scripts/test-direct-ingest.py
 !/scripts/clickbench_aligned.py
 !/vendor/production-patches.json
 

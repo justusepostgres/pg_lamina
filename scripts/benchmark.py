@@ -12,7 +12,12 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PG_BIN = Path(os.environ.get("PG_BIN", "/opt/homebrew/opt/postgresql@17/bin"))
-ENV = dict(os.environ, PGHOST=str(ROOT / ".local/socket"), PGPORT="55437", PGUSER="postgres")
+ENV = dict(
+    os.environ,
+    PGHOST=os.environ.get("PGHOST", str(ROOT / ".local/socket")),
+    PGPORT=os.environ.get("PGPORT", "55437"),
+    PGUSER=os.environ.get("PGUSER", "postgres"),
+)
 
 
 def sql(query):
