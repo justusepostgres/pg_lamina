@@ -77,3 +77,36 @@ REVOKE ALL ON FUNCTION lamina._invalidate_segment_meta_trigger() FROM PUBLIC;
 CREATE TRIGGER _lamina_segments_invalidate_meta
 BEFORE UPDATE OF data ON lamina.segments
 FOR EACH ROW EXECUTE FUNCTION lamina._invalidate_segment_meta_trigger();
+
+CREATE FUNCTION lamina.ingest_parquet(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_parquet_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_parquet(text, text, text[], regclass) FROM PUBLIC;
+
+CREATE FUNCTION lamina.ingest_csv(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL,
+    has_header boolean DEFAULT true,
+    delimiter text DEFAULT ','
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_csv_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_csv(text, text, text[], regclass, boolean, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.ingest_tsv(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL,
+    has_header boolean DEFAULT false
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_tsv_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_tsv(text, text, text[], regclass, boolean) FROM PUBLIC;

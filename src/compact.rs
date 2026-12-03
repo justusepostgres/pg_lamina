@@ -60,14 +60,14 @@ impl Drop for AbortOnDrop {
 
 /// Bounded O(1)-memory Misra-Gries heavy-hitter tracker for exact vocabulary keys.
 #[derive(Debug)]
-struct HeavyHitters<K: Eq + Hash> {
+pub(crate) struct HeavyHitters<K: Eq + Hash> {
     counts: HashMap<K, u64, ahash::RandomState>,
     capacity: usize,
     decrements: u64,
 }
 
 impl<K: Eq + Hash + Ord> HeavyHitters<K> {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         let mut counts = HashMap::with_hasher(ahash::RandomState::new());
         counts.reserve(cap);
@@ -78,7 +78,7 @@ impl<K: Eq + Hash + Ord> HeavyHitters<K> {
         }
     }
 
-    fn observe(&mut self, key: K) {
+    pub(crate) fn observe(&mut self, key: K) {
         if let Some(count) = self.counts.get_mut(&key) {
             *count += 1;
         } else if self.counts.len() < self.capacity {
@@ -92,11 +92,11 @@ impl<K: Eq + Hash + Ord> HeavyHitters<K> {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.counts.is_empty()
     }
 
-    fn into_top_k(self, k: usize) -> Vec<K> {
+    pub(crate) fn into_top_k(self, k: usize) -> Vec<K> {
         let mut entries: Vec<(K, u64)> = self.counts.into_iter().collect();
         entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         entries.truncate(k);
@@ -422,14 +422,14 @@ const MIN_SPILL_RESERVATION_BYTES: usize = 64 * 1024;
 const MIN_MEMORY_FOR_BATCH_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CompactionTuning {
-    target_partitions: usize,
-    batch_size: usize,
-    sort_spill_reservation_bytes: usize,
-    sort_in_place_threshold_bytes: usize,
+pub(crate) struct CompactionTuning {
+    pub(crate) target_partitions: usize,
+    pub(crate) batch_size: usize,
+    pub(crate) sort_spill_reservation_bytes: usize,
+    pub(crate) sort_in_place_threshold_bytes: usize,
 }
 
-fn compaction_execution_tuning(
+pub(crate) fn compaction_execution_tuning(
     memory_limit_bytes: usize,
     workers: usize,
     batch_size: usize,
