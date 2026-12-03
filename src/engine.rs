@@ -13,9 +13,9 @@ use datafusion::{
     },
     execution::{
         cache::{
-            cache_manager::{CacheManagerConfig, CachedFileMetadataEntry},
+            cache_manager::{CacheManagerConfig, CachedFileMetadata, CachedFileMetadataEntry},
             default_cache::DefaultCache,
-            Cache,
+            Cache, SchemaFingerprint, TableScopedPath,
         },
         context::SQLOptions,
         memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool},
@@ -96,6 +96,7 @@ struct QueryCaches {
     extrema: Arc<crate::encoded_counts::ExtremaCache>,
     ordered_prefix: Arc<crate::ordered_prefix::Cache>,
     integer_keys: Arc<crate::int_top_count::Cache>,
+    fast_path_key: Arc<std::sync::Mutex<Option<String>>>,
 }
 impl QueryCaches {
     fn usage(&self) -> Value {
@@ -131,6 +132,7 @@ impl Default for QueryCaches {
             extrema: Arc::default(),
             ordered_prefix: Arc::default(),
             integer_keys: crate::int_top_count::new_cache(),
+            fast_path_key: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -201,6 +203,7 @@ pub struct Catalog {
     signature: Arc<CatalogSignature>,
     footer_bytes_read: u64,
     deltas: Arc<BTreeMap<String, DeltaData>>,
+    table_schemas: Arc<BTreeMap<String, (Bytes, i64)>>,
 }
 
 impl Catalog {
@@ -215,6 +218,7 @@ impl Catalog {
             signature: self.signature.clone(),
             footer_bytes_read: self.footer_bytes_read,
             deltas: Arc::default(),
+            table_schemas: self.table_schemas.clone(),
         }
     }
 }
@@ -406,9 +410,18 @@ fn read_catalog(
     previous: Option<&CatalogSignature>,
     load_deltas: bool,
 ) -> Result<Option<Catalog>> {
+    let has_v3_meta =
+        crate::prepared_reads::select(client, crate::prepared_reads::Read::HasSegmentMeta, &[])?
+            .first()
+            .get_one::<bool>()?
+            .unwrap_or(false);
     let rows = crate::prepared_reads::select(
         client,
-        crate::prepared_reads::Read::Catalog,
+        if has_v3_meta {
+            crate::prepared_reads::Read::CatalogV3
+        } else {
+            crate::prepared_reads::Read::Catalog
+        },
         &[names.to_vec().into(), previous.is_none().into()],
     )?;
     let mut table_names = Vec::new();
@@ -416,6 +429,7 @@ fn read_catalog(
     let mut signature = Vec::with_capacity(rows.len());
     let mut footer_bytes_read = 0;
     let mut delta_candidates = BTreeMap::new();
+    let mut table_schemas: BTreeMap<String, (Bytes, i64)> = BTreeMap::new();
     for row in rows {
         pgrx::check_for_interrupts();
         let name = row.get::<String>(1)?.ok_or("missing name")?;
@@ -440,6 +454,24 @@ fn read_catalog(
                 }
             }
         }
+        let (row_count, footer_len, seg_schema_hash, zone_map) = if has_v3_meta {
+            let row_count = row.get::<i64>(10)?;
+            let footer_len = row.get::<i32>(11)?.and_then(|v| u32::try_from(v).ok());
+            let seg_schema_hash = row.get::<i64>(12)?;
+            let zone_map = row.get::<Vec<u8>>(13)?.map(|bytes| {
+                footer_bytes_read += bytes.len() as u64;
+                Bytes::from(bytes)
+            });
+            if !table_schemas.contains_key(&name) {
+                if let (Some(ps), Some(sh)) = (row.get::<Vec<u8>>(14)?, row.get::<i64>(15)?) {
+                    footer_bytes_read += ps.len() as u64;
+                    table_schemas.insert(name.clone(), (Bytes::from(ps), sh));
+                }
+            }
+            (row_count, footer_len, seg_schema_hash, zone_map)
+        } else {
+            (None, None, None, None)
+        };
         let identity = SegmentIdentity {
             name: name.clone(),
             table_id,
@@ -450,6 +482,9 @@ fn read_catalog(
         let tail = if let Some(bytes) = row.get::<Vec<u8>>(5)? {
             footer_bytes_read += bytes.len() as u64;
             Bytes::from(bytes)
+        } else if footer_len.is_some() {
+            // Persisted v0.3.0 segment metadata avoids reading 8 KiB TOAST tails upfront.
+            Bytes::new()
         } else if let Some((_, tail)) = previous
             .and_then(|prior| prior.get(signature.len()))
             .filter(|(id, _)| id == &identity)
@@ -472,6 +507,10 @@ fn read_catalog(
                 table_id,
                 ordinal,
                 tail,
+                row_count,
+                footer_len,
+                schema_hash: seg_schema_hash,
+                zone_map,
                 meta: ObjectMeta {
                     location: path,
                     last_modified: std::time::UNIX_EPOCH.into(),
@@ -493,6 +532,7 @@ fn read_catalog(
         signature: Arc::new(signature),
         footer_bytes_read,
         deltas: Arc::new(deltas),
+        table_schemas: Arc::new(table_schemas),
     }))
 }
 
@@ -530,6 +570,41 @@ pub(crate) fn read_range(
     Ok(Bytes::from(data))
 }
 
+pub(crate) fn read_footer(table_id: i64, ordinal: i32) -> Result<Option<Bytes>> {
+    use crate::prepared_reads::{select, Read};
+    let data = Spi::connect(|client| {
+        let tuples = select(
+            client,
+            Read::SegmentFooter,
+            &[table_id.into(), ordinal.into()],
+        )?;
+        tuples.first().get_one::<Vec<u8>>()
+    })?;
+    Ok(data.map(Bytes::from))
+}
+
+pub(crate) fn read_footers_batch(table_id: i64, ordinals: &[i32]) -> Result<Vec<(i32, Bytes)>> {
+    use crate::prepared_reads::{select, Read};
+    if ordinals.is_empty() {
+        return Ok(Vec::new());
+    }
+    Spi::connect(|client| -> Result<Vec<(i32, Bytes)>> {
+        let rows = select(
+            client,
+            Read::SegmentFootersBatch,
+            &[table_id.into(), ordinals.to_vec().into()],
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            pgrx::check_for_interrupts();
+            if let (Some(ord), Some(bytes)) = (row.get::<i32>(1)?, row.get::<Vec<u8>>(2)?) {
+                out.push((ord, Bytes::from(bytes)));
+            }
+        }
+        Ok(out)
+    })
+}
+
 pub fn query(sql: &str) -> Result<Output> {
     let started = Instant::now();
     // Keep this guard outside the query frame: the runtime must join workers
@@ -559,7 +634,77 @@ fn query_inner(sql: &str) -> Result<Output> {
     let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
     let metadata_bytes = catalog.footer_bytes_read;
     let has_deltas = catalog.has_deltas();
+    let profile_execution = crate::PROFILE_EXECUTION.get();
+    if !has_deltas
+        && catalog.names.len() == 1
+        && !profile_execution
+        && !(crate::ENCODED_COUNTS.get() && crate::DIRECT_STATISTICS.get())
+    {
+        let table_name = &catalog.names[0];
+        if let Some((schema_bytes, schema_hash)) = catalog.table_schemas.get(table_name) {
+            let prefix = Path::from(table_name.as_str());
+            let exec_started = Instant::now();
+            if let Some(rows) = crate::metadata_fast_path::try_evaluate(
+                sql,
+                table_name,
+                schema_bytes,
+                *schema_hash,
+                catalog
+                    .segments
+                    .iter()
+                    .filter(|(p, _)| p.prefix_match(&prefix).is_some())
+                    .map(|(_, s)| s),
+            ) {
+                let exec_ms = exec_started.elapsed().as_secs_f64() * 1000.0;
+                let plan_cache_hit = if crate::PLAN_CACHE_ENABLED.get() {
+                    let mut guard = metadata_cache
+                        .fast_path_key
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let hit = guard.as_deref() == Some(sql);
+                    if !hit {
+                        *guard = Some(sql.to_owned());
+                    }
+                    hit
+                } else {
+                    false
+                };
+                let mut phases_ms = serde_json::Map::new();
+                phases_ms.insert("catalog".into(), json!(catalog_ms));
+                phases_ms.insert("setup".into(), json!(0.0));
+                phases_ms.insert("logical_plan".into(), json!(0.0));
+                phases_ms.insert("physical_plan".into(), json!(0.0));
+                phases_ms.insert("execute".into(), json!(exec_ms));
+                phases_ms.insert("serialize".into(), json!(0.0));
+                let mut condition_cache = metadata_cache
+                    .conditions
+                    .profile(metadata_cache.conditions.hits());
+                condition_cache["scan_limits_removed"] = json!(0);
+                return Ok(Output {
+                    execution_plan: None,
+                    cache_usage: metadata_cache.usage(),
+                    packed_spill_sort: json!({"attempts":0,"used":0}),
+                    condition_cache,
+                    exact_top_count: json!({"used":false,"reason":"metadata fast path"}),
+                    integer_prepass: json!({"used":false,"reason":"metadata fast path"}),
+                    encoded_counts: json!({"used":false,"reason":"metadata fast path"}),
+                    physical_plan_cache: json!({"hit":false,"bypassed":true,"retained_bytes":metadata_cache.physical_plans.retained_bytes()}),
+                    rows,
+                    read_bytes: metadata_bytes,
+                    read_requests: 0,
+                    read_service_ms: 0.0,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    phases_ms,
+                    plan_cache_hit,
+                    plan_cache_bytes: metadata_cache.plans.retained_bytes(),
+                    late_materialization: false,
+                    late_retained_bytes: 0,
+                });
+            }
+        }
+    }
     let deltas = catalog.deltas;
+    let table_schemas = catalog.table_schemas;
     let workers = crate::QUERY_WORKERS.get() as usize;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -571,7 +716,6 @@ fn query_inner(sql: &str) -> Result<Output> {
         sender: sender.clone(),
     });
     let sql = sql.to_owned();
-    let profile_execution = crate::PROFILE_EXECUTION.get();
     let options = ExecutionOptions {
         workers,
         has_deltas,
@@ -616,6 +760,7 @@ fn query_inner(sql: &str) -> Result<Output> {
             &sql,
             catalog.names,
             deltas,
+            table_schemas,
             store,
             options,
             metadata_cache,
@@ -653,6 +798,42 @@ fn query_inner(sql: &str) -> Result<Output> {
                 read_service += read_started.elapsed();
                 if let Ok(bytes) = &result {
                     read_bytes += bytes.len() as u64;
+                    read_requests += 1;
+                }
+                let _ = reply.send(result);
+            }
+            Ok(Event::ReadFooter {
+                table_id,
+                ordinal,
+                reply,
+            }) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let read_started = Instant::now();
+                let result = read_footer(table_id, ordinal).map_err(|e| e.to_string());
+                read_service += read_started.elapsed();
+                if let Ok(Some(bytes)) = &result {
+                    read_bytes += bytes.len() as u64;
+                    read_requests += 1;
+                }
+                let _ = reply.send(result);
+            }
+            Ok(Event::ReadFootersBatch {
+                table_id,
+                ordinals,
+                reply,
+            }) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let read_started = Instant::now();
+                let result = read_footers_batch(table_id, &ordinals).map_err(|e| e.to_string());
+                read_service += read_started.elapsed();
+                if let Ok(entries) = &result {
+                    for (_, bytes) in entries {
+                        read_bytes += bytes.len() as u64;
+                    }
                     read_requests += 1;
                 }
                 let _ = reply.send(result);
@@ -851,9 +1032,153 @@ fn align_batch_to_schema(
     Ok(RecordBatch::try_new(target_schema.clone(), columns)?)
 }
 
+const FOOTER_PREFETCH_BATCH: usize = 256;
+
+async fn prefetch_footers_into_cache(
+    targets: Vec<(i64, i32, Path, ObjectMeta)>,
+    store: &Arc<PgStore>,
+    metadata_cache: &QueryCaches,
+) -> std::result::Result<(), EngineError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut by_table: BTreeMap<i64, Vec<(i32, Path, ObjectMeta)>> = BTreeMap::new();
+    for (table_id, ordinal, path, meta) in targets {
+        if metadata_cache.metadata.get(&path).is_some() {
+            continue;
+        }
+        by_table
+            .entry(table_id)
+            .or_default()
+            .push((ordinal, path, meta));
+    }
+    for (table_id, items) in by_table {
+        for chunk in items.chunks(FOOTER_PREFETCH_BATCH) {
+            let ordinals: Vec<i32> = chunk.iter().map(|(ord, _, _)| *ord).collect();
+            let fetched = store.read_footers_batch(table_id, ordinals).await?;
+            if fetched.is_empty() {
+                continue;
+            }
+            let lookup: BTreeMap<i32, (&Path, &ObjectMeta)> = chunk
+                .iter()
+                .map(|(ord, path, meta)| (*ord, (path, meta)))
+                .collect();
+            let mut decode_tasks = Vec::with_capacity(fetched.len());
+            for (ord, footer_bytes) in fetched {
+                let Some((path, meta)) = lookup.get(&ord) else {
+                    continue;
+                };
+                let path = (*path).clone();
+                let meta = (*meta).clone();
+                decode_tasks.push(tokio::task::spawn_blocking(move || {
+                    if footer_bytes.len() < 8 {
+                        return None;
+                    }
+                    let footer_len = u32::from_le_bytes(
+                        footer_bytes[footer_bytes.len() - 8..footer_bytes.len() - 4]
+                            .try_into()
+                            .ok()?,
+                    ) as usize;
+                    if footer_len + 8 != footer_bytes.len() {
+                        return None;
+                    }
+                    let pq_meta = datafusion::parquet::file::metadata::ParquetMetaDataReader::decode_metadata(
+                        &footer_bytes[..footer_len],
+                    )
+                    .ok()?;
+                    Some((path, meta, Arc::new(pq_meta)))
+                }));
+            }
+            for task in decode_tasks {
+                if let Ok(Some((path, meta, pq_meta))) = task.await {
+                    metadata_cache.metadata.put(
+                        &path,
+                        CachedFileMetadataEntry::new(
+                            meta,
+                            Arc::new(
+                                datafusion_datasource_parquet::metadata::CachedParquetMetaData::new(
+                                    pq_meta,
+                                ),
+                            ),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn prefetch_plan_footers(
+    plan: &Arc<dyn ExecutionPlan>,
+    store: &Arc<PgStore>,
+    metadata_cache: &QueryCaches,
+) -> std::result::Result<(), EngineError> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_datasource::{
+        file::FileSource, file_scan_config::FileScanConfig, source::DataSourceExec,
+    };
+    use datafusion_datasource_parquet::source::ParquetSource;
+
+    let mut targets: Vec<(i64, i32, Path, ObjectMeta)> = Vec::new();
+    let mut seen: BTreeSet<Path> = BTreeSet::new();
+    let _ = plan.apply(|node| {
+        let Some(scan) = node.downcast_ref::<DataSourceExec>() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Some(pq_source) = config.file_source.downcast_ref::<ParquetSource>() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let table_schema = config.file_source.table_schema().table_schema();
+        let predicate = pq_source.filter();
+        let err_counter = datafusion::physical_plan::metrics::Count::new();
+
+        for group in &config.file_groups {
+            for file in group.iter() {
+                let path = &file.object_meta.location;
+                if seen.contains(path) || metadata_cache.metadata.get(path).is_some() {
+                    continue;
+                }
+                let Some(seg) = store.segments.get(path) else {
+                    continue;
+                };
+                if seg.footer_len.is_none() {
+                    continue;
+                }
+                if let Some(pred) = &predicate {
+                    if let Some(mut pruner) =
+                        datafusion::physical_optimizer::pruning::FilePruner::try_new(
+                            pred.clone(),
+                            table_schema,
+                            file,
+                            err_counter.clone(),
+                        )
+                    {
+                        if pruner.should_prune().unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                }
+                seen.insert(path.clone());
+                targets.push((seg.table_id, seg.ordinal, path.clone(), seg.meta.clone()));
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+
+    if targets.len() >= 2 {
+        prefetch_footers_into_cache(targets, store, metadata_cache).await?;
+    }
+    Ok(())
+}
+
 async fn setup_session(
     names: Vec<String>,
     deltas: &BTreeMap<String, DeltaData>,
+    table_schemas: &BTreeMap<String, (Bytes, i64)>,
     store: &Arc<PgStore>,
     options: &ExecutionOptions,
     metadata_cache: &QueryCaches,
@@ -895,9 +1220,16 @@ async fn setup_session(
         .options_mut()
         .execution
         .split_file_groups_by_statistics = true;
-    // The backend already supplies the last 8 KiB of every segment. Avoid
-    // the upstream 512 KiB remote-store prefetch, which bypasses that cache.
-    config.options_mut().execution.parquet.metadata_size_hint = Some(8192);
+    // Size the footer hint from persisted footer lengths when available so wide
+    // Parquet footers fetch in a single request instead of two SPI round-trips.
+    let max_footer_hint = store
+        .segments
+        .values()
+        .filter_map(|s| s.footer_len)
+        .max()
+        .map(|fl| (fl as usize).saturating_add(8).clamp(8192, 2 * 1024 * 1024))
+        .unwrap_or(8192);
+    config.options_mut().execution.parquet.metadata_size_hint = Some(max_footer_hint);
     config.options_mut().execution.parquet.skip_metadata = false;
     config.options_mut().execution.parquet.pushdown_filters = options.pushdown;
     config.options_mut().execution.parquet.reorder_filters = options.pushdown;
@@ -919,23 +1251,110 @@ async fn setup_session(
     }
     let mut sources = crate::plan_cache::Sources::new();
     let use_file_ordering = options.use_file_ordering;
+    let force_view_types = ctx
+        .copied_table_options()
+        .parquet
+        .global
+        .schema_force_view_types;
+    let needs_eager_parquet_metadata = options.encoded_counts
+        || options.integer_prepass
+        || options.dictionary_filter
+        || options.row_group_scan
+        || options.row_selection_cache;
+    let mut eager_footer_targets: Vec<(i64, i32, Path, ObjectMeta)> = Vec::new();
     for name in names {
         let path = ListingTableUrl::parse(format!("memory://lamina/{name}/"))?;
-        let mut options = ParquetReadOptions::default()
+        let mut listing_options = ParquetReadOptions::default()
             .to_listing_options(&ctx.copied_config(), ctx.copied_table_options());
-        // Schema inference merges metadata from every segment. Retain the
-        // merged result only while the complete visible catalog is unchanged.
+        // Schema inference merges metadata from every segment. Use persisted
+        // table schema when every visible segment matches its schema_hash.
         let schema_key = Path::from(name.as_str());
         let schema = if let Some(cached) = metadata_cache.schemas.get(&schema_key) {
             cached.0
+        } else if let Some((schema_bytes, expected_hash)) = table_schemas.get(&name) {
+            let mut seg_count = 0usize;
+            let mut all_match = true;
+            for (_, seg) in store.table_segments(&name) {
+                seg_count += 1;
+                if seg.schema_hash != Some(*expected_hash) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if seg_count > 0 && all_match {
+                if let Some(decoded) =
+                    crate::segment_meta::decode_parquet_schema(schema_bytes, force_view_types)
+                {
+                    let schema = Arc::new(decoded);
+                    metadata_cache.schemas.put(
+                        &schema_key,
+                        crate::schema_cache::CachedSchema(schema.clone()),
+                    );
+                    schema
+                } else {
+                    let schema = listing_options.infer_schema(&ctx.state(), &path).await?;
+                    metadata_cache.schemas.put(
+                        &schema_key,
+                        crate::schema_cache::CachedSchema(schema.clone()),
+                    );
+                    schema
+                }
+            } else {
+                let schema = listing_options.infer_schema(&ctx.state(), &path).await?;
+                metadata_cache.schemas.put(
+                    &schema_key,
+                    crate::schema_cache::CachedSchema(schema.clone()),
+                );
+                schema
+            }
         } else {
-            let schema = options.infer_schema(&ctx.state(), &path).await?;
+            let schema = listing_options.infer_schema(&ctx.state(), &path).await?;
             metadata_cache.schemas.put(
                 &schema_key,
                 crate::schema_cache::CachedSchema(schema.clone()),
             );
             schema
         };
+
+        // Pre-populate DataFusion's StatisticsCache directly from persisted inline
+        // zone maps so ListingTable planning and FilePruner skip Parquet footers.
+        let fingerprint = Arc::new(SchemaFingerprint::from_schema(&schema));
+        let expected_hash = table_schemas.get(&name).map(|(_, h)| *h);
+        for (seg_path, seg) in store.table_segments(&name) {
+            if let (Some(zm), Some(eh)) = (&seg.zone_map, expected_hash) {
+                if seg.schema_hash == Some(eh) {
+                    let stat_key = TableScopedPath {
+                        table: None,
+                        path: seg_path.clone(),
+                    };
+                    if metadata_cache.statistics.get(&stat_key).is_none() {
+                        if let Some(stats) = crate::segment_meta::decode_zone_map(zm, &schema) {
+                            metadata_cache.statistics.put(
+                                &stat_key,
+                                CachedFileMetadata::new(
+                                    seg.meta.clone(),
+                                    fingerprint.clone(),
+                                    Arc::new(stats),
+                                    None,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if needs_eager_parquet_metadata
+                && seg.footer_len.is_some()
+                && metadata_cache.metadata.get(seg_path).is_none()
+            {
+                eager_footer_targets.push((
+                    seg.table_id,
+                    seg.ordinal,
+                    seg_path.clone(),
+                    seg.meta.clone(),
+                ));
+            }
+        }
+
         let table_delta = deltas.get(&name);
         if table_delta.is_none() {
             if let Some(encoded) = schema.metadata().get(crate::convert::SORT_COLUMNS_METADATA) {
@@ -951,14 +1370,14 @@ async fn setup_session(
                     );
                 }
                 if use_file_ordering && !ordering.is_empty() {
-                    options = options.with_file_sort_order(vec![ordering]);
+                    listing_options = listing_options.with_file_sort_order(vec![ordering]);
                 }
             }
         }
         let table = Arc::new(
             ListingTable::try_new(
                 ListingTableConfig::new(path)
-                    .with_listing_options(options)
+                    .with_listing_options(listing_options)
                     .with_schema(schema.clone()),
             )?
             .with_cache(Some(metadata_cache.statistics.clone())),
@@ -983,6 +1402,9 @@ async fn setup_session(
             datafusion::datasource::provider_as_source(provider.clone()),
         );
         ctx.register_table(name.as_str(), provider)?;
+    }
+    if !eager_footer_targets.is_empty() {
+        prefetch_footers_into_cache(eager_footer_targets, store, metadata_cache).await?;
     }
     phases.insert(
         "setup".into(),
@@ -1644,6 +2066,7 @@ async fn compile_and_execute_physical_plan(
         plan
     };
     let profile_plan = profile_execution.then(|| plan.clone());
+    prefetch_plan_footers(&plan, store, metadata_cache).await?;
     let packed_before = datafusion::physical_plan::sorts::packed::stats();
     let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
     let packed_after = datafusion::physical_plan::sorts::packed::stats();
@@ -1844,10 +2267,12 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for ValidateNullsLast
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     sql: &str,
     names: Vec<String>,
     deltas: Arc<BTreeMap<String, DeltaData>>,
+    table_schemas: Arc<BTreeMap<String, (Bytes, i64)>>,
     store: Arc<PgStore>,
     options: ExecutionOptions,
     metadata_cache: QueryCaches,
@@ -1860,6 +2285,7 @@ async fn execute(
     let (ctx, sources) = setup_session(
         names,
         &deltas,
+        &table_schemas,
         &store,
         &options,
         &metadata_cache,

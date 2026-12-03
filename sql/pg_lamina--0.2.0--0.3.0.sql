@@ -3,7 +3,17 @@ ALTER TABLE lamina.tables
     ADD COLUMN source_schema jsonb,
     ADD COLUMN config jsonb,
     ADD COLUMN source_relid oid,
-    ADD COLUMN delta_table text;
+    ADD COLUMN delta_table text,
+    ADD COLUMN parquet_schema bytea,
+    ADD COLUMN schema_hash bigint;
+
+ALTER TABLE lamina.segments
+    ADD COLUMN byte_size bigint,
+    ADD COLUMN row_count bigint,
+    ADD COLUMN footer_len integer,
+    ADD COLUMN schema_hash bigint,
+    ADD COLUMN zone_map bytea,
+    ADD COLUMN footer bytea;
 
 CREATE FUNCTION lamina.append_table(source regclass, destination text, cleanup text DEFAULT 'drop')
 RETURNS bigint AS 'MODULE_PATHNAME', 'append_table_wrapper'
@@ -45,3 +55,25 @@ REVOKE ALL ON FUNCTION lamina._cleanup_table_trigger() FROM PUBLIC;
 CREATE TRIGGER _lamina_tables_cleanup
 AFTER DELETE ON lamina.tables
 FOR EACH ROW EXECUTE FUNCTION lamina._cleanup_table_trigger();
+
+CREATE FUNCTION lamina._invalidate_segment_meta_trigger()
+RETURNS trigger AS $$
+BEGIN
+    IF NEW.schema_hash IS NOT DISTINCT FROM OLD.schema_hash
+       AND NEW.zone_map IS NOT DISTINCT FROM OLD.zone_map
+       AND NEW.footer IS NOT DISTINCT FROM OLD.footer THEN
+        NEW.byte_size := NULL;
+        NEW.row_count := NULL;
+        NEW.footer_len := NULL;
+        NEW.schema_hash := NULL;
+        NEW.zone_map := NULL;
+        NEW.footer := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+REVOKE ALL ON FUNCTION lamina._invalidate_segment_meta_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_segments_invalidate_meta
+BEFORE UPDATE OF data ON lamina.segments
+FOR EACH ROW EXECUTE FUNCTION lamina._invalidate_segment_meta_trigger();

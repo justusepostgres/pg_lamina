@@ -444,6 +444,8 @@ pub(crate) fn flush_locked(table: &append::LockedTable) -> Result<i64> {
             .detach_into_name())
     })?;
 
+    let persist_meta = schema::has_v030_segment_meta_columns()?;
+    let (_, schema_hash) = crate::segment_meta::encode_parquet_schema(&schema)?;
     loop {
         pgrx::check_for_interrupts();
         let batch = Spi::connect_mut(|client| -> Result<Option<RecordBatch>> {
@@ -463,13 +465,28 @@ pub(crate) fn flush_locked(table: &append::LockedTable) -> Result<i64> {
             crate::byte_lengths::append(&batch, schema.clone(), &target.length_indices)?
         };
         pipeline.push_batch(batch, &mut |ordinal, bytes| {
-            convert::store_segment(table.id, ordinal, bytes)
+            convert::store_segment_for_schema(
+                table.id,
+                ordinal,
+                bytes,
+                &schema,
+                schema_hash,
+                persist_meta,
+            )
         })?;
     }
 
     if pipeline.total() > 0 {
-        let written = pipeline
-            .finish(&mut |ordinal, bytes| convert::store_segment(table.id, ordinal, bytes))?;
+        let written = pipeline.finish(&mut |ordinal, bytes| {
+            convert::store_segment_for_schema(
+                table.id,
+                ordinal,
+                bytes,
+                &schema,
+                schema_hash,
+                persist_meta,
+            )
+        })?;
         Spi::run_with_args(
             "UPDATE lamina.tables SET row_count = row_count + $1 WHERE id = $2",
             &[written.into(), table.id.into()],

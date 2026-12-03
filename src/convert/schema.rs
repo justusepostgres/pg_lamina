@@ -264,6 +264,13 @@ pub(crate) fn has_v030_ingest_support() -> Result<bool> {
         .unwrap_or(false))
 }
 
+pub(crate) fn has_v030_segment_meta_columns() -> Result<bool> {
+    Ok(Spi::get_one::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('lamina.segments') AND attname = 'zone_map' AND NOT attisdropped)",
+    )?
+    .unwrap_or(false))
+}
+
 pub(crate) struct TargetSchemas {
     pub cursor_schema: SchemaRef,
     pub parquet_schema: Schema,

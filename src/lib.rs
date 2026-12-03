@@ -16,6 +16,7 @@ mod late_fetch;
 mod late_plan;
 #[cfg(feature = "diagnostics")]
 mod memory_diagnostics;
+mod metadata_fast_path;
 mod ordered_prefix;
 mod physical_plan_cache;
 mod plan_cache;
@@ -25,6 +26,7 @@ mod regex_reuse;
 mod row_group_scan;
 mod schema_cache;
 mod sealed_distinct;
+mod segment_meta;
 mod selection_cache;
 mod statistics_cache;
 mod store;

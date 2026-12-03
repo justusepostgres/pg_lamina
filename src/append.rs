@@ -555,11 +555,23 @@ pub fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> Result<i
         false,
     )?;
 
+    let pipeline_schema = pipeline.schema().clone();
+    let persist_meta = schema::has_v030_segment_meta_columns()?;
+    let (_, schema_hash) = crate::segment_meta::encode_parquet_schema(&pipeline_schema)?;
+
     convert::stream_source_into_pipeline(table.id, &inspected, &target, &mut pipeline)?;
 
     let appended = if pipeline.total() > 0 {
-        let written = pipeline
-            .finish(&mut |ordinal, bytes| convert::store_segment(table.id, ordinal, bytes))?;
+        let written = pipeline.finish(&mut |ordinal, bytes| {
+            convert::store_segment_for_schema(
+                table.id,
+                ordinal,
+                bytes,
+                &pipeline_schema,
+                schema_hash,
+                persist_meta,
+            )
+        })?;
         Spi::run_with_args(
             "UPDATE lamina.tables SET row_count = row_count + $1 WHERE id = $2",
             &[written.into(), table.id.into()],
