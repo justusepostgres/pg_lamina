@@ -28,6 +28,7 @@ BEGIN
   END IF;
  END LOOP;
 END $$;
+SET LOCAL lamina.direct_statistics=off;
 SET LOCAL lamina.physical_plan_cache=on;
 SELECT pg_temp.check_encoded_multi('SELECT SUM(a) AS s,COUNT(*) AS n,AVG(b) AS avg_b FROM encoded_multi_a',true);
 SELECT pg_temp.check_encoded_multi('SELECT SUM(a),SUM(b),COUNT(a),COUNT(b),AVG(a),AVG(b) FROM encoded_multi_a',true);

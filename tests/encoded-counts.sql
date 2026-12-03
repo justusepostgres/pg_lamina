@@ -1,7 +1,7 @@
 \set ON_ERROR_STOP on
 LOAD 'pg_lamina';
 BEGIN;
-DO $$ BEGIN ASSERT current_setting('lamina.encoded_counts')='off'; END $$;
+DO $$ BEGIN ASSERT current_setting('lamina.encoded_counts')='on'; END $$;
 CREATE TABLE encoded_original AS
  SELECT CASE WHEN i%7=0 THEN NULL ELSE (i%5)::smallint END k, i::integer other
  FROM generate_series(1,4099) i;

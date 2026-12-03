@@ -7,6 +7,8 @@ SELECT CASE WHEN i<=131072 THEN NULL ELSE date '1969-01-01'+(i%900) END d,
        NULL::integer absent
 FROM generate_series(1,262144) i;
 SELECT lamina.convert_table('extrema_input','extrema');
+-- Exercise the Parquet footer extrema fallback path (used by segments without inline zone maps).
+UPDATE lamina.segments SET zone_map = NULL WHERE table_id = (SELECT id FROM lamina.tables WHERE name = 'extrema');
 CREATE FUNCTION pg_temp.check_bounds(q text, eligible boolean) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE control jsonb; candidate jsonb;
 BEGIN
@@ -50,5 +52,6 @@ SELECT pg_temp.check_bounds('SELECT min(k) FROM extrema',true);
 SELECT pg_temp.check_bounds('SELECT min(k) FROM extrema LIMIT 1 OFFSET 1',true);
 CREATE TABLE extrema_empty(d date);
 SELECT lamina.convert_table('extrema_empty','empty_dates');
+UPDATE lamina.tables SET parquet_schema = NULL WHERE name = 'empty_dates';
 SELECT pg_temp.check_bounds('SELECT min(d), max(d) FROM empty_dates',true);
 ROLLBACK;

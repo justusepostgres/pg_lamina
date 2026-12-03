@@ -26,6 +26,7 @@ BEGIN
   END IF;
  END LOOP;
 END $$;
+SET LOCAL lamina.direct_statistics=off;
 SET LOCAL lamina.physical_plan_cache=on;
 SELECT pg_temp.check_encoded_sum('SELECT SUM(k) AS total,COUNT(k) AS nonnull,COUNT(*) AS n FROM encoded_sum_a',true);
 SELECT pg_temp.check_encoded_sum('SELECT SUM(CAST(k AS BIGINT)) AS total,COUNT(CAST(k AS BIGINT)) AS n FROM encoded_sum_a',true);
