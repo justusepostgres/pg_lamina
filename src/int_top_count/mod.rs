@@ -14,6 +14,6 @@ pub fn new_cache() -> Arc<Cache> {
 }
 
 mod footer_bound;
-pub use footer_bound::from_minima;
+pub use footer_bound::{candidate_table as footer_bound_table, from_minima};
 
 pub(crate) use plan::{frequency_candidate, text_frequency_candidate, Candidate};

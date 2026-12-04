@@ -120,6 +120,32 @@ async fn conversion_totals(
     }))
 }
 
+/// Return the owned table name if `original` matches any encoded-count,
+/// direct-statistics, or footer-extrema candidate shape that reads cached
+/// Parquet footers. Used to avoid eagerly prefetching all segment footers for
+/// unrelated queries (such as selective pruned scans).
+pub fn candidate_table(
+    original: &LogicalPlan,
+    sources: &BTreeMap<String, Arc<dyn TableSource>>,
+    direct_statistics: bool,
+) -> Option<String> {
+    if direct_statistics {
+        if let Some(table) = extrema::candidate_table(original, sources) {
+            return Some(table.to_owned());
+        }
+    }
+    if let Some(c) = plan::candidate(original, sources) {
+        return Some(c.table.clone());
+    }
+    if let Some(c) = scalar_plan::candidate(original, sources) {
+        return Some(c.table.clone());
+    }
+    if let Some(c) = multi_plan::candidate(original, sources) {
+        return Some(c.table.clone());
+    }
+    None
+}
+
 pub async fn execute(
     ctx: &SessionContext,
     original: &LogicalPlan,
