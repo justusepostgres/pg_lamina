@@ -1,0 +1,1 @@
+-- No SQL schema changes between 0.3.0 and 0.3.1.
