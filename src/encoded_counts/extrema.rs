@@ -92,6 +92,30 @@ fn read_bounds(
     })
 }
 
+pub(super) fn candidate_table<'a>(original: &'a LogicalPlan, sources: &Sources) -> Option<&'a str> {
+    let mut current = original;
+    while matches!(current, LogicalPlan::Projection(_) | LogicalPlan::Limit(_)) {
+        current = current.inputs()[0];
+    }
+    let LogicalPlan::Aggregate(a) = current else {
+        return None;
+    };
+    let LogicalPlan::TableScan(scan) = a.input.as_ref() else {
+        return None;
+    };
+    if !a.group_expr.is_empty() || scan.fetch.is_some() || !scan.filters.is_empty() {
+        return None;
+    }
+    let table = scan.table_name.table();
+    if !Arc::ptr_eq(
+        &source_as_provider(sources.get(table)?).ok()?,
+        &source_as_provider(&scan.source).ok()?,
+    ) {
+        return None;
+    }
+    Some(table)
+}
+
 pub(super) fn execute(
     original: &LogicalPlan,
     sources: &Sources,

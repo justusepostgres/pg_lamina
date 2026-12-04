@@ -145,10 +145,13 @@ DECLARE
     p jsonb;
 BEGIN
     -- 300k rows sorted by k -> 3 segments: [1..131072], [131073..262144], [262145..300000].
-    -- Querying k = 290000 must prune segments 0 and 1 via zone_map without reading their footers.
+    -- Reset metadata cache so we verify only the single matching segment's footer is loaded
+    -- even with default-on encoded_counts and integer_prepass.
+    PERFORM set_config('lamina.metadata_cache_mb', '16', true);
     p := lamina.profile_query('SELECT k, payload FROM cm_prune WHERE k = 290000');
     ASSERT p->'rows' = '[{"k":290000,"payload":"row_290000"}]'::jsonb, p::text;
     ASSERT (p->>'read_requests')::bigint <= 4, format('expected pruned scan <= 4 read_requests, got %s', p);
+    ASSERT (p->'cache_usage'->>'metadata_entries')::int = 1, format('expected only 1 footer loaded for pruned scan, got %s', p);
 END $$;
 
 -- 5. Verify 0.2.0 -> 0.3.0 upgrade exposes new columns, trigger, and direct ingest functions.

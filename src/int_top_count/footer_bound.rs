@@ -16,6 +16,24 @@ use datafusion::{
 use datafusion_datasource_parquet::metadata::CachedParquetMetaData;
 use std::sync::Arc;
 
+/// Return the owned table name if `plan` matches an ascending key-ordered
+/// grouped top-K candidate that can prune files using cached Parquet footers.
+pub fn candidate_table(plan: &LogicalPlan, sources: &Sources) -> Option<String> {
+    let candidate = key_order_candidate(plan)?;
+    let LogicalPlan::TableScan(scan) = &candidate.input else {
+        return None;
+    };
+    let table = scan.table_name.table();
+    let source = sources.get(table)?;
+    if !Arc::ptr_eq(
+        &source_as_provider(source).ok()?,
+        &source_as_provider(&scan.source).ok()?,
+    ) {
+        return None;
+    }
+    Some(table.to_owned())
+}
+
 pub fn from_minima(
     plan: &LogicalPlan,
     sources: &Sources,

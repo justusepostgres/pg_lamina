@@ -1105,6 +1105,28 @@ async fn prefetch_footers_into_cache(
     Ok(())
 }
 
+async fn ensure_table_footers(
+    table: &str,
+    store: &Arc<PgStore>,
+    metadata_cache: &QueryCaches,
+) -> std::result::Result<(), EngineError> {
+    let mut targets: Vec<(i64, i32, Path, ObjectMeta)> = Vec::new();
+    for (seg_path, seg) in store.table_segments(table) {
+        if seg.footer_len.is_some() && metadata_cache.metadata.get(seg_path).is_none() {
+            targets.push((
+                seg.table_id,
+                seg.ordinal,
+                seg_path.clone(),
+                seg.meta.clone(),
+            ));
+        }
+    }
+    if !targets.is_empty() {
+        prefetch_footers_into_cache(targets, store, metadata_cache).await?;
+    }
+    Ok(())
+}
+
 async fn prefetch_plan_footers(
     plan: &Arc<dyn ExecutionPlan>,
     store: &Arc<PgStore>,
@@ -1252,11 +1274,12 @@ async fn setup_session(
         .parquet
         .global
         .schema_force_view_types;
-    let needs_eager_parquet_metadata = options.encoded_counts
-        || options.integer_prepass
-        || options.dictionary_filter
-        || options.row_group_scan
-        || options.row_selection_cache;
+    // Only opt-in modes that inspect cached Parquet footers before/during logical
+    // planning need eager session-wide footer prefetching. Default-on
+    // `encoded_counts` and `integer_prepass` prefetch footers lazily only when
+    // the query plan matches an eligible candidate shape.
+    let needs_eager_parquet_metadata =
+        options.dictionary_filter || options.row_group_scan || options.row_selection_cache;
     let mut eager_footer_targets: Vec<(i64, i32, Path, ObjectMeta)> = Vec::new();
     for name in names {
         let path = ListingTableUrl::parse(format!("memory://lamina/{name}/"))?;
@@ -1715,6 +1738,11 @@ async fn apply_post_optimize_summaries(
             json!(started.elapsed().as_secs_f64() * 1000.0),
         );
         let attempt = Instant::now();
+        if let Some(table) =
+            crate::encoded_counts::candidate_table(&optimized, sources, options.direct_statistics)
+        {
+            ensure_table_footers(&table, store, metadata_cache).await?;
+        }
         let mut outcome = crate::encoded_counts::execute(
             ctx,
             &optimized,
@@ -1841,12 +1869,17 @@ async fn apply_post_optimize_summaries(
         && !options.late_materialization
         && !options.dictionary_filter
     {
-        crate::int_top_count::from_minima(
-            &optimized,
-            sources,
-            store,
-            metadata_cache.metadata.as_ref(),
-        )?
+        if let Some(table) = crate::int_top_count::footer_bound_table(&optimized, sources) {
+            ensure_table_footers(&table, store, metadata_cache).await?;
+            crate::int_top_count::from_minima(
+                &optimized,
+                sources,
+                store,
+                metadata_cache.metadata.as_ref(),
+            )?
+        } else {
+            None
+        }
     } else {
         None
     };
