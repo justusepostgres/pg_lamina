@@ -42,6 +42,9 @@ async-trait = "0.1"
 futures = "0.3"
 ahash = "=0.8.12"
 hashbrown = "=0.17.1"
+lz4_flex = "0.14.0"
+zstd = "0.13.3"
+serde = { version = "1", features = ["derive"] }
 
 [profile.dev]
 debug = 0

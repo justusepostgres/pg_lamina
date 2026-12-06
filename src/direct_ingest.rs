@@ -400,7 +400,7 @@ async fn register_input_table(
 
 /// Derive target `SourceColumn`s and column index mapping `(input_idx, target_col)`
 /// from either an explicit PostgreSQL `schema_table` or the inferred file schema.
-fn resolve_columns_and_mapping(
+pub(crate) fn resolve_columns_and_mapping(
     input_schema: &Schema,
     explicit: Option<&[SourceColumn]>,
 ) -> Result<(Vec<SourceColumn>, Vec<usize>, SchemaRef)> {
@@ -478,7 +478,10 @@ fn resolve_columns_and_mapping(
 /// Resolve user-supplied `sort_keys` against the target schema (exact match first,
 /// then case-insensitive fallback so `ARRAY['CounterID','EventDate','UserID']`
 /// matches lowercase `counterid`, `eventdate`, `userid`).
-fn resolve_sort_keys(raw_keys: &[String], target_schema: &Schema) -> Result<Vec<String>> {
+pub(crate) fn resolve_sort_keys(
+    raw_keys: &[String],
+    target_schema: &Schema,
+) -> Result<Vec<String>> {
     let mut resolved = Vec::with_capacity(raw_keys.len());
     for key in raw_keys {
         if target_schema.index_of(key).is_ok() {

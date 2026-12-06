@@ -684,6 +684,11 @@ pub(crate) fn handle_cleanup_table_trigger<'a>(
     let Some(table_id) = old_row.get_by_name::<i64>("id")? else {
         return Ok(None);
     };
+    if old_row.get_by_name::<i32>("format_version")? == Some(2) {
+        if let Ok(dir) = crate::native_store::table_dir(table_id) {
+            crate::native_store::schedule_remove_on_commit(dir);
+        }
+    }
     let delta_table = old_row.get_by_name::<String>("delta_table")?;
 
     let expected_trig = trigger_name(table_id);

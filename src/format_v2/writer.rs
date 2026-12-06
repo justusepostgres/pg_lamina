@@ -1,0 +1,755 @@
+//! Streaming per-column and per-part writer for Format v2 (`8,192`-row granules).
+//!
+//! Each column can be written completely independently (enabling 16-thread column-parallel
+//! ingest in `ingest_v2`), producing `col_<n>.bin`, `col_<n>.mrk`, `col_<n>.mm`, and
+//! optional `col_<n>.dict`, all `fsync`ed before atomic part commit.
+
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+use ahash::AHashMap;
+
+use crate::format_v2::{
+    col_bin_name, col_dict_name, col_mm_name, col_mrk_name, compress_block,
+    index::{FixedZoneMap, PrimaryKeyIndex, StringZoneMap},
+    ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, FORMAT_VERSION, GRANULE_ROWS,
+    TARGET_BLOCK_BYTES,
+};
+
+pub(crate) fn fsync_file(file: &File) -> Result<(), String> {
+    file.sync_all()
+        .map_err(|e| format!("fsync file failed: {e}"))
+}
+
+pub(crate) fn fsync_dir(dir: &Path) -> Result<(), String> {
+    let d = File::open(dir).map_err(|e| format!("open dir {} for fsync: {e}", dir.display()))?;
+    d.sync_all()
+        .map_err(|e| format!("fsync dir {} failed: {e}", dir.display()))
+}
+
+/// Output summary produced when finishing a single column's files.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenColumn {
+    pub(crate) encoding: ColEncoding,
+    pub(crate) codec: CompressionCodec,
+    pub(crate) has_nulls: bool,
+    pub(crate) data_bytes: u64,
+    pub(crate) granule_count: u32,
+}
+
+/// Low-level block-packing writer for `col_<n>.bin` + `col_<n>.mrk`.
+struct BlockPacker {
+    codec: CompressionCodec,
+    bin_file: BufWriter<File>,
+    bin_offset: u64,
+    mrk_buf: Vec<u8>,
+    pending_raw: Vec<u8>,
+    /// `(offset_in_block, granule_len)` for granules currently buffered in `pending_raw`.
+    pending_granules: Vec<(u32, u32)>,
+}
+
+impl BlockPacker {
+    fn create(dir: &Path, col_idx: usize, codec: CompressionCodec) -> Result<Self, String> {
+        let bin_path = dir.join(col_bin_name(col_idx));
+        let file =
+            File::create(&bin_path).map_err(|e| format!("create {}: {e}", bin_path.display()))?;
+        Ok(Self {
+            codec,
+            bin_file: BufWriter::with_capacity(256 * 1024, file),
+            bin_offset: 0,
+            mrk_buf: Vec::new(),
+            pending_raw: Vec::with_capacity(TARGET_BLOCK_BYTES * 2),
+            pending_granules: Vec::with_capacity(16),
+        })
+    }
+
+    fn push_granule(&mut self, payload: &[u8]) -> Result<(), String> {
+        if !self.pending_raw.is_empty()
+            && self.pending_raw.len() + payload.len() > TARGET_BLOCK_BYTES * 2
+        {
+            self.flush_block()?;
+        }
+        let off = self.pending_raw.len() as u32;
+        let len = payload.len() as u32;
+        self.pending_raw.extend_from_slice(payload);
+        self.pending_granules.push((off, len));
+        if self.pending_raw.len() >= TARGET_BLOCK_BYTES {
+            self.flush_block()?;
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<(), String> {
+        if self.pending_granules.is_empty() {
+            return Ok(());
+        }
+        let uncompressed_len = self.pending_raw.len() as u32;
+        let compressed = compress_block(self.codec, &self.pending_raw)?;
+        let compressed_len = compressed.len() as u32;
+        let block_offset = self.bin_offset;
+        self.bin_file
+            .write_all(&compressed)
+            .map_err(|e| format!("write .bin block: {e}"))?;
+        self.bin_offset += compressed.len() as u64;
+
+        for &(offset_in_block, granule_len) in &self.pending_granules {
+            MarkEntry {
+                block_offset,
+                compressed_len,
+                uncompressed_len,
+                offset_in_block,
+                granule_len,
+            }
+            .write_to(&mut self.mrk_buf);
+        }
+        self.pending_raw.clear();
+        self.pending_granules.clear();
+        Ok(())
+    }
+
+    fn finish(mut self, dir: &Path, col_idx: usize) -> Result<u64, String> {
+        self.flush_block()?;
+        let bin_file = self
+            .bin_file
+            .into_inner()
+            .map_err(|e| format!("flush .bin writer: {e}"))?;
+        fsync_file(&bin_file)?;
+
+        let mrk_path = dir.join(col_mrk_name(col_idx));
+        let mut mrk_file =
+            File::create(&mrk_path).map_err(|e| format!("create {}: {e}", mrk_path.display()))?;
+        mrk_file
+            .write_all(&self.mrk_buf)
+            .map_err(|e| format!("write {}: {e}", mrk_path.display()))?;
+        fsync_file(&mrk_file)?;
+
+        Ok(self.bin_offset + self.mrk_buf.len() as u64)
+    }
+}
+
+/// Write a bitmap from a `valid: &[bool]` slice (LSB-first, bit 1 = valid/non-null).
+fn pack_bitmap(bits: &[bool], out: &mut Vec<u8>) {
+    let byte_len = bits.len().div_ceil(8);
+    let start = out.len();
+    out.resize(start + byte_len, 0);
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            out[start + (i >> 3)] |= 1u8 << (i & 7);
+        }
+    }
+}
+
+/// Write a complete fixed-width integer/date/ts/bool column from slices of `(value, is_valid)`.
+pub(crate) fn write_bool_column(
+    dir: &Path,
+    col_idx: usize,
+    values: &[bool],
+    valid: Option<&[bool]>,
+    codec: CompressionCodec,
+) -> Result<WrittenColumn, String> {
+    let mut packer = BlockPacker::create(dir, col_idx, codec)?;
+    let mut mm_buf = Vec::new();
+    let mut granule_buf = Vec::with_capacity(GRANULE_ROWS / 4 + 16);
+    let mut any_nulls = false;
+    let mut granule_count = 0u32;
+
+    for chunk_start in (0..values.len()).step_by(GRANULE_ROWS) {
+        let chunk_end = (chunk_start + GRANULE_ROWS).min(values.len());
+        let vals = &values[chunk_start..chunk_end];
+        let valids = valid.map(|v| &v[chunk_start..chunk_end]);
+
+        granule_buf.clear();
+        let mut null_count = 0u32;
+        let mut min_v = 1i64;
+        let mut max_v = 0i64;
+        let mut has_non_null = false;
+
+        if let Some(vs) = valids {
+            let chunk_has_nulls = vs.iter().any(|&b| !b);
+            if chunk_has_nulls {
+                any_nulls = true;
+                granule_buf.push(1);
+                pack_bitmap(vs, &mut granule_buf);
+            } else {
+                granule_buf.push(0);
+            }
+            for (&v, &ok) in vals.iter().zip(vs.iter()) {
+                if !ok {
+                    null_count += 1;
+                } else {
+                    let x = i64::from(v);
+                    if !has_non_null {
+                        min_v = x;
+                        max_v = x;
+                        has_non_null = true;
+                    } else {
+                        min_v = min_v.min(x);
+                        max_v = max_v.max(x);
+                    }
+                }
+            }
+        } else {
+            granule_buf.push(0);
+            for &v in vals {
+                let x = i64::from(v);
+                if !has_non_null {
+                    min_v = x;
+                    max_v = x;
+                    has_non_null = true;
+                } else {
+                    min_v = min_v.min(x);
+                    max_v = max_v.max(x);
+                }
+            }
+        }
+        pack_bitmap(vals, &mut granule_buf);
+        packer.push_granule(&granule_buf)?;
+
+        FixedZoneMap {
+            null_count,
+            min_raw: if has_non_null { min_v } else { 0 }.to_le_bytes(),
+            max_raw: if has_non_null { max_v } else { 0 }.to_le_bytes(),
+        }
+        .write_to(&mut mm_buf);
+        granule_count += 1;
+    }
+
+    let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
+    Ok(WrittenColumn {
+        encoding: ColEncoding::Plain,
+        codec,
+        has_nulls: any_nulls,
+        data_bytes,
+        granule_count,
+    })
+}
+
+pub(crate) fn write_i16_column(
+    dir: &Path,
+    col_idx: usize,
+    values: &[i16],
+    valid: Option<&[bool]>,
+    codec: CompressionCodec,
+) -> Result<WrittenColumn, String> {
+    write_int_column_impl(
+        dir,
+        col_idx,
+        values,
+        valid,
+        codec,
+        |v| *v as i64,
+        |v, buf| buf.extend_from_slice(&v.to_le_bytes()),
+    )
+}
+
+pub(crate) fn write_i32_column(
+    dir: &Path,
+    col_idx: usize,
+    values: &[i32],
+    valid: Option<&[bool]>,
+    codec: CompressionCodec,
+) -> Result<WrittenColumn, String> {
+    write_int_column_impl(
+        dir,
+        col_idx,
+        values,
+        valid,
+        codec,
+        |v| *v as i64,
+        |v, buf| buf.extend_from_slice(&v.to_le_bytes()),
+    )
+}
+
+pub(crate) fn write_i64_column(
+    dir: &Path,
+    col_idx: usize,
+    values: &[i64],
+    valid: Option<&[bool]>,
+    codec: CompressionCodec,
+) -> Result<WrittenColumn, String> {
+    write_int_column_impl(
+        dir,
+        col_idx,
+        values,
+        valid,
+        codec,
+        |v| *v,
+        |v, buf| buf.extend_from_slice(&v.to_le_bytes()),
+    )
+}
+
+fn write_int_column_impl<T: Copy>(
+    dir: &Path,
+    col_idx: usize,
+    values: &[T],
+    valid: Option<&[bool]>,
+    codec: CompressionCodec,
+    to_i64: impl Fn(&T) -> i64,
+    write_le: impl Fn(&T, &mut Vec<u8>),
+) -> Result<WrittenColumn, String> {
+    let mut packer = BlockPacker::create(dir, col_idx, codec)?;
+    let mut mm_buf = Vec::new();
+    let mut granule_buf = Vec::with_capacity(GRANULE_ROWS * std::mem::size_of::<T>() + 1025);
+    let mut any_nulls = false;
+    let mut granule_count = 0u32;
+
+    for chunk_start in (0..values.len()).step_by(GRANULE_ROWS) {
+        let chunk_end = (chunk_start + GRANULE_ROWS).min(values.len());
+        let vals = &values[chunk_start..chunk_end];
+        let valids = valid.map(|v| &v[chunk_start..chunk_end]);
+
+        granule_buf.clear();
+        let mut null_count = 0u32;
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+        let mut has_non_null = false;
+
+        if let Some(vs) = valids {
+            let chunk_has_nulls = vs.iter().any(|&b| !b);
+            if chunk_has_nulls {
+                any_nulls = true;
+                granule_buf.push(1);
+                pack_bitmap(vs, &mut granule_buf);
+            } else {
+                granule_buf.push(0);
+            }
+            for (v, &ok) in vals.iter().zip(vs.iter()) {
+                if !ok {
+                    null_count += 1;
+                } else {
+                    let x = to_i64(v);
+                    if !has_non_null {
+                        min_v = x;
+                        max_v = x;
+                        has_non_null = true;
+                    } else {
+                        min_v = min_v.min(x);
+                        max_v = max_v.max(x);
+                    }
+                }
+                write_le(v, &mut granule_buf);
+            }
+        } else {
+            granule_buf.push(0);
+            for v in vals {
+                let x = to_i64(v);
+                if !has_non_null {
+                    min_v = x;
+                    max_v = x;
+                    has_non_null = true;
+                } else {
+                    min_v = min_v.min(x);
+                    max_v = max_v.max(x);
+                }
+                write_le(v, &mut granule_buf);
+            }
+        }
+
+        packer.push_granule(&granule_buf)?;
+        FixedZoneMap {
+            null_count,
+            min_raw: if has_non_null { min_v } else { 0 }.to_le_bytes(),
+            max_raw: if has_non_null { max_v } else { 0 }.to_le_bytes(),
+        }
+        .write_to(&mut mm_buf);
+        granule_count += 1;
+    }
+
+    let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
+    Ok(WrittenColumn {
+        encoding: ColEncoding::Plain,
+        codec,
+        has_nulls: any_nulls,
+        data_bytes,
+        granule_count,
+    })
+}
+
+pub(crate) fn write_f64_column(
+    dir: &Path,
+    col_idx: usize,
+    values: &[f64],
+    valid: Option<&[bool]>,
+    codec: CompressionCodec,
+) -> Result<WrittenColumn, String> {
+    let mut packer = BlockPacker::create(dir, col_idx, codec)?;
+    let mut mm_buf = Vec::new();
+    let mut granule_buf = Vec::with_capacity(GRANULE_ROWS * 8 + 1025);
+    let mut any_nulls = false;
+    let mut granule_count = 0u32;
+
+    for chunk_start in (0..values.len()).step_by(GRANULE_ROWS) {
+        let chunk_end = (chunk_start + GRANULE_ROWS).min(values.len());
+        let vals = &values[chunk_start..chunk_end];
+        let valids = valid.map(|v| &v[chunk_start..chunk_end]);
+
+        granule_buf.clear();
+        let mut null_count = 0u32;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut has_non_null = false;
+
+        if let Some(vs) = valids {
+            let chunk_has_nulls = vs.iter().any(|&b| !b);
+            if chunk_has_nulls {
+                any_nulls = true;
+                granule_buf.push(1);
+                pack_bitmap(vs, &mut granule_buf);
+            } else {
+                granule_buf.push(0);
+            }
+            for (&v, &ok) in vals.iter().zip(vs.iter()) {
+                if !ok {
+                    null_count += 1;
+                } else if !v.is_nan() {
+                    if !has_non_null {
+                        min_v = v;
+                        max_v = v;
+                        has_non_null = true;
+                    } else {
+                        if v < min_v {
+                            min_v = v;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                        }
+                    }
+                }
+                granule_buf.extend_from_slice(&v.to_le_bytes());
+            }
+        } else {
+            granule_buf.push(0);
+            for &v in vals {
+                if !v.is_nan() {
+                    if !has_non_null {
+                        min_v = v;
+                        max_v = v;
+                        has_non_null = true;
+                    } else {
+                        if v < min_v {
+                            min_v = v;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                        }
+                    }
+                }
+                granule_buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        packer.push_granule(&granule_buf)?;
+        FixedZoneMap {
+            null_count,
+            min_raw: if has_non_null { min_v } else { 0.0 }.to_le_bytes(),
+            max_raw: if has_non_null { max_v } else { 0.0 }.to_le_bytes(),
+        }
+        .write_to(&mut mm_buf);
+        granule_count += 1;
+    }
+
+    let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
+    Ok(WrittenColumn {
+        encoding: ColEncoding::Plain,
+        codec,
+        has_nulls: any_nulls,
+        data_bytes,
+        granule_count,
+    })
+}
+
+/// Write a UTF-8 string column given a random-access getter `get(row) -> Option<&str>`.
+/// Automatically selects `DictU16` when unique non-null strings <= 65,535 and dictionary
+/// encoding saves space (or `Plain` otherwise).
+pub(crate) fn write_utf8_column<'a>(
+    dir: &Path,
+    col_idx: usize,
+    row_count: usize,
+    get: impl Fn(usize) -> Option<&'a str>,
+    codec: CompressionCodec,
+) -> Result<WrittenColumn, String> {
+    // Quick dictionary eligibility check on up to all rows (bails out as soon as NDV > 65,535).
+    const MAX_DICT: usize = 65_535;
+    let mut dict_map: AHashMap<&'a str, u16> = AHashMap::new();
+    let mut dict_vals: Vec<&'a str> = Vec::new();
+    let mut total_str_bytes: usize = 0;
+    let mut dict_bytes: usize = 0;
+    let mut use_dict = row_count > 0;
+
+    if use_dict {
+        for r in 0..row_count {
+            if let Some(s) = get(r) {
+                total_str_bytes += s.len();
+                if !dict_map.contains_key(s) {
+                    if dict_vals.len() >= MAX_DICT {
+                        use_dict = false;
+                        break;
+                    }
+                    let code = dict_vals.len() as u16;
+                    dict_map.insert(s, code);
+                    dict_vals.push(s);
+                    dict_bytes += s.len() + 4;
+                }
+            }
+        }
+        // Only use dictionary if it is materially smaller than plain encoding (or very low NDV).
+        if use_dict && (dict_bytes + row_count * 2 >= total_str_bytes + row_count * 4) {
+            use_dict = false;
+        }
+    }
+
+    let mut packer = BlockPacker::create(
+        dir,
+        col_idx,
+        if use_dict {
+            CompressionCodec::Lz4
+        } else {
+            codec
+        },
+    )?;
+    let mut mm_buf = Vec::new();
+    let mut granule_buf = Vec::with_capacity(64 * 1024);
+    let mut valid_buf = Vec::with_capacity(GRANULE_ROWS);
+    let mut any_nulls = false;
+    let mut granule_count = 0u32;
+
+    if use_dict {
+        for chunk_start in (0..row_count).step_by(GRANULE_ROWS) {
+            let chunk_end = (chunk_start + GRANULE_ROWS).min(row_count);
+            granule_buf.clear();
+            valid_buf.clear();
+            let mut null_count = 0u32;
+            let mut min_s: Option<&[u8]> = None;
+            let mut max_s: Option<&[u8]> = None;
+
+            for r in chunk_start..chunk_end {
+                match get(r) {
+                    Some(s) => {
+                        valid_buf.push(true);
+                        let b = s.as_bytes();
+                        min_s = Some(match min_s {
+                            Some(cur) if cur <= b => cur,
+                            _ => b,
+                        });
+                        max_s = Some(match max_s {
+                            Some(cur) if cur >= b => cur,
+                            _ => b,
+                        });
+                    }
+                    None => {
+                        valid_buf.push(false);
+                        null_count += 1;
+                    }
+                }
+            }
+
+            if null_count > 0 {
+                any_nulls = true;
+                granule_buf.push(1);
+                pack_bitmap(&valid_buf, &mut granule_buf);
+            } else {
+                granule_buf.push(0);
+            }
+            for r in chunk_start..chunk_end {
+                let code = match get(r) {
+                    Some(s) => dict_map[s],
+                    None => 0u16,
+                };
+                granule_buf.extend_from_slice(&code.to_le_bytes());
+            }
+
+            packer.push_granule(&granule_buf)?;
+            StringZoneMap::from_min_max(null_count, min_s, max_s).write_to(&mut mm_buf);
+            granule_count += 1;
+        }
+
+        // Write col_<n>.dict (Zstd-1 compressed).
+        let mut dict_raw = Vec::with_capacity(4 + (dict_vals.len() + 1) * 4 + dict_bytes);
+        dict_raw.extend_from_slice(&(dict_vals.len() as u32).to_le_bytes());
+        let mut off = 0u32;
+        dict_raw.extend_from_slice(&off.to_le_bytes());
+        for s in &dict_vals {
+            off = off
+                .checked_add(s.len() as u32)
+                .ok_or_else(|| "dictionary byte length overflow".to_string())?;
+            dict_raw.extend_from_slice(&off.to_le_bytes());
+        }
+        for s in &dict_vals {
+            dict_raw.extend_from_slice(s.as_bytes());
+        }
+        let dict_compressed = compress_block(CompressionCodec::Zstd, &dict_raw)?;
+        let dict_path = dir.join(col_dict_name(col_idx));
+        let mut dict_file =
+            File::create(&dict_path).map_err(|e| format!("create {}: {e}", dict_path.display()))?;
+        dict_file
+            .write_all(&(dict_raw.len() as u32).to_le_bytes())
+            .map_err(|e| format!("write dict len: {e}"))?;
+        dict_file
+            .write_all(&dict_compressed)
+            .map_err(|e| format!("write dict payload: {e}"))?;
+        fsync_file(&dict_file)?;
+
+        let data_bytes =
+            finish_with_mm(dir, col_idx, packer, &mm_buf)? + 4 + dict_compressed.len() as u64;
+        return Ok(WrittenColumn {
+            encoding: ColEncoding::DictU16,
+            codec: CompressionCodec::Lz4,
+            has_nulls: any_nulls,
+            data_bytes,
+            granule_count,
+        });
+    }
+
+    // Plain UTF-8 encoding: [null_flag, optional bitmap, offsets: [u32; n+1], bytes]
+    let mut offsets_buf: Vec<u32> = Vec::with_capacity(GRANULE_ROWS + 1);
+    let mut bytes_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+
+    for chunk_start in (0..row_count).step_by(GRANULE_ROWS) {
+        let chunk_end = (chunk_start + GRANULE_ROWS).min(row_count);
+        granule_buf.clear();
+        valid_buf.clear();
+        offsets_buf.clear();
+        bytes_buf.clear();
+
+        let mut null_count = 0u32;
+        let mut min_s: Option<&[u8]> = None;
+        let mut max_s: Option<&[u8]> = None;
+        offsets_buf.push(0);
+
+        for r in chunk_start..chunk_end {
+            match get(r) {
+                Some(s) => {
+                    valid_buf.push(true);
+                    let b = s.as_bytes();
+                    min_s = Some(match min_s {
+                        Some(cur) if cur <= b => cur,
+                        _ => b,
+                    });
+                    max_s = Some(match max_s {
+                        Some(cur) if cur >= b => cur,
+                        _ => b,
+                    });
+                    bytes_buf.extend_from_slice(b);
+                    offsets_buf.push(bytes_buf.len() as u32);
+                }
+                None => {
+                    valid_buf.push(false);
+                    null_count += 1;
+                    offsets_buf.push(bytes_buf.len() as u32);
+                }
+            }
+        }
+
+        if null_count > 0 {
+            any_nulls = true;
+            granule_buf.push(1);
+            pack_bitmap(&valid_buf, &mut granule_buf);
+        } else {
+            granule_buf.push(0);
+        }
+        for &o in &offsets_buf {
+            granule_buf.extend_from_slice(&o.to_le_bytes());
+        }
+        granule_buf.extend_from_slice(&bytes_buf);
+
+        packer.push_granule(&granule_buf)?;
+        StringZoneMap::from_min_max(null_count, min_s, max_s).write_to(&mut mm_buf);
+        granule_count += 1;
+    }
+
+    let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
+    Ok(WrittenColumn {
+        encoding: ColEncoding::Plain,
+        codec,
+        has_nulls: any_nulls,
+        data_bytes,
+        granule_count,
+    })
+}
+
+fn finish_with_mm(
+    dir: &Path,
+    col_idx: usize,
+    packer: BlockPacker,
+    mm_buf: &[u8],
+) -> Result<u64, String> {
+    let bin_mrk_bytes = packer.finish(dir, col_idx)?;
+    let mm_path = dir.join(col_mm_name(col_idx));
+    let mut mm_file =
+        File::create(&mm_path).map_err(|e| format!("create {}: {e}", mm_path.display()))?;
+    mm_file
+        .write_all(mm_buf)
+        .map_err(|e| format!("write {}: {e}", mm_path.display()))?;
+    fsync_file(&mm_file)?;
+    Ok(bin_mrk_bytes + mm_buf.len() as u64)
+}
+
+/// Write `primary.idx`, `part.meta`, and `fsync` the part directory.
+pub(crate) fn finalize_part_dir(
+    dir: &Path,
+    row_count: u64,
+    sort_keys: Vec<usize>,
+    columns: Vec<ColumnMeta>,
+    primary_index: Option<&PrimaryKeyIndex>,
+) -> Result<u64, String> {
+    let granule_count = if row_count == 0 {
+        0
+    } else {
+        (row_count as usize).div_ceil(GRANULE_ROWS) as u32
+    };
+    let meta = PartMeta {
+        version: FORMAT_VERSION,
+        row_count,
+        granule_rows: GRANULE_ROWS as u32,
+        granule_count,
+        sort_keys,
+        columns,
+    };
+
+    let mut total_bytes: u64 = meta.columns.iter().map(|c| c.data_bytes).sum();
+
+    if let Some(idx) = primary_index {
+        let idx_bytes = idx.encode();
+        let idx_path = dir.join("primary.idx");
+        let mut f =
+            File::create(&idx_path).map_err(|e| format!("create {}: {e}", idx_path.display()))?;
+        f.write_all(&idx_bytes)
+            .map_err(|e| format!("write {}: {e}", idx_path.display()))?;
+        fsync_file(&f)?;
+        total_bytes += idx_bytes.len() as u64;
+    }
+
+    let meta_bytes = meta.encode()?;
+    let meta_path = dir.join("part.meta");
+    let mut f =
+        File::create(&meta_path).map_err(|e| format!("create {}: {e}", meta_path.display()))?;
+    f.write_all(&meta_bytes)
+        .map_err(|e| format!("write {}: {e}", meta_path.display()))?;
+    fsync_file(&f)?;
+    total_bytes += meta_bytes.len() as u64;
+
+    fsync_dir(dir)?;
+    Ok(total_bytes)
+}
+
+/// Atomically publish a staged part directory `tmp_dir` to `final_dir` and fsync the parent.
+pub(crate) fn publish_part_dir(tmp_dir: &Path, final_dir: &Path) -> Result<(), String> {
+    if let Some(parent) = final_dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create parent dir {}: {e}", parent.display()))?;
+    }
+    fs::rename(tmp_dir, final_dir).map_err(|e| {
+        format!(
+            "rename part dir {} -> {}: {e}",
+            tmp_dir.display(),
+            final_dir.display()
+        )
+    })?;
+    if let Some(parent) = final_dir.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}

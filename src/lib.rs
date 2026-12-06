@@ -8,20 +8,24 @@ mod dictionary_filter;
 mod direct_ingest;
 mod encoded_counts;
 mod engine;
+mod format_v2;
 mod frequency;
 mod grouped_distinct;
 mod grouped_lengths;
 mod ingest;
+mod ingest_v2;
 mod int_top_count;
 mod late_fetch;
 mod late_plan;
 #[cfg(feature = "diagnostics")]
 mod memory_diagnostics;
 mod metadata_fast_path;
+mod native_store;
 mod ordered_prefix;
 mod physical_plan_cache;
 mod plan_cache;
 mod prepared_reads;
+mod provider_v2;
 mod redundant_scan_limit;
 mod regex_reuse;
 mod row_group_scan;
@@ -54,6 +58,15 @@ impl StorageCompression {
 }
 static STORAGE_COMPRESSION: GucSetting<StorageCompression> =
     GucSetting::<StorageCompression>::new(StorageCompression::Zstd);
+
+#[derive(pgrx::PostgresGucEnum, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum StorageFormat {
+    Auto,
+    V1,
+    V2,
+}
+static STORAGE_FORMAT: GucSetting<StorageFormat> =
+    GucSetting::<StorageFormat>::new(StorageFormat::Auto);
 
 static ROW_GROUP_ROWS: GucSetting<i32> = GucSetting::<i32>::new(131072);
 static PROFILE_EXECUTION: GucSetting<bool> = GucSetting::<bool>::new(false);
@@ -138,6 +151,14 @@ static INGEST_BATCH_ROWS: GucSetting<i32> = GucSetting::<i32>::new(131_072);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    GucRegistry::define_enum_guc(
+        c"lamina.storage_format",
+        c"Columnar storage format for new tables (auto, v1, v2)",
+        c"auto uses native granular v2 for direct ingest and v1 Parquet segments for convert_table.",
+        &STORAGE_FORMAT,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
     GucRegistry::define_bool_guc(
         c"lamina.integer_prepass",
         c"Use exact integer-key admission before supported count/top-K aggregates",
@@ -727,14 +748,23 @@ fn ingest_parquet(
     let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
     let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
     let keys = parse_optional_sort_keys(sort_keys);
-    direct_ingest::ingest_file(
-        path,
-        destination,
-        &keys,
-        schema_table,
-        direct_ingest::IngestFormat::Parquet,
-    )
-    .unwrap_or_else(|e| error!("direct parquet ingest failed: {e}"))
+    let res = match STORAGE_FORMAT.get() {
+        StorageFormat::V1 => direct_ingest::ingest_file(
+            path,
+            destination,
+            &keys,
+            schema_table,
+            direct_ingest::IngestFormat::Parquet,
+        ),
+        StorageFormat::Auto | StorageFormat::V2 => ingest_v2::ingest_file_v2(
+            path,
+            destination,
+            &keys,
+            schema_table,
+            direct_ingest::IngestFormat::Parquet,
+        ),
+    };
+    res.unwrap_or_else(|e| error!("direct parquet ingest failed: {e}"))
 }
 
 #[pg_extern]

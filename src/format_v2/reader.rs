@@ -1,0 +1,716 @@
+//! Direct `pread`-based reader for Format v2 parts.
+//!
+//! Reads only projected columns and pruned granules, coalescing shared compressed blocks
+//! and constructing Arrow arrays without UTF-8 revalidation.
+
+use std::{
+    fs::{self, File},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
+
+use datafusion::arrow::{
+    array::{
+        ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+        StringArray, TimestampMicrosecondArray,
+    },
+    buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer},
+    record_batch::RecordBatch,
+};
+
+use crate::format_v2::{
+    col_bin_name, col_dict_name, col_mm_name, col_mrk_name, decompress_block,
+    index::{ColumnZoneMaps, PrimaryKeyIndex},
+    ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
+};
+
+#[derive(Debug)]
+pub(crate) struct StringDictionary {
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+impl StringDictionary {
+    fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if raw.len() < 4 {
+            return Err(format!("truncated dict {}", path.display()));
+        }
+        let uncompressed_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let decompressed = decompress_block(CompressionCodec::Zstd, &raw[4..], uncompressed_len)?;
+        if decompressed.len() < 4 {
+            return Err("corrupt dict header".into());
+        }
+        let count = u32::from_le_bytes(decompressed[0..4].try_into().unwrap()) as usize;
+        let off_end = 4 + (count + 1) * 4;
+        if decompressed.len() < off_end {
+            return Err("corrupt dict offsets".into());
+        }
+        let mut offsets = Vec::with_capacity(count + 1);
+        for chunk in decompressed[4..off_end].chunks_exact(4) {
+            offsets.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let bytes = decompressed[off_end..].to_vec();
+        Ok(Self { offsets, bytes })
+    }
+
+    #[inline]
+    pub(crate) fn get_bytes(&self, code: u16) -> &[u8] {
+        let idx = code as usize;
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.bytes[start..end]
+    }
+}
+
+struct LazyColumnHandles {
+    marks: OnceLock<Vec<MarkEntry>>,
+    zone_maps: OnceLock<ColumnZoneMaps>,
+    dict: OnceLock<Option<Arc<StringDictionary>>>,
+    bin_file: OnceLock<File>,
+}
+
+impl LazyColumnHandles {
+    fn new() -> Self {
+        Self {
+            marks: OnceLock::new(),
+            zone_maps: OnceLock::new(),
+            dict: OnceLock::new(),
+            bin_file: OnceLock::new(),
+        }
+    }
+}
+
+/// Thread-safe handle to an immutable Format v2 part directory.
+/// Lazily loads per-column `.mrk`, `.mm`, `.dict`, and `.bin` file descriptors on first access.
+pub(crate) struct PartReader {
+    dir: PathBuf,
+    meta: PartMeta,
+    primary_index: OnceLock<Option<PrimaryKeyIndex>>,
+    cols: Vec<LazyColumnHandles>,
+}
+
+impl std::fmt::Debug for PartReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartReader")
+            .field("dir", &self.dir)
+            .field("row_count", &self.meta.row_count)
+            .field("granule_count", &self.meta.granule_count)
+            .finish()
+    }
+}
+
+impl PartReader {
+    pub(crate) fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
+        let dir = dir.as_ref().to_path_buf();
+        let meta_bytes = fs::read(dir.join("part.meta"))
+            .map_err(|e| format!("read {}/part.meta: {e}", dir.display()))?;
+        let meta = PartMeta::decode(&meta_bytes)?;
+        let cols = (0..meta.columns.len())
+            .map(|_| LazyColumnHandles::new())
+            .collect();
+        Ok(Self {
+            dir,
+            meta,
+            primary_index: OnceLock::new(),
+            cols,
+        })
+    }
+
+    pub(crate) fn meta(&self) -> &PartMeta {
+        &self.meta
+    }
+
+    pub(crate) fn primary_index(&self) -> Result<Option<&PrimaryKeyIndex>, String> {
+        if let Some(existing) = self.primary_index.get() {
+            return Ok(existing.as_ref());
+        }
+        let idx_path = self.dir.join("primary.idx");
+        let loaded = if idx_path.exists() {
+            let bytes =
+                fs::read(&idx_path).map_err(|e| format!("read {}: {e}", idx_path.display()))?;
+            Some(PrimaryKeyIndex::decode(&bytes)?)
+        } else {
+            None
+        };
+        let _ = self.primary_index.set(loaded);
+        Ok(self.primary_index.get().and_then(|o| o.as_ref()))
+    }
+
+    pub(crate) fn zone_maps(&self, col_idx: usize) -> Result<&ColumnZoneMaps, String> {
+        let handle = &self.cols[col_idx];
+        if let Some(zm) = handle.zone_maps.get() {
+            return Ok(zm);
+        }
+        let path = self.dir.join(col_mm_name(col_idx));
+        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let zm = ColumnZoneMaps::decode(self.meta.columns[col_idx].col_type, &bytes)?;
+        let _ = handle.zone_maps.set(zm);
+        Ok(handle.zone_maps.get().unwrap())
+    }
+
+    fn marks(&self, col_idx: usize) -> Result<&[MarkEntry], String> {
+        let handle = &self.cols[col_idx];
+        if let Some(m) = handle.marks.get() {
+            return Ok(m);
+        }
+        let path = self.dir.join(col_mrk_name(col_idx));
+        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if bytes.len() % MARK_ENTRY_BYTES != 0 {
+            return Err(format!("corrupt .mrk file {}", path.display()));
+        }
+        let entries: Vec<MarkEntry> = bytes
+            .chunks_exact(MARK_ENTRY_BYTES)
+            .map(MarkEntry::read_from)
+            .collect();
+        let _ = handle.marks.set(entries);
+        Ok(handle.marks.get().unwrap())
+    }
+
+    fn dict(&self, col_idx: usize) -> Result<Option<&Arc<StringDictionary>>, String> {
+        let handle = &self.cols[col_idx];
+        if let Some(d) = handle.dict.get() {
+            return Ok(d.as_ref());
+        }
+        let loaded = if self.meta.columns[col_idx].encoding == ColEncoding::DictU16 {
+            Some(Arc::new(StringDictionary::load(
+                &self.dir.join(col_dict_name(col_idx)),
+            )?))
+        } else {
+            None
+        };
+        let _ = handle.dict.set(loaded);
+        Ok(handle.dict.get().and_then(|o| o.as_ref()))
+    }
+
+    fn bin_file(&self, col_idx: usize) -> Result<&File, String> {
+        let handle = &self.cols[col_idx];
+        if let Some(f) = handle.bin_file.get() {
+            return Ok(f);
+        }
+        let path = self.dir.join(col_bin_name(col_idx));
+        let f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let _ = handle.bin_file.set(f);
+        Ok(handle.bin_file.get().unwrap())
+    }
+
+    /// Read a batch of granules `granules` (must be sorted & non-empty) for `projection` column
+    /// indices into a single Arrow `RecordBatch`.
+    pub(crate) fn read_granules_batch(
+        &self,
+        projection: &[usize],
+        granules: &[usize],
+    ) -> Result<RecordBatch, String> {
+        let total_rows: usize = granules
+            .iter()
+            .map(|&g| self.meta.granule_row_count(g))
+            .sum();
+        let projected_fields: Vec<_> = projection
+            .iter()
+            .map(|&i| {
+                let c = &self.meta.columns[i];
+                datafusion::arrow::datatypes::Field::new(&c.name, c.col_type.to_arrow(), c.nullable)
+            })
+            .collect();
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(projected_fields));
+
+        if projection.is_empty() {
+            return RecordBatch::try_new_with_options(
+                schema,
+                Vec::new(),
+                &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                    .with_row_count(Some(total_rows)),
+            )
+            .map_err(|e| format!("build empty-projection batch: {e}"));
+        }
+
+        let mut arrays = Vec::with_capacity(projection.len());
+        for &col_idx in projection {
+            arrays.push(self.read_column_granules(col_idx, granules, total_rows)?);
+        }
+        RecordBatch::try_new(schema, arrays).map_err(|e| format!("build RecordBatch: {e}"))
+    }
+
+    /// Read `granules` for a single column into an Arrow `ArrayRef`, coalescing shared blocks.
+    pub(crate) fn read_column_granules(
+        &self,
+        col_idx: usize,
+        granules: &[usize],
+        total_rows: usize,
+    ) -> Result<ArrayRef, String> {
+        let col_meta = &self.meta.columns[col_idx];
+        let marks = self.marks(col_idx)?;
+        let file = self.bin_file(col_idx)?;
+
+        struct BlockCache<'a> {
+            file: &'a File,
+            marks: &'a [MarkEntry],
+            codec: CompressionCodec,
+            col_idx: usize,
+            meta: &'a PartMeta,
+            cached_off: Option<u64>,
+            raw: Vec<u8>,
+            comp: Vec<u8>,
+        }
+        impl<'a> BlockCache<'a> {
+            fn read_granule(&mut self, g: usize) -> Result<(&[u8], usize), String> {
+                let m = self.marks[g];
+                if self.cached_off != Some(m.block_offset) {
+                    self.comp.resize(m.compressed_len as usize, 0);
+                    self.file
+                        .read_exact_at(&mut self.comp, m.block_offset)
+                        .map_err(|e| {
+                            format!("pread col_{} at {}: {e}", self.col_idx, m.block_offset)
+                        })?;
+                    self.raw =
+                        decompress_block(self.codec, &self.comp, m.uncompressed_len as usize)?;
+                    self.cached_off = Some(m.block_offset);
+                }
+                let start = m.offset_in_block as usize;
+                let end = start + m.granule_len as usize;
+                let rows = self.meta.granule_row_count(g);
+                Ok((&self.raw[start..end], rows))
+            }
+        }
+
+        let mut cache = BlockCache {
+            file,
+            marks,
+            codec: col_meta.codec,
+            col_idx,
+            meta: &self.meta,
+            cached_off: None,
+            raw: Vec::new(),
+            comp: Vec::new(),
+        };
+
+        let mut null_builder = NullBitmapBuilder::new(total_rows);
+
+        match col_meta.col_type {
+            ColType::Bool => {
+                let mut val_bits = vec![0u8; total_rows.div_ceil(8)];
+                let mut row_cursor = 0usize;
+                for &g in granules {
+                    let (slice, rows) = cache.read_granule(g)?;
+                    let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                    copy_bits(payload, &mut val_bits, row_cursor, rows);
+                    row_cursor += rows;
+                }
+                let bool_buf = BooleanBuffer::new(Buffer::from_vec(val_bits), 0, total_rows);
+                Ok(Arc::new(BooleanArray::new(bool_buf, null_builder.finish())))
+            }
+            ColType::I16 => {
+                let mut vals = Vec::<i16>::with_capacity(total_rows);
+                let mut row_cursor = 0usize;
+                for &g in granules {
+                    let (slice, rows) = cache.read_granule(g)?;
+                    let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                    for chunk in payload[..rows * 2].chunks_exact(2) {
+                        vals.push(i16::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    row_cursor += rows;
+                }
+                Ok(Arc::new(Int16Array::new(
+                    ScalarBuffer::from(vals),
+                    null_builder.finish(),
+                )))
+            }
+            ColType::I32 | ColType::Date32 => {
+                let mut vals = Vec::<i32>::with_capacity(total_rows);
+                let mut row_cursor = 0usize;
+                for &g in granules {
+                    let (slice, rows) = cache.read_granule(g)?;
+                    let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                    for chunk in payload[..rows * 4].chunks_exact(4) {
+                        vals.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    row_cursor += rows;
+                }
+                let buf = ScalarBuffer::from(vals);
+                if col_meta.col_type == ColType::Date32 {
+                    Ok(Arc::new(Date32Array::new(buf, null_builder.finish())))
+                } else {
+                    Ok(Arc::new(Int32Array::new(buf, null_builder.finish())))
+                }
+            }
+            ColType::I64 | ColType::TsMicro => {
+                let mut vals = Vec::<i64>::with_capacity(total_rows);
+                let mut row_cursor = 0usize;
+                for &g in granules {
+                    let (slice, rows) = cache.read_granule(g)?;
+                    let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                    for chunk in payload[..rows * 8].chunks_exact(8) {
+                        vals.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    row_cursor += rows;
+                }
+                let buf = ScalarBuffer::from(vals);
+                if col_meta.col_type == ColType::TsMicro {
+                    Ok(Arc::new(TimestampMicrosecondArray::new(
+                        buf,
+                        null_builder.finish(),
+                    )))
+                } else {
+                    Ok(Arc::new(Int64Array::new(buf, null_builder.finish())))
+                }
+            }
+            ColType::F64 => {
+                let mut vals = Vec::<f64>::with_capacity(total_rows);
+                let mut row_cursor = 0usize;
+                for &g in granules {
+                    let (slice, rows) = cache.read_granule(g)?;
+                    let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                    for chunk in payload[..rows * 8].chunks_exact(8) {
+                        vals.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    row_cursor += rows;
+                }
+                Ok(Arc::new(Float64Array::new(
+                    ScalarBuffer::from(vals),
+                    null_builder.finish(),
+                )))
+            }
+            ColType::Utf8 => {
+                let mut offsets = Vec::<i32>::with_capacity(total_rows + 1);
+                offsets.push(0);
+                let mut bytes = Vec::<u8>::with_capacity(total_rows * 16);
+                let mut row_cursor = 0usize;
+
+                if col_meta.encoding == ColEncoding::DictU16 {
+                    let dict = self
+                        .dict(col_idx)?
+                        .ok_or_else(|| format!("missing .dict for col_{col_idx}"))?;
+                    for &g in granules {
+                        let (slice, rows) = cache.read_granule(g)?;
+                        let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                        for (i, chunk) in payload[..rows * 2].chunks_exact(2).enumerate() {
+                            if null_builder.is_valid(row_cursor + i) {
+                                let code = u16::from_le_bytes(chunk.try_into().unwrap());
+                                bytes.extend_from_slice(dict.get_bytes(code));
+                            }
+                            offsets.push(bytes.len() as i32);
+                        }
+                        row_cursor += rows;
+                    }
+                } else {
+                    for &g in granules {
+                        let (slice, rows) = cache.read_granule(g)?;
+                        let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
+                        let off_bytes_len = (rows + 1) * 4;
+                        let off_slice = &payload[..off_bytes_len];
+                        let data_slice = &payload[off_bytes_len..];
+                        let base = bytes.len() as i32;
+                        // Skip offset[0] (always 0) and rebase subsequent offsets.
+                        for chunk in off_slice[4..].chunks_exact(4) {
+                            let rel = u32::from_le_bytes(chunk.try_into().unwrap()) as i32;
+                            offsets.push(base + rel);
+                        }
+                        bytes.extend_from_slice(data_slice);
+                        row_cursor += rows;
+                    }
+                }
+
+                // SAFETY: UTF-8 was validated at ingest time and offsets are monotonic
+                // within `bytes.len()`.
+                let array = unsafe {
+                    StringArray::new_unchecked(
+                        OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)),
+                        Buffer::from_vec(bytes),
+                        null_builder.finish(),
+                    )
+                };
+                Ok(Arc::new(array))
+            }
+        }
+    }
+}
+
+struct NullBitmapBuilder {
+    total_rows: usize,
+    bits: Option<Vec<u8>>,
+}
+
+impl NullBitmapBuilder {
+    fn new(total_rows: usize) -> Self {
+        Self {
+            total_rows,
+            bits: None,
+        }
+    }
+
+    fn ensure_allocated(&mut self, valid_prefix_rows: usize) -> &mut [u8] {
+        if self.bits.is_none() {
+            let v = vec![0xFFu8; self.total_rows.div_ceil(8)];
+            // Clear bits from valid_prefix_rows onward? No — default is all-valid (1),
+            // and we overwrite the target range with copy_bits!
+            let _ = valid_prefix_rows;
+            self.bits = Some(v);
+        }
+        self.bits.as_mut().unwrap()
+    }
+
+    #[inline]
+    fn is_valid(&self, row: usize) -> bool {
+        match &self.bits {
+            None => true,
+            Some(b) => (b[row >> 3] >> (row & 7)) & 1 != 0,
+        }
+    }
+
+    fn finish(self) -> Option<NullBuffer> {
+        self.bits
+            .map(|v| NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(v), 0, self.total_rows)))
+    }
+}
+
+fn parse_nulls<'a>(
+    granule_slice: &'a [u8],
+    rows: usize,
+    builder: &mut NullBitmapBuilder,
+    row_cursor: usize,
+) -> Result<&'a [u8], String> {
+    if granule_slice.is_empty() {
+        return Err("empty granule slice".into());
+    }
+    let has_nulls = granule_slice[0] != 0;
+    if !has_nulls {
+        Ok(&granule_slice[1..])
+    } else {
+        let bm_len = rows.div_ceil(8);
+        if granule_slice.len() < 1 + bm_len {
+            return Err("truncated granule null bitmap".into());
+        }
+        let dst = builder.ensure_allocated(row_cursor);
+        copy_bits(&granule_slice[1..1 + bm_len], dst, row_cursor, rows);
+        Ok(&granule_slice[1 + bm_len..])
+    }
+}
+
+fn copy_bits(src: &[u8], dst: &mut [u8], dst_bit_offset: usize, count: usize) {
+    if dst_bit_offset % 8 == 0 {
+        let byte_off = dst_bit_offset / 8;
+        let full_bytes = count / 8;
+        dst[byte_off..byte_off + full_bytes].copy_from_slice(&src[..full_bytes]);
+        let rem = count % 8;
+        if rem > 0 {
+            let mask = (1u8 << rem) - 1;
+            dst[byte_off + full_bytes] =
+                (dst[byte_off + full_bytes] & !mask) | (src[full_bytes] & mask);
+        }
+    } else {
+        for i in 0..count {
+            let bit = (src[i >> 3] >> (i & 7)) & 1;
+            let d = dst_bit_offset + i;
+            if bit != 0 {
+                dst[d >> 3] |= 1u8 << (d & 7);
+            } else {
+                dst[d >> 3] &= !(1u8 << (d & 7));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format_v2::{
+        index::KeyValue,
+        writer::{
+            finalize_part_dir, write_bool_column, write_f64_column, write_i16_column,
+            write_i32_column, write_i64_column, write_utf8_column,
+        },
+        ColumnMeta, GRANULE_ROWS,
+    };
+    use datafusion::arrow::array::Array;
+
+    #[test]
+    fn roundtrip_all_types_and_pruning() {
+        let dir = std::env::temp_dir().join(format!("pg_lamina_v2_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let n = GRANULE_ROWS * 2 + 123;
+        let b_vals: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
+        let b_valid: Vec<bool> = (0..n).map(|i| i % 11 != 0).collect();
+        let i16_vals: Vec<i16> = (0..n).map(|i| (i % 1000) as i16).collect();
+        let i32_vals: Vec<i32> = (0..n).map(|i| (i / 100) as i32).collect(); // sorted!
+        let i64_vals: Vec<i64> = (0..n).map(|i| (i as i64) * 17).collect();
+        let f64_vals: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5).collect();
+        let dict_strs: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                if i % 50 == 0 {
+                    None
+                } else {
+                    Some(format!("category_{}", i % 20))
+                }
+            })
+            .collect();
+        let plain_strs: Vec<Option<String>> = (0..n)
+            .map(|i| Some(format!("unique_url_payload_{i:08}")))
+            .collect();
+
+        let w0 =
+            write_bool_column(&dir, 0, &b_vals, Some(&b_valid), CompressionCodec::Lz4).unwrap();
+        let w1 = write_i16_column(&dir, 1, &i16_vals, None, CompressionCodec::Lz4).unwrap();
+        let w2 = write_i32_column(&dir, 2, &i32_vals, None, CompressionCodec::Lz4).unwrap();
+        let w3 = write_i64_column(&dir, 3, &i64_vals, None, CompressionCodec::Lz4).unwrap();
+        let w4 = write_f64_column(&dir, 4, &f64_vals, None, CompressionCodec::Lz4).unwrap();
+        let w5 = write_utf8_column(
+            &dir,
+            5,
+            n,
+            |r| dict_strs[r].as_deref(),
+            CompressionCodec::Zstd,
+        )
+        .unwrap();
+        let w6 = write_utf8_column(
+            &dir,
+            6,
+            n,
+            |r| plain_strs[r].as_deref(),
+            CompressionCodec::Zstd,
+        )
+        .unwrap();
+
+        assert_eq!(w5.encoding, ColEncoding::DictU16);
+        assert_eq!(w6.encoding, ColEncoding::Plain);
+
+        let pk_idx = PrimaryKeyIndex {
+            key_types: vec![ColType::I32],
+            entries: (0..3)
+                .map(|g| vec![KeyValue::I32(i32_vals[g * GRANULE_ROWS])])
+                .collect(),
+        };
+
+        let cols = vec![
+            ColumnMeta {
+                name: "b".into(),
+                col_type: ColType::Bool,
+                pg_oid: 16,
+                nullable: true,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "s".into(),
+                col_type: ColType::I16,
+                pg_oid: 21,
+                nullable: false,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+            ColumnMeta {
+                name: "k".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w2.encoding,
+                codec: w2.codec,
+                has_nulls: w2.has_nulls,
+                data_bytes: w2.data_bytes,
+            },
+            ColumnMeta {
+                name: "big".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: false,
+                encoding: w3.encoding,
+                codec: w3.codec,
+                has_nulls: w3.has_nulls,
+                data_bytes: w3.data_bytes,
+            },
+            ColumnMeta {
+                name: "f".into(),
+                col_type: ColType::F64,
+                pg_oid: 701,
+                nullable: false,
+                encoding: w4.encoding,
+                codec: w4.codec,
+                has_nulls: w4.has_nulls,
+                data_bytes: w4.data_bytes,
+            },
+            ColumnMeta {
+                name: "cat".into(),
+                col_type: ColType::Utf8,
+                pg_oid: 25,
+                nullable: true,
+                encoding: w5.encoding,
+                codec: w5.codec,
+                has_nulls: w5.has_nulls,
+                data_bytes: w5.data_bytes,
+            },
+            ColumnMeta {
+                name: "url".into(),
+                col_type: ColType::Utf8,
+                pg_oid: 25,
+                nullable: false,
+                encoding: w6.encoding,
+                codec: w6.codec,
+                has_nulls: w6.has_nulls,
+                data_bytes: w6.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, n as u64, vec![2], cols, Some(&pk_idx)).unwrap();
+
+        let reader = PartReader::open(&dir).unwrap();
+        assert_eq!(reader.meta().row_count, n as u64);
+        assert_eq!(reader.meta().granule_count, 3);
+
+        // Primary key binary search:
+        // g=0 starts at 0, g=1 starts at 81, g=2 starts at 163.
+        let idx = reader.primary_index().unwrap().unwrap();
+        assert_eq!(idx.range_for_prefix(&[KeyValue::I32(164)]), (2, 3));
+        assert_eq!(idx.range_for_prefix(&[KeyValue::I32(81)]), (0, 2));
+
+        // Zone map pruning for k = 164
+        let zm = reader.zone_maps(2).unwrap();
+        assert!(!zm.may_match_eq(ColType::I32, 0, &KeyValue::I32(164), GRANULE_ROWS));
+        assert!(!zm.may_match_eq(ColType::I32, 1, &KeyValue::I32(164), GRANULE_ROWS));
+        assert!(zm.may_match_eq(ColType::I32, 2, &KeyValue::I32(164), 123));
+
+        // Full readback verification
+        let batch = reader
+            .read_granules_batch(&[0, 1, 2, 3, 4, 5, 6], &[0, 1, 2])
+            .unwrap();
+        assert_eq!(batch.num_rows(), n);
+        let ba = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let ia = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let da = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let pa = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in [0, 1, 11, 50, GRANULE_ROWS - 1, GRANULE_ROWS, n - 1] {
+            assert_eq!(ba.is_valid(i), b_valid[i]);
+            if b_valid[i] {
+                assert_eq!(ba.value(i), b_vals[i]);
+            }
+            assert_eq!(ia.value(i), i32_vals[i]);
+            assert_eq!(da.is_valid(i), dict_strs[i].is_some());
+            if let Some(ref s) = dict_strs[i] {
+                assert_eq!(da.value(i), s);
+            }
+            assert_eq!(pa.value(i), plain_strs[i].as_deref().unwrap());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

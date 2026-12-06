@@ -204,6 +204,7 @@ pub struct Catalog {
     footer_bytes_read: u64,
     deltas: Arc<BTreeMap<String, DeltaData>>,
     table_schemas: Arc<BTreeMap<String, (Bytes, i64)>>,
+    v2_tables: Arc<BTreeMap<String, crate::provider_v2::V2TableDesc>>,
 }
 
 impl Catalog {
@@ -219,6 +220,7 @@ impl Catalog {
             footer_bytes_read: self.footer_bytes_read,
             deltas: Arc::default(),
             table_schemas: self.table_schemas.clone(),
+            v2_tables: self.v2_tables.clone(),
         }
     }
 }
@@ -382,9 +384,11 @@ fn load_catalog(sql: &str) -> Result<Catalog> {
                 } else {
                     load_visible_deltas(client, &delta_candidates)?
                 };
+                let v2_tables = load_v2_tables(client, &names)?;
                 let mut catalog = directory.clone();
                 catalog.footer_bytes_read = 0;
                 catalog.deltas = Arc::new(deltas);
+                catalog.v2_tables = Arc::new(v2_tables);
                 return Ok(catalog);
             }
             return read_catalog(client, &names, None, true)?
@@ -526,6 +530,7 @@ fn read_catalog(
     } else {
         BTreeMap::new()
     };
+    let v2_tables = load_v2_tables(client, names)?;
     Ok(Some(Catalog {
         names: table_names,
         segments: Arc::new(segments),
@@ -533,7 +538,93 @@ fn read_catalog(
         footer_bytes_read,
         deltas: Arc::new(deltas),
         table_schemas: Arc::new(table_schemas),
+        v2_tables: Arc::new(v2_tables),
     }))
+}
+
+fn load_v2_tables(
+    client: &pgrx::spi::SpiClient<'_>,
+    names: &[String],
+) -> Result<BTreeMap<String, crate::provider_v2::V2TableDesc>> {
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let has_parts_table = client
+        .select(
+            "SELECT pg_catalog.to_regclass('lamina.parts') IS NOT NULL",
+            None,
+            &[],
+        )?
+        .first()
+        .get_one::<bool>()?
+        .unwrap_or(false);
+    if !has_parts_table {
+        return Ok(BTreeMap::new());
+    }
+
+    let tbl_rows = client.select(
+        "SELECT id, name, row_count, sort_keys, source_schema::text
+         FROM lamina.tables
+         WHERE format_version = 2 AND name = ANY($1)
+         ORDER BY name",
+        None,
+        &[names.to_vec().into()],
+    )?;
+    let mut raw_tables: Vec<(i64, String, u64, Vec<String>, Option<String>)> = Vec::new();
+    for row in tbl_rows {
+        let id = row.get::<i64>(1)?.ok_or("missing v2 table id")?;
+        let name = row.get::<String>(2)?.ok_or("missing v2 table name")?;
+        let row_count = row.get::<i64>(3)?.unwrap_or(0).max(0) as u64;
+        let sort_keys = row.get::<Vec<String>>(4)?.unwrap_or_default();
+        let source_schema = row.get::<String>(5)?;
+        raw_tables.push((id, name, row_count, sort_keys, source_schema));
+    }
+
+    let mut result = BTreeMap::new();
+    for (table_id, name, row_count, sort_key_names, source_schema_str) in raw_tables {
+        let part_rows = client.select(
+            "SELECT rel_path FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+            None,
+            &[table_id.into()],
+        )?;
+        let mut parts = Vec::new();
+        for prow in part_rows {
+            let rel_path = prow.get::<String>(1)?.ok_or("missing part rel_path")?;
+            let full_dir = crate::native_store::resolve_part_dir(&rel_path)?;
+            let reader = crate::format_v2::reader::PartReader::open(&full_dir)?;
+            parts.push(Arc::new(reader));
+        }
+
+        let (schema, sort_keys) = if let Some(first_part) = parts.first() {
+            (
+                first_part.meta().arrow_schema(),
+                first_part.meta().sort_keys.clone(),
+            )
+        } else {
+            let raw_json = source_schema_str.ok_or("missing source_schema on empty v2 table")?;
+            let val: serde_json::Value = serde_json::from_str(&raw_json)?;
+            let cols = crate::convert::schema::source_schema_from_json(&val)?;
+            let schema = crate::convert::schema::source_arrow_schema(&cols)?;
+            let sk: Vec<usize> = sort_key_names
+                .iter()
+                .filter_map(|k| schema.index_of(k).ok())
+                .collect();
+            (schema, sk)
+        };
+
+        result.insert(
+            name.clone(),
+            crate::provider_v2::V2TableDesc {
+                table_id,
+                name,
+                schema,
+                sort_keys,
+                row_count,
+                parts,
+            },
+        );
+    }
+    Ok(result)
 }
 
 pub(crate) fn read_fresh_catalog(
@@ -701,6 +792,7 @@ fn query_inner(sql: &str) -> Result<Output> {
     }
     let deltas = catalog.deltas;
     let table_schemas = catalog.table_schemas;
+    let v2_tables = catalog.v2_tables;
     let workers = crate::QUERY_WORKERS.get() as usize;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -757,6 +849,7 @@ fn query_inner(sql: &str) -> Result<Output> {
             catalog.names,
             deltas,
             table_schemas,
+            v2_tables,
             store,
             options,
             metadata_cache,
@@ -1197,6 +1290,7 @@ async fn setup_session(
     names: Vec<String>,
     deltas: &BTreeMap<String, DeltaData>,
     table_schemas: &BTreeMap<String, (Bytes, i64)>,
+    v2_tables: &BTreeMap<String, crate::provider_v2::V2TableDesc>,
     store: &Arc<PgStore>,
     options: &ExecutionOptions,
     metadata_cache: &QueryCaches,
@@ -1416,6 +1510,15 @@ async fn setup_session(
         } else {
             table
         };
+        sources.insert(
+            name.clone(),
+            datafusion::datasource::provider_as_source(provider.clone()),
+        );
+        ctx.register_table(name.as_str(), provider)?;
+    }
+    for (name, desc) in v2_tables {
+        let provider: Arc<dyn TableProvider> =
+            Arc::new(crate::provider_v2::V2TableProvider::new(desc.clone()));
         sources.insert(
             name.clone(),
             datafusion::datasource::provider_as_source(provider.clone()),
@@ -2302,6 +2405,7 @@ async fn execute(
     names: Vec<String>,
     deltas: Arc<BTreeMap<String, DeltaData>>,
     table_schemas: Arc<BTreeMap<String, (Bytes, i64)>>,
+    v2_tables: Arc<BTreeMap<String, crate::provider_v2::V2TableDesc>>,
     store: Arc<PgStore>,
     options: ExecutionOptions,
     metadata_cache: QueryCaches,
@@ -2315,6 +2419,7 @@ async fn execute(
         names,
         &deltas,
         &table_schemas,
+        &v2_tables,
         &store,
         &options,
         &metadata_cache,

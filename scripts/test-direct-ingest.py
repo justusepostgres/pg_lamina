@@ -138,9 +138,10 @@ def main():
         assert cnt_empty == 0
         assert psql_fresh("SELECT q->>'n' FROM lamina.query('SELECT COUNT(*) AS n FROM di_pq_empty') q") == "0"
 
-        # Ingest glob pattern with constrained memory (32 MB) + packed spill sort + PK sort!
+        # Ingest glob pattern with constrained memory (32 MB) + packed spill sort + PK sort (v1 interop).
         cnt_sorted = int(psql_fresh(f"""
             DELETE FROM lamina.tables WHERE name = 'di_pq_sorted';
+            SET lamina.storage_format = 'v1';
             SET lamina.memory_limit_mb = 32;
             SET lamina.packed_spill_sort = on;
             SET lamina.query_workers = 4;
@@ -193,6 +194,7 @@ def main():
         try:
             writer.query("DELETE FROM lamina.tables WHERE name = 'di_mvcc_tbl'")
             writer.query("BEGIN")
+            writer.query("SET LOCAL lamina.storage_format = 'v1'")
             writer.query(f"SELECT lamina.ingest_parquet('{pq_dir}/part_0.parquet', 'di_mvcc_tbl', ARRAY['counterid'])")
             # Reader in REPEATABLE READ before commit must not see uncommitted direct ingest.
             reader.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -223,7 +225,60 @@ def main():
         assert p_after_flush["rows"] == [{"n": 131074, "lo": "2013-06-30", "hi": "2013-08-01"}]
         assert p_after_flush["read_requests"] == 0, p_after_flush
 
-        # 6. Error handling & superuser enforcement.
+        # 6. Format v2 (default auto): key-only parallel sort, 8192-row granules, PK & zone-map pruning,
+        #    rollback cleanup, MVCC isolation, and DELETE commit cleanup.
+        cnt_v2 = int(psql_fresh(f"""
+            DELETE FROM lamina.tables WHERE name = 'di_v2_sorted';
+            SELECT lamina.ingest_parquet('{pq_dir}/part_*.parquet', 'di_v2_sorted', ARRAY['CounterID','EventDate','UserID']);
+        """))
+        assert cnt_v2 == 300000, f"expected 300000 v2 rows, got {cnt_v2}"
+        v2_info = psql_fresh(
+            "SELECT t.format_version, count(p.part_id), sum(p.row_count) "
+            "FROM lamina.tables t JOIN lamina.parts p ON p.table_id = t.id "
+            "WHERE t.name = 'di_v2_sorted' GROUP BY t.format_version"
+        )
+        assert v2_info == "2|1|300000", f"unexpected v2 catalog state: {v2_info}"
+
+        v2_plan = psql_fresh(
+            "SELECT string_agg(q->>'plan', E'\n') FROM lamina.query('EXPLAIN SELECT counterid, eventdate, userid FROM di_v2_sorted ORDER BY counterid ASC NULLS LAST, eventdate ASC NULLS LAST, userid ASC NULLS LAST LIMIT 10') q"
+        )
+        assert "V2ScanExec:" in v2_plan and "SortExec:" not in v2_plan, f"unexpected v2 plan:\n{v2_plan}"
+
+        v2_actual_asc = json.loads(psql_fresh(
+            "SELECT jsonb_agg(q) FROM lamina.query('SELECT counterid, eventdate, userid FROM di_v2_sorted ORDER BY counterid ASC NULLS LAST, eventdate ASC NULLS LAST, userid ASC NULLS LAST LIMIT 50') q"
+        ))
+        assert v2_actual_asc == expected_asc, "v2 ASC top-50 mismatch"
+
+        v2_cnt = psql_fresh("SELECT q->>'n' FROM lamina.query('SELECT COUNT(*) AS n FROM di_v2_sorted') q")
+        assert v2_cnt == "300000", f"unexpected v2 count: {v2_cnt}"
+
+        v2_sel = int(psql_fresh("SELECT q->>'n' FROM lamina.query('SELECT COUNT(*) AS n FROM di_v2_sorted WHERE counterid = 295') q"))
+        assert v2_sel == expected_295, f"v2 selective count mismatch: {v2_sel} != {expected_295}"
+
+        v2_sel_plan = psql_fresh(
+            "SELECT string_agg(q->>'plan', E'\n') FROM lamina.query('EXPLAIN SELECT COUNT(*) AS n FROM di_v2_sorted WHERE counterid = 295') q"
+        )
+        assert "granules=1," in v2_sel_plan or "granules=2," in v2_sel_plan, f"expected PK+ZM granule pruning in:\n{v2_sel_plan}"
+
+        # Transactional ROLLBACK removes staged/published v2 files.
+        data_dir = Path(psql_fresh("SHOW data_directory"))
+        psql_fresh(f"""
+            BEGIN;
+            SELECT lamina.ingest_parquet('{pq_dir}/part_0.parquet', 'di_v2_rb', ARRAY['counterid']);
+            ROLLBACK;
+        """)
+        assert psql_fresh("SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE name = 'di_v2_rb')") == "f"
+
+        # DELETE FROM lamina.tables removes v2 part directory on COMMIT.
+        v2_rel_path = psql_fresh(
+            "SELECT p.rel_path FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id WHERE t.name = 'di_v2_sorted' LIMIT 1"
+        )
+        v2_part_dir = data_dir / v2_rel_path
+        assert v2_part_dir.exists(), f"expected v2 part dir to exist: {v2_part_dir}"
+        psql_fresh("DELETE FROM lamina.tables WHERE name = 'di_v2_sorted'")
+        assert not v2_part_dir.exists(), f"expected v2 part dir to be cleaned up on DELETE commit: {v2_part_dir}"
+
+        # 7. Error handling & superuser enforcement.
         psql_expect_error("SELECT lamina.ingest_parquet('/nonexistent/path/missing.parquet', 'di_err')")
         psql_expect_error("SELECT lamina.ingest_parquet(NULL, 'di_err')")
         psql_expect_error(f"SELECT lamina.ingest_parquet('{pq_dir}/part_0.parquet', NULL)")

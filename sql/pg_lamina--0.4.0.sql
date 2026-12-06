@@ -1,0 +1,162 @@
+CREATE SCHEMA lamina;
+REVOKE ALL ON SCHEMA lamina FROM PUBLIC;
+
+CREATE TABLE lamina.tables (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL UNIQUE,
+    source_name text NOT NULL,
+    row_count bigint NOT NULL DEFAULT 0,
+    format_version integer NOT NULL DEFAULT 1 CHECK (format_version IN (1, 2)),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sort_keys text[],
+    source_schema jsonb,
+    config jsonb,
+    source_relid oid,
+    delta_table text,
+    parquet_schema bytea,
+    schema_hash bigint
+);
+CREATE TABLE lamina.segments (
+    table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    ordinal integer NOT NULL,
+    data bytea NOT NULL,
+    byte_size bigint,
+    row_count bigint,
+    footer_len integer,
+    schema_hash bigint,
+    zone_map bytea,
+    footer bytea,
+    PRIMARY KEY (table_id, ordinal)
+);
+-- Parquet already compresses its payload. Avoid a second TOAST compression pass.
+ALTER TABLE lamina.segments ALTER COLUMN data SET STORAGE EXTERNAL;
+SELECT pg_catalog.pg_extension_config_dump('lamina.tables', '');
+SELECT pg_catalog.pg_extension_config_dump('lamina.tables_id_seq', '');
+SELECT pg_catalog.pg_extension_config_dump('lamina.segments', '');
+
+CREATE TABLE lamina.parts (
+    table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    part_id bigint NOT NULL,
+    rel_path text NOT NULL,
+    row_count bigint NOT NULL,
+    byte_size bigint NOT NULL,
+    granule_count integer NOT NULL,
+    min_key bytea,
+    max_key bytea,
+    PRIMARY KEY (table_id, part_id)
+);
+SELECT pg_catalog.pg_extension_config_dump('lamina.parts', '');
+
+CREATE FUNCTION lamina.convert_table(source regclass, destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'convert_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+CREATE FUNCTION lamina.query(sql text)
+RETURNS SETOF jsonb AS 'MODULE_PATHNAME', 'query_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+CREATE FUNCTION lamina.profile_query(sql text)
+RETURNS jsonb AS 'MODULE_PATHNAME', 'profile_query_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA lamina FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA lamina FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA lamina FROM PUBLIC;
+
+CREATE FUNCTION lamina.convert_table_sorted(source regclass, destination text, sort_keys text[])
+RETURNS bigint AS 'MODULE_PATHNAME', 'convert_table_sorted_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.convert_table_sorted(regclass, text, text[]) FROM PUBLIC;
+
+CREATE FUNCTION lamina.append_table(source regclass, destination text, cleanup text DEFAULT 'drop')
+RETURNS bigint AS 'MODULE_PATHNAME', 'append_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.append_table(regclass, text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.compact_table(destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'compact_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.compact_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.attach_staging_table(source regclass, destination text)
+RETURNS void AS 'MODULE_PATHNAME', 'attach_staging_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.attach_staging_table(regclass, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.detach_staging_table(source regclass, destination text)
+RETURNS void AS 'MODULE_PATHNAME', 'detach_staging_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.detach_staging_table(regclass, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.flush_table(destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'flush_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.flush_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina._ingest_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_ingest_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._ingest_trigger() FROM PUBLIC;
+
+CREATE FUNCTION lamina._cleanup_table_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_table_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._cleanup_table_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_cleanup
+AFTER DELETE ON lamina.tables
+FOR EACH ROW EXECUTE FUNCTION lamina._cleanup_table_trigger();
+
+CREATE FUNCTION lamina._invalidate_segment_meta_trigger()
+RETURNS trigger AS $$
+BEGIN
+    IF NEW.schema_hash IS NOT DISTINCT FROM OLD.schema_hash
+       AND NEW.zone_map IS NOT DISTINCT FROM OLD.zone_map
+       AND NEW.footer IS NOT DISTINCT FROM OLD.footer THEN
+        NEW.byte_size := NULL;
+        NEW.row_count := NULL;
+        NEW.footer_len := NULL;
+        NEW.schema_hash := NULL;
+        NEW.zone_map := NULL;
+        NEW.footer := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+REVOKE ALL ON FUNCTION lamina._invalidate_segment_meta_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_segments_invalidate_meta
+BEFORE UPDATE OF data ON lamina.segments
+FOR EACH ROW EXECUTE FUNCTION lamina._invalidate_segment_meta_trigger();
+
+CREATE FUNCTION lamina.ingest_parquet(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_parquet_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_parquet(text, text, text[], regclass) FROM PUBLIC;
+
+CREATE FUNCTION lamina.ingest_csv(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL,
+    has_header boolean DEFAULT true,
+    delimiter text DEFAULT ','
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_csv_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_csv(text, text, text[], regclass, boolean, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.ingest_tsv(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL,
+    has_header boolean DEFAULT false
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_tsv_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_tsv(text, text, text[], regclass, boolean) FROM PUBLIC;
