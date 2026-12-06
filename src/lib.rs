@@ -1,5 +1,6 @@
 mod allocator;
 mod append;
+mod bgworker;
 mod byte_lengths;
 mod compact;
 mod condition_cache;
@@ -8,6 +9,7 @@ mod dictionary_filter;
 mod direct_ingest;
 mod encoded_counts;
 mod engine;
+mod exec_v2;
 mod format_v2;
 mod frequency;
 mod grouped_distinct;
@@ -151,6 +153,7 @@ static INGEST_BATCH_ROWS: GucSetting<i32> = GucSetting::<i32>::new(131_072);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    bgworker::register_bgworker_if_preloaded();
     GucRegistry::define_enum_guc(
         c"lamina.storage_format",
         c"Columnar storage format for new tables (auto, v1, v2)",

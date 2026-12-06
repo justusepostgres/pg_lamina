@@ -56,6 +56,11 @@ impl StringDictionary {
     }
 
     #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
     pub(crate) fn get_bytes(&self, code: u16) -> &[u8] {
         let idx = code as usize;
         let start = self.offsets[idx] as usize;
@@ -116,6 +121,10 @@ impl PartReader {
         })
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub(crate) fn meta(&self) -> &PartMeta {
         &self.meta
     }
@@ -148,7 +157,7 @@ impl PartReader {
         Ok(handle.zone_maps.get().unwrap())
     }
 
-    fn marks(&self, col_idx: usize) -> Result<&[MarkEntry], String> {
+    pub(crate) fn marks(&self, col_idx: usize) -> Result<&[MarkEntry], String> {
         let handle = &self.cols[col_idx];
         if let Some(m) = handle.marks.get() {
             return Ok(m);
@@ -166,7 +175,7 @@ impl PartReader {
         Ok(handle.marks.get().unwrap())
     }
 
-    fn dict(&self, col_idx: usize) -> Result<Option<&Arc<StringDictionary>>, String> {
+    pub(crate) fn dict(&self, col_idx: usize) -> Result<Option<&Arc<StringDictionary>>, String> {
         let handle = &self.cols[col_idx];
         if let Some(d) = handle.dict.get() {
             return Ok(d.as_ref());

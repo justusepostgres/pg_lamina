@@ -726,6 +726,48 @@ fn query_inner(sql: &str) -> Result<Output> {
     let metadata_bytes = catalog.footer_bytes_read;
     let has_deltas = catalog.has_deltas();
     let profile_execution = crate::PROFILE_EXECUTION.get();
+    if !has_deltas && catalog.names.is_empty() && catalog.v2_tables.len() == 1 && !profile_execution
+    {
+        let desc = catalog.v2_tables.values().next().unwrap();
+        let workers = crate::QUERY_WORKERS.get().max(1) as usize;
+        let exec_started = Instant::now();
+        if let Some(rows) = crate::bgworker::try_dispatch_native(sql, desc, workers)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        {
+            let exec_ms = exec_started.elapsed().as_secs_f64() * 1000.0;
+            let mut phases_ms = serde_json::Map::new();
+            phases_ms.insert("catalog".into(), json!(catalog_ms));
+            phases_ms.insert("setup".into(), json!(0.0));
+            phases_ms.insert("logical_plan".into(), json!(0.0));
+            phases_ms.insert("physical_plan".into(), json!(0.0));
+            phases_ms.insert("execute".into(), json!(exec_ms));
+            phases_ms.insert("serialize".into(), json!(0.0));
+            let mut condition_cache = metadata_cache
+                .conditions
+                .profile(metadata_cache.conditions.hits());
+            condition_cache["scan_limits_removed"] = json!(0);
+            return Ok(Output {
+                execution_plan: None,
+                cache_usage: metadata_cache.usage(),
+                packed_spill_sort: json!({"attempts":0,"used":0}),
+                condition_cache,
+                exact_top_count: json!({"used":false,"reason":"native v2 executor"}),
+                integer_prepass: json!({"used":false,"reason":"native v2 executor"}),
+                encoded_counts: json!({"used":false,"reason":"native v2 executor"}),
+                physical_plan_cache: json!({"hit":false,"bypassed":true,"retained_bytes":metadata_cache.physical_plans.retained_bytes()}),
+                rows,
+                read_bytes: metadata_bytes,
+                read_requests: 0,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                read_service_ms: 0.0,
+                phases_ms,
+                plan_cache_hit: false,
+                plan_cache_bytes: metadata_cache.plans.retained_bytes(),
+                late_materialization: true,
+                late_retained_bytes: 0,
+            });
+        }
+    }
     if !has_deltas && catalog.names.len() == 1 && !profile_execution {
         let table_name = &catalog.names[0];
         if let Some((schema_bytes, schema_hash)) = catalog.table_schemas.get(table_name) {

@@ -9,6 +9,7 @@
 //! - `col_<n>.dict`: optional Zstd-compressed dictionary for `DictU16`-encoded string columns.
 
 pub(crate) mod index;
+pub(crate) mod raw;
 pub(crate) mod reader;
 pub(crate) mod writer;
 

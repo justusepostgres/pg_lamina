@@ -1,0 +1,482 @@
+//! Zero-Arrow-overhead raw granule decoding and SIMD substring matching for Format v2.
+//!
+//! Decodes compressed granules directly into caller-owned reusable scratch buffers
+//! (`RawColumnGranule`), avoiding Arrow `RecordBatch` allocation and UTF-8 revalidation.
+
+use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
+
+use memchr::memmem;
+
+use crate::format_v2::{
+    col_bin_name, decompress_block,
+    reader::{PartReader, StringDictionary},
+    ColEncoding, ColType, CompressionCodec, MarkEntry,
+};
+
+/// Reusable per-thread decompression scratch buffers for a single column scan.
+pub(crate) struct RawBlockCursor {
+    file: File,
+    codec: CompressionCodec,
+    cached_off: Option<u64>,
+    raw: Vec<u8>,
+    comp: Vec<u8>,
+}
+
+impl RawBlockCursor {
+    pub(crate) fn open(part: &PartReader, col_idx: usize) -> Result<Self, String> {
+        let path = part.dir().join(col_bin_name(col_idx));
+        let file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        Ok(Self {
+            file,
+            codec: part.meta().columns[col_idx].codec,
+            cached_off: None,
+            raw: Vec::new(),
+            comp: Vec::new(),
+        })
+    }
+
+    pub(crate) fn read_granule_bytes(
+        &mut self,
+        marks: &[MarkEntry],
+        g: usize,
+    ) -> Result<&[u8], String> {
+        let m = marks[g];
+        if self.cached_off != Some(m.block_offset) {
+            self.comp.resize(m.compressed_len as usize, 0);
+            self.file
+                .read_exact_at(&mut self.comp, m.block_offset)
+                .map_err(|e| format!("pread at {}: {e}", m.block_offset))?;
+            self.raw = decompress_block(self.codec, &self.comp, m.uncompressed_len as usize)?;
+            self.cached_off = Some(m.block_offset);
+        }
+        let start = m.offset_in_block as usize;
+        let end = start + m.granule_len as usize;
+        Ok(&self.raw[start..end])
+    }
+}
+
+/// Decoded single-granule column view (8,192 rows max, L1/L2 cache resident).
+pub(crate) enum RawGranule<'a> {
+    Bool {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bits: &'a [u8],
+    },
+    I16 {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    },
+    I32 {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    },
+    I64 {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    },
+    F64 {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    },
+    Date32 {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    },
+    TsMicro {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        bytes: &'a [u8],
+    },
+    Utf8Plain {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        offsets_bytes: &'a [u8],
+        data: &'a [u8],
+    },
+    Utf8Dict {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        codes_bytes: &'a [u8],
+        dict: Arc<StringDictionary>,
+    },
+}
+
+#[inline]
+pub(crate) fn bit_is_set(bitmap: &[u8], idx: usize) -> bool {
+    (bitmap[idx >> 3] >> (idx & 7)) & 1 != 0
+}
+
+impl<'a> RawGranule<'a> {
+    pub(crate) fn decode(
+        col_type: ColType,
+        encoding: ColEncoding,
+        dict: Option<Arc<StringDictionary>>,
+        rows: usize,
+        slice: &'a [u8],
+    ) -> Result<Self, String> {
+        if slice.is_empty() {
+            return Err("empty raw granule".into());
+        }
+        let (valid, payload) = if slice[0] == 0 {
+            (None, &slice[1..])
+        } else {
+            let bm_len = rows.div_ceil(8);
+            if slice.len() < 1 + bm_len {
+                return Err("truncated raw granule null bitmap".into());
+            }
+            (Some(&slice[1..1 + bm_len]), &slice[1 + bm_len..])
+        };
+
+        Ok(match col_type {
+            ColType::Bool => Self::Bool {
+                rows,
+                valid,
+                bits: payload,
+            },
+            ColType::I16 => Self::I16 {
+                rows,
+                valid,
+                bytes: &payload[..rows * 2],
+            },
+            ColType::I32 => Self::I32 {
+                rows,
+                valid,
+                bytes: &payload[..rows * 4],
+            },
+            ColType::Date32 => Self::Date32 {
+                rows,
+                valid,
+                bytes: &payload[..rows * 4],
+            },
+            ColType::I64 => Self::I64 {
+                rows,
+                valid,
+                bytes: &payload[..rows * 8],
+            },
+            ColType::TsMicro => Self::TsMicro {
+                rows,
+                valid,
+                bytes: &payload[..rows * 8],
+            },
+            ColType::F64 => Self::F64 {
+                rows,
+                valid,
+                bytes: &payload[..rows * 8],
+            },
+            ColType::Utf8 => {
+                if encoding == ColEncoding::DictU16 {
+                    Self::Utf8Dict {
+                        rows,
+                        valid,
+                        codes_bytes: &payload[..rows * 2],
+                        dict: dict.ok_or("missing dictionary for DictU16 column")?,
+                    }
+                } else {
+                    let off_len = (rows + 1) * 4;
+                    Self::Utf8Plain {
+                        rows,
+                        valid,
+                        offsets_bytes: &payload[..off_len],
+                        data: &payload[off_len..],
+                    }
+                }
+            }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_valid(&self, row: usize) -> bool {
+        let valid = match self {
+            Self::Bool { valid, .. }
+            | Self::I16 { valid, .. }
+            | Self::I32 { valid, .. }
+            | Self::I64 { valid, .. }
+            | Self::F64 { valid, .. }
+            | Self::Date32 { valid, .. }
+            | Self::TsMicro { valid, .. }
+            | Self::Utf8Plain { valid, .. }
+            | Self::Utf8Dict { valid, .. } => valid,
+        };
+        match valid {
+            None => true,
+            Some(bm) => bit_is_set(bm, row),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_i64(&self, row: usize) -> Option<i64> {
+        if !self.is_valid(row) {
+            return None;
+        }
+        match self {
+            Self::Bool { bits, .. } => Some(i64::from(bit_is_set(bits, row))),
+            Self::I16 { bytes, .. } => {
+                let o = row * 2;
+                Some(i16::from_le_bytes([bytes[o], bytes[o + 1]]) as i64)
+            }
+            Self::I32 { bytes, .. } | Self::Date32 { bytes, .. } => {
+                let o = row * 4;
+                Some(i32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as i64)
+            }
+            Self::I64 { bytes, .. } | Self::TsMicro { bytes, .. } => {
+                let o = row * 8;
+                Some(i64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_f64(&self, row: usize) -> Option<f64> {
+        if !self.is_valid(row) {
+            return None;
+        }
+        match self {
+            Self::F64 { bytes, .. } => {
+                let o = row * 8;
+                Some(f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()))
+            }
+            _ => self.get_i64(row).map(|v| v as f64),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_str_bytes(&self, row: usize) -> Option<&[u8]> {
+        if !self.is_valid(row) {
+            return None;
+        }
+        match self {
+            Self::Utf8Plain {
+                offsets_bytes,
+                data,
+                ..
+            } => {
+                let o = row * 4;
+                let s = u32::from_le_bytes(offsets_bytes[o..o + 4].try_into().unwrap()) as usize;
+                let e =
+                    u32::from_le_bytes(offsets_bytes[o + 4..o + 8].try_into().unwrap()) as usize;
+                Some(&data[s..e])
+            }
+            Self::Utf8Dict {
+                codes_bytes, dict, ..
+            } => {
+                let o = row * 2;
+                let code = u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]);
+                Some(dict.get_bytes(code))
+            }
+            _ => None,
+        }
+    }
+
+    /// SIMD substring search (`LIKE '%needle%'` / `NOT LIKE '%needle%'`) over the ENTIRE
+    /// granule's contiguous byte buffer in a single `memchr::memmem::Finder` pass!
+    /// Appends matching row indices (for `negated == false`) or non-matching valid row indices
+    /// (for `negated == true`) into `out_rows`.
+    pub(crate) fn filter_substring_simd(
+        &self,
+        finder: &memmem::Finder<'_>,
+        needle_len: usize,
+        negated: bool,
+        in_sel: Option<&[u16]>,
+        out_rows: &mut Vec<u16>,
+    ) {
+        match self {
+            Self::Utf8Plain {
+                rows,
+                valid,
+                offsets_bytes,
+                data,
+            } => {
+                if needle_len == 0 {
+                    if !negated {
+                        match in_sel {
+                            Some(sel) => {
+                                for &r in sel {
+                                    if valid.map_or(true, |bm| bit_is_set(bm, r as usize)) {
+                                        out_rows.push(r);
+                                    }
+                                }
+                            }
+                            None => {
+                                for r in 0..*rows {
+                                    if valid.map_or(true, |bm| bit_is_set(bm, r)) {
+                                        out_rows.push(r as u16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // If `in_sel` is small (< 25% of rows), check only selected rows directly.
+                if let Some(sel) = in_sel {
+                    if sel.len() * 4 < *rows {
+                        for &r in sel {
+                            let ru = r as usize;
+                            if valid.is_some_and(|bm| !bit_is_set(bm, ru)) {
+                                continue;
+                            }
+                            let o = ru * 4;
+                            let s = u32::from_le_bytes(offsets_bytes[o..o + 4].try_into().unwrap())
+                                as usize;
+                            let e =
+                                u32::from_le_bytes(offsets_bytes[o + 4..o + 8].try_into().unwrap())
+                                    as usize;
+                            let matched = finder.find(&data[s..e]).is_some();
+                            if matched != negated {
+                                out_rows.push(r);
+                            }
+                        }
+                        return;
+                    }
+                }
+
+                // Whole-granule SIMD scan over contiguous `data` buffer!
+                // Map each match byte offset back to its row index via monotonic cursor/binary search.
+                let mut matched_bits = if negated {
+                    vec![0u8; rows.div_ceil(8)]
+                } else {
+                    Vec::new()
+                };
+                let mut last_matched_row: usize = usize::MAX;
+                let mut cur_row: usize = 0;
+                let mut pos: usize = 0;
+
+                while let Some(rel) = finder.find(&data[pos..]) {
+                    let hit = pos + rel;
+                    // Binary-search row containing byte offset `hit` in `offsets[cur_row..=*rows]`.
+                    let mut lo = cur_row;
+                    let mut hi = *rows;
+                    while lo + 1 < hi {
+                        let mid = (lo + hi) >> 1;
+                        let off = u32::from_le_bytes(
+                            offsets_bytes[mid * 4..mid * 4 + 4].try_into().unwrap(),
+                        ) as usize;
+                        if off <= hit {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let row = lo;
+                    let row_end = u32::from_le_bytes(
+                        offsets_bytes[(row + 1) * 4..(row + 1) * 4 + 4]
+                            .try_into()
+                            .unwrap(),
+                    ) as usize;
+
+                    // Verify match does not cross row boundary (`hit + needle_len <= row_end`).
+                    if hit + needle_len <= row_end {
+                        if row != last_matched_row {
+                            last_matched_row = row;
+                            if negated {
+                                matched_bits[row >> 3] |= 1u8 << (row & 7);
+                            } else if valid.map_or(true, |bm| bit_is_set(bm, row)) {
+                                out_rows.push(row as u16);
+                            }
+                        }
+                        // Jump directly to start of next row!
+                        pos = row_end;
+                        cur_row = row + 1;
+                    } else {
+                        // Cross-boundary false hit: advance to start of next row.
+                        pos = row_end;
+                        cur_row = row + 1;
+                    }
+                    if pos >= data.len() || cur_row >= *rows {
+                        break;
+                    }
+                }
+
+                if negated {
+                    match in_sel {
+                        Some(sel) => {
+                            for &r in sel {
+                                let ru = r as usize;
+                                if valid.map_or(true, |bm| bit_is_set(bm, ru))
+                                    && !bit_is_set(&matched_bits, ru)
+                                {
+                                    out_rows.push(r);
+                                }
+                            }
+                        }
+                        None => {
+                            for r in 0..*rows {
+                                if valid.map_or(true, |bm| bit_is_set(bm, r))
+                                    && !bit_is_set(&matched_bits, r)
+                                {
+                                    out_rows.push(r as u16);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(sel) = in_sel {
+                    // Intersect sorted `out_rows` with sorted `sel` in-place.
+                    let mut si = 0usize;
+                    let mut write_i = 0usize;
+                    for read_i in 0..out_rows.len() {
+                        let r = out_rows[read_i];
+                        while si < sel.len() && sel[si] < r {
+                            si += 1;
+                        }
+                        if si < sel.len() && sel[si] == r {
+                            out_rows[write_i] = r;
+                            write_i += 1;
+                        }
+                    }
+                    out_rows.truncate(write_i);
+                }
+            }
+            Self::Utf8Dict {
+                rows,
+                valid,
+                codes_bytes,
+                dict,
+            } => {
+                // Evaluate predicate ONCE per dictionary entry, then O(1) lookup per row!
+                let dict_len = dict.len();
+                let mut dict_ok = vec![false; dict_len];
+                for code in 0..dict_len {
+                    let m = finder.find(dict.get_bytes(code as u16)).is_some();
+                    dict_ok[code] = m != negated;
+                }
+                match in_sel {
+                    Some(sel) => {
+                        for &r in sel {
+                            let ru = r as usize;
+                            if valid.is_some_and(|bm| !bit_is_set(bm, ru)) {
+                                continue;
+                            }
+                            let o = ru * 2;
+                            let code =
+                                u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]) as usize;
+                            if dict_ok[code] {
+                                out_rows.push(r);
+                            }
+                        }
+                    }
+                    None => {
+                        for r in 0..*rows {
+                            if valid.is_some_and(|bm| !bit_is_set(bm, r)) {
+                                continue;
+                            }
+                            let o = r * 2;
+                            let code =
+                                u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]) as usize;
+                            if dict_ok[code] {
+                                out_rows.push(r as u16);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
