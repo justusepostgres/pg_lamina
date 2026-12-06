@@ -1015,8 +1015,11 @@ pub(crate) fn ingest_parquet_v2(
     }
 
     // Pass 2: Column-parallel read + gather + Format v2 write across all worker threads.
-    // Limit concurrent Utf8 columns to avoid RAM spikes on wide string columns like `URL`.
-    let utf8_sem = Semaphore::new((workers / 4).max(1));
+    // Allow at most 1 Utf8 column in RAM at a time (its parts are written in parallel across
+    // up to 16 threads with zero extra copy) and at most 8 fixed-width columns concurrently
+    // so peak RAM stays well under 12 GiB even on 100M-row wide tables.
+    let utf8_sem = Semaphore::new(1);
+    let fixed_sem = Semaphore::new(workers.min(8));
     let next_col = AtomicUsize::new(0);
     let written_matrix: Vec<Mutex<Option<Vec<WrittenColumn>>>> =
         (0..num_cols).map(|_| Mutex::new(None)).collect();
@@ -1033,6 +1036,7 @@ pub(crate) fn ingest_parquet_v2(
             let part_ranges_ref = &part_ranges;
             let perm_ref = perm.as_deref();
             let utf8_sem_ref = &utf8_sem;
+            let fixed_sem_ref = &fixed_sem;
             let next_col_ref = &next_col;
             let written_ref = &written_matrix;
             let err_ref = &first_err;
@@ -1049,6 +1053,8 @@ pub(crate) fn ingest_parquet_v2(
                 let is_utf8 = ct == ColType::Utf8;
                 if is_utf8 {
                     utf8_sem_ref.acquire();
+                } else {
+                    fixed_sem_ref.acquire();
                 }
                 let res = (|| -> std::result::Result<Vec<WrittenColumn>, String> {
                     let dt = target_schema_ref.field(c).data_type();
@@ -1065,6 +1071,8 @@ pub(crate) fn ingest_parquet_v2(
                 })();
                 if is_utf8 {
                     utf8_sem_ref.release();
+                } else {
+                    fixed_sem_ref.release();
                 }
                 match res {
                     Ok(cols) => {

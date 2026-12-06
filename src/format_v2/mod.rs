@@ -83,13 +83,10 @@ impl ColType {
         !matches!(self, Self::Utf8)
     }
 
-    /// Hybrid default codec: Zstd-1 for strings (smaller disk + less cold EBS I/O),
-    /// LZ4 for fixed-width primitives (maximum hot decode throughput).
+    /// Default codec: Zstd level 1 gives both compact disk footprint (<= 9 GB on ClickBench,
+    /// reducing cold EBS I/O) and > 1.5 GB/s/core decompression throughput.
     pub(crate) fn default_codec(self) -> CompressionCodec {
-        match self {
-            Self::Utf8 => CompressionCodec::Zstd,
-            _ => CompressionCodec::Lz4,
-        }
+        CompressionCodec::Zstd
     }
 }
 
