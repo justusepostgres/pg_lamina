@@ -68,7 +68,6 @@ struct LazyColumnHandles {
     marks: OnceLock<Vec<MarkEntry>>,
     zone_maps: OnceLock<ColumnZoneMaps>,
     dict: OnceLock<Option<Arc<StringDictionary>>>,
-    bin_file: OnceLock<File>,
 }
 
 impl LazyColumnHandles {
@@ -77,7 +76,6 @@ impl LazyColumnHandles {
             marks: OnceLock::new(),
             zone_maps: OnceLock::new(),
             dict: OnceLock::new(),
-            bin_file: OnceLock::new(),
         }
     }
 }
@@ -184,15 +182,9 @@ impl PartReader {
         Ok(handle.dict.get().and_then(|o| o.as_ref()))
     }
 
-    fn bin_file(&self, col_idx: usize) -> Result<&File, String> {
-        let handle = &self.cols[col_idx];
-        if let Some(f) = handle.bin_file.get() {
-            return Ok(f);
-        }
+    fn open_bin_file(&self, col_idx: usize) -> Result<File, String> {
         let path = self.dir.join(col_bin_name(col_idx));
-        let f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let _ = handle.bin_file.set(f);
-        Ok(handle.bin_file.get().unwrap())
+        File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))
     }
 
     /// Read a batch of granules `granules` (must be sorted & non-empty) for `projection` column
@@ -241,7 +233,7 @@ impl PartReader {
     ) -> Result<ArrayRef, String> {
         let col_meta = &self.meta.columns[col_idx];
         let marks = self.marks(col_idx)?;
-        let file = self.bin_file(col_idx)?;
+        let file = self.open_bin_file(col_idx)?;
 
         struct BlockCache<'a> {
             file: &'a File,
@@ -275,7 +267,7 @@ impl PartReader {
         }
 
         let mut cache = BlockCache {
-            file,
+            file: &file,
             marks,
             codec: col_meta.codec,
             col_idx,
