@@ -35,11 +35,11 @@ impl RawBlockCursor {
         })
     }
 
-    pub(crate) fn read_granule_bytes(
+    pub(crate) fn load_granule(
         &mut self,
         marks: &[MarkEntry],
         g: usize,
-    ) -> Result<&[u8], String> {
+    ) -> Result<(usize, usize), String> {
         let m = marks[g];
         if self.cached_off != Some(m.block_offset) {
             self.comp.resize(m.compressed_len as usize, 0);
@@ -51,6 +51,20 @@ impl RawBlockCursor {
         }
         let start = m.offset_in_block as usize;
         let end = start + m.granule_len as usize;
+        Ok((start, end))
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self, start: usize, end: usize) -> &[u8] {
+        &self.raw[start..end]
+    }
+
+    pub(crate) fn read_granule_bytes(
+        &mut self,
+        marks: &[MarkEntry],
+        g: usize,
+    ) -> Result<&[u8], String> {
+        let (start, end) = self.load_granule(marks, g)?;
         Ok(&self.raw[start..end])
     }
 }

@@ -222,7 +222,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
                 std::thread::spawn(move || handle_client(stream, cache_clone));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_micros(200));
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(10));
