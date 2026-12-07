@@ -5,6 +5,7 @@
 //! falling back seamlessly to DataFusion for unsupported SQL.
 
 pub(crate) mod filter;
+pub(crate) mod group_by;
 pub(crate) mod plan;
 
 use std::{
@@ -66,6 +67,26 @@ pub(crate) fn try_execute_native(
         NativePlanKind::UngroupedAgg { aggs } => {
             exec_ungrouped_agg(desc, plan.filter.as_ref(), aggs, workers)?
         }
+        NativePlanKind::GroupBy {
+            group_keys,
+            aggs,
+            outputs,
+            having,
+            order_by,
+            limit,
+            offset,
+        } => group_by::exec_group_by(
+            desc,
+            plan.filter.as_ref(),
+            group_keys,
+            aggs,
+            outputs,
+            *having,
+            order_by,
+            *limit,
+            *offset,
+            workers,
+        )?,
         NativePlanKind::ScanSelect {
             projections,
             order_by,
@@ -280,6 +301,7 @@ fn exec_ungrouped_agg(
             AggKind::CountCol(c)
             | AggKind::SumCol { col: c, .. }
             | AggKind::AvgCol { col: c, .. }
+            | AggKind::AvgOctetLength(c)
             | AggKind::MinCol(c)
             | AggKind::MaxCol(c) => {
                 agg_cols.insert(c);
@@ -496,6 +518,7 @@ fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut
             let mut step = |r: usize| {
                 if let Some(b) = raw.get_str_bytes(r) {
                     st.count += 1;
+                    st.sum_i128 += b.len() as i128;
                     if st.min_str.as_deref().map_or(true, |c| b < c) {
                         st.min_str = Some(b.to_vec());
                     }
@@ -700,6 +723,16 @@ fn build_agg_result_json(
                 } else {
                     let total = st.sum_i128 + (add_const as i128) * (st.count as i128);
                     Some((total as f64) / (st.count as f64))
+                };
+                arrays.push(Arc::new(Float64Array::from(vec![val])));
+            }
+            AggKind::AvgOctetLength(col) => {
+                let st = &cols[&col];
+                fields.push(Field::new(&a.output_name, DataType::Float64, true));
+                let val = if st.count == 0 {
+                    None
+                } else {
+                    Some((st.sum_i128 as f64) / (st.count as f64))
                 };
                 arrays.push(Arc::new(Float64Array::from(vec![val])));
             }
@@ -1361,14 +1394,49 @@ mod tests {
             vec![serde_json::json!({"s0": expected_sum, "s5": expected_sum + 5 * n as i64})]
         );
 
-        // Unsupported GROUP BY returns Ok(None) for DataFusion fallback.
+        // Native GROUP BY (Q07 shape: single int key + COUNT(*))
         let r_gb = try_execute_native(
-            "SELECT AdvEngineID, COUNT(*) FROM hits GROUP BY AdvEngineID",
+            "SELECT AdvEngineID, COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY c DESC",
+            &desc,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_gb.len(), 7);
+        let gb_sum: i64 = r_gb.iter().map(|r| r["c"].as_i64().unwrap()).sum();
+        assert_eq!(gb_sum as usize, expected_q1);
+
+        // Native GROUP BY (Q28 shape: REGEXP_REPLACE URL host + AVG(octet_length) + HAVING)
+        let r_rx = try_execute_native(
+            "SELECT REGEXP_REPLACE(URL, '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY k HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 5",
+            &desc,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_rx.len(), 2);
+        assert_eq!(r_rx[0]["k"], "example.org");
+        assert_eq!(r_rx[1]["k"], "google.com");
+        assert_eq!(r_rx[1]["c"].as_i64().unwrap() as usize, expected_q20);
+
+        // Native GROUP BY (Q08/Q09 shape: int key + COUNT(DISTINCT UserID))
+        let r_dist = try_execute_native(
+            "SELECT AdvEngineID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY AdvEngineID ORDER BY u DESC LIMIT 3",
+            &desc,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_dist.len(), 3);
+
+        // Unsupported SQL (window function) returns Ok(None) for DataFusion fallback.
+        let r_win = try_execute_native(
+            "SELECT AdvEngineID, ROW_NUMBER() OVER () FROM hits LIMIT 5",
             &desc,
             4,
         )
         .unwrap();
-        assert!(r_gb.is_none());
+        assert!(r_win.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
