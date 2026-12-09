@@ -1429,6 +1429,39 @@ mod tests {
         .unwrap();
         assert_eq!(r_dist.len(), 3);
 
+        // Native GROUP BY (Q13 shape: two-stage flat (u32, i64) COUNT(DISTINCT) on UTF-8)
+        let r_q13 = try_execute_native(
+            "SELECT url, COUNT(DISTINCT userid) AS u FROM hits WHERE url <> '' GROUP BY url ORDER BY u DESC LIMIT 5",
+            &desc,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_q13.len(), 5);
+        assert_eq!(r_q13[0]["u"], 1);
+
+        // Native GROUP BY (Q34 shape: ConstI64 + direct-slice UTF-8 COUNT(*))
+        let r_q34 = try_execute_native(
+            "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC LIMIT 5",
+            &desc,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_q34.len(), 5);
+        assert_eq!(r_q34[0]["c"], 1);
+
+        // Native GROUP BY (Q17 shape: unordered GROUP BY ... LIMIT K streaming early-stop)
+        let r_q17 = try_execute_native(
+            "SELECT userid, url, COUNT(*) AS c FROM hits GROUP BY userid, url LIMIT 5",
+            &desc,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_q17.len(), 5);
+        assert_eq!(r_q17[0]["c"], 1);
+
         // Unsupported SQL (window function) returns Ok(None) for DataFusion fallback.
         let r_win = try_execute_native(
             "SELECT AdvEngineID, ROW_NUMBER() OVER () FROM hits LIMIT 5",

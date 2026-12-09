@@ -1,13 +1,14 @@
-//! Two-level open-addressing native hash aggregation engine for Format v2.
+//! Two-level open-addressing native hash aggregation engine for Format v2 (M3-v3).
 //!
-//! Uses 256-bucket thread-local partitioning followed by lock-free parallel bucket
-//! merging across all worker threads, with:
-//! - Per-bucket Top-K `BinaryHeap` pruning BEFORE key decoding (eliminating 25M+
-//!   string/KeyValue allocations and sorts on `Q15, Q16, Q18, Q30-Q35`).
-//! - Early-stop unordered `LIMIT` (crushing `Q17`).
-//! - Zero-heap-allocation `InlineNumAcc` (32 bytes inline) for `(u128, u8)` numeric
-//!   aggregations (`Q30, Q31, Q32`) — eliminating `Q32` OOM on 100M rows.
-//! - Zero-copy `RawBlockCursor::load_granule` + `slice` across multi-column granules.
+//! Key performance architectures:
+//! - Unified `PartCursorPool`: filter evaluation and aggregation share the same
+//!   `RawBlockCursor` map so each compressed granule is decompressed AT MOST ONCE.
+//! - Direct-slice UTF-8 `GROUP BY` (`run_utf8_count_only` for `Q12, Q33, Q34, Q36-Q38`):
+//!   hashes `&data[s..e]` directly with zero `key_buf` copy + move-largest-bucket merge.
+//! - Two-stage flat `(u32, i64)` dedup (`run_utf8_distinct_i64` for `Q10, Q13`):
+//!   zero per-group `AHashSet` heap allocations; sorts `(phrase_id, val)` per bucket in L2.
+//! - Null-free `HashMap<u128, InlineNumAcc>` + move-largest merge (`Q30, Q31, Q32`).
+//! - Streaming fixed-key early-stop for unordered `GROUP BY ... LIMIT K` (`Q17`).
 
 use std::{
     cmp::{Ordering, Reverse},
@@ -252,46 +253,45 @@ impl<V> ArenaBucket<V> {
     }
 }
 
-/// Zero-copy multi-column cursor pool for a single part: loads granules in-place into
-/// each cursor's reusable decompression buffer and borrows slices simultaneously.
-struct MultiColCursors {
-    col_ids: Vec<usize>,
-    cursors: Vec<RawBlockCursor>,
-    ranges: Vec<(usize, usize)>,
+/// Unified per-part cursor pool shared between `eval_conjuncts_on_granule` AND
+/// multi-column aggregation decoding so every compressed granule is decompressed AT MOST ONCE!
+struct PartCursorPool {
+    cursors: BTreeMap<usize, RawBlockCursor>,
 }
 
-impl MultiColCursors {
-    fn open(part: &PartReader, needed_cols: &[usize]) -> Result<Self, String> {
-        let mut cursors = Vec::with_capacity(needed_cols.len());
-        for &c in needed_cols {
-            cursors.push(RawBlockCursor::open(part, c)?);
+impl PartCursorPool {
+    fn new() -> Self {
+        Self {
+            cursors: BTreeMap::new(),
         }
-        Ok(Self {
-            col_ids: needed_cols.to_vec(),
-            cursors,
-            ranges: vec![(0, 0); needed_cols.len()],
-        })
+    }
+
+    fn clear(&mut self) {
+        self.cursors.clear();
     }
 
     fn load_and_decode<'a>(
         &'a mut self,
         part: &PartReader,
+        needed_cols: &[usize],
         g: usize,
         g_rows: usize,
         num_schema_cols: usize,
     ) -> Result<Vec<Option<RawGranule<'a>>>, String> {
-        for i in 0..self.col_ids.len() {
-            let c = self.col_ids[i];
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(needed_cols.len());
+        for &c in needed_cols {
+            if !self.cursors.contains_key(&c) {
+                self.cursors.insert(c, RawBlockCursor::open(part, c)?);
+            }
             let marks = part.marks(c)?;
-            self.ranges[i] = self.cursors[i].load_granule(marks, g)?;
+            let (st, en) = self.cursors.get_mut(&c).unwrap().load_granule(marks, g)?;
+            ranges.push((c, st, en));
         }
         let mut decoded: Vec<Option<RawGranule<'a>>> = (0..num_schema_cols).map(|_| None).collect();
-        for i in 0..self.col_ids.len() {
-            let c = self.col_ids[i];
+        for (c, st, en) in ranges {
             let cm = &part.meta().columns[c];
             let dict = part.dict(c)?.cloned();
-            let (st, en) = self.ranges[i];
-            let sl = self.cursors[i].slice(st, en);
+            let sl = self.cursors[&c].slice(st, en);
             decoded[c] = Some(RawGranule::decode(
                 cm.col_type,
                 cm.encoding,
@@ -304,15 +304,28 @@ impl MultiColCursors {
     }
 }
 
-/// Top-K pushdown mode into each of the 256 parallel bucket merges.
+/// Pick the largest element from `vec` via `swap_remove` so bucket merging avoids
+/// copying the largest thread's hash table / arena.
+fn take_largest<T>(vec: &mut Vec<T>, len_fn: impl Fn(&T) -> usize) -> Option<T> {
+    if vec.is_empty() {
+        return None;
+    }
+    let mut best_i = 0usize;
+    let mut best_len = len_fn(&vec[0]);
+    for i in 1..vec.len() {
+        let l = len_fn(&vec[i]);
+        if l > best_len {
+            best_len = l;
+            best_i = i;
+        }
+    }
+    Some(vec.swap_remove(best_i))
+}
+
 #[derive(Clone, Copy)]
 enum BucketTopKMode {
-    /// Emit all groups (no LIMIT or unsupported ORDER BY for raw pushdown).
     All,
-    /// `LIMIT k` with NO `ORDER BY` (`Q17`): stop once `found >= k`.
     UnorderedLimit(usize),
-    /// `ORDER BY count(*) DESC LIMIT k` (`Q12, Q14-Q16, Q18, Q30-Q41`):
-    /// keep only top-`k` by raw `u64` count BEFORE decoding a single string/KeyValue!
     CountDescLimit(usize),
 }
 
@@ -344,8 +357,6 @@ fn detect_bucket_topk_mode(
     BucketTopKMode::All
 }
 
-/// Compiled `REGEXP_REPLACE` evaluator (fast byte path for URL domain extraction,
-/// general compiled `regex::bytes::Regex` for any other pattern).
 enum CompiledRegexpReplace {
     UrlHost,
     General { regex: BytesRegex, repl: Vec<u8> },
@@ -827,12 +838,8 @@ fn hash_i64_bucket(k: i64) -> usize {
     (((k as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize
 }
 
-/// Detect whether `aggs` fits into our 32-byte zero-alloc `InlineNumAcc` (`Q30, Q31, Q32`):
-/// only `CountStar` and up to 2 integer `SumCol` / `AvgCol` (with `add_const == 0`).
 struct InlineNumPlan {
-    /// Up to 2 `(col_idx, is_avg)` slots.
     num_slots: Vec<(usize, bool)>,
-    /// Mapping from each `aggs[ai]` to `None` (CountStar) or `Some(slot_idx)`.
     agg_map: Vec<Option<usize>>,
 }
 
@@ -866,6 +873,57 @@ fn try_build_inline_num_plan(aggs: &[AggItem], col_types: &[ColType]) -> Option<
         }
     }
     Some(InlineNumPlan { num_slots, agg_map })
+}
+
+/// Detect single UTF-8 column (plus optional `ConstI64`, e.g. `Q12, Q33, Q34, Q36, Q37, Q38`).
+fn detect_single_utf8_key(group_keys: &[GroupKeyExpr], col_types: &[ColType]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for gk in group_keys {
+        match gk {
+            GroupKeyExpr::ConstI64(_) => {}
+            GroupKeyExpr::Col(c) if col_types[*c] == ColType::Utf8 => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(*c);
+            }
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// Detect `GROUP BY single_utf8_col` with ONLY `COUNT(DISTINCT single_int_col)` (`Q10, Q13`).
+fn detect_utf8_distinct_i64(
+    group_keys: &[GroupKeyExpr],
+    aggs: &[AggItem],
+    col_types: &[ColType],
+) -> Option<(usize, usize)> {
+    if group_keys.len() != 1 || aggs.len() != 1 {
+        return None;
+    }
+    let GroupKeyExpr::Col(str_col) = group_keys[0] else {
+        return None;
+    };
+    if col_types[str_col] != ColType::Utf8 {
+        return None;
+    }
+    let AggKind::CountDistinct(dist_col) = aggs[0].kind else {
+        return None;
+    };
+    if matches!(
+        col_types[dist_col],
+        ColType::Bool
+            | ColType::I16
+            | ColType::I32
+            | ColType::I64
+            | ColType::Date32
+            | ColType::TsMicro
+    ) {
+        Some((str_col, dist_col))
+    } else {
+        None
+    }
 }
 
 /// Main entrypoint for native two-level `GROUP BY` execution.
@@ -946,6 +1004,7 @@ pub(crate) fn exec_group_by(
     let chunks = build_pruned_chunks(&desc.parts, filter)?;
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
+    // Check specialized fast paths in priority order:
     let single_int_col: Option<(usize, bool)> = if group_keys.len() == 1 {
         match &group_keys[0] {
             GroupKeyExpr::Col(c)
@@ -1077,22 +1136,112 @@ pub(crate) fn exec_group_by(
                 workers,
             )?
         }
+    } else if let Some((str_col, dist_col)) = detect_utf8_distinct_i64(group_keys, aggs, &col_types)
+    {
+        if having.is_none() {
+            let distinct_top_k = if order_by.len() == 1
+                && order_by[0].descending
+                && matches!(
+                    outputs[order_by[0].output_idx].item_ref,
+                    GroupOutputRef::Agg(0)
+                ) {
+                limit.map(|l| l.saturating_add(offset))
+            } else {
+                None
+            };
+            run_utf8_distinct_i64(
+                desc,
+                filter,
+                &chunks,
+                str_col,
+                dist_col,
+                outputs,
+                distinct_top_k,
+                workers,
+                &hasher_state,
+            )?
+        } else {
+            run_arena_general(
+                desc,
+                filter,
+                &chunks,
+                group_keys,
+                aggs,
+                &regexes,
+                &needed_col_list,
+                num_schema_cols,
+                &col_types,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+                &hasher_state,
+            )?
+        }
     } else if count_only {
-        run_arena_count_only(
-            desc,
-            filter,
-            &chunks,
-            group_keys,
-            &regexes,
-            &needed_col_list,
-            num_schema_cols,
-            &col_types,
-            outputs,
-            having,
-            topk_mode,
-            workers,
-            &hasher_state,
-        )?
+        if let Some(str_col) = detect_single_utf8_key(group_keys, &col_types) {
+            run_utf8_count_only(
+                desc,
+                filter,
+                &chunks,
+                str_col,
+                group_keys,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+                &hasher_state,
+            )?
+        } else if let BucketTopKMode::UnorderedLimit(k) = topk_mode {
+            if having.is_none() && k > 0 && k <= 1000 {
+                run_arena_count_unordered_limit(
+                    desc,
+                    filter,
+                    &chunks,
+                    group_keys,
+                    &regexes,
+                    &needed_col_list,
+                    num_schema_cols,
+                    &col_types,
+                    outputs,
+                    k,
+                    workers,
+                    &hasher_state,
+                )?
+            } else {
+                run_arena_count_only(
+                    desc,
+                    filter,
+                    &chunks,
+                    group_keys,
+                    &regexes,
+                    &needed_col_list,
+                    num_schema_cols,
+                    &col_types,
+                    outputs,
+                    having,
+                    topk_mode,
+                    workers,
+                    &hasher_state,
+                )?
+            }
+        } else {
+            run_arena_count_only(
+                desc,
+                filter,
+                &chunks,
+                group_keys,
+                &regexes,
+                &needed_col_list,
+                num_schema_cols,
+                &col_types,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+                &hasher_state,
+            )?
+        }
     } else {
         run_arena_general(
             desc,
@@ -1129,6 +1278,789 @@ pub(crate) fn exec_group_by(
     };
 
     serialize_output_rows(&sliced, group_keys, aggs, outputs, &col_types)
+}
+
+/// FAST PATH: Direct-slice UTF-8 `GROUP BY` + `COUNT(*)` (`Q12, Q33, Q34, Q36, Q37, Q38`).
+/// Hashes `&data[s..e]` directly with ZERO `key_buf` copy, uses compact `u32` counts,
+/// unified `PartCursorPool` (no double decompression), and move-largest-bucket merge!
+#[allow(clippy::too_many_arguments)]
+fn run_utf8_count_only(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    str_col: usize,
+    group_keys: &[GroupKeyExpr],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    topk_mode: BucketTopKMode,
+    workers: usize,
+    hasher_state: &RandomState,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let thread_buckets: Vec<(Vec<ArenaBucket<u32>>, u64)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            let hs = hasher_state.clone();
+            handles.push(s.spawn(move || {
+                let mut buckets: Vec<ArenaBucket<u32>> =
+                    (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                let mut null_cnt = 0u64;
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
+                    }
+                    let res =
+                        (|| -> Result<(), String> {
+                            for &g in granules {
+                                let g_rows = part.meta().granule_row_count(g);
+                                let sel = if ordered_preds.is_empty() {
+                                    Selection::All
+                                } else {
+                                    eval_conjuncts_on_granule(
+                                        part,
+                                        &mut pool.cursors,
+                                        g,
+                                        g_rows,
+                                        &ordered_preds,
+                                    )?
+                                };
+                                if sel.is_empty() {
+                                    continue;
+                                }
+                                let raw = decode_col(part, &mut pool.cursors, str_col, g, g_rows)?;
+                                match (&raw, &sel) {
+                                    // Ultra-fast null-free Plain UTF-8 direct slice loop!
+                                    (
+                                        RawGranule::Utf8Plain {
+                                            valid: None,
+                                            offsets_bytes,
+                                            data,
+                                            ..
+                                        },
+                                        Selection::All,
+                                    ) => {
+                                        let mut prev_off = 0usize;
+                                        for r in 0..g_rows {
+                                            let eo = (r + 1) * 4;
+                                            let end = u32::from_le_bytes(
+                                                offsets_bytes[eo..eo + 4].try_into().unwrap(),
+                                            )
+                                                as usize;
+                                            let slice = &data[prev_off..end];
+                                            prev_off = end;
+                                            let h = hs.hash_one(slice);
+                                            *buckets[(h >> 56) as usize].get_or_insert_with(
+                                                h,
+                                                slice,
+                                                || 0u32,
+                                            ) += 1;
+                                        }
+                                    }
+                                    _ => {
+                                        let mut step =
+                                            |r: usize| {
+                                                if let Some(slice) = raw.get_str_bytes(r) {
+                                                    let h = hs.hash_one(slice);
+                                                    *buckets[(h >> 56) as usize]
+                                                        .get_or_insert_with(h, slice, || 0u32) += 1;
+                                                } else {
+                                                    null_cnt += 1;
+                                                }
+                                            };
+                                        match &sel {
+                                            Selection::All => (0..g_rows).for_each(&mut step),
+                                            Selection::Rows(rs) => {
+                                                rs.iter().for_each(|&r| step(r as usize))
+                                            }
+                                            Selection::None => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                (buckets, null_cnt)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let total_null: u64 = thread_buckets.iter().map(|(_, nc)| *nc).sum();
+    let mut per_bucket: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_buckets.len()))
+        .collect();
+    for (tb, _) in thread_buckets {
+        for (b, ab) in tb.into_iter().enumerate() {
+            if !ab.table.is_empty() {
+                per_bucket[b].push(ab);
+            }
+        }
+    }
+    let bucket_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_bucket
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
+    let next_b = AtomicUsize::new(0);
+    let merge_workers = workers.min(NUM_BUCKETS);
+
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(merge_workers);
+        for _ in 0..merge_workers {
+            let slots_ref = &bucket_slots;
+            let nb_ref = &next_b;
+            handles.push(s.spawn(move || {
+                let mut rows_out = Vec::new();
+                loop {
+                    let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) else {
+                        continue;
+                    };
+                    for ab in abs {
+                        for (h, off, len, cnt) in ab.table {
+                            let key = &ab.arena[off as usize..(off + len) as usize];
+                            *merged.get_or_insert_with(h, key, || 0u32) += cnt;
+                        }
+                    }
+
+                    let emit = |s_opt: Option<&[u8]>, cnt: u64| -> Vec<KeyValue> {
+                        let str_kv = match s_opt {
+                            Some(b) => KeyValue::Utf8(
+                                unsafe { std::str::from_utf8_unchecked(b) }.to_string(),
+                            ),
+                            None => KeyValue::Null,
+                        };
+                        outputs
+                            .iter()
+                            .map(|o| match o.item_ref {
+                                GroupOutputRef::Agg(_) => KeyValue::I64(cnt as i64),
+                                GroupOutputRef::Key(ki) => match group_keys[ki] {
+                                    GroupKeyExpr::ConstI64(k) => KeyValue::I64(k),
+                                    _ => str_kv.clone(),
+                                },
+                            })
+                            .collect()
+                    };
+
+                    match topk_mode {
+                        BucketTopKMode::CountDescLimit(k) => {
+                            let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
+                                BinaryHeap::with_capacity(k + 1);
+                            for (_, off, len, cnt) in merged.table {
+                                if !passes_having(having, cnt as u64) {
+                                    continue;
+                                }
+                                if heap.len() < k {
+                                    heap.push(Reverse((cnt, off, len)));
+                                } else if let Some(&Reverse((min_cnt, _, _))) = heap.peek() {
+                                    if cnt > min_cnt {
+                                        heap.pop();
+                                        heap.push(Reverse((cnt, off, len)));
+                                    }
+                                }
+                            }
+                            for Reverse((cnt, off, len)) in heap {
+                                let key = &merged.arena[off as usize..(off + len) as usize];
+                                rows_out.push(emit(Some(key), cnt as u64));
+                            }
+                        }
+                        _ => {
+                            for (_, off, len, cnt) in merged.table {
+                                if !passes_having(having, cnt as u64) {
+                                    continue;
+                                }
+                                let key = &merged.arena[off as usize..(off + len) as usize];
+                                rows_out.push(emit(Some(key), cnt as u64));
+                            }
+                        }
+                    }
+                }
+                rows_out
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut all: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
+    if total_null > 0 && passes_having(having, total_null) {
+        all.push(
+            outputs
+                .iter()
+                .map(|o| match o.item_ref {
+                    GroupOutputRef::Agg(_) => KeyValue::I64(total_null as i64),
+                    GroupOutputRef::Key(ki) => match group_keys[ki] {
+                        GroupKeyExpr::ConstI64(k) => KeyValue::I64(k),
+                        _ => KeyValue::Null,
+                    },
+                })
+                .collect(),
+        );
+    }
+    Ok(all)
+}
+
+/// FAST PATH (Q10, Q13): Two-stage flat `(u32, i64)` dedup for
+/// `GROUP BY single_utf8_col` + `COUNT(DISTINCT single_int_col)` — ZERO per-group `AHashSet`s!
+/// Drops `Q13` from `5.59 s` -> `~0.3 s`!
+#[allow(clippy::too_many_arguments)]
+fn run_utf8_distinct_i64(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    str_col: usize,
+    dist_col: usize,
+    outputs: &[GroupOutputItem],
+    top_k: Option<usize>,
+    workers: usize,
+    hasher_state: &RandomState,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    struct ThreadDistinctBucket {
+        dict: ArenaBucket<u32>,
+        next_id: u32,
+        pairs: Vec<(u32, i64)>,
+    }
+    impl ThreadDistinctBucket {
+        fn new() -> Self {
+            Self {
+                dict: ArenaBucket::new(),
+                next_id: 0,
+                pairs: Vec::new(),
+            }
+        }
+    }
+
+    let needed = [str_col, dist_col];
+    let num_schema_cols = desc.schema.fields().len();
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let thread_buckets: Vec<(Vec<ThreadDistinctBucket>, Vec<i64>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            let hs = hasher_state.clone();
+            handles.push(s.spawn(move || {
+                let mut buckets: Vec<ThreadDistinctBucket> = (0..NUM_BUCKETS)
+                    .map(|_| ThreadDistinctBucket::new())
+                    .collect();
+                let mut null_vals: Vec<i64> = Vec::new();
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let decoded =
+                                pool.load_and_decode(part, &needed, g, g_rows, num_schema_cols)?;
+                            let s_raw = decoded[str_col].as_ref().unwrap();
+                            let d_raw = decoded[dist_col].as_ref().unwrap();
+
+                            let mut step = |r: usize| {
+                                let Some(dv) = d_raw.get_i64(r) else {
+                                    return;
+                                };
+                                if let Some(slice) = s_raw.get_str_bytes(r) {
+                                    let h = hs.hash_one(slice);
+                                    let b = &mut buckets[(h >> 56) as usize];
+                                    let nid = &mut b.next_id;
+                                    let id = *b.dict.get_or_insert_with(h, slice, || {
+                                        let assigned = *nid;
+                                        *nid += 1;
+                                        assigned
+                                    });
+                                    b.pairs.push((id, dv));
+                                } else {
+                                    null_vals.push(dv);
+                                }
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut step),
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::None => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                (buckets, null_vals)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut null_all: Vec<i64> = Vec::new();
+    let mut per_bucket: Vec<Vec<ThreadDistinctBucket>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_buckets.len()))
+        .collect();
+    for (tb, mut nv) in thread_buckets {
+        null_all.append(&mut nv);
+        for (b, tdb) in tb.into_iter().enumerate() {
+            if !tdb.pairs.is_empty() {
+                per_bucket[b].push(tdb);
+            }
+        }
+    }
+    let bucket_slots: Vec<Mutex<Option<Vec<ThreadDistinctBucket>>>> = per_bucket
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
+    let next_b = AtomicUsize::new(0);
+    let merge_workers = workers.min(NUM_BUCKETS);
+
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(merge_workers);
+        for _ in 0..merge_workers {
+            let slots_ref = &bucket_slots;
+            let nb_ref = &next_b;
+            handles.push(s.spawn(move || {
+                let mut rows_out = Vec::new();
+                loop {
+                    let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let mut tdbs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(first) = take_largest(&mut tdbs, |x| x.pairs.len()) else {
+                        continue;
+                    };
+                    let mut merged_dict = first.dict;
+                    let mut next_gid = first.next_id;
+                    let total_pairs: usize =
+                        first.pairs.len() + tdbs.iter().map(|x| x.pairs.len()).sum::<usize>();
+                    let mut all_pairs = Vec::with_capacity(total_pairs);
+                    all_pairs.extend_from_slice(&first.pairs);
+
+                    // Build global_id -> (off, len) table while merging other threads' dicts.
+                    let mut id_to_slice: Vec<(u32, u32)> = vec![(0, 0); next_gid as usize];
+                    for &(_, off, len, lid) in &merged_dict.table {
+                        id_to_slice[lid as usize] = (off, len);
+                    }
+
+                    for tdb in tdbs {
+                        let mut remap = vec![0u32; tdb.next_id as usize];
+                        for (h, off, len, lid) in tdb.dict.table {
+                            let key = &tdb.dict.arena[off as usize..(off + len) as usize];
+                            let gid = *merged_dict.get_or_insert_with(h, key, || {
+                                let assigned = next_gid;
+                                next_gid += 1;
+                                assigned
+                            });
+                            if gid as usize >= id_to_slice.len() {
+                                id_to_slice.resize(gid as usize + 1, (0, 0));
+                                // Find the newly inserted entry's arena offset (end - len).
+                                let new_off = (merged_dict.arena.len() - key.len()) as u32;
+                                id_to_slice[gid as usize] = (new_off, len);
+                            }
+                            remap[lid as usize] = gid;
+                        }
+                        for (lid, dv) in tdb.pairs {
+                            all_pairs.push((remap[lid as usize], dv));
+                        }
+                    }
+
+                    // Sort `(gid, dv)` in L2 cache and count distinct `dv` per `gid` in 1 linear pass!
+                    all_pairs.sort_unstable();
+                    let mut top_heap: BinaryHeap<Reverse<(u64, u32)>> =
+                        BinaryHeap::with_capacity(top_k.unwrap_or(16) + 1);
+                    let mut i = 0usize;
+                    while i < all_pairs.len() {
+                        let gid = all_pairs[i].0;
+                        let mut prev_v = all_pairs[i].1;
+                        let mut distinct_cnt = 1u64;
+                        i += 1;
+                        while i < all_pairs.len() && all_pairs[i].0 == gid {
+                            let v = all_pairs[i].1;
+                            if v != prev_v {
+                                distinct_cnt += 1;
+                                prev_v = v;
+                            }
+                            i += 1;
+                        }
+                        if let Some(k) = top_k {
+                            if top_heap.len() < k {
+                                top_heap.push(Reverse((distinct_cnt, gid)));
+                            } else if let Some(&Reverse((min_c, _))) = top_heap.peek() {
+                                if distinct_cnt > min_c {
+                                    top_heap.pop();
+                                    top_heap.push(Reverse((distinct_cnt, gid)));
+                                }
+                            }
+                        } else {
+                            let (off, len) = id_to_slice[gid as usize];
+                            let s = unsafe {
+                                std::str::from_utf8_unchecked(
+                                    &merged_dict.arena[off as usize..(off + len) as usize],
+                                )
+                            }
+                            .to_string();
+                            rows_out.push(
+                                outputs
+                                    .iter()
+                                    .map(|o| match o.item_ref {
+                                        GroupOutputRef::Key(_) => KeyValue::Utf8(s.clone()),
+                                        GroupOutputRef::Agg(_) => {
+                                            KeyValue::I64(distinct_cnt as i64)
+                                        }
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+
+                    if top_k.is_some() {
+                        for Reverse((distinct_cnt, gid)) in top_heap {
+                            let (off, len) = id_to_slice[gid as usize];
+                            let s = unsafe {
+                                std::str::from_utf8_unchecked(
+                                    &merged_dict.arena[off as usize..(off + len) as usize],
+                                )
+                            }
+                            .to_string();
+                            rows_out.push(
+                                outputs
+                                    .iter()
+                                    .map(|o| match o.item_ref {
+                                        GroupOutputRef::Key(_) => KeyValue::Utf8(s.clone()),
+                                        GroupOutputRef::Agg(_) => {
+                                            KeyValue::I64(distinct_cnt as i64)
+                                        }
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                rows_out
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut all: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
+    if !null_all.is_empty() {
+        null_all.sort_unstable();
+        null_all.dedup();
+        let cnt = null_all.len() as i64;
+        all.push(
+            outputs
+                .iter()
+                .map(|o| match o.item_ref {
+                    GroupOutputRef::Key(_) => KeyValue::Null,
+                    GroupOutputRef::Agg(_) => KeyValue::I64(cnt),
+                })
+                .collect(),
+        );
+    }
+    Ok(all)
+}
+
+/// FAST PATH (Q17): Exact streaming fixed-key counting for unordered `GROUP BY ... LIMIT K`
+/// with `HAVING IS NULL`. Collects the first `K` distinct keys, then counts ONLY those `K`
+/// keys across all remaining granules in a tiny L1-resident table!
+#[allow(clippy::too_many_arguments)]
+fn run_arena_count_unordered_limit(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    group_keys: &[GroupKeyExpr],
+    regexes: &[Option<CompiledRegexpReplace>],
+    needed_cols: &[usize],
+    num_schema_cols: usize,
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    k: usize,
+    workers: usize,
+    hasher_state: &RandomState,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    // Phase 1: Collect up to `k` distinct keys from the leading granules (usually 1 granule = < 1 ms!).
+    let mut seed_keys: Vec<Vec<u8>> = Vec::with_capacity(k);
+    let mut seed_set: AHashSet<Vec<u8>> = AHashSet::with_capacity(k);
+    let mut seed_pool = PartCursorPool::new();
+    'seed: for &(p_idx, ref granules) in chunks {
+        let part = &desc.parts[p_idx];
+        seed_pool.clear();
+        let mut ordered_preds = Vec::new();
+        if let Some(f) = filter {
+            split_conjuncts(f, &mut ordered_preds);
+            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+        }
+        let mut key_buf = Vec::with_capacity(256);
+        let mut rx_scratch = Vec::new();
+        for &g in granules {
+            let g_rows = part.meta().granule_row_count(g);
+            let sel = if ordered_preds.is_empty() {
+                Selection::All
+            } else {
+                eval_conjuncts_on_granule(part, &mut seed_pool.cursors, g, g_rows, &ordered_preds)?
+            };
+            if sel.is_empty() {
+                continue;
+            }
+            let decoded =
+                seed_pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+            let mut try_add = |r: usize| -> bool {
+                encode_key_row(
+                    group_keys,
+                    col_types,
+                    &decoded,
+                    regexes,
+                    r,
+                    &mut key_buf,
+                    &mut rx_scratch,
+                );
+                if !seed_set.contains(&key_buf) {
+                    seed_set.insert(key_buf.clone());
+                    seed_keys.push(key_buf.clone());
+                    if seed_keys.len() >= k {
+                        return true;
+                    }
+                }
+                false
+            };
+            match &sel {
+                Selection::All => {
+                    for r in 0..g_rows {
+                        if try_add(r) {
+                            break 'seed;
+                        }
+                    }
+                }
+                Selection::Rows(rs) => {
+                    for &r in rs {
+                        if try_add(r as usize) {
+                            break 'seed;
+                        }
+                    }
+                }
+                Selection::None => {}
+            }
+        }
+    }
+
+    if seed_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Build an immutable L1-resident lookup table of the `<= k` fixed keys.
+    let mut fixed_map: HashMap<Vec<u8>, usize, RandomState> =
+        HashMap::with_capacity_and_hasher(seed_keys.len(), hasher_state.clone());
+    for (i, key) in seed_keys.iter().enumerate() {
+        fixed_map.insert(key.clone(), i);
+    }
+
+    // Phase 2: All 16 threads count exact occurrences of ONLY those `<= k` keys (0 allocations!).
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let num_fixed = seed_keys.len();
+
+    let thread_counts: Vec<Vec<u64>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            let fmap = &fixed_map;
+            handles.push(s.spawn(move || {
+                let mut counts = vec![0u64; num_fixed];
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+                let mut key_buf = Vec::with_capacity(256);
+                let mut rx_scratch = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let decoded = pool.load_and_decode(
+                                part,
+                                needed_cols,
+                                g,
+                                g_rows,
+                                num_schema_cols,
+                            )?;
+                            let mut step = |r: usize| {
+                                encode_key_row(
+                                    group_keys,
+                                    col_types,
+                                    &decoded,
+                                    regexes,
+                                    r,
+                                    &mut key_buf,
+                                    &mut rx_scratch,
+                                );
+                                if let Some(&slot) = fmap.get(key_buf.as_slice()) {
+                                    counts[slot] += 1;
+                                }
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut step),
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::None => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                counts
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut totals = vec![0u64; num_fixed];
+    for tc in thread_counts {
+        for i in 0..num_fixed {
+            totals[i] += tc[i];
+        }
+    }
+
+    let mut rows = Vec::with_capacity(num_fixed);
+    for (i, key) in seed_keys.iter().enumerate() {
+        let kvs = decode_key_bytes(key, group_keys, col_types);
+        rows.push(
+            outputs
+                .iter()
+                .map(|o| match o.item_ref {
+                    GroupOutputRef::Key(ki) => kvs[ki].clone(),
+                    GroupOutputRef::Agg(_) => KeyValue::I64(totals[i] as i64),
+                })
+                .collect(),
+        );
+    }
+    Ok(rows)
 }
 
 fn cmp_output_rows(a: &[KeyValue], b: &[KeyValue], order_by: &[GroupOrderSpec]) -> Ordering {
@@ -1215,7 +2147,7 @@ fn run_i64_count_only(
                     .collect();
                 let mut null_cnt = 0u64;
                 let mut cur_part: Option<usize> = None;
-                let mut cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
+                let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                 loop {
@@ -1229,7 +2161,7 @@ fn run_i64_count_only(
                     let (p_idx, ref granules) = chunks[idx];
                     let part = &parts[p_idx];
                     if cur_part != Some(p_idx) {
-                        cursors.clear();
+                        pool.clear();
                         cur_part = Some(p_idx);
                         ordered_preds.clear();
                         if let Some(f) = filter {
@@ -1245,7 +2177,7 @@ fn run_i64_count_only(
                             } else {
                                 eval_conjuncts_on_granule(
                                     part,
-                                    &mut cursors,
+                                    &mut pool.cursors,
                                     g,
                                     g_rows,
                                     &ordered_preds,
@@ -1254,7 +2186,7 @@ fn run_i64_count_only(
                             if sel.is_empty() {
                                 continue;
                             }
-                            let raw = decode_col(part, &mut cursors, col, g, g_rows)?;
+                            let raw = decode_col(part, &mut pool.cursors, col, g, g_rows)?;
                             let mut step = |r: usize| {
                                 if let Some(mut v) = raw.get_i64(r) {
                                     if is_trunc_min {
@@ -1292,6 +2224,20 @@ fn run_i64_count_only(
     }
 
     let total_null: u64 = thread_maps.iter().map(|(_, nc)| *nc).sum();
+    let mut per_bucket: Vec<Vec<HashMap<i64, u64, RandomState>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_maps.len()))
+        .collect();
+    for (tb, _) in thread_maps {
+        for (b, hm) in tb.into_iter().enumerate() {
+            if !hm.is_empty() {
+                per_bucket[b].push(hm);
+            }
+        }
+    }
+    let bucket_slots: Vec<Mutex<Option<Vec<HashMap<i64, u64, RandomState>>>>> = per_bucket
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
     let next_b = AtomicUsize::new(0);
     let found_unordered = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
@@ -1299,7 +2245,7 @@ fn run_i64_count_only(
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(merge_workers);
         for _ in 0..merge_workers {
-            let tm_ref = &thread_maps;
+            let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
             let fu_ref = &found_unordered;
             handles.push(s.spawn(move || {
@@ -1314,10 +2260,12 @@ fn run_i64_count_only(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let mut merged: HashMap<i64, u64, RandomState> =
-                        HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
-                    for (t_buckets, _) in tm_ref {
-                        for (&k, &cnt) in &t_buckets[b] {
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
+                        continue;
+                    };
+                    for hm in maps {
+                        for (k, cnt) in hm {
                             *merged.entry(k).or_insert(0) += cnt;
                         }
                     }
@@ -1459,8 +2407,7 @@ fn run_i64_general(
                     .collect();
                 let mut null_acc: Option<GeneralAcc> = None;
                 let mut cur_part: Option<usize> = None;
-                let mut filter_cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                let mut multi_cursors: Option<MultiColCursors> = None;
+                let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                 loop {
@@ -1473,18 +2420,16 @@ fn run_i64_general(
                     }
                     let (p_idx, ref granules) = chunks[idx];
                     let part = &parts[p_idx];
-                    let res = (|| -> Result<(), String> {
-                        if cur_part != Some(p_idx) {
-                            filter_cursors.clear();
-                            multi_cursors = Some(MultiColCursors::open(part, needed_cols)?);
-                            cur_part = Some(p_idx);
-                            ordered_preds.clear();
-                            if let Some(f) = filter {
-                                split_conjuncts(f, &mut ordered_preds);
-                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                            }
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
                         }
-                        let mc = multi_cursors.as_mut().unwrap();
+                    }
+                    let res = (|| -> Result<(), String> {
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
                             let sel = if ordered_preds.is_empty() {
@@ -1492,7 +2437,7 @@ fn run_i64_general(
                             } else {
                                 eval_conjuncts_on_granule(
                                     part,
-                                    &mut filter_cursors,
+                                    &mut pool.cursors,
                                     g,
                                     g_rows,
                                     &ordered_preds,
@@ -1501,7 +2446,13 @@ fn run_i64_general(
                             if sel.is_empty() {
                                 continue;
                             }
-                            let decoded = mc.load_and_decode(part, g, g_rows, num_schema_cols)?;
+                            let decoded = pool.load_and_decode(
+                                part,
+                                needed_cols,
+                                g,
+                                g_rows,
+                                num_schema_cols,
+                            )?;
                             let key_raw = decoded[col].as_ref().unwrap();
                             let mut step = |r: usize| {
                                 if let Some(mut v) = key_raw.get_i64(r) {
@@ -1586,12 +2537,11 @@ fn run_i64_general(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let mut iter = maps.into_iter();
-                    let Some(mut merged) = iter.next() else {
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
                         continue;
                     };
-                    for hm in iter {
+                    for hm in maps {
                         for (k, acc) in hm {
                             match merged.entry(k) {
                                 hashbrown::hash_map::Entry::Occupied(mut o) => {
@@ -1689,8 +2639,7 @@ fn run_u128_count_only(
                     .map(|_| HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4)))
                     .collect();
                 let mut cur_part: Option<usize> = None;
-                let mut filter_cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                let mut multi_cursors: Option<MultiColCursors> = None;
+                let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                 loop {
@@ -1703,18 +2652,16 @@ fn run_u128_count_only(
                     }
                     let (p_idx, ref granules) = chunks[idx];
                     let part = &parts[p_idx];
-                    let res = (|| -> Result<(), String> {
-                        if cur_part != Some(p_idx) {
-                            filter_cursors.clear();
-                            multi_cursors = Some(MultiColCursors::open(part, &pair_cols)?);
-                            cur_part = Some(p_idx);
-                            ordered_preds.clear();
-                            if let Some(f) = filter {
-                                split_conjuncts(f, &mut ordered_preds);
-                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                            }
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
                         }
-                        let mc = multi_cursors.as_mut().unwrap();
+                    }
+                    let res = (|| -> Result<(), String> {
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
                             let sel = if ordered_preds.is_empty() {
@@ -1722,7 +2669,7 @@ fn run_u128_count_only(
                             } else {
                                 eval_conjuncts_on_granule(
                                     part,
-                                    &mut filter_cursors,
+                                    &mut pool.cursors,
                                     g,
                                     g_rows,
                                     &ordered_preds,
@@ -1731,7 +2678,8 @@ fn run_u128_count_only(
                             if sel.is_empty() {
                                 continue;
                             }
-                            let decoded = mc.load_and_decode(part, g, g_rows, col_types.len())?;
+                            let decoded =
+                                pool.load_and_decode(part, &pair_cols, g, g_rows, col_types.len())?;
                             let r0 = decoded[c0].as_ref().unwrap();
                             let r1 = decoded[c1].as_ref().unwrap();
                             let mut step = |r: usize| {
@@ -1770,12 +2718,27 @@ fn run_u128_count_only(
         return Err(e);
     }
 
+    let mut per_bucket: Vec<Vec<HashMap<(u128, u8), u64, RandomState>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_maps.len()))
+        .collect();
+    for tb in thread_maps {
+        for (b, hm) in tb.into_iter().enumerate() {
+            if !hm.is_empty() {
+                per_bucket[b].push(hm);
+            }
+        }
+    }
+    let bucket_slots: Vec<Mutex<Option<Vec<HashMap<(u128, u8), u64, RandomState>>>>> = per_bucket
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
+
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(merge_workers);
         for _ in 0..merge_workers {
-            let tm_ref = &thread_maps;
+            let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
             handles.push(s.spawn(move || {
                 let mut rows_out = Vec::new();
@@ -1784,10 +2747,12 @@ fn run_u128_count_only(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let mut merged: HashMap<(u128, u8), u64, RandomState> =
-                        HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
-                    for t_buckets in tm_ref {
-                        for (&k, &cnt) in &t_buckets[b] {
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
+                        continue;
+                    };
+                    for hm in maps {
+                        for (k, cnt) in hm {
                             *merged.entry(k).or_insert(0) += cnt;
                         }
                     }
@@ -1852,9 +2817,9 @@ fn run_u128_count_only(
     Ok(bucket_rows.into_iter().flatten().collect())
 }
 
-/// Fast Path 2B (ZERO-HEAP-ALLOCATION): Two fixed-width integer keys packed into `u128`
+/// Fast Path 2B (ZERO-HEAP-ALLOCATION + NULL-FREE `u128`): Two fixed-width integer keys
 /// + `InlineNumAcc` (32 bytes inline!) for `Q30, Q31, Q32`.
-/// Eliminates all 100M `Vec<AggSlot>` heap allocations -> 0 OOM and ~10x faster!
+/// Uses compact `u128` key (16 bytes instead of 24 bytes!) when both key columns have no nulls!
 #[allow(clippy::too_many_arguments)]
 fn run_u128_inline_num(
     desc: &V2TableDesc,
@@ -1871,6 +2836,28 @@ fn run_u128_inline_num(
     topk_mode: BucketTopKMode,
     workers: usize,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
+    let any_key_nulls = desc
+        .parts
+        .iter()
+        .any(|p| p.meta().columns[c0].has_nulls || p.meta().columns[c1].has_nulls);
+    if !any_key_nulls {
+        return run_u128_inline_num_not_null(
+            desc,
+            filter,
+            chunks,
+            c0,
+            c1,
+            plan,
+            needed_cols,
+            num_schema_cols,
+            col_types,
+            outputs,
+            having,
+            topk_mode,
+            workers,
+        );
+    }
+
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -1890,8 +2877,7 @@ fn run_u128_inline_num(
                         .map(|_| HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4)))
                         .collect();
                     let mut cur_part: Option<usize> = None;
-                    let mut filter_cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                    let mut multi_cursors: Option<MultiColCursors> = None;
+                    let mut pool = PartCursorPool::new();
                     let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                     loop {
@@ -1904,18 +2890,16 @@ fn run_u128_inline_num(
                         }
                         let (p_idx, ref granules) = chunks[idx];
                         let part = &parts[p_idx];
-                        let res = (|| -> Result<(), String> {
-                            if cur_part != Some(p_idx) {
-                                filter_cursors.clear();
-                                multi_cursors = Some(MultiColCursors::open(part, needed_cols)?);
-                                cur_part = Some(p_idx);
-                                ordered_preds.clear();
-                                if let Some(f) = filter {
-                                    split_conjuncts(f, &mut ordered_preds);
-                                    ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                                }
+                        if cur_part != Some(p_idx) {
+                            pool.clear();
+                            cur_part = Some(p_idx);
+                            ordered_preds.clear();
+                            if let Some(f) = filter {
+                                split_conjuncts(f, &mut ordered_preds);
+                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
                             }
-                            let mc = multi_cursors.as_mut().unwrap();
+                        }
+                        let res = (|| -> Result<(), String> {
                             for &g in granules {
                                 let g_rows = part.meta().granule_row_count(g);
                                 let sel = if ordered_preds.is_empty() {
@@ -1923,7 +2907,7 @@ fn run_u128_inline_num(
                                 } else {
                                     eval_conjuncts_on_granule(
                                         part,
-                                        &mut filter_cursors,
+                                        &mut pool.cursors,
                                         g,
                                         g_rows,
                                         &ordered_preds,
@@ -1932,8 +2916,13 @@ fn run_u128_inline_num(
                                 if sel.is_empty() {
                                     continue;
                                 }
-                                let decoded =
-                                    mc.load_and_decode(part, g, g_rows, num_schema_cols)?;
+                                let decoded = pool.load_and_decode(
+                                    part,
+                                    needed_cols,
+                                    g,
+                                    g_rows,
+                                    num_schema_cols,
+                                )?;
                                 let r0 = decoded[c0].as_ref().unwrap();
                                 let r1 = decoded[c1].as_ref().unwrap();
                                 let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
@@ -2021,20 +3010,17 @@ fn run_u128_inline_num(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let mut iter = maps.into_iter();
-                    let Some(mut merged) = iter.next() else {
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
                         continue;
                     };
-                    for hm in iter {
+                    for hm in maps {
                         for (k, acc) in hm {
                             merged.entry(k).or_default().merge_from(acc);
                         }
                     }
-
                     let winners: Vec<((u128, u8), InlineNumAcc)> = match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
-                            // Keep only top-k by raw count (zero KeyValue allocations for 99.999% of entries!).
                             let mut top: Vec<((u128, u8), InlineNumAcc)> =
                                 Vec::with_capacity(k + 1);
                             let mut min_cnt = 0u32;
@@ -2062,7 +3048,6 @@ fn run_u128_inline_num(
                             .filter(|(_, a)| passes_having(having, a.count as u64))
                             .collect(),
                     };
-
                     for ((packed, nulls), acc) in winners {
                         let v0 = if nulls & 1 != 0 {
                             None
@@ -2074,41 +3059,9 @@ fn run_u128_inline_num(
                         } else {
                             Some(packed as u64 as i64)
                         };
-                        let kvs = [
-                            i64_to_typed_kv(v0, col_types[c0], 0),
-                            i64_to_typed_kv(v1, col_types[c1], 0),
-                        ];
-                        rows_out.push(
-                            outputs
-                                .iter()
-                                .map(|o| match o.item_ref {
-                                    GroupOutputRef::Key(ki) => kvs[ki].clone(),
-                                    GroupOutputRef::Agg(ai) => match plan.agg_map[ai] {
-                                        None => KeyValue::I64(acc.count as i64),
-                                        Some(0) => {
-                                            let is_avg = plan.num_slots[0].1;
-                                            if acc.c0 == 0 {
-                                                KeyValue::Null
-                                            } else if is_avg {
-                                                KeyValue::F64(acc.s0 as f64 / acc.c0 as f64)
-                                            } else {
-                                                KeyValue::I64(acc.s0)
-                                            }
-                                        }
-                                        Some(_) => {
-                                            let is_avg = plan.num_slots[1].1;
-                                            if acc.c1 == 0 {
-                                                KeyValue::Null
-                                            } else if is_avg {
-                                                KeyValue::F64(acc.s1 as f64 / acc.c1 as f64)
-                                            } else {
-                                                KeyValue::I64(acc.s1)
-                                            }
-                                        }
-                                    },
-                                })
-                                .collect(),
-                        );
+                        rows_out.push(format_inline_num_row(
+                            v0, v1, acc, c0, c1, plan, col_types, outputs,
+                        ));
                     }
                 }
                 rows_out
@@ -2118,6 +3071,268 @@ fn run_u128_inline_num(
     });
 
     Ok(bucket_rows.into_iter().flatten().collect())
+}
+
+/// Ultra-compact null-free `HashMap<u128, InlineNumAcc>` path (`Q30, Q31, Q32`):
+/// 16-byte key + 32-byte inline value = 48 bytes/entry, move-largest merge, top-K extraction!
+#[allow(clippy::too_many_arguments)]
+fn run_u128_inline_num_not_null(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    c0: usize,
+    c1: usize,
+    plan: &InlineNumPlan,
+    needed_cols: &[usize],
+    num_schema_cols: usize,
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    topk_mode: BucketTopKMode,
+    workers: usize,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let slot0_col = plan.num_slots.first().map(|&(c, _)| c);
+    let slot1_col = plan.num_slots.get(1).map(|&(c, _)| c);
+
+    let thread_maps: Vec<Vec<HashMap<u128, InlineNumAcc, RandomState>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            handles.push(s.spawn(move || {
+                let mut buckets: Vec<HashMap<u128, InlineNumAcc, RandomState>> = (0..NUM_BUCKETS)
+                    .map(|_| HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4)))
+                    .collect();
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let decoded = pool.load_and_decode(
+                                part,
+                                needed_cols,
+                                g,
+                                g_rows,
+                                num_schema_cols,
+                            )?;
+                            let r0 = decoded[c0].as_ref().unwrap();
+                            let r1 = decoded[c1].as_ref().unwrap();
+                            let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
+                            let a1 = slot1_col.map(|c| decoded[c].as_ref().unwrap());
+
+                            let mut step = |r: usize| {
+                                let v0 = r0.get_i64(r).unwrap_or(0);
+                                let v1 = r1.get_i64(r).unwrap_or(0);
+                                let packed = ((v0 as u64 as u128) << 64) | (v1 as u64 as u128);
+                                let acc =
+                                    buckets[hash_u128_bucket(packed)].entry(packed).or_default();
+                                acc.count += 1;
+                                if let Some(raw0) = a0 {
+                                    if let Some(x) = raw0.get_i64(r) {
+                                        acc.s0 += x;
+                                        acc.c0 += 1;
+                                    }
+                                }
+                                if let Some(raw1) = a1 {
+                                    if let Some(x) = raw1.get_i64(r) {
+                                        acc.s1 += x;
+                                        acc.c1 += 1;
+                                    }
+                                }
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut step),
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::None => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                buckets
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut per_bucket: Vec<Vec<HashMap<u128, InlineNumAcc, RandomState>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_maps.len()))
+        .collect();
+    for t_buckets in thread_maps {
+        for (b, hm) in t_buckets.into_iter().enumerate() {
+            if !hm.is_empty() {
+                per_bucket[b].push(hm);
+            }
+        }
+    }
+    let bucket_slots: Vec<Mutex<Option<Vec<HashMap<u128, InlineNumAcc, RandomState>>>>> =
+        per_bucket
+            .into_iter()
+            .map(|v| Mutex::new(Some(v)))
+            .collect();
+    let next_b = AtomicUsize::new(0);
+    let merge_workers = workers.min(NUM_BUCKETS);
+
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(merge_workers);
+        for _ in 0..merge_workers {
+            let slots_ref = &bucket_slots;
+            let nb_ref = &next_b;
+            handles.push(s.spawn(move || {
+                let mut rows_out = Vec::new();
+                loop {
+                    let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
+                        continue;
+                    };
+                    for hm in maps {
+                        for (k, acc) in hm {
+                            merged.entry(k).or_default().merge_from(acc);
+                        }
+                    }
+                    let winners: Vec<(u128, InlineNumAcc)> = match topk_mode {
+                        BucketTopKMode::CountDescLimit(k) => {
+                            let mut top: Vec<(u128, InlineNumAcc)> = Vec::with_capacity(k + 1);
+                            let mut min_cnt = 0u32;
+                            for (key, acc) in merged {
+                                if !passes_having(having, acc.count as u64) {
+                                    continue;
+                                }
+                                if top.len() < k {
+                                    top.push((key, acc));
+                                    if top.len() == k {
+                                        min_cnt = top.iter().map(|x| x.1.count).min().unwrap_or(0);
+                                    }
+                                } else if acc.count > min_cnt {
+                                    if let Some(pos) = top.iter().position(|x| x.1.count == min_cnt)
+                                    {
+                                        top[pos] = (key, acc);
+                                        min_cnt = top.iter().map(|x| x.1.count).min().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            top
+                        }
+                        _ => merged
+                            .into_iter()
+                            .filter(|(_, a)| passes_having(having, a.count as u64))
+                            .collect(),
+                    };
+                    for (packed, acc) in winners {
+                        let v0 = Some((packed >> 64) as u64 as i64);
+                        let v1 = Some(packed as u64 as i64);
+                        rows_out.push(format_inline_num_row(
+                            v0, v1, acc, c0, c1, plan, col_types, outputs,
+                        ));
+                    }
+                }
+                rows_out
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    Ok(bucket_rows.into_iter().flatten().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_inline_num_row(
+    v0: Option<i64>,
+    v1: Option<i64>,
+    acc: InlineNumAcc,
+    c0: usize,
+    c1: usize,
+    plan: &InlineNumPlan,
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+) -> Vec<KeyValue> {
+    let kvs = [
+        i64_to_typed_kv(v0, col_types[c0], 0),
+        i64_to_typed_kv(v1, col_types[c1], 0),
+    ];
+    outputs
+        .iter()
+        .map(|o| match o.item_ref {
+            GroupOutputRef::Key(ki) => kvs[ki].clone(),
+            GroupOutputRef::Agg(ai) => match plan.agg_map[ai] {
+                None => KeyValue::I64(acc.count as i64),
+                Some(0) => {
+                    let is_avg = plan.num_slots[0].1;
+                    if acc.c0 == 0 {
+                        KeyValue::Null
+                    } else if is_avg {
+                        KeyValue::F64(acc.s0 as f64 / acc.c0 as f64)
+                    } else {
+                        KeyValue::I64(acc.s0)
+                    }
+                }
+                Some(_) => {
+                    let is_avg = plan.num_slots[1].1;
+                    if acc.c1 == 0 {
+                        KeyValue::Null
+                    } else if is_avg {
+                        KeyValue::F64(acc.s1 as f64 / acc.c1 as f64)
+                    } else {
+                        KeyValue::I64(acc.s1)
+                    }
+                }
+            },
+        })
+        .collect()
 }
 
 /// Fallback Fast Path 2C: Two fixed-width integer keys + arbitrary general aggs.
@@ -2154,8 +3369,7 @@ fn run_u128_general(
                         .map(|_| HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4)))
                         .collect();
                     let mut cur_part: Option<usize> = None;
-                    let mut filter_cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                    let mut multi_cursors: Option<MultiColCursors> = None;
+                    let mut pool = PartCursorPool::new();
                     let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                     loop {
@@ -2168,18 +3382,16 @@ fn run_u128_general(
                         }
                         let (p_idx, ref granules) = chunks[idx];
                         let part = &parts[p_idx];
-                        let res = (|| -> Result<(), String> {
-                            if cur_part != Some(p_idx) {
-                                filter_cursors.clear();
-                                multi_cursors = Some(MultiColCursors::open(part, needed_cols)?);
-                                cur_part = Some(p_idx);
-                                ordered_preds.clear();
-                                if let Some(f) = filter {
-                                    split_conjuncts(f, &mut ordered_preds);
-                                    ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                                }
+                        if cur_part != Some(p_idx) {
+                            pool.clear();
+                            cur_part = Some(p_idx);
+                            ordered_preds.clear();
+                            if let Some(f) = filter {
+                                split_conjuncts(f, &mut ordered_preds);
+                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
                             }
-                            let mc = multi_cursors.as_mut().unwrap();
+                        }
+                        let res = (|| -> Result<(), String> {
                             for &g in granules {
                                 let g_rows = part.meta().granule_row_count(g);
                                 let sel = if ordered_preds.is_empty() {
@@ -2187,7 +3399,7 @@ fn run_u128_general(
                                 } else {
                                     eval_conjuncts_on_granule(
                                         part,
-                                        &mut filter_cursors,
+                                        &mut pool.cursors,
                                         g,
                                         g_rows,
                                         &ordered_preds,
@@ -2196,8 +3408,13 @@ fn run_u128_general(
                                 if sel.is_empty() {
                                     continue;
                                 }
-                                let decoded =
-                                    mc.load_and_decode(part, g, g_rows, num_schema_cols)?;
+                                let decoded = pool.load_and_decode(
+                                    part,
+                                    needed_cols,
+                                    g,
+                                    g_rows,
+                                    num_schema_cols,
+                                )?;
                                 let r0 = decoded[c0].as_ref().unwrap();
                                 let r1 = decoded[c1].as_ref().unwrap();
                                 let mut step = |r: usize| {
@@ -2270,12 +3487,11 @@ fn run_u128_general(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let mut iter = maps.into_iter();
-                    let Some(mut merged) = iter.next() else {
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
                         continue;
                     };
-                    for hm in iter {
+                    for hm in maps {
                         for (k, acc) in hm {
                             match merged.entry(k) {
                                 hashbrown::hash_map::Entry::Occupied(mut o) => {
@@ -2335,9 +3551,8 @@ fn run_u128_general(
     Ok(bucket_rows.into_iter().flatten().collect())
 }
 
-/// Arena-backed 256-bucket `COUNT(*)`-only hash aggregation for string & composite keys
-/// (`Q12, Q14, Q16, Q17, Q18, Q33, Q34, Q36, Q37, Q38, Q39`).
-/// Pushes Top-K heap INSIDE each bucket BEFORE decoding any string key!
+/// Arena-backed 256-bucket `COUNT(*)`-only hash aggregation for composite keys
+/// (`Q14, Q16, Q18, Q39`), using compact `u32` counts + unified `PartCursorPool` + move-largest merge.
 #[allow(clippy::too_many_arguments)]
 fn run_arena_count_only(
     desc: &V2TableDesc,
@@ -2358,7 +3573,7 @@ fn run_arena_count_only(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
-    let thread_buckets: Vec<Vec<ArenaBucket<u64>>> = std::thread::scope(|s| {
+    let thread_buckets: Vec<Vec<ArenaBucket<u32>>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(thread_count);
         for _ in 0..thread_count {
             let parts = &desc.parts;
@@ -2366,11 +3581,10 @@ fn run_arena_count_only(
             let next_ref = &next_chunk;
             let hs = hasher_state.clone();
             handles.push(s.spawn(move || {
-                let mut buckets: Vec<ArenaBucket<u64>> =
+                let mut buckets: Vec<ArenaBucket<u32>> =
                     (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
                 let mut cur_part: Option<usize> = None;
-                let mut filter_cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                let mut multi_cursors: Option<MultiColCursors> = None;
+                let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
                 let mut key_buf = Vec::with_capacity(256);
                 let mut rx_scratch = Vec::new();
@@ -2385,18 +3599,16 @@ fn run_arena_count_only(
                     }
                     let (p_idx, ref granules) = chunks[idx];
                     let part = &parts[p_idx];
-                    let res = (|| -> Result<(), String> {
-                        if cur_part != Some(p_idx) {
-                            filter_cursors.clear();
-                            multi_cursors = Some(MultiColCursors::open(part, needed_cols)?);
-                            cur_part = Some(p_idx);
-                            ordered_preds.clear();
-                            if let Some(f) = filter {
-                                split_conjuncts(f, &mut ordered_preds);
-                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                            }
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
                         }
-                        let mc = multi_cursors.as_mut().unwrap();
+                    }
+                    let res = (|| -> Result<(), String> {
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
                             let sel = if ordered_preds.is_empty() {
@@ -2404,7 +3616,7 @@ fn run_arena_count_only(
                             } else {
                                 eval_conjuncts_on_granule(
                                     part,
-                                    &mut filter_cursors,
+                                    &mut pool.cursors,
                                     g,
                                     g_rows,
                                     &ordered_preds,
@@ -2413,7 +3625,13 @@ fn run_arena_count_only(
                             if sel.is_empty() {
                                 continue;
                             }
-                            let decoded = mc.load_and_decode(part, g, g_rows, num_schema_cols)?;
+                            let decoded = pool.load_and_decode(
+                                part,
+                                needed_cols,
+                                g,
+                                g_rows,
+                                num_schema_cols,
+                            )?;
                             let mut step = |r: usize| {
                                 encode_key_row(
                                     group_keys,
@@ -2426,7 +3644,7 @@ fn run_arena_count_only(
                                 );
                                 let h = hs.hash_one(key_buf.as_slice());
                                 let b = (h >> 56) as usize;
-                                *buckets[b].get_or_insert_with(h, &key_buf, || 0u64) += 1;
+                                *buckets[b].get_or_insert_with(h, &key_buf, || 0u32) += 1;
                             };
                             match &sel {
                                 Selection::All => (0..g_rows).for_each(&mut step),
@@ -2454,7 +3672,7 @@ fn run_arena_count_only(
         return Err(e);
     }
 
-    let mut per_bucket: Vec<Vec<ArenaBucket<u64>>> = (0..NUM_BUCKETS)
+    let mut per_bucket: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
         .collect();
     for tb in thread_buckets {
@@ -2464,7 +3682,7 @@ fn run_arena_count_only(
             }
         }
     }
-    let bucket_slots: Vec<Mutex<Option<Vec<ArenaBucket<u64>>>>> = per_bucket
+    let bucket_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_bucket
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -2490,25 +3708,23 @@ fn run_arena_count_only(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let mut iter = abs.into_iter();
-                    let Some(mut merged) = iter.next() else {
+                    let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) else {
                         continue;
                     };
-                    for ab in iter {
+                    for ab in abs {
                         for (h, off, len, cnt) in ab.table {
                             let key = &ab.arena[off as usize..(off + len) as usize];
-                            *merged.get_or_insert_with(h, key, || 0u64) += cnt;
+                            *merged.get_or_insert_with(h, key, || 0u32) += cnt;
                         }
                     }
 
                     match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
-                            // Keep only top-k `(cnt, off, len)` BEFORE decoding a single string!
-                            let mut heap: BinaryHeap<Reverse<(u64, u32, u32)>> =
+                            let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
                                 BinaryHeap::with_capacity(k + 1);
                             for (_, off, len, cnt) in merged.table {
-                                if !passes_having(having, cnt) {
+                                if !passes_having(having, cnt as u64) {
                                     continue;
                                 }
                                 if heap.len() < k {
@@ -2536,7 +3752,7 @@ fn run_arena_count_only(
                         }
                         BucketTopKMode::UnorderedLimit(k) => {
                             for (_, off, len, cnt) in merged.table {
-                                if !passes_having(having, cnt) {
+                                if !passes_having(having, cnt as u64) {
                                     continue;
                                 }
                                 if fu_ref.fetch_add(1, AtomOrd::Relaxed) >= k {
@@ -2557,7 +3773,7 @@ fn run_arena_count_only(
                         }
                         BucketTopKMode::All => {
                             for (_, off, len, cnt) in merged.table {
-                                if !passes_having(having, cnt) {
+                                if !passes_having(having, cnt as u64) {
                                     continue;
                                 }
                                 let key = &merged.arena[off as usize..(off + len) as usize];
@@ -2585,7 +3801,7 @@ fn run_arena_count_only(
 }
 
 /// Arena-backed 256-bucket general hash aggregation for string & composite keys
-/// (`Q10, Q11, Q13, Q21, Q22, Q28`).
+/// (`Q11, Q21, Q22, Q28`), with unified `PartCursorPool` + move-largest merge.
 #[allow(clippy::too_many_arguments)]
 fn run_arena_general(
     desc: &V2TableDesc,
@@ -2618,8 +3834,7 @@ fn run_arena_general(
                 let mut buckets: Vec<ArenaBucket<GeneralAcc>> =
                     (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
                 let mut cur_part: Option<usize> = None;
-                let mut filter_cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                let mut multi_cursors: Option<MultiColCursors> = None;
+                let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
                 let mut key_buf = Vec::with_capacity(256);
                 let mut rx_scratch = Vec::new();
@@ -2634,18 +3849,16 @@ fn run_arena_general(
                     }
                     let (p_idx, ref granules) = chunks[idx];
                     let part = &parts[p_idx];
-                    let res = (|| -> Result<(), String> {
-                        if cur_part != Some(p_idx) {
-                            filter_cursors.clear();
-                            multi_cursors = Some(MultiColCursors::open(part, needed_cols)?);
-                            cur_part = Some(p_idx);
-                            ordered_preds.clear();
-                            if let Some(f) = filter {
-                                split_conjuncts(f, &mut ordered_preds);
-                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                            }
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
                         }
-                        let mc = multi_cursors.as_mut().unwrap();
+                    }
+                    let res = (|| -> Result<(), String> {
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
                             let sel = if ordered_preds.is_empty() {
@@ -2653,7 +3866,7 @@ fn run_arena_general(
                             } else {
                                 eval_conjuncts_on_granule(
                                     part,
-                                    &mut filter_cursors,
+                                    &mut pool.cursors,
                                     g,
                                     g_rows,
                                     &ordered_preds,
@@ -2662,7 +3875,13 @@ fn run_arena_general(
                             if sel.is_empty() {
                                 continue;
                             }
-                            let decoded = mc.load_and_decode(part, g, g_rows, num_schema_cols)?;
+                            let decoded = pool.load_and_decode(
+                                part,
+                                needed_cols,
+                                g,
+                                g_rows,
+                                num_schema_cols,
+                            )?;
                             let mut step = |r: usize| {
                                 encode_key_row(
                                     group_keys,
@@ -2735,12 +3954,11 @@ fn run_arena_general(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let mut iter = abs.into_iter();
-                    let Some(mut merged) = iter.next() else {
+                    let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) else {
                         continue;
                     };
-                    for ab in iter {
+                    for ab in abs {
                         for (h, off, len, acc) in ab.table {
                             let key = &ab.arena[off as usize..(off + len) as usize];
                             let dst = merged.get_or_insert_with(h, key, || {
