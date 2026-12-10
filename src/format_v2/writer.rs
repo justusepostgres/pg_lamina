@@ -49,6 +49,7 @@ struct BlockPacker {
     pending_raw: Vec<u8>,
     /// `(offset_in_block, granule_len)` for granules currently buffered in `pending_raw`.
     pending_granules: Vec<(u32, u32)>,
+    zstd_comp: Option<zstd::bulk::Compressor<'static>>,
 }
 
 impl BlockPacker {
@@ -56,6 +57,14 @@ impl BlockPacker {
         let bin_path = dir.join(col_bin_name(col_idx));
         let file =
             File::create(&bin_path).map_err(|e| format!("create {}: {e}", bin_path.display()))?;
+        let zstd_comp = if codec == CompressionCodec::Zstd {
+            Some(
+                zstd::bulk::Compressor::new(1)
+                    .map_err(|e| format!("create zstd compressor: {e}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             codec,
             bin_file: BufWriter::with_capacity(256 * 1024, file),
@@ -63,6 +72,7 @@ impl BlockPacker {
             mrk_buf: Vec::new(),
             pending_raw: Vec::with_capacity(TARGET_BLOCK_BYTES * 2),
             pending_granules: Vec::with_capacity(16),
+            zstd_comp,
         })
     }
 
@@ -87,7 +97,15 @@ impl BlockPacker {
             return Ok(());
         }
         let uncompressed_len = self.pending_raw.len() as u32;
-        let compressed = compress_block(self.codec, &self.pending_raw)?;
+        let compressed = match self.codec {
+            CompressionCodec::Zstd => self
+                .zstd_comp
+                .as_mut()
+                .unwrap()
+                .compress(&self.pending_raw)
+                .map_err(|e| format!("zstd compress failed: {e}"))?,
+            CompressionCodec::Lz4 => lz4_flex::block::compress(&self.pending_raw),
+        };
         let compressed_len = compressed.len() as u32;
         let block_offset = self.bin_offset;
         self.bin_file

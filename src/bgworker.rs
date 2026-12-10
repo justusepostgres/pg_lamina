@@ -57,6 +57,60 @@ pub(crate) fn register_bgworker_if_preloaded() {
     }
 }
 
+pub(crate) fn is_available() -> bool {
+    socket_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+/// Dispatch directly to the persistent background worker using resolved part directory paths,
+/// avoiding `PartReader::open()` in the backend process. Returns `Ok(None)` if the worker
+/// is unavailable or declines the query (caller should fall back).
+pub(crate) fn try_dispatch_native_paths(
+    sql: &str,
+    table_name: &str,
+    part_dirs: Vec<String>,
+    workers: usize,
+) -> Result<Option<Vec<Value>>, String> {
+    if part_dirs.is_empty() {
+        return Ok(None);
+    }
+    let Ok(sock) = socket_path() else {
+        return Ok(None);
+    };
+    let Ok(mut stream) = UnixStream::connect(&sock) else {
+        return Ok(None);
+    };
+    let req = WorkerRequest {
+        sql: sql.to_string(),
+        table_name: table_name.to_string(),
+        part_dirs,
+        workers,
+    };
+    let Ok(payload) = serde_json::to_vec(&req) else {
+        return Ok(None);
+    };
+    let len_bytes = (payload.len() as u32).to_le_bytes();
+    if stream.write_all(&len_bytes).is_err() || stream.write_all(&payload).is_err() {
+        return Ok(None);
+    }
+    let mut resp_len_buf = [0u8; 4];
+    if stream.read_exact(&mut resp_len_buf).is_err() {
+        return Ok(None);
+    }
+    let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+    let mut resp_buf = vec![0u8; resp_len];
+    if stream.read_exact(&mut resp_buf).is_err() {
+        return Ok(None);
+    }
+    let Ok(resp) = serde_json::from_slice::<WorkerResponse>(&resp_buf) else {
+        return Ok(None);
+    };
+    match resp {
+        WorkerResponse::Ok(rows) => Ok(Some(rows)),
+        WorkerResponse::Fallback => Ok(None),
+        WorkerResponse::Err(e) => Err(e),
+    }
+}
+
 /// Try executing `sql` against a single v2 table via the persistent background worker.
 /// Falls back cleanly to in-process `exec_v2::try_execute_native` if the worker socket
 /// is unavailable (e.g., `shared_preload_libraries` not configured).
@@ -69,41 +123,17 @@ pub(crate) fn try_dispatch_native(
         return exec_v2::try_execute_native(sql, desc, workers);
     }
 
-    if let Ok(sock) = socket_path() {
-        if let Ok(mut stream) = UnixStream::connect(&sock) {
-            let req = WorkerRequest {
-                sql: sql.to_string(),
-                table_name: desc.name.clone(),
-                part_dirs: desc
-                    .parts
-                    .iter()
-                    .map(|p| p.dir().to_string_lossy().into_owned())
-                    .collect(),
-                workers,
-            };
-            if let Ok(payload) = serde_json::to_vec(&req) {
-                let len_bytes = (payload.len() as u32).to_le_bytes();
-                if stream.write_all(&len_bytes).is_ok() && stream.write_all(&payload).is_ok() {
-                    let mut resp_len_buf = [0u8; 4];
-                    if stream.read_exact(&mut resp_len_buf).is_ok() {
-                        let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
-                        let mut resp_buf = vec![0u8; resp_len];
-                        if stream.read_exact(&mut resp_buf).is_ok() {
-                            if let Ok(resp) = serde_json::from_slice::<WorkerResponse>(&resp_buf) {
-                                return match resp {
-                                    WorkerResponse::Ok(rows) => Ok(Some(rows)),
-                                    WorkerResponse::Fallback => Ok(None),
-                                    WorkerResponse::Err(e) => Err(e),
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let part_dirs: Vec<String> = desc
+        .parts
+        .iter()
+        .map(|p| p.dir().to_string_lossy().into_owned())
+        .collect();
+    if let Some(rows) = try_dispatch_native_paths(sql, &desc.name, part_dirs, workers)? {
+        return Ok(Some(rows));
     }
 
-    // Fallback: execute natively in-process.
+    // Fallback: execute natively in-process (only if worker was unreachable; if worker
+    // returned Fallback, in-process exec_v2 will also return None quickly).
     exec_v2::try_execute_native(sql, desc, workers)
 }
 

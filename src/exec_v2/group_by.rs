@@ -51,17 +51,17 @@ use crate::{
     provider_v2::V2TableDesc,
 };
 
-const NUM_BUCKETS: usize = 256;
+pub(super) const NUM_BUCKETS: usize = 256;
 
 /// Zero-heap-allocation inline accumulator for `COUNT(*)` + up to 2 integer `SUM`/`AVG`
 /// aggregates (`Q30, Q31, Q32`). 32 bytes inline — 0 heap allocations per group!
 #[derive(Clone, Copy, Default)]
-struct InlineNumAcc {
-    count: u32,
-    c0: u32,
-    s0: i64,
-    c1: u32,
-    s1: i64,
+pub(super) struct InlineNumAcc {
+    pub(super) count: u32,
+    pub(super) c0: u32,
+    pub(super) s0: i64,
+    pub(super) c1: u32,
+    pub(super) s1: i64,
 }
 
 impl InlineNumAcc {
@@ -221,13 +221,13 @@ impl GeneralAcc {
 }
 
 /// Arena-backed open-addressing hash bucket (zero per-key heap allocations!).
-struct ArenaBucket<V> {
-    arena: Vec<u8>,
-    table: HashTable<(u64, u32, u32, V)>,
+pub(super) struct ArenaBucket<V> {
+    pub(super) arena: Vec<u8>,
+    pub(super) table: HashTable<(u64, u32, u32, V)>,
 }
 
 impl<V> ArenaBucket<V> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             arena: Vec::new(),
             table: HashTable::new(),
@@ -235,7 +235,12 @@ impl<V> ArenaBucket<V> {
     }
 
     #[inline]
-    fn get_or_insert_with(&mut self, hash: u64, key: &[u8], init: impl FnOnce() -> V) -> &mut V {
+    pub(super) fn get_or_insert_with(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        init: impl FnOnce() -> V,
+    ) -> &mut V {
         let arena = &mut self.arena;
         match self.table.entry(
             hash,
@@ -255,22 +260,22 @@ impl<V> ArenaBucket<V> {
 
 /// Unified per-part cursor pool shared between `eval_conjuncts_on_granule` AND
 /// multi-column aggregation decoding so every compressed granule is decompressed AT MOST ONCE!
-struct PartCursorPool {
-    cursors: BTreeMap<usize, RawBlockCursor>,
+pub(super) struct PartCursorPool {
+    pub(super) cursors: BTreeMap<usize, RawBlockCursor>,
 }
 
 impl PartCursorPool {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             cursors: BTreeMap::new(),
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.cursors.clear();
     }
 
-    fn load_and_decode<'a>(
+    pub(super) fn load_and_decode<'a>(
         &'a mut self,
         part: &PartReader,
         needed_cols: &[usize],
@@ -306,7 +311,7 @@ impl PartCursorPool {
 
 /// Pick the largest element from `vec` via `swap_remove` so bucket merging avoids
 /// copying the largest thread's hash table / arena.
-fn take_largest<T>(vec: &mut Vec<T>, len_fn: impl Fn(&T) -> usize) -> Option<T> {
+pub(super) fn take_largest<T>(vec: &mut Vec<T>, len_fn: impl Fn(&T) -> usize) -> Option<T> {
     if vec.is_empty() {
         return None;
     }
@@ -323,7 +328,7 @@ fn take_largest<T>(vec: &mut Vec<T>, len_fn: impl Fn(&T) -> usize) -> Option<T> 
 }
 
 #[derive(Clone, Copy)]
-enum BucketTopKMode {
+pub(super) enum BucketTopKMode {
     All,
     UnorderedLimit(usize),
     CountDescLimit(usize),
@@ -357,13 +362,13 @@ fn detect_bucket_topk_mode(
     BucketTopKMode::All
 }
 
-enum CompiledRegexpReplace {
+pub(super) enum CompiledRegexpReplace {
     UrlHost,
     General { regex: BytesRegex, repl: Vec<u8> },
 }
 
 impl CompiledRegexpReplace {
-    fn compile(pattern: &str, replacement: &str) -> Result<Self, String> {
+    pub(super) fn compile(pattern: &str, replacement: &str) -> Result<Self, String> {
         if (pattern == r"(?s)^https?://(?:www\.)?([^/]+)/.*$"
             || pattern == r"^https?://(?:www\.)?([^/]+)/.*$")
             && (replacement == r"\1" || replacement == "$1")
@@ -392,7 +397,7 @@ impl CompiledRegexpReplace {
     }
 
     #[inline]
-    fn apply<'a>(&self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    pub(super) fn apply<'a>(&self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
             Self::UrlHost => {
                 let rest = if let Some(r) = input.strip_prefix(b"http://") {
@@ -817,7 +822,7 @@ fn agg_slot_to_key_value(slot: &AggSlot, agg: &AggItem, col_types: &[ColType]) -
 }
 
 #[inline]
-fn passes_having(having: Option<HavingPred>, count_star: u64) -> bool {
+pub(super) fn passes_having(having: Option<HavingPred>, count_star: u64) -> bool {
     match having {
         None => true,
         Some(HavingPred::CountStarGt(n)) => count_star > n,
@@ -826,7 +831,7 @@ fn passes_having(having: Option<HavingPred>, count_star: u64) -> bool {
 }
 
 #[inline]
-fn hash_u128_bucket(k: u128) -> usize {
+pub(super) fn hash_u128_bucket(k: u128) -> usize {
     let lo = k as u64;
     let hi = (k >> 64) as u64;
     let mixed = lo.wrapping_mul(0x9E3779B97F4A7C15) ^ hi.wrapping_mul(0xBF58476D1CE4E5B9);
@@ -838,9 +843,9 @@ fn hash_i64_bucket(k: i64) -> usize {
     (((k as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize
 }
 
-struct InlineNumPlan {
-    num_slots: Vec<(usize, bool)>,
-    agg_map: Vec<Option<usize>>,
+pub(super) struct InlineNumPlan {
+    pub(super) num_slots: Vec<(usize, bool)>,
+    pub(super) agg_map: Vec<Option<usize>>,
 }
 
 fn try_build_inline_num_plan(aggs: &[AggItem], col_types: &[ColType]) -> Option<InlineNumPlan> {
@@ -1225,6 +1230,41 @@ pub(crate) fn exec_group_by(
                     &hasher_state,
                 )?
             }
+        } else if let Some(ips_plan) =
+            super::group_by_fast::detect_int_plus_str_count(group_keys, &col_types)
+        {
+            match super::group_by_fast::run_int_plus_str_count(
+                desc,
+                filter,
+                &chunks,
+                &ips_plan,
+                &needed_col_list,
+                num_schema_cols,
+                &col_types,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+                &hasher_state,
+            ) {
+                Ok(rows) => rows,
+                Err(e) if e == "FALLBACK_NULLS" => run_arena_count_only(
+                    desc,
+                    filter,
+                    &chunks,
+                    group_keys,
+                    &regexes,
+                    &needed_col_list,
+                    num_schema_cols,
+                    &col_types,
+                    outputs,
+                    having,
+                    topk_mode,
+                    workers,
+                    &hasher_state,
+                )?,
+                Err(e) => return Err(e),
+            }
         } else {
             run_arena_count_only(
                 desc,
@@ -1242,6 +1282,18 @@ pub(crate) fn exec_group_by(
                 &hasher_state,
             )?
         }
+    } else if let Some(host_plan) = super::group_by_fast::detect_regexp_host_agg(group_keys, aggs) {
+        super::group_by_fast::run_regexp_host_agg(
+            desc,
+            filter,
+            &chunks,
+            &host_plan,
+            aggs,
+            outputs,
+            having,
+            workers,
+            &hasher_state,
+        )?
     } else {
         run_arena_general(
             desc,
@@ -2099,7 +2151,7 @@ fn cmp_output_rows(a: &[KeyValue], b: &[KeyValue], order_by: &[GroupOrderSpec]) 
     Ordering::Equal
 }
 
-fn i64_to_typed_kv(v: Option<i64>, col_type: ColType, add: i64) -> KeyValue {
+pub(super) fn i64_to_typed_kv(v: Option<i64>, col_type: ColType, add: i64) -> KeyValue {
     match v {
         None => KeyValue::Null,
         Some(x) => {
@@ -2841,6 +2893,27 @@ fn run_u128_inline_num(
         .iter()
         .any(|p| p.meta().columns[c0].has_nulls || p.meta().columns[c1].has_nulls);
     if !any_key_nulls {
+        let all_slots_fit_i32 = plan
+            .num_slots
+            .iter()
+            .all(|&(c, _)| matches!(col_types[c], ColType::I16 | ColType::I32));
+        if all_slots_fit_i32 {
+            return super::group_by_fast::run_u128_radix_inline_num(
+                desc,
+                filter,
+                chunks,
+                c0,
+                c1,
+                plan,
+                needed_cols,
+                num_schema_cols,
+                col_types,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+            );
+        }
         return run_u128_inline_num_not_null(
             desc,
             filter,
@@ -3290,7 +3363,7 @@ fn run_u128_inline_num_not_null(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_inline_num_row(
+pub(super) fn format_inline_num_row(
     v0: Option<i64>,
     v1: Option<i64>,
     acc: InlineNumAcc,

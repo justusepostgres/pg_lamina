@@ -712,8 +712,99 @@ pub fn query(sql: &str) -> Result<Output> {
     result
 }
 
+fn try_fast_v2_bgworker(sql: &str, started: Instant) -> Result<Option<Output>> {
+    if crate::PROFILE_EXECUTION.get() || !crate::bgworker::is_available() {
+        return Ok(None);
+    }
+    let names = referenced_names(sql)?;
+    if names.len() != 1 {
+        return Ok(None);
+    }
+    let target_name = &names[0];
+    let lookup: Option<(String, Vec<String>)> = Spi::connect(
+        |client| -> Result<Option<(String, Vec<String>)>> {
+            let has_parts = client
+                .select(
+                    "SELECT pg_catalog.to_regclass('lamina.parts') IS NOT NULL",
+                    None,
+                    &[],
+                )?
+                .first()
+                .get_one::<bool>()?
+                .unwrap_or(false);
+            if !has_parts {
+                return Ok(None);
+            }
+            let rows = client.select(
+            "SELECT t.name,
+                    ARRAY(SELECT p.rel_path FROM lamina.parts p WHERE p.table_id = t.id ORDER BY p.part_id)
+             FROM lamina.tables t
+             WHERE t.name = $1 AND t.format_version = 2 AND t.delta_table IS NULL",
+            None,
+            &[target_name.as_str().into()],
+        )?;
+            for row in rows {
+                let name = row.get::<String>(1)?.ok_or("missing v2 table name")?;
+                let rel_paths = row.get::<Vec<String>>(2)?.unwrap_or_default();
+                if !rel_paths.is_empty() {
+                    return Ok(Some((name, rel_paths)));
+                }
+            }
+            Ok(None)
+        },
+    )?;
+    let Some((table_name, rel_paths)) = lookup else {
+        return Ok(None);
+    };
+    let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut part_dirs = Vec::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let dir = crate::native_store::resolve_part_dir(&rel)?;
+        part_dirs.push(dir.to_string_lossy().into_owned());
+    }
+    let workers = crate::QUERY_WORKERS.get().max(1) as usize;
+    let exec_started = Instant::now();
+    let Some(rows) =
+        crate::bgworker::try_dispatch_native_paths(sql, &table_name, part_dirs, workers)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+    else {
+        return Ok(None);
+    };
+    let exec_ms = exec_started.elapsed().as_secs_f64() * 1000.0;
+    let mut phases_ms = serde_json::Map::new();
+    phases_ms.insert("catalog".into(), json!(catalog_ms));
+    phases_ms.insert("setup".into(), json!(0.0));
+    phases_ms.insert("logical_plan".into(), json!(0.0));
+    phases_ms.insert("physical_plan".into(), json!(0.0));
+    phases_ms.insert("execute".into(), json!(exec_ms));
+    phases_ms.insert("serialize".into(), json!(0.0));
+    Ok(Some(Output {
+        execution_plan: None,
+        cache_usage: json!({}),
+        packed_spill_sort: json!({"attempts":0,"used":0}),
+        condition_cache: json!({"hits":0,"scan_limits_removed":0}),
+        exact_top_count: json!({"used":false,"reason":"native v2 executor"}),
+        integer_prepass: json!({"used":false,"reason":"native v2 executor"}),
+        encoded_counts: json!({"used":false,"reason":"native v2 executor"}),
+        physical_plan_cache: json!({"hit":false,"bypassed":true,"retained_bytes":0}),
+        rows,
+        read_bytes: 0,
+        read_requests: 0,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        read_service_ms: 0.0,
+        phases_ms,
+        plan_cache_hit: false,
+        plan_cache_bytes: 0,
+        late_materialization: true,
+        late_retained_bytes: 0,
+    }))
+}
+
 fn query_inner(sql: &str) -> Result<Output> {
     let started = Instant::now();
+    if let Some(output) = try_fast_v2_bgworker(sql, started)? {
+        return Ok(output);
+    }
     let catalog = load_catalog(sql)?;
     let metadata_cache = metadata_cache(&catalog);
     metadata_cache

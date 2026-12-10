@@ -6,6 +6,7 @@
 
 pub(crate) mod filter;
 pub(crate) mod group_by;
+mod group_by_fast;
 pub(crate) mod plan;
 
 use std::{

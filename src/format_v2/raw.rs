@@ -8,30 +8,43 @@ use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
 use memchr::memmem;
 
 use crate::format_v2::{
-    col_bin_name, decompress_block,
+    col_bin_name,
     reader::{PartReader, StringDictionary},
     ColEncoding, ColType, CompressionCodec, MarkEntry,
 };
 
 /// Reusable per-thread decompression scratch buffers for a single column scan.
+/// Keeps a persistent `zstd::bulk::Decompressor` so `ZSTD_DCtx` is allocated ONCE per
+/// column instead of once per compressed block (eliminates 12,000+ ctx mallocs per scan!).
 pub(crate) struct RawBlockCursor {
     file: File,
     codec: CompressionCodec,
     cached_off: Option<u64>,
     raw: Vec<u8>,
     comp: Vec<u8>,
+    zstd_dec: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl RawBlockCursor {
     pub(crate) fn open(part: &PartReader, col_idx: usize) -> Result<Self, String> {
         let path = part.dir().join(col_bin_name(col_idx));
         let file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let codec = part.meta().columns[col_idx].codec;
+        let zstd_dec = if codec == CompressionCodec::Zstd {
+            Some(
+                zstd::bulk::Decompressor::new()
+                    .map_err(|e| format!("create zstd decompressor: {e}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             file,
-            codec: part.meta().columns[col_idx].codec,
+            codec,
             cached_off: None,
             raw: Vec::new(),
             comp: Vec::new(),
+            zstd_dec,
         })
     }
 
@@ -46,7 +59,23 @@ impl RawBlockCursor {
             self.file
                 .read_exact_at(&mut self.comp, m.block_offset)
                 .map_err(|e| format!("pread at {}: {e}", m.block_offset))?;
-            self.raw = decompress_block(self.codec, &self.comp, m.uncompressed_len as usize)?;
+            let uncomp_len = m.uncompressed_len as usize;
+            match self.codec {
+                CompressionCodec::Zstd => {
+                    self.raw.clear();
+                    self.raw.reserve(uncomp_len);
+                    self.zstd_dec
+                        .as_mut()
+                        .unwrap()
+                        .decompress_to_buffer(&self.comp, &mut self.raw)
+                        .map_err(|e| format!("zstd decompress failed: {e}"))?;
+                }
+                CompressionCodec::Lz4 => {
+                    self.raw.resize(uncomp_len, 0);
+                    lz4_flex::block::decompress_into(&self.comp, &mut self.raw)
+                        .map_err(|e| format!("lz4 decompress failed: {e}"))?;
+                }
+            }
             self.cached_off = Some(m.block_offset);
         }
         let start = m.offset_in_block as usize;
