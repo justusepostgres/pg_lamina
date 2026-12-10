@@ -109,7 +109,7 @@ impl GeneralAcc {
                         AggSlot::SumI128 { sum: 0, count: 0 }
                     }
                 }
-                AggKind::AvgOctetLength(_) => AggSlot::AvgLen {
+                AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => AggSlot::AvgLen {
                     sum_bytes: 0,
                     count: 0,
                 },
@@ -700,6 +700,12 @@ fn update_general_acc(
                     *count += 1;
                 }
             }
+            (AggSlot::AvgLen { sum_bytes, count }, AggKind::AvgCharLength(col)) => {
+                if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
+                    *sum_bytes += crate::exec_v2::utf8_char_len(b) as u64;
+                    *count += 1;
+                }
+            }
             (AggSlot::MinI64(cur), AggKind::MinCol(col)) => {
                 if let Some(v) = decoded[*col].as_ref().unwrap().get_i64(row) {
                     *cur = Some(cur.map_or(v, |c| c.min(v)));
@@ -995,6 +1001,7 @@ pub(crate) fn exec_group_by(
             | AggKind::SumCol { col: c, .. }
             | AggKind::AvgCol { col: c, .. }
             | AggKind::AvgOctetLength(c)
+            | AggKind::AvgCharLength(c)
             | AggKind::MinCol(c)
             | AggKind::MaxCol(c) => {
                 needed_cols.insert(c);
@@ -1185,18 +1192,39 @@ pub(crate) fn exec_group_by(
         }
     } else if count_only {
         if let Some(str_col) = detect_single_utf8_key(group_keys, &col_types) {
-            run_utf8_count_only(
-                desc,
-                filter,
-                &chunks,
-                str_col,
-                group_keys,
-                outputs,
-                having,
-                topk_mode,
-                workers,
-                &hasher_state,
-            )?
+            if let BucketTopKMode::CountDescLimit(k) = topk_mode {
+                if k <= 1024 {
+                    super::group_by_fast::run_utf8_count_topk_radix(
+                        desc, filter, &chunks, str_col, group_keys, outputs, having, k, workers,
+                    )?
+                } else {
+                    run_utf8_count_only(
+                        desc,
+                        filter,
+                        &chunks,
+                        str_col,
+                        group_keys,
+                        outputs,
+                        having,
+                        topk_mode,
+                        workers,
+                        &hasher_state,
+                    )?
+                }
+            } else {
+                run_utf8_count_only(
+                    desc,
+                    filter,
+                    &chunks,
+                    str_col,
+                    group_keys,
+                    outputs,
+                    having,
+                    topk_mode,
+                    workers,
+                    &hasher_state,
+                )?
+            }
         } else if let BucketTopKMode::UnorderedLimit(k) = topk_mode {
             if having.is_none() && k > 0 && k <= 1000 {
                 run_arena_count_unordered_limit(
@@ -4119,7 +4147,9 @@ fn output_col_type(
                     ColType::I64
                 }
             }
-            AggKind::AvgCol { .. } | AggKind::AvgOctetLength(_) => ColType::F64,
+            AggKind::AvgCol { .. } | AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => {
+                ColType::F64
+            }
             AggKind::MinCol(col) | AggKind::MaxCol(col) => col_types[col],
         },
     }

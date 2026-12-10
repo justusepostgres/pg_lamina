@@ -78,6 +78,7 @@ pub(crate) enum AggKind {
     SumCol { col: usize, add_const: i64 },
     AvgCol { col: usize, add_const: i64 },
     AvgOctetLength(usize),
+    AvgCharLength(usize),
     MinCol(usize),
     MaxCol(usize),
 }
@@ -550,11 +551,18 @@ fn lower_agg_expr(
             (AggKind::SumCol { col, add_const }, dname)
         }
         ("avg", false, FunctionArgExpr::Expr(e)) => {
-            if let Some(oct_col) = extract_octet_length_col(e, schema, col_types) {
-                (
-                    AggKind::AvgOctetLength(oct_col),
-                    format!("avg(octet_length({}))", schema.field(oct_col).name()),
-                )
+            if let Some((str_col, is_char_len)) = extract_str_length_col(e, schema, col_types) {
+                if is_char_len {
+                    (
+                        AggKind::AvgCharLength(str_col),
+                        format!("avg(length({}))", schema.field(str_col).name()),
+                    )
+                } else {
+                    (
+                        AggKind::AvgOctetLength(str_col),
+                        format!("avg(octet_length({}))", schema.field(str_col).name()),
+                    )
+                }
             } else {
                 let (col, add_const) = extract_col_plus_const(e, schema, col_types)?;
                 if !matches!(
@@ -591,18 +599,20 @@ fn lower_agg_expr(
     Some(AggItem { kind, output_name })
 }
 
-fn extract_octet_length_col(
+fn extract_str_length_col(
     expr: &SqlExpr,
     schema: &Schema,
     col_types: &[ColType],
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let SqlExpr::Function(func) = expr else {
         return None;
     };
     let fname = object_name_last(&func.name)?.to_ascii_lowercase();
-    if fname != "octet_length" && fname != "byte_length" {
-        return None;
-    }
+    let is_char_len = match fname.as_str() {
+        "octet_length" | "byte_length" => false,
+        "length" | "char_length" | "character_length" => true,
+        _ => return None,
+    };
     let FunctionArguments::List(arg_list) = &func.args else {
         return None;
     };
@@ -614,7 +624,7 @@ fn extract_octet_length_col(
     };
     let col = resolve_col(schema, inner)?;
     if col_types[col] == ColType::Utf8 {
-        Some(col)
+        Some((col, is_char_len))
     } else {
         None
     }

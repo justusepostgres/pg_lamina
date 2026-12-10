@@ -54,12 +54,21 @@ struct BlockPacker {
 
 impl BlockPacker {
     fn create(dir: &Path, col_idx: usize, codec: CompressionCodec) -> Result<Self, String> {
+        Self::create_with_level(dir, col_idx, codec, 1)
+    }
+
+    fn create_with_level(
+        dir: &Path,
+        col_idx: usize,
+        codec: CompressionCodec,
+        zstd_level: i32,
+    ) -> Result<Self, String> {
         let bin_path = dir.join(col_bin_name(col_idx));
         let file =
             File::create(&bin_path).map_err(|e| format!("create {}: {e}", bin_path.display()))?;
         let zstd_comp = if codec == CompressionCodec::Zstd {
             Some(
-                zstd::bulk::Compressor::new(1)
+                zstd::bulk::Compressor::new(zstd_level)
                     .map_err(|e| format!("create zstd compressor: {e}"))?,
             )
         } else {
@@ -519,7 +528,7 @@ pub(crate) fn write_utf8_column<'a>(
         }
     }
 
-    let mut packer = BlockPacker::create(
+    let mut packer = BlockPacker::create_with_level(
         dir,
         col_idx,
         if use_dict {
@@ -527,6 +536,7 @@ pub(crate) fn write_utf8_column<'a>(
         } else {
             codec
         },
+        2,
     )?;
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(64 * 1024);

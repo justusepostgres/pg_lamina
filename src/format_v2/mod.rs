@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const FORMAT_MAGIC: &[u8; 4] = b"LMN2";
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const GRANULE_ROWS: usize = 8_192;
-pub(crate) const TARGET_BLOCK_BYTES: usize = 64 * 1024;
+pub(crate) const TARGET_BLOCK_BYTES: usize = 256 * 1024;
 pub(crate) const MARK_ENTRY_BYTES: usize = 24;
 pub(crate) const FIXED_ZM_ENTRY_BYTES: usize = 20;
 pub(crate) const STRING_ZM_PREFIX_LEN: usize = 16;

@@ -483,7 +483,7 @@ async fn setup_compaction_context(
     sort_keys: &[String],
 ) -> std::result::Result<SessionContext, AsyncError> {
     let memory_limit_bytes = crate::MEMORY_LIMIT_MB.get() as usize * 1024 * 1024;
-    let workers = crate::QUERY_WORKERS.get() as usize;
+    let workers = crate::effective_query_workers();
     let batch_size = crate::BATCH_SIZE.get() as usize;
     let packed_spill_sort = crate::PACKED_SPILL_SORT.get();
     setup_compaction_context_with_options(
@@ -852,7 +852,7 @@ pub fn compact(destination: &str) -> Result<i64> {
         return Ok(written);
     }
 
-    let workers = crate::QUERY_WORKERS.get() as usize;
+    let workers = crate::effective_query_workers();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()

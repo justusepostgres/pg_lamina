@@ -119,7 +119,19 @@ static RECLAIM_MEMORY: GucSetting<bool> = GucSetting::<bool>::new(true);
 static STATISTICS_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(8);
 static METADATA_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(32);
 
-static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(4);
+static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+pub(crate) fn effective_query_workers() -> usize {
+    let configured = QUERY_WORKERS.get();
+    if configured > 0 {
+        (configured as usize).min(256)
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(32)
+    }
+}
 static BATCH_SIZE: GucSetting<i32> = GucSetting::<i32>::new(32768);
 static PARTIAL_AGGREGATION_PROBE_ROWS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
 static PARTIAL_AGGREGATION_PROBE_PERCENT: GucSetting<i32> = GucSetting::<i32>::new(80);
@@ -638,10 +650,10 @@ pub extern "C-unwind" fn _PG_init() {
     );
     GucRegistry::define_int_guc(
         c"lamina.query_workers",
-        c"Worker threads per analytical query",
+        c"Worker threads per analytical query (0 = auto-detect CPU cores)",
         c"Also sets the target partition count for parallel operators.",
         &QUERY_WORKERS,
-        1,
+        0,
         256,
         GucContext::Userset,
         GucFlags::default(),

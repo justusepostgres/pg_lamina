@@ -782,7 +782,7 @@ pub fn ingest_file(
         None => None,
     };
 
-    let workers = crate::QUERY_WORKERS.get().max(1) as usize;
+    let workers = crate::effective_query_workers();
     let batch_size = crate::BATCH_SIZE.get().max(1024) as usize;
     let memory_limit_bytes = crate::MEMORY_LIMIT_MB.get().max(1) as usize * 1024 * 1024;
     let packed_spill_sort = crate::PACKED_SPILL_SORT.get();

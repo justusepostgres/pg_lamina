@@ -159,9 +159,19 @@ fn eval_conjuncts_on_granule(
 }
 
 /// Per-column accumulator state for ungrouped aggregates.
+#[inline]
+pub(crate) fn utf8_char_len(b: &[u8]) -> usize {
+    if b.is_ascii() {
+        b.len()
+    } else {
+        b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
+    }
+}
+
 struct ColAggState {
     count: u64,
     sum_i128: i128,
+    sum_char_len: i128,
     sum_f64: f64,
     min_i64: Option<i64>,
     max_i64: Option<i64>,
@@ -176,6 +186,7 @@ impl ColAggState {
         Self {
             count: 0,
             sum_i128: 0,
+            sum_char_len: 0,
             sum_f64: 0.0,
             min_i64: None,
             max_i64: None,
@@ -189,6 +200,7 @@ impl ColAggState {
     fn merge(&mut self, other: &Self) {
         self.count += other.count;
         self.sum_i128 += other.sum_i128;
+        self.sum_char_len += other.sum_char_len;
         self.sum_f64 += other.sum_f64;
         if let Some(v) = other.min_i64 {
             self.min_i64 = Some(self.min_i64.map_or(v, |cur| cur.min(v)));
@@ -217,13 +229,21 @@ impl ColAggState {
 
 enum DistinctState {
     Int(Vec<AHashSet<i64>>),
-    Utf8(Vec<AHashSet<Vec<u8>>>),
+    Utf8 {
+        has_empty: bool,
+        buckets: Vec<group_by::ArenaBucket<()>>,
+    },
 }
 
 impl DistinctState {
     fn new(col_type: ColType) -> Self {
         if col_type == ColType::Utf8 {
-            Self::Utf8((0..DISTINCT_BUCKETS).map(|_| AHashSet::new()).collect())
+            Self::Utf8 {
+                has_empty: false,
+                buckets: (0..DISTINCT_BUCKETS)
+                    .map(|_| group_by::ArenaBucket::new())
+                    .collect(),
+            }
         } else {
             Self::Int((0..DISTINCT_BUCKETS).map(|_| AHashSet::new()).collect())
         }
@@ -303,6 +323,7 @@ fn exec_ungrouped_agg(
             | AggKind::SumCol { col: c, .. }
             | AggKind::AvgCol { col: c, .. }
             | AggKind::AvgOctetLength(c)
+            | AggKind::AvgCharLength(c)
             | AggKind::MinCol(c)
             | AggKind::MaxCol(c) => {
                 agg_cols.insert(c);
@@ -439,52 +460,119 @@ fn exec_ungrouped_agg(
         }
     }
 
-    // Parallel 256-bucket merge for each COUNT(DISTINCT) column!
+    // Parallel 256-bucket move-largest merge for each COUNT(DISTINCT) column!
     let mut distinct_counts: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut thread_results = thread_results;
     for (di, &col_idx) in distinct_col_list.iter().enumerate() {
         let is_utf8 = col_types[col_idx] == ColType::Utf8;
-        let next_b = AtomicUsize::new(0);
-        let merge_workers = workers.min(DISTINCT_BUCKETS);
-        let bucket_counts: Vec<u64> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(merge_workers);
-            for _ in 0..merge_workers {
-                let tr_ref = &thread_results;
-                let nb_ref = &next_b;
-                handles.push(s.spawn(move || {
-                    let mut sum = 0u64;
-                    loop {
-                        let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                        if b >= DISTINCT_BUCKETS {
-                            break;
-                        }
-                        if is_utf8 {
-                            let mut merged = AHashSet::<&[u8]>::new();
-                            for tr in tr_ref {
-                                if let DistinctState::Utf8(ref buckets) = tr.distincts[di] {
-                                    for item in &buckets[b] {
-                                        merged.insert(item.as_slice());
-                                    }
-                                }
-                            }
-                            sum += merged.len() as u64;
-                        } else {
-                            let mut merged = AHashSet::<i64>::new();
-                            for tr in tr_ref {
-                                if let DistinctState::Int(ref buckets) = tr.distincts[di] {
-                                    for &item in &buckets[b] {
-                                        merged.insert(item);
-                                    }
-                                }
-                            }
-                            sum += merged.len() as u64;
+        if is_utf8 {
+            let mut any_empty = false;
+            let mut per_bucket: Vec<Vec<group_by::ArenaBucket<()>>> = (0..DISTINCT_BUCKETS)
+                .map(|_| Vec::with_capacity(thread_results.len()))
+                .collect();
+            for tr in &mut thread_results {
+                if let DistinctState::Utf8 {
+                    has_empty,
+                    ref mut buckets,
+                } = tr.distincts[di]
+                {
+                    any_empty |= has_empty;
+                    for (b, ab) in std::mem::take(buckets).into_iter().enumerate() {
+                        if !ab.table.is_empty() {
+                            per_bucket[b].push(ab);
                         }
                     }
-                    sum
-                }));
+                }
             }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        distinct_counts.insert(col_idx, bucket_counts.into_iter().sum());
+            let slots: Vec<Mutex<Option<Vec<group_by::ArenaBucket<()>>>>> = per_bucket
+                .into_iter()
+                .map(|v| Mutex::new(Some(v)))
+                .collect();
+            let next_b = AtomicUsize::new(0);
+            let merge_workers = workers.min(DISTINCT_BUCKETS);
+            let bucket_counts: Vec<u64> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(merge_workers);
+                for _ in 0..merge_workers {
+                    let slots_ref = &slots;
+                    let nb_ref = &next_b;
+                    handles.push(s.spawn(move || {
+                        let mut sum = 0u64;
+                        loop {
+                            let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                            if b >= DISTINCT_BUCKETS {
+                                break;
+                            }
+                            let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                            let Some(mut merged) =
+                                group_by::take_largest(&mut abs, |a| a.table.len())
+                            else {
+                                continue;
+                            };
+                            for ab in abs {
+                                for (h, off, len, ()) in ab.table {
+                                    let key = &ab.arena[off as usize..(off + len) as usize];
+                                    merged.get_or_insert_with(h, key, || ());
+                                }
+                            }
+                            sum += merged.table.len() as u64;
+                        }
+                        sum
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            distinct_counts.insert(
+                col_idx,
+                bucket_counts.into_iter().sum::<u64>() + u64::from(any_empty),
+            );
+        } else {
+            let mut per_bucket: Vec<Vec<AHashSet<i64>>> = (0..DISTINCT_BUCKETS)
+                .map(|_| Vec::with_capacity(thread_results.len()))
+                .collect();
+            for tr in &mut thread_results {
+                if let DistinctState::Int(ref mut buckets) = tr.distincts[di] {
+                    for (b, hs) in std::mem::take(buckets).into_iter().enumerate() {
+                        if !hs.is_empty() {
+                            per_bucket[b].push(hs);
+                        }
+                    }
+                }
+            }
+            let slots: Vec<Mutex<Option<Vec<AHashSet<i64>>>>> = per_bucket
+                .into_iter()
+                .map(|v| Mutex::new(Some(v)))
+                .collect();
+            let next_b = AtomicUsize::new(0);
+            let merge_workers = workers.min(DISTINCT_BUCKETS);
+            let bucket_counts: Vec<u64> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(merge_workers);
+                for _ in 0..merge_workers {
+                    let slots_ref = &slots;
+                    let nb_ref = &next_b;
+                    handles.push(s.spawn(move || {
+                        let mut sum = 0u64;
+                        loop {
+                            let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                            if b >= DISTINCT_BUCKETS {
+                                break;
+                            }
+                            let mut sets = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                            let Some(mut merged) = group_by::take_largest(&mut sets, |s| s.len())
+                            else {
+                                continue;
+                            };
+                            for s in sets {
+                                merged.extend(s);
+                            }
+                            sum += merged.len() as u64;
+                        }
+                        sum
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            distinct_counts.insert(col_idx, bucket_counts.into_iter().sum());
+        }
     }
 
     build_agg_result_json(
@@ -520,6 +608,7 @@ fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut
                 if let Some(b) = raw.get_str_bytes(r) {
                     st.count += 1;
                     st.sum_i128 += b.len() as i128;
+                    st.sum_char_len += utf8_char_len(b) as i128;
                     if st.min_str.as_deref().map_or(true, |c| b < c) {
                         st.min_str = Some(b.to_vec());
                     }
@@ -650,13 +739,14 @@ fn accumulate_distinct(
                 Selection::None => {}
             }
         }
-        DistinctState::Utf8(buckets) => {
+        DistinctState::Utf8 { has_empty, buckets } => {
             let mut step = |r: usize| {
                 if let Some(b) = raw.get_str_bytes(r) {
-                    let h = hs.hash_one(b);
-                    let bucket = &mut buckets[(h >> 56) as usize];
-                    if !bucket.contains(b) {
-                        bucket.insert(b.to_vec());
+                    if b.is_empty() {
+                        *has_empty = true;
+                    } else {
+                        let h = hs.hash_one(b);
+                        buckets[(h >> 56) as usize].get_or_insert_with(h, b, || ());
                     }
                 }
             };
@@ -734,6 +824,16 @@ fn build_agg_result_json(
                     None
                 } else {
                     Some((st.sum_i128 as f64) / (st.count as f64))
+                };
+                arrays.push(Arc::new(Float64Array::from(vec![val])));
+            }
+            AggKind::AvgCharLength(col) => {
+                let st = &cols[&col];
+                fields.push(Field::new(&a.output_name, DataType::Float64, true));
+                let val = if st.count == 0 {
+                    None
+                } else {
+                    Some((st.sum_char_len as f64) / (st.count as f64))
                 };
                 arrays.push(Arc::new(Float64Array::from(vec![val])));
             }

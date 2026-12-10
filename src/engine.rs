@@ -762,7 +762,7 @@ fn try_fast_v2_bgworker(sql: &str, started: Instant) -> Result<Option<Output>> {
         let dir = crate::native_store::resolve_part_dir(&rel)?;
         part_dirs.push(dir.to_string_lossy().into_owned());
     }
-    let workers = crate::QUERY_WORKERS.get().max(1) as usize;
+    let workers = crate::effective_query_workers();
     let exec_started = Instant::now();
     let Some(rows) =
         crate::bgworker::try_dispatch_native_paths(sql, &table_name, part_dirs, workers)
@@ -820,7 +820,7 @@ fn query_inner(sql: &str) -> Result<Output> {
     if !has_deltas && catalog.names.is_empty() && catalog.v2_tables.len() == 1 && !profile_execution
     {
         let desc = catalog.v2_tables.values().next().unwrap();
-        let workers = crate::QUERY_WORKERS.get().max(1) as usize;
+        let workers = crate::effective_query_workers();
         let exec_started = Instant::now();
         if let Some(rows) = crate::bgworker::try_dispatch_native(sql, desc, workers)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
@@ -926,7 +926,7 @@ fn query_inner(sql: &str) -> Result<Output> {
     let deltas = catalog.deltas;
     let table_schemas = catalog.table_schemas;
     let v2_tables = catalog.v2_tables;
-    let workers = crate::QUERY_WORKERS.get() as usize;
+    let workers = crate::effective_query_workers();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()
