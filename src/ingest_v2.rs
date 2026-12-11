@@ -203,6 +203,35 @@ impl FastKey3 {
     }
 }
 
+/// Compact fixed-width sort key for 4–5 integer/date/timestamp/bool sort keys (48 bytes).
+#[derive(Clone, Copy)]
+struct FastKey5 {
+    k: [i64; 5],
+    nulls: u8, // bits 0..5 = k[i] null (ASC NULLS LAST)
+    row_id: u32,
+}
+
+impl FastKey5 {
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> Ordering {
+        for i in 0..5 {
+            let bit = 1u8 << i;
+            let na = self.nulls & bit;
+            let nb = other.nulls & bit;
+            if na != nb {
+                return na.cmp(&nb);
+            }
+            if na == 0 {
+                let c = self.k[i].cmp(&other.k[i]);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+        }
+        self.row_id.cmp(&other.row_id)
+    }
+}
+
 /// Parallel chunk sort + splitter-based parallel k-way merge.
 /// Works for any key type with zero skew and full multi-core scaling.
 fn parallel_sort_by<T: Send + Sync + Clone>(
@@ -800,20 +829,19 @@ fn sort_keys_and_build_indexes(
     part_ranges: &[(usize, usize)],
     workers: usize,
 ) -> (Vec<u32>, Vec<PrimaryKeyIndex>) {
-    let all_int_fast = key_types.len() <= 3
-        && key_types.iter().all(|t| {
-            matches!(
-                t,
-                ColType::Bool
-                    | ColType::I16
-                    | ColType::I32
-                    | ColType::I64
-                    | ColType::Date32
-                    | ColType::TsMicro
-            )
-        });
+    let all_int_types = key_types.iter().all(|t| {
+        matches!(
+            t,
+            ColType::Bool
+                | ColType::I16
+                | ColType::I32
+                | ColType::I64
+                | ColType::Date32
+                | ColType::TsMicro
+        )
+    });
 
-    let perm: Vec<u32> = if all_int_fast {
+    let perm: Vec<u32> = if all_int_types && key_types.len() <= 3 {
         let mut keys = Vec::with_capacity(total_rows);
         for r in 0..total_rows {
             let (n0, k0) = key_cols[0].int_key_at(r);
@@ -837,6 +865,26 @@ fn sort_keys_and_build_indexes(
             });
         }
         let sorted = parallel_sort_by(keys, workers, FastKey3::cmp_key);
+        sorted.into_iter().map(|k| k.row_id).collect()
+    } else if all_int_types && key_types.len() <= 5 {
+        let mut keys = Vec::with_capacity(total_rows);
+        for r in 0..total_rows {
+            let mut k = [0i64; 5];
+            let mut nulls = 0u8;
+            for (i, col) in key_cols.iter().enumerate() {
+                let (is_null, val) = col.int_key_at(r);
+                k[i] = val;
+                if is_null {
+                    nulls |= 1u8 << i;
+                }
+            }
+            keys.push(FastKey5 {
+                k,
+                nulls,
+                row_id: r as u32,
+            });
+        }
+        let sorted = parallel_sort_by(keys, workers, FastKey5::cmp_key);
         sorted.into_iter().map(|k| k.row_id).collect()
     } else {
         let mut keys: Vec<(Vec<KeyValue>, u32)> = (0..total_rows)

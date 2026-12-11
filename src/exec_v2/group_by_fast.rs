@@ -1537,3 +1537,579 @@ pub(super) fn run_utf8_count_topk_radix(
 
     Ok(rows_out)
 }
+
+/// Plan for `GROUP BY single_i32_col` with `COUNT(DISTINCT single_int_col)` + optional
+/// `COUNT(*)`, `SUM`, `AVG` on integer columns (`Q08, Q09`).
+pub(super) struct I32DistinctNumPlan {
+    pub(super) key_col: usize,
+    pub(super) dist_col: usize,
+    pub(super) num_slots: Vec<(usize, bool)>, // (col, is_avg)
+    /// Per agg index: `0` = CountStar, `1` = CountDistinct, `2` = slot0, `3` = slot1
+    pub(super) agg_kind_map: Vec<u8>,
+}
+
+pub(super) fn detect_i32_distinct_num(
+    group_keys: &[GroupKeyExpr],
+    aggs: &[AggItem],
+    col_types: &[ColType],
+) -> Option<I32DistinctNumPlan> {
+    if group_keys.len() != 1 {
+        return None;
+    }
+    let GroupKeyExpr::Col(key_col) = group_keys[0] else {
+        return None;
+    };
+    if !matches!(
+        col_types[key_col],
+        ColType::I16 | ColType::I32 | ColType::Date32
+    ) {
+        return None;
+    }
+    let mut dist_col: Option<usize> = None;
+    let mut num_slots: Vec<(usize, bool)> = Vec::new();
+    let mut agg_kind_map: Vec<u8> = Vec::with_capacity(aggs.len());
+    for a in aggs {
+        match a.kind {
+            AggKind::CountStar => agg_kind_map.push(0),
+            AggKind::CountDistinct(dc)
+                if matches!(
+                    col_types[dc],
+                    ColType::Bool
+                        | ColType::I16
+                        | ColType::I32
+                        | ColType::I64
+                        | ColType::Date32
+                        | ColType::TsMicro
+                ) =>
+            {
+                if let Some(prev) = dist_col {
+                    if prev != dc {
+                        return None;
+                    }
+                } else {
+                    dist_col = Some(dc);
+                }
+                agg_kind_map.push(1);
+            }
+            AggKind::SumCol { col, add_const: 0 }
+                if matches!(col_types[col], ColType::I16 | ColType::I32 | ColType::I64) =>
+            {
+                if num_slots.len() >= 2 {
+                    return None;
+                }
+                let code = 2 + num_slots.len() as u8;
+                num_slots.push((col, false));
+                agg_kind_map.push(code);
+            }
+            AggKind::AvgCol { col, add_const: 0 }
+                if matches!(col_types[col], ColType::I16 | ColType::I32 | ColType::I64) =>
+            {
+                if num_slots.len() >= 2 {
+                    return None;
+                }
+                let code = 2 + num_slots.len() as u8;
+                num_slots.push((col, true));
+                agg_kind_map.push(code);
+            }
+            _ => return None,
+        }
+    }
+    let dist_col = dist_col?;
+    Some(I32DistinctNumPlan {
+        key_col,
+        dist_col,
+        num_slots,
+        agg_kind_map,
+    })
+}
+
+#[inline]
+fn hash_i32_bucket(k: i32) -> usize {
+    (((k as u32 as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize
+}
+
+/// Two-pass radix-partitioned `(i32, i64)` sort-dedup + inline numeric aggs for `Q08, Q09`.
+/// Eliminates 16 threads × 10K `AHashSet<i64>` heap allocations completely!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_i32_distinct_num(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    plan: &I32DistinctNumPlan,
+    needed_cols: &[usize],
+    num_schema_cols: usize,
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    workers: usize,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    let any_key_nulls = desc
+        .parts
+        .iter()
+        .any(|p| p.meta().columns[plan.key_col].has_nulls);
+    if any_key_nulls {
+        return Err("FALLBACK_NULLS".into());
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let key_col = plan.key_col;
+    let dist_col = plan.dist_col;
+    let slot0_col = plan.num_slots.first().map(|&(c, _)| c);
+    let slot1_col = plan.num_slots.get(1).map(|&(c, _)| c);
+    let need_nums = plan.agg_kind_map.iter().any(|&k| k != 1) || having.is_some();
+
+    let thread_res: Vec<(
+        Vec<Vec<(i32, i64)>>,
+        HashMap<i32, InlineNumAcc, RandomState>,
+    )> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            handles.push(s.spawn(move || {
+                let mut buckets: Vec<Vec<(i32, i64)>> =
+                    (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+                let mut nums: HashMap<i32, InlineNumAcc, RandomState> =
+                    HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let decoded = pool.load_and_decode(
+                                part,
+                                needed_cols,
+                                g,
+                                g_rows,
+                                num_schema_cols,
+                            )?;
+                            let kr = decoded[key_col].as_ref().unwrap();
+                            let dr = decoded[dist_col].as_ref().unwrap();
+                            let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
+                            let a1 = slot1_col.map(|c| decoded[c].as_ref().unwrap());
+
+                            let mut step = |r: usize| {
+                                let k = kr.get_i64(r).unwrap_or(0) as i32;
+                                if let Some(dv) = dr.get_i64(r) {
+                                    buckets[hash_i32_bucket(k)].push((k, dv));
+                                }
+                                if need_nums {
+                                    let acc = nums.entry(k).or_insert_with(InlineNumAcc::default);
+                                    acc.count += 1;
+                                    if let Some(raw0) = a0 {
+                                        if let Some(x) = raw0.get_i64(r) {
+                                            acc.s0 += x;
+                                            acc.c0 += 1;
+                                        }
+                                    }
+                                    if let Some(raw1) = a1 {
+                                        if let Some(x) = raw1.get_i64(r) {
+                                            acc.s1 += x;
+                                            acc.c1 += 1;
+                                        }
+                                    }
+                                }
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut step),
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::None => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                (buckets, nums)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut per_bucket: Vec<Vec<Vec<(i32, i64)>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_res.len()))
+        .collect();
+    let mut merged_nums: HashMap<i32, InlineNumAcc, RandomState> =
+        HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
+    for (tb, tnums) in thread_res {
+        for (b, v) in tb.into_iter().enumerate() {
+            if !v.is_empty() {
+                per_bucket[b].push(v);
+            }
+        }
+        for (k, acc) in tnums {
+            let dst = merged_nums.entry(k).or_insert_with(InlineNumAcc::default);
+            dst.count += acc.count;
+            dst.s0 += acc.s0;
+            dst.c0 += acc.c0;
+            dst.s1 += acc.s1;
+            dst.c1 += acc.c1;
+        }
+    }
+
+    let bucket_slots: Vec<Mutex<Option<Vec<Vec<(i32, i64)>>>>> = per_bucket
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
+    let next_b = AtomicUsize::new(0);
+    let merge_workers = workers.min(NUM_BUCKETS);
+
+    // Pass 2: sort-dedup each bucket in parallel (zero hash tables!).
+    let bucket_distincts: Vec<Vec<(i32, u64)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(merge_workers);
+        for _ in 0..merge_workers {
+            let slots_ref = &bucket_slots;
+            let nb_ref = &next_b;
+            handles.push(s.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total: usize = vecs.iter().map(|v| v.len()).sum();
+                    if total == 0 {
+                        continue;
+                    }
+                    let mut all = Vec::with_capacity(total);
+                    for v in vecs {
+                        all.extend_from_slice(&v);
+                    }
+                    all.sort_unstable();
+                    let mut i = 0;
+                    while i < all.len() {
+                        let k = all[i].0;
+                        let mut prev_d = all[i].1;
+                        let mut dcnt = 1u64;
+                        i += 1;
+                        while i < all.len() && all[i].0 == k {
+                            if all[i].1 != prev_d {
+                                prev_d = all[i].1;
+                                dcnt += 1;
+                            }
+                            i += 1;
+                        }
+                        out.push((k, dcnt));
+                    }
+                }
+                out
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut distinct_map: HashMap<i32, u64, RandomState> =
+        HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
+    for bd in bucket_distincts {
+        for (k, dcnt) in bd {
+            distinct_map.insert(k, dcnt);
+        }
+    }
+
+    let mut rows_out = Vec::new();
+    let keys_iter: Vec<i32> = if need_nums {
+        merged_nums.keys().copied().collect()
+    } else {
+        distinct_map.keys().copied().collect()
+    };
+    for k in keys_iter {
+        let acc = merged_nums
+            .get(&k)
+            .copied()
+            .unwrap_or_else(InlineNumAcc::default);
+        if !passes_having(having, acc.count as u64) {
+            continue;
+        }
+        let dcnt = distinct_map.get(&k).copied().unwrap_or(0);
+        let key_kv = i64_to_typed_kv(Some(k as i64), col_types[key_col], 0);
+        rows_out.push(
+            outputs
+                .iter()
+                .map(|o| match o.item_ref {
+                    GroupOutputRef::Key(_) => key_kv.clone(),
+                    GroupOutputRef::Agg(ai) => match plan.agg_kind_map[ai] {
+                        0 => KeyValue::I64(acc.count as i64),
+                        1 => KeyValue::I64(dcnt as i64),
+                        2 => {
+                            let is_avg = plan.num_slots[0].1;
+                            if acc.c0 == 0 {
+                                KeyValue::Null
+                            } else if is_avg {
+                                KeyValue::F64(acc.s0 as f64 / acc.c0 as f64)
+                            } else {
+                                KeyValue::I64(acc.s0)
+                            }
+                        }
+                        3 => {
+                            let is_avg = plan.num_slots[1].1;
+                            if acc.c1 == 0 {
+                                KeyValue::Null
+                            } else if is_avg {
+                                KeyValue::F64(acc.s1 as f64 / acc.c1 as f64)
+                            } else {
+                                KeyValue::I64(acc.s1)
+                            }
+                        }
+                        _ => KeyValue::Null,
+                    },
+                })
+                .collect(),
+        );
+    }
+
+    Ok(rows_out)
+}
+
+/// Two-pass radix-partitioned `i64` `COUNT(*)` Top-K (`Q15`: `GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10`).
+/// Pass 1: 16 threads scatter 8-byte `i64`s into 256 flat Vecs (zero Pass-1 hash probes!).
+/// Pass 2: 16 threads aggregate each bucket in ONE pre-sized L3-resident `HashMap<i64, u32>`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_i64_count_topk_radix(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    col: usize,
+    is_trunc_min: bool,
+    group_keys: &[GroupKeyExpr],
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    k: usize,
+    workers: usize,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let thread_scatters: Vec<(Vec<Vec<i64>>, u64)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            handles.push(s.spawn(move || {
+                let mut buckets: Vec<Vec<i64>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+                let mut null_cnt = 0u64;
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let raw = crate::exec_v2::filter::decode_col(
+                                part,
+                                &mut pool.cursors,
+                                col,
+                                g,
+                                g_rows,
+                            )?;
+                            let mut step = |r: usize| {
+                                if let Some(mut v) = raw.get_i64(r) {
+                                    if is_trunc_min {
+                                        v -= v.rem_euclid(60_000_000);
+                                    }
+                                    let b = (((v as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
+                                        as usize;
+                                    buckets[b].push(v);
+                                } else {
+                                    null_cnt += 1;
+                                }
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut step),
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::None => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                (buckets, null_cnt)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let total_null: u64 = thread_scatters.iter().map(|(_, nc)| *nc).sum();
+    let mut per_bucket: Vec<Vec<Vec<i64>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_scatters.len()))
+        .collect();
+    for (tb, _) in thread_scatters {
+        for (b, v) in tb.into_iter().enumerate() {
+            if !v.is_empty() {
+                per_bucket[b].push(v);
+            }
+        }
+    }
+
+    let bucket_slots: Vec<Mutex<Option<Vec<Vec<i64>>>>> = per_bucket
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
+    let next_b = AtomicUsize::new(0);
+    let merge_workers = workers.min(NUM_BUCKETS);
+
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(merge_workers);
+        for _ in 0..merge_workers {
+            let slots_ref = &bucket_slots;
+            let nb_ref = &next_b;
+            handles.push(s.spawn(move || {
+                let mut rows_out = Vec::new();
+                loop {
+                    let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total_items: usize = vecs.iter().map(|v| v.len()).sum();
+                    if total_items == 0 {
+                        continue;
+                    }
+                    let mut map: HashMap<i64, u32, RandomState> = HashMap::with_capacity_and_hasher(
+                        (total_items / 2).max(64),
+                        RandomState::with_seeds(1, 2, 3, 4),
+                    );
+                    for v in vecs {
+                        for x in v {
+                            *map.entry(x).or_insert(0) += 1;
+                        }
+                    }
+                    let mut heap: BinaryHeap<Reverse<(u64, i64)>> =
+                        BinaryHeap::with_capacity(k + 1);
+                    for (key, cnt32) in map {
+                        let cnt = cnt32 as u64;
+                        if !passes_having(having, cnt) {
+                            continue;
+                        }
+                        if heap.len() < k {
+                            heap.push(Reverse((cnt, key)));
+                        } else if let Some(&Reverse((min_cnt, _))) = heap.peek() {
+                            if cnt > min_cnt {
+                                heap.pop();
+                                heap.push(Reverse((cnt, key)));
+                            }
+                        }
+                    }
+                    for Reverse((cnt, key)) in heap {
+                        rows_out.push(crate::exec_v2::group_by::build_i64_output_row(
+                            Some(key),
+                            cnt,
+                            col,
+                            group_keys,
+                            col_types,
+                            outputs,
+                        ));
+                    }
+                }
+                rows_out
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut all_rows: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
+    if total_null > 0 && passes_having(having, total_null) {
+        all_rows.push(crate::exec_v2::group_by::build_i64_output_row(
+            None, total_null, col, group_keys, col_types, outputs,
+        ));
+    }
+    Ok(all_rows)
+}

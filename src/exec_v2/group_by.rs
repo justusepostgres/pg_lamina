@@ -1079,19 +1079,85 @@ pub(crate) fn exec_group_by(
 
     let mut final_rows: Vec<Vec<KeyValue>> = if let Some((col, is_trunc_min)) = single_int_col {
         if count_only {
-            run_i64_count_only(
+            if let BucketTopKMode::CountDescLimit(k) = topk_mode {
+                if k <= 1024 {
+                    super::group_by_fast::run_i64_count_topk_radix(
+                        desc,
+                        filter,
+                        &chunks,
+                        col,
+                        is_trunc_min,
+                        group_keys,
+                        &col_types,
+                        outputs,
+                        having,
+                        k,
+                        workers,
+                    )?
+                } else {
+                    run_i64_count_only(
+                        desc,
+                        filter,
+                        &chunks,
+                        col,
+                        is_trunc_min,
+                        group_keys,
+                        &col_types,
+                        outputs,
+                        having,
+                        topk_mode,
+                        workers,
+                    )?
+                }
+            } else {
+                run_i64_count_only(
+                    desc,
+                    filter,
+                    &chunks,
+                    col,
+                    is_trunc_min,
+                    group_keys,
+                    &col_types,
+                    outputs,
+                    having,
+                    topk_mode,
+                    workers,
+                )?
+            }
+        } else if let Some(dplan) =
+            super::group_by_fast::detect_i32_distinct_num(group_keys, aggs, &col_types)
+        {
+            match super::group_by_fast::run_i32_distinct_num(
                 desc,
                 filter,
                 &chunks,
-                col,
-                is_trunc_min,
-                group_keys,
+                &dplan,
+                &needed_col_list,
+                num_schema_cols,
                 &col_types,
                 outputs,
                 having,
-                topk_mode,
                 workers,
-            )?
+            ) {
+                Ok(rows) => rows,
+                Err(e) if e == "FALLBACK_NULLS" => run_i64_general(
+                    desc,
+                    filter,
+                    &chunks,
+                    col,
+                    is_trunc_min,
+                    group_keys,
+                    aggs,
+                    &needed_col_list,
+                    num_schema_cols,
+                    &col_types,
+                    outputs,
+                    having,
+                    topk_mode,
+                    workers,
+                )?,
+                Err(e) => return Err(e),
+            }
         } else {
             run_i64_general(
                 desc,
@@ -2427,7 +2493,7 @@ fn run_i64_count_only(
     Ok(all)
 }
 
-fn build_i64_output_row(
+pub(super) fn build_i64_output_row(
     key: Option<i64>,
     cnt: u64,
     base_col: usize,
