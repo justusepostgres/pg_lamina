@@ -55,6 +55,8 @@ pub(crate) struct RawBlockCursor {
     cached_off: Option<u64>,
     raw: Vec<u8>,
     comp: Vec<u8>,
+    utf8_offsets: Vec<u32>,
+    utf8_data_rel: usize,
 }
 
 impl RawBlockCursor {
@@ -68,6 +70,8 @@ impl RawBlockCursor {
             cached_off: None,
             raw: Vec::new(),
             comp: Vec::new(),
+            utf8_offsets: Vec::new(),
+            utf8_data_rel: 0,
         })
     }
 
@@ -80,6 +84,8 @@ impl RawBlockCursor {
             cached_off: None,
             raw: Vec::new(),
             comp: Vec::new(),
+            utf8_offsets: Vec::new(),
+            utf8_data_rel: 0,
         })
     }
 
@@ -134,6 +140,76 @@ impl RawBlockCursor {
         &self.raw[start..end]
     }
 
+    /// Populate `self.utf8_offsets` for a `Utf8Plain` granule at `raw[start..end]`,
+    /// decoding either varint string lengths (`flags & 2 != 0`) or legacy `u32` offsets.
+    pub(crate) fn prepare_utf8_offsets(
+        &mut self,
+        start: usize,
+        end: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let slice = &self.raw[start..end];
+        if slice.is_empty() {
+            return Err("empty utf8 plain granule".into());
+        }
+        let flags = slice[0];
+        let has_nulls = (flags & 1) != 0;
+        let is_varint = (flags & 2) != 0;
+        let payload_off = if has_nulls { 1 + rows.div_ceil(8) } else { 1 };
+        if slice.len() < payload_off {
+            return Err("truncated utf8 plain granule".into());
+        }
+        let payload = &slice[payload_off..];
+        self.utf8_offsets.clear();
+        self.utf8_offsets.reserve(rows + 1);
+        if is_varint {
+            let mut pos = 0usize;
+            let mut acc = 0u32;
+            self.utf8_offsets.push(0);
+            for _ in 0..rows {
+                let b0 = payload[pos];
+                pos += 1;
+                let len = if b0 < 0x80 {
+                    b0 as u32
+                } else {
+                    let mut v = (b0 & 0x7F) as u32;
+                    let mut shift = 7u32;
+                    loop {
+                        let bx = payload[pos];
+                        pos += 1;
+                        v |= ((bx & 0x7F) as u32) << shift;
+                        if bx < 0x80 {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    v
+                };
+                acc += len;
+                self.utf8_offsets.push(acc);
+            }
+            self.utf8_data_rel = payload_off + pos;
+        } else {
+            let off_len = (rows + 1) * 4;
+            for chunk in payload[..off_len].chunks_exact(4) {
+                self.utf8_offsets
+                    .push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            self.utf8_data_rel = payload_off + off_len;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn utf8_offsets(&self) -> &[u32] {
+        &self.utf8_offsets
+    }
+
+    #[inline]
+    pub(crate) fn utf8_data_rel(&self) -> usize {
+        self.utf8_data_rel
+    }
+
     pub(crate) fn read_granule_bytes(
         &mut self,
         marks: &[MarkEntry],
@@ -184,7 +260,7 @@ pub(crate) enum RawGranule<'a> {
     Utf8Plain {
         rows: usize,
         valid: Option<&'a [u8]>,
-        offsets_bytes: &'a [u8],
+        offsets: &'a [u32],
         data: &'a [u8],
     },
     Utf8Dict {
@@ -201,17 +277,19 @@ pub(crate) fn bit_is_set(bitmap: &[u8], idx: usize) -> bool {
 }
 
 impl<'a> RawGranule<'a> {
-    pub(crate) fn decode(
+    pub(crate) fn decode_with_offsets(
         col_type: ColType,
         encoding: ColEncoding,
         dict: Option<Arc<StringDictionary>>,
         rows: usize,
         slice: &'a [u8],
+        utf8_offsets: &'a [u32],
+        utf8_data_rel: usize,
     ) -> Result<Self, String> {
         if slice.is_empty() {
             return Err("empty raw granule".into());
         }
-        let (valid, payload) = if slice[0] == 0 {
+        let (valid, payload) = if (slice[0] & 1) == 0 {
             (None, &slice[1..])
         } else {
             let bm_len = rows.div_ceil(8);
@@ -266,12 +344,11 @@ impl<'a> RawGranule<'a> {
                         dict: dict.ok_or("missing dictionary for DictU16 column")?,
                     }
                 } else {
-                    let off_len = (rows + 1) * 4;
                     Self::Utf8Plain {
                         rows,
                         valid,
-                        offsets_bytes: &payload[..off_len],
-                        data: &payload[off_len..],
+                        offsets: utf8_offsets,
+                        data: &slice[utf8_data_rel..],
                     }
                 }
             }
@@ -340,15 +417,9 @@ impl<'a> RawGranule<'a> {
             return None;
         }
         match self {
-            Self::Utf8Plain {
-                offsets_bytes,
-                data,
-                ..
-            } => {
-                let o = row * 4;
-                let s = u32::from_le_bytes(offsets_bytes[o..o + 4].try_into().unwrap()) as usize;
-                let e =
-                    u32::from_le_bytes(offsets_bytes[o + 4..o + 8].try_into().unwrap()) as usize;
+            Self::Utf8Plain { offsets, data, .. } => {
+                let s = offsets[row] as usize;
+                let e = offsets[row + 1] as usize;
                 Some(&data[s..e])
             }
             Self::Utf8Dict {
@@ -378,7 +449,7 @@ impl<'a> RawGranule<'a> {
             Self::Utf8Plain {
                 rows,
                 valid,
-                offsets_bytes,
+                offsets,
                 data,
             } => {
                 if needle_len == 0 {
@@ -411,12 +482,8 @@ impl<'a> RawGranule<'a> {
                             if valid.is_some_and(|bm| !bit_is_set(bm, ru)) {
                                 continue;
                             }
-                            let o = ru * 4;
-                            let s = u32::from_le_bytes(offsets_bytes[o..o + 4].try_into().unwrap())
-                                as usize;
-                            let e =
-                                u32::from_le_bytes(offsets_bytes[o + 4..o + 8].try_into().unwrap())
-                                    as usize;
+                            let s = offsets[ru] as usize;
+                            let e = offsets[ru + 1] as usize;
                             let matched = finder.find(&data[s..e]).is_some();
                             if matched != negated {
                                 out_rows.push(r);
@@ -444,9 +511,7 @@ impl<'a> RawGranule<'a> {
                     let mut hi = *rows;
                     while lo + 1 < hi {
                         let mid = (lo + hi) >> 1;
-                        let off = u32::from_le_bytes(
-                            offsets_bytes[mid * 4..mid * 4 + 4].try_into().unwrap(),
-                        ) as usize;
+                        let off = offsets[mid] as usize;
                         if off <= hit {
                             lo = mid;
                         } else {
@@ -454,11 +519,7 @@ impl<'a> RawGranule<'a> {
                         }
                     }
                     let row = lo;
-                    let row_end = u32::from_le_bytes(
-                        offsets_bytes[(row + 1) * 4..(row + 1) * 4 + 4]
-                            .try_into()
-                            .unwrap(),
-                    ) as usize;
+                    let row_end = offsets[row + 1] as usize;
 
                     // Verify match does not cross row boundary (`hit + needle_len <= row_end`).
                     if hit + needle_len <= row_end {

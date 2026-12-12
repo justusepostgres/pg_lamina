@@ -695,7 +695,12 @@ fn accumulate_distinct(
 ) {
     match ds {
         DistinctState::Int(buckets) => {
+            let mut prev: Option<i64> = None;
             let mut insert_i64 = |v: i64| {
+                if prev == Some(v) {
+                    return;
+                }
+                prev = Some(v);
                 buckets[hash_u64_bucket(v)].insert(v);
             };
             if let RawGranule::I64 {
@@ -721,11 +726,13 @@ fn accumulate_distinct(
             }
         }
         DistinctState::Utf8 { has_empty, buckets } => {
+            let mut prev_b: &[u8] = b"";
             let mut step = |r: usize| {
                 if let Some(b) = raw.get_str_bytes(r) {
                     if b.is_empty() {
                         *has_empty = true;
-                    } else {
+                    } else if b != prev_b {
+                        prev_b = b;
                         let h = hs.hash_one(b);
                         buckets[(h >> 56) as usize].get_or_insert_with(h, b, || ());
                     }

@@ -334,7 +334,28 @@ fn write_int_column_impl<T: Copy>(
     to_i64: impl Fn(&T) -> i64,
     write_le: impl Fn(&T, &mut Vec<u8>),
 ) -> Result<WrittenColumn, String> {
-    let mut packer = BlockPacker::create_with_opts(dir, col_idx, codec, 1, TARGET_BLOCK_BYTES)?;
+    // Auto-select LZ4 for high-entropy integer columns (e.g. random 64-bit hashes like UserID /
+    // WatchID / ClientIP) where LZ4 is within 15% of Zstd-1 size while decoding 4-5x faster!
+    let effective_codec = if codec == CompressionCodec::Zstd && values.len() >= 1024 {
+        let sample_n = values.len().min(GRANULE_ROWS);
+        let mut sample_buf = Vec::with_capacity(sample_n * std::mem::size_of::<T>());
+        for v in &values[..sample_n] {
+            write_le(v, &mut sample_buf);
+        }
+        let lz4_len = lz4_flex::block::compress(&sample_buf).len();
+        let zstd_len = zstd::bulk::compress(&sample_buf, 1)
+            .map(|v| v.len())
+            .unwrap_or(sample_buf.len());
+        if lz4_len * 100 <= zstd_len * 115 {
+            CompressionCodec::Lz4
+        } else {
+            CompressionCodec::Zstd
+        }
+    } else {
+        codec
+    };
+    let mut packer =
+        BlockPacker::create_with_opts(dir, col_idx, effective_codec, 1, TARGET_BLOCK_BYTES)?;
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(GRANULE_ROWS * std::mem::size_of::<T>() + 1025);
     let mut any_nulls = false;
@@ -405,7 +426,7 @@ fn write_int_column_impl<T: Copy>(
     let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
     Ok(WrittenColumn {
         encoding: ColEncoding::Plain,
-        codec,
+        codec: effective_codec,
         has_nulls: any_nulls,
         data_bytes,
         granule_count,
@@ -545,35 +566,31 @@ pub(crate) fn write_utf8_column<'a>(
         }
     }
 
-    // Sample emptiness & average string length on up to 16,384 evenly spaced rows:
-    // - sparse (>= 50% empty) string columns like SearchPhrase use LZ4 (4x faster decode).
-    // - wide plain string columns (avg_len >= 16 bytes, e.g. URL/Referer/Title) also emit a
+    // Sample average string length on up to 16,384 evenly spaced rows:
+    // - Wide plain string columns (avg_len >= 16 bytes, e.g. URL/Referer/Title) emit a
     //   compact `col_<n>.lbin` + `.lmrk` length subcolumn (like ClickHouse String.size0) so
-    //   `AVG(length(col))` / `col <> ''` queries avoid reading the heavy string payload!
-    let (sparse_empty, emit_len_subcol) = if !use_dict && row_count > 0 {
+    //   `AVG(length(col))` / `col <> ''` queries avoid reading the heavy string payload.
+    // - All UTF-8 columns use LZ4 + varint string lengths (4-5x faster decode than Zstd while
+    //   varint lengths eliminate 4B/row u32 offset bloat!).
+    let emit_len_subcol = if !use_dict && row_count > 0 {
         let step = (row_count / 16_384).max(1);
         let mut sampled = 0usize;
-        let mut empties = 0usize;
         let mut sample_bytes = 0usize;
         let mut r = 0usize;
         while r < row_count {
             sampled += 1;
-            match get(r) {
-                Some(s) if !s.is_empty() => sample_bytes += s.len(),
-                _ => empties += 1,
+            if let Some(s) = get(r) {
+                sample_bytes += s.len();
             }
             r += step;
         }
-        (empties * 2 >= sampled, sample_bytes >= sampled * 16)
+        sample_bytes >= sampled * 16
     } else {
-        (false, false)
+        false
     };
 
-    let effective_codec = if use_dict || sparse_empty {
-        CompressionCodec::Lz4
-    } else {
-        codec
-    };
+    let _ = codec;
+    let effective_codec = CompressionCodec::Lz4;
     let mut packer =
         BlockPacker::create_with_opts(dir, col_idx, effective_codec, 2, TARGET_BLOCK_BYTES)?;
     let mut len_packer = if emit_len_subcol {
@@ -736,15 +753,22 @@ pub(crate) fn write_utf8_column<'a>(
             }
         }
 
+        // Flags byte: bit 0 = has_nulls, bit 1 = varint string lengths (1B for < 128B strings).
         if null_count > 0 {
             any_nulls = true;
-            granule_buf.push(1);
+            granule_buf.push(1 | 2);
             pack_bitmap(&valid_buf, &mut granule_buf);
         } else {
-            granule_buf.push(0);
+            granule_buf.push(2);
         }
-        for &o in &offsets_buf {
-            granule_buf.extend_from_slice(&o.to_le_bytes());
+        let n_rows = chunk_end - chunk_start;
+        for i in 0..n_rows {
+            let mut len = offsets_buf[i + 1] - offsets_buf[i];
+            while len >= 0x80 {
+                granule_buf.push((len as u8) | 0x80);
+                len >>= 7;
+            }
+            granule_buf.push(len as u8);
         }
         granule_buf.extend_from_slice(&bytes_buf);
 

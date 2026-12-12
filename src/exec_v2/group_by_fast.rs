@@ -681,7 +681,7 @@ fn run_i64_plus_str_count(
     );
 
     struct ThreadSplit64 {
-        empty_buckets: Vec<Vec<i64>>,
+        empty_buckets: Vec<Vec<(i64, u32)>>,
         nonempty_buckets: Vec<ArenaBucket<u32>>,
     }
 
@@ -691,7 +691,7 @@ fn run_i64_plus_str_count(
         let next_ref = &next_chunk;
         let hs = hasher_state.clone();
         {
-            let mut empty_buckets: Vec<Vec<i64>> = if fused_nonempty {
+            let mut empty_buckets: Vec<Vec<(i64, u32)>> = if fused_nonempty {
                 Vec::new()
             } else {
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect()
@@ -745,6 +745,7 @@ fn run_i64_plus_str_count(
                             pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
                         let s_raw = decoded[plan.str_col].as_ref().unwrap();
                         let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
+                        let mut prev_e: Option<(i64, u32)> = None;
                         let mut step = |r: usize| {
                             let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
                             if sb.is_empty() {
@@ -759,9 +760,16 @@ fn run_i64_plus_str_count(
                                         v0.div_euclid(60_000_000).rem_euclid(60)
                                     };
                                 }
-                                let b =
-                                    (((v0 as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize;
-                                empty_buckets[b].push(v0);
+                                if let Some((pv, ref mut pc)) = prev_e {
+                                    if pv == v0 {
+                                        *pc += 1;
+                                        return;
+                                    }
+                                    let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
+                                        as usize;
+                                    empty_buckets[b].push((pv, *pc));
+                                }
+                                prev_e = Some((v0, 1));
                             } else {
                                 let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
                                 if i0_spec.2 {
@@ -787,6 +795,10 @@ fn run_i64_plus_str_count(
                             Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
                             Selection::None => {}
                         }
+                        if let Some((pv, pc)) = prev_e {
+                            let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize;
+                            empty_buckets[b].push((pv, pc));
+                        }
                     }
                     Ok(())
                 })();
@@ -810,7 +822,7 @@ fn run_i64_plus_str_count(
     }
 
     let empty_count = if fused_nonempty { 0 } else { NUM_BUCKETS };
-    let mut per_empty: Vec<Vec<Vec<i64>>> = (0..empty_count)
+    let mut per_empty: Vec<Vec<Vec<(i64, u32)>>> = (0..empty_count)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
@@ -829,7 +841,7 @@ fn run_i64_plus_str_count(
         }
     }
 
-    let empty_slots: Vec<Mutex<Option<Vec<Vec<i64>>>>> =
+    let empty_slots: Vec<Mutex<Option<Vec<Vec<(i64, u32)>>>>> =
         per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
     let nonempty_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_nonempty
         .into_iter()
@@ -881,8 +893,8 @@ fn run_i64_plus_str_count(
                                 FastIntBuildHasher,
                             );
                         for v in evecs {
-                            for x in v {
-                                *merged.entry(x).or_insert(0) += 1;
+                            for (x, c) in v {
+                                *merged.entry(x).or_insert(0) += c;
                             }
                         }
                         match topk_mode {
@@ -1024,7 +1036,7 @@ pub(super) fn run_int_plus_str_count(
     let num_keys = plan.int_keys.len() + 1;
 
     struct ThreadSplit {
-        empty_buckets: Vec<Vec<u128>>,
+        empty_buckets: Vec<Vec<(u128, u32)>>,
         nonempty_buckets: Vec<ArenaBucket<u32>>,
     }
 
@@ -1034,7 +1046,8 @@ pub(super) fn run_int_plus_str_count(
         let next_ref = &next_chunk;
         let hs = hasher_state.clone();
         {
-            let mut empty_buckets: Vec<Vec<u128>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+            let mut empty_buckets: Vec<Vec<(u128, u32)>> =
+                (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
             let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
                 (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
@@ -1086,6 +1099,7 @@ pub(super) fn run_int_plus_str_count(
                         let i1_spec = plan.int_keys.get(1).copied();
                         let i1_raw = i1_spec.map(|(_, c, _)| decoded[c].as_ref().unwrap());
 
+                        let mut prev_e: Option<(u128, u32)> = None;
                         let mut step = |r: usize| {
                             let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
                             if i0_spec.2 {
@@ -1113,7 +1127,14 @@ pub(super) fn run_int_plus_str_count(
                             let packed = ((v0 as u64 as u128) << 64) | (v1 as u64 as u128);
                             let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
                             if sb.is_empty() {
-                                empty_buckets[hash_u128_bucket(packed)].push(packed);
+                                if let Some((pk, ref mut pc)) = prev_e {
+                                    if pk == packed {
+                                        *pc += 1;
+                                        return;
+                                    }
+                                    empty_buckets[hash_u128_bucket(pk)].push((pk, *pc));
+                                }
+                                prev_e = Some((packed, 1));
                             } else {
                                 key_buf.clear();
                                 key_buf.extend_from_slice(&packed.to_le_bytes());
@@ -1130,6 +1151,9 @@ pub(super) fn run_int_plus_str_count(
                             Selection::All => (0..g_rows).for_each(&mut step),
                             Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
                             Selection::None => {}
+                        }
+                        if let Some((pk, pc)) = prev_e {
+                            empty_buckets[hash_u128_bucket(pk)].push((pk, pc));
                         }
                     }
                     Ok(())
@@ -1153,7 +1177,7 @@ pub(super) fn run_int_plus_str_count(
         return Err(e);
     }
 
-    let mut per_empty: Vec<Vec<Vec<u128>>> = (0..NUM_BUCKETS)
+    let mut per_empty: Vec<Vec<Vec<(u128, u32)>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
@@ -1172,7 +1196,7 @@ pub(super) fn run_int_plus_str_count(
         }
     }
 
-    let empty_slots: Vec<Mutex<Option<Vec<Vec<u128>>>>> =
+    let empty_slots: Vec<Mutex<Option<Vec<Vec<(u128, u32)>>>>> =
         per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
     let nonempty_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_nonempty
         .into_iter()
@@ -1234,8 +1258,8 @@ pub(super) fn run_int_plus_str_count(
                                 FastIntBuildHasher,
                             );
                         for v in evecs {
-                            for packed in v {
-                                *merged.entry(packed).or_insert(0) += 1;
+                            for (packed, c) in v {
+                                *merged.entry(packed).or_insert(0) += c;
                             }
                         }
                         match topk_mode {
@@ -2140,7 +2164,7 @@ pub(super) fn run_i32_distinct_num(
         let err_ref = &first_err;
         let next_ref = &next_chunk;
         {
-            let mut buckets: Vec<Vec<(i32, i64)>> = (0..RADIX_1024).map(|_| Vec::new()).collect();
+            let mut buckets: Vec<Vec<(i32, i64)>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
             let mut nums: HashMap<i32, InlineNumAcc, RandomState> =
                 HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
             let mut cur_part: Option<usize> = None;
@@ -2190,10 +2214,14 @@ pub(super) fn run_i32_distinct_num(
                         let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
                         let a1 = slot1_col.map(|c| decoded[c].as_ref().unwrap());
 
+                        let mut prev_pair: Option<(i32, i64)> = None;
                         let mut step = |r: usize| {
                             let k = kr.get_i64(r).unwrap_or(0) as i32;
                             if let Some(dv) = dr.get_i64(r) {
-                                buckets[hash_k0_k1_bucket_1024(dv, k)].push((k, dv));
+                                if prev_pair != Some((k, dv)) {
+                                    prev_pair = Some((k, dv));
+                                    buckets[hash_k0_k1_bucket(dv, k)].push((k, dv));
+                                }
                             }
                             if need_nums {
                                 let acc = nums.entry(k).or_insert_with(InlineNumAcc::default);
@@ -2236,7 +2264,7 @@ pub(super) fn run_i32_distinct_num(
         return Err(e);
     }
 
-    let mut per_bucket: Vec<Vec<Vec<(i32, i64)>>> = (0..RADIX_1024)
+    let mut per_bucket: Vec<Vec<Vec<(i32, i64)>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut merged_nums: HashMap<i32, InlineNumAcc, RandomState> =
@@ -2262,7 +2290,7 @@ pub(super) fn run_i32_distinct_num(
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
-    let merge_workers = workers.min(RADIX_1024);
+    let merge_workers = workers.min(NUM_BUCKETS);
 
     // Pass 2: sort-dedup each L3-resident bucket in parallel (zero hash tables!).
     let bucket_distincts: Vec<Vec<(i32, u64)>> =
@@ -2273,7 +2301,7 @@ pub(super) fn run_i32_distinct_num(
                 let mut out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= RADIX_1024 {
+                    if b >= NUM_BUCKETS {
                         break;
                     }
                     let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -2392,13 +2420,14 @@ pub(super) fn run_i64_count_topk_radix(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
-    let thread_scatters: Vec<(Vec<Vec<i64>>, u64)> =
+    let thread_scatters: Vec<(Vec<Vec<(i64, u32)>>, u64)> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
             {
-                let mut buckets: Vec<Vec<i64>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+                let mut buckets: Vec<Vec<(i64, u32)>> =
+                    (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
                 let mut null_cnt = 0u64;
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
@@ -2447,14 +2476,22 @@ pub(super) fn run_i64_count_topk_radix(
                                 g,
                                 g_rows,
                             )?;
+                            let mut prev_run: Option<(i64, u32)> = None;
                             let mut step = |r: usize| {
                                 if let Some(mut v) = raw.get_i64(r) {
                                     if is_trunc_min {
                                         v -= v.rem_euclid(60_000_000);
                                     }
-                                    let b = (((v as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
-                                        as usize;
-                                    buckets[b].push(v);
+                                    if let Some((pv, ref mut pc)) = prev_run {
+                                        if pv == v {
+                                            *pc += 1;
+                                            return;
+                                        }
+                                        let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15))
+                                            >> 56) as usize;
+                                        buckets[b].push((pv, *pc));
+                                    }
+                                    prev_run = Some((v, 1));
                                 } else {
                                     null_cnt += 1;
                                 }
@@ -2463,6 +2500,11 @@ pub(super) fn run_i64_count_topk_radix(
                                 Selection::All => (0..g_rows).for_each(&mut step),
                                 Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
                                 Selection::None => {}
+                            }
+                            if let Some((pv, pc)) = prev_run {
+                                let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
+                                    as usize;
+                                buckets[b].push((pv, pc));
                             }
                         }
                         Ok(())
@@ -2484,7 +2526,7 @@ pub(super) fn run_i64_count_topk_radix(
     }
 
     let total_null: u64 = thread_scatters.iter().map(|(_, nc)| *nc).sum();
-    let mut per_bucket: Vec<Vec<Vec<i64>>> = (0..NUM_BUCKETS)
+    let mut per_bucket: Vec<Vec<Vec<(i64, u32)>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_scatters.len()))
         .collect();
     for (tb, _) in thread_scatters {
@@ -2495,7 +2537,7 @@ pub(super) fn run_i64_count_topk_radix(
         }
     }
 
-    let bucket_slots: Vec<Mutex<Option<Vec<Vec<i64>>>>> = per_bucket
+    let bucket_slots: Vec<Mutex<Option<Vec<Vec<(i64, u32)>>>>> = per_bucket
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -2518,13 +2560,14 @@ pub(super) fn run_i64_count_topk_radix(
                     if total_items == 0 {
                         continue;
                     }
-                    let mut map: HashMap<i64, u32, RandomState> = HashMap::with_capacity_and_hasher(
-                        (total_items / 2).max(64),
-                        RandomState::with_seeds(1, 2, 3, 4),
-                    );
+                    let mut map: HashMap<i64, u32, FastIntBuildHasher> =
+                        HashMap::with_capacity_and_hasher(
+                            (total_items / 2).max(64),
+                            FastIntBuildHasher,
+                        );
                     for v in vecs {
-                        for x in v {
-                            *map.entry(x).or_insert(0) += 1;
+                        for (x, c) in v {
+                            *map.entry(x).or_insert(0) += c;
                         }
                     }
                     let mut heap: BinaryHeap<Reverse<(u64, i64)>> =

@@ -289,20 +289,28 @@ impl PartCursorPool {
                 self.cursors.insert(c, RawBlockCursor::open(part, c)?);
             }
             let marks = part.marks(c)?;
-            let (st, en) = self.cursors.get_mut(&c).unwrap().load_granule(marks, g)?;
+            let cm = &part.meta().columns[c];
+            let cur = self.cursors.get_mut(&c).unwrap();
+            let (st, en) = cur.load_granule(marks, g)?;
+            if cm.col_type == ColType::Utf8 && cm.encoding == crate::format_v2::ColEncoding::Plain {
+                cur.prepare_utf8_offsets(st, en, g_rows)?;
+            }
             ranges.push((c, st, en));
         }
         let mut decoded: Vec<Option<RawGranule<'a>>> = (0..num_schema_cols).map(|_| None).collect();
         for (c, st, en) in ranges {
             let cm = &part.meta().columns[c];
             let dict = part.dict(c)?.cloned();
-            let sl = self.cursors[&c].slice(st, en);
-            decoded[c] = Some(RawGranule::decode(
+            let cur = &self.cursors[&c];
+            let sl = cur.slice(st, en);
+            decoded[c] = Some(RawGranule::decode_with_offsets(
                 cm.col_type,
                 cm.encoding,
                 dict,
                 g_rows,
                 sl,
+                cur.utf8_offsets(),
+                cur.utf8_data_rel(),
             )?);
         }
         Ok(decoded)
@@ -1536,7 +1544,7 @@ fn run_utf8_count_only(
                                     (
                                         RawGranule::Utf8Plain {
                                             valid: None,
-                                            offsets_bytes,
+                                            offsets,
                                             data,
                                             ..
                                         },
@@ -1544,11 +1552,7 @@ fn run_utf8_count_only(
                                     ) => {
                                         let mut prev_off = 0usize;
                                         for r in 0..g_rows {
-                                            let eo = (r + 1) * 4;
-                                            let end = u32::from_le_bytes(
-                                                offsets_bytes[eo..eo + 4].try_into().unwrap(),
-                                            )
-                                                as usize;
+                                            let end = offsets[r + 1] as usize;
                                             let slice = &data[prev_off..end];
                                             prev_off = end;
                                             let h = hs.hash_one(slice);

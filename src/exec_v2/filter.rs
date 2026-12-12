@@ -457,11 +457,21 @@ pub(crate) fn decode_col<'a>(
     let marks = part.marks(col)?;
     let cm = &part.meta().columns[col];
     let dict = part.dict(col)?.cloned();
-    let slice = cursors
-        .get_mut(&col)
-        .unwrap()
-        .read_granule_bytes(marks, g)?;
-    RawGranule::decode(cm.col_type, cm.encoding, dict, rows, slice)
+    let cur = cursors.get_mut(&col).unwrap();
+    let (st, en) = cur.load_granule(marks, g)?;
+    if cm.col_type == ColType::Utf8 && cm.encoding == crate::format_v2::ColEncoding::Plain {
+        cur.prepare_utf8_offsets(st, en, rows)?;
+    }
+    let slice = cur.slice(st, en);
+    RawGranule::decode_with_offsets(
+        cm.col_type,
+        cm.encoding,
+        dict,
+        rows,
+        slice,
+        cur.utf8_offsets(),
+        cur.utf8_data_rel(),
+    )
 }
 
 #[inline]

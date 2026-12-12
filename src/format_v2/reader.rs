@@ -421,17 +421,46 @@ impl PartReader {
                 } else {
                     for &g in granules {
                         let (slice, rows) = cache.read_granule(g)?;
+                        let is_varint = (slice[0] & 2) != 0;
                         let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
-                        let off_bytes_len = (rows + 1) * 4;
-                        let off_slice = &payload[..off_bytes_len];
-                        let data_slice = &payload[off_bytes_len..];
                         let base = bytes.len() as i32;
-                        // Skip offset[0] (always 0) and rebase subsequent offsets.
-                        for chunk in off_slice[4..].chunks_exact(4) {
-                            let rel = u32::from_le_bytes(chunk.try_into().unwrap()) as i32;
-                            offsets.push(base + rel);
+                        if is_varint {
+                            let mut pos = 0usize;
+                            let mut acc = base;
+                            for _ in 0..rows {
+                                let b0 = payload[pos];
+                                pos += 1;
+                                let len = if b0 < 0x80 {
+                                    b0 as u32
+                                } else {
+                                    let mut v = (b0 & 0x7F) as u32;
+                                    let mut shift = 7u32;
+                                    loop {
+                                        let bx = payload[pos];
+                                        pos += 1;
+                                        v |= ((bx & 0x7F) as u32) << shift;
+                                        if bx < 0x80 {
+                                            break;
+                                        }
+                                        shift += 7;
+                                    }
+                                    v
+                                };
+                                acc += len as i32;
+                                offsets.push(acc);
+                            }
+                            bytes.extend_from_slice(&payload[pos..]);
+                        } else {
+                            let off_bytes_len = (rows + 1) * 4;
+                            let off_slice = &payload[..off_bytes_len];
+                            let data_slice = &payload[off_bytes_len..];
+                            // Skip offset[0] (always 0) and rebase subsequent offsets.
+                            for chunk in off_slice[4..].chunks_exact(4) {
+                                let rel = u32::from_le_bytes(chunk.try_into().unwrap()) as i32;
+                                offsets.push(base + rel);
+                            }
+                            bytes.extend_from_slice(data_slice);
                         }
-                        bytes.extend_from_slice(data_slice);
                         row_cursor += rows;
                     }
                 }
@@ -498,7 +527,7 @@ fn parse_nulls<'a>(
     if granule_slice.is_empty() {
         return Err("empty granule slice".into());
     }
-    let has_nulls = granule_slice[0] != 0;
+    let has_nulls = (granule_slice[0] & 1) != 0;
     if !has_nulls {
         Ok(&granule_slice[1..])
     } else {
