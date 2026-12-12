@@ -237,3 +237,13 @@ pub(crate) fn col_mm_name(col_idx: usize) -> String {
 pub(crate) fn col_dict_name(col_idx: usize) -> String {
     format!("col_{col_idx}.dict")
 }
+
+#[inline]
+pub(crate) fn col_lbin_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.lbin")
+}
+
+#[inline]
+pub(crate) fn col_lmrk_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.lmrk")
+}

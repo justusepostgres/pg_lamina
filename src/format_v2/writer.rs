@@ -13,7 +13,8 @@ use std::{
 use ahash::AHashMap;
 
 use crate::format_v2::{
-    col_bin_name, col_dict_name, col_mm_name, col_mrk_name, compress_block,
+    col_bin_name, col_dict_name, col_lbin_name, col_lmrk_name, col_mm_name, col_mrk_name,
+    compress_block,
     index::{FixedZoneMap, PrimaryKeyIndex, StringZoneMap},
     ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, FORMAT_VERSION, GRANULE_ROWS,
     TARGET_BLOCK_BYTES,
@@ -66,8 +67,17 @@ impl BlockPacker {
         target_block_bytes: usize,
     ) -> Result<Self, String> {
         let bin_path = dir.join(col_bin_name(col_idx));
+        Self::create_path(&bin_path, codec, zstd_level, target_block_bytes)
+    }
+
+    fn create_path(
+        bin_path: &Path,
+        codec: CompressionCodec,
+        zstd_level: i32,
+        target_block_bytes: usize,
+    ) -> Result<Self, String> {
         let file =
-            File::create(&bin_path).map_err(|e| format!("create {}: {e}", bin_path.display()))?;
+            File::create(bin_path).map_err(|e| format!("create {}: {e}", bin_path.display()))?;
         let zstd_comp = if codec == CompressionCodec::Zstd {
             Some(
                 zstd::bulk::Compressor::new(zstd_level)
@@ -140,7 +150,12 @@ impl BlockPacker {
         Ok(())
     }
 
-    fn finish(mut self, dir: &Path, col_idx: usize) -> Result<u64, String> {
+    fn finish(self, dir: &Path, col_idx: usize) -> Result<u64, String> {
+        let mrk_path = dir.join(col_mrk_name(col_idx));
+        self.finish_path(&mrk_path)
+    }
+
+    fn finish_path(mut self, mrk_path: &Path) -> Result<u64, String> {
         self.flush_block()?;
         let bin_file = self
             .bin_file
@@ -148,9 +163,8 @@ impl BlockPacker {
             .map_err(|e| format!("flush .bin writer: {e}"))?;
         fsync_file(&bin_file)?;
 
-        let mrk_path = dir.join(col_mrk_name(col_idx));
         let mut mrk_file =
-            File::create(&mrk_path).map_err(|e| format!("create {}: {e}", mrk_path.display()))?;
+            File::create(mrk_path).map_err(|e| format!("create {}: {e}", mrk_path.display()))?;
         mrk_file
             .write_all(&self.mrk_buf)
             .map_err(|e| format!("write {}: {e}", mrk_path.display()))?;
@@ -531,23 +545,28 @@ pub(crate) fn write_utf8_column<'a>(
         }
     }
 
-    // Sample emptiness on up to 16,384 evenly spaced rows: sparse (>= 50% empty) string
-    // columns like SearchPhrase compress almost as tightly with LZ4 while decoding 4x faster!
-    let sparse_empty = if !use_dict && row_count > 0 {
+    // Sample emptiness & average string length on up to 16,384 evenly spaced rows:
+    // - sparse (>= 50% empty) string columns like SearchPhrase use LZ4 (4x faster decode).
+    // - wide plain string columns (avg_len >= 16 bytes, e.g. URL/Referer/Title) also emit a
+    //   compact `col_<n>.lbin` + `.lmrk` length subcolumn (like ClickHouse String.size0) so
+    //   `AVG(length(col))` / `col <> ''` queries avoid reading the heavy string payload!
+    let (sparse_empty, emit_len_subcol) = if !use_dict && row_count > 0 {
         let step = (row_count / 16_384).max(1);
         let mut sampled = 0usize;
         let mut empties = 0usize;
+        let mut sample_bytes = 0usize;
         let mut r = 0usize;
         while r < row_count {
             sampled += 1;
-            if get(r).map_or(true, |s| s.is_empty()) {
-                empties += 1;
+            match get(r) {
+                Some(s) if !s.is_empty() => sample_bytes += s.len(),
+                _ => empties += 1,
             }
             r += step;
         }
-        empties * 2 >= sampled
+        (empties * 2 >= sampled, sample_bytes >= sampled * 16)
     } else {
-        false
+        (false, false)
     };
 
     let effective_codec = if use_dict || sparse_empty {
@@ -557,8 +576,20 @@ pub(crate) fn write_utf8_column<'a>(
     };
     let mut packer =
         BlockPacker::create_with_opts(dir, col_idx, effective_codec, 2, TARGET_BLOCK_BYTES)?;
+    let mut len_packer = if emit_len_subcol {
+        let lbin_path = dir.join(col_lbin_name(col_idx));
+        Some(BlockPacker::create_path(
+            &lbin_path,
+            CompressionCodec::Zstd,
+            1,
+            TARGET_BLOCK_BYTES,
+        )?)
+    } else {
+        None
+    };
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(64 * 1024);
+    let mut len_granule_buf = Vec::with_capacity(GRANULE_ROWS * 2 + 16);
     let mut valid_buf = Vec::with_capacity(GRANULE_ROWS);
     let mut any_nulls = false;
     let mut granule_count = 0u32;
@@ -569,7 +600,8 @@ pub(crate) fn write_utf8_column<'a>(
             granule_buf.clear();
             valid_buf.clear();
             let mut null_count = 0u32;
-            let mut min_s: Option<&[u8]> = None;
+            let mut has_empty = false;
+            let mut min_ne: Option<&[u8]> = None;
             let mut max_s: Option<&[u8]> = None;
 
             for r in chunk_start..chunk_end {
@@ -577,10 +609,14 @@ pub(crate) fn write_utf8_column<'a>(
                     Some(s) => {
                         valid_buf.push(true);
                         let b = s.as_bytes();
-                        min_s = Some(match min_s {
-                            Some(cur) if cur <= b => cur,
-                            _ => b,
-                        });
+                        if b.is_empty() {
+                            has_empty = true;
+                        } else {
+                            min_ne = Some(match min_ne {
+                                Some(cur) if cur <= b => cur,
+                                _ => b,
+                            });
+                        }
                         max_s = Some(match max_s {
                             Some(cur) if cur >= b => cur,
                             _ => b,
@@ -609,7 +645,8 @@ pub(crate) fn write_utf8_column<'a>(
             }
 
             packer.push_granule(&granule_buf)?;
-            StringZoneMap::from_min_max(null_count, min_s, max_s).write_to(&mut mm_buf);
+            StringZoneMap::from_min_max_with_empty(null_count, has_empty, min_ne, max_s)
+                .write_to(&mut mm_buf);
             granule_count += 1;
         }
 
@@ -662,8 +699,10 @@ pub(crate) fn write_utf8_column<'a>(
         bytes_buf.clear();
 
         let mut null_count = 0u32;
-        let mut min_s: Option<&[u8]> = None;
+        let mut has_empty = false;
+        let mut min_ne: Option<&[u8]> = None;
         let mut max_s: Option<&[u8]> = None;
+        let mut max_str_len = 0usize;
         offsets_buf.push(0);
 
         for r in chunk_start..chunk_end {
@@ -671,10 +710,17 @@ pub(crate) fn write_utf8_column<'a>(
                 Some(s) => {
                     valid_buf.push(true);
                     let b = s.as_bytes();
-                    min_s = Some(match min_s {
-                        Some(cur) if cur <= b => cur,
-                        _ => b,
-                    });
+                    if b.is_empty() {
+                        has_empty = true;
+                    } else {
+                        if b.len() > max_str_len {
+                            max_str_len = b.len();
+                        }
+                        min_ne = Some(match min_ne {
+                            Some(cur) if cur <= b => cur,
+                            _ => b,
+                        });
+                    }
                     max_s = Some(match max_s {
                         Some(cur) if cur >= b => cur,
                         _ => b,
@@ -703,11 +749,58 @@ pub(crate) fn write_utf8_column<'a>(
         granule_buf.extend_from_slice(&bytes_buf);
 
         packer.push_granule(&granule_buf)?;
-        StringZoneMap::from_min_max(null_count, min_s, max_s).write_to(&mut mm_buf);
+        if let Some(lp) = len_packer.as_mut() {
+            len_granule_buf.clear();
+            let all_ascii = bytes_buf.is_ascii();
+            let is_u32 = max_str_len > u16::MAX as usize;
+            let flags: u8 =
+                u8::from(null_count > 0) | (u8::from(all_ascii) << 1) | (u8::from(is_u32) << 2);
+            len_granule_buf.push(flags);
+            if null_count > 0 {
+                pack_bitmap(&valid_buf, &mut len_granule_buf);
+            }
+            let n_rows = chunk_end - chunk_start;
+            if is_u32 {
+                for i in 0..n_rows {
+                    let s = offsets_buf[i] as usize;
+                    let e = offsets_buf[i + 1] as usize;
+                    let clen = if all_ascii {
+                        (e - s) as u32
+                    } else {
+                        bytes_buf[s..e]
+                            .iter()
+                            .filter(|&&x| (x & 0xC0) != 0x80)
+                            .count() as u32
+                    };
+                    len_granule_buf.extend_from_slice(&clen.to_le_bytes());
+                }
+            } else {
+                for i in 0..n_rows {
+                    let s = offsets_buf[i] as usize;
+                    let e = offsets_buf[i + 1] as usize;
+                    let clen = if all_ascii {
+                        (e - s) as u16
+                    } else {
+                        bytes_buf[s..e]
+                            .iter()
+                            .filter(|&&x| (x & 0xC0) != 0x80)
+                            .count() as u16
+                    };
+                    len_granule_buf.extend_from_slice(&clen.to_le_bytes());
+                }
+            }
+            lp.push_granule(&len_granule_buf)?;
+        }
+        StringZoneMap::from_min_max_with_empty(null_count, has_empty, min_ne, max_s)
+            .write_to(&mut mm_buf);
         granule_count += 1;
     }
 
-    let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
+    let mut data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
+    if let Some(lp) = len_packer {
+        let lmrk_path = dir.join(col_lmrk_name(col_idx));
+        data_bytes += lp.finish_path(&lmrk_path)?;
+    }
     Ok(WrittenColumn {
         encoding: ColEncoding::Plain,
         codec: effective_codec,

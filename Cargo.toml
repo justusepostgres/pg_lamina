@@ -37,6 +37,7 @@ hashbrown = "=0.17.1"
 lz4_flex = "0.14.0"
 zstd = "0.13.3"
 rayon = "1.10"
+mimalloc = { version = "0.1", default-features = false }
 
 [profile.dev]
 debug = 0

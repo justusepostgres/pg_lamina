@@ -106,15 +106,21 @@ pub(crate) struct StringZoneMap {
     pub(crate) max_prefix: [u8; STRING_ZM_PREFIX_LEN],
 }
 
+const STRING_ZM_HAS_EMPTY_BIT: u16 = 0x8000;
+const STRING_ZM_LEN_MASK: u16 = 0x7FFF;
+
 impl StringZoneMap {
-    pub(crate) fn from_min_max(
+    /// Construct a `StringZoneMap` storing `min_non_empty` (minimum non-empty string)
+    /// and a `has_empty` flag in bit 15 of `min_prefix_len` (zero extra bytes!).
+    pub(crate) fn from_min_max_with_empty(
         null_count: u32,
-        min_s: Option<&[u8]>,
+        has_empty: bool,
+        min_non_empty: Option<&[u8]>,
         max_s: Option<&[u8]>,
     ) -> Self {
         let mut min_prefix = [0u8; STRING_ZM_PREFIX_LEN];
         let mut max_prefix = [0u8; STRING_ZM_PREFIX_LEN];
-        let min_prefix_len = match min_s {
+        let raw_min_len = match min_non_empty {
             Some(b) => {
                 let n = b.len().min(STRING_ZM_PREFIX_LEN);
                 min_prefix[..n].copy_from_slice(&b[..n]);
@@ -122,6 +128,7 @@ impl StringZoneMap {
             }
             None => 0,
         };
+        let min_prefix_len = raw_min_len | if has_empty { STRING_ZM_HAS_EMPTY_BIT } else { 0 };
         let max_prefix_len = match max_s {
             Some(b) => {
                 if b.len() <= STRING_ZM_PREFIX_LEN {
@@ -157,8 +164,28 @@ impl StringZoneMap {
         }
     }
 
+    pub(crate) fn has_empty(&self) -> bool {
+        (self.min_prefix_len & STRING_ZM_HAS_EMPTY_BIT) != 0
+    }
+
     pub(crate) fn min_bytes(&self) -> &[u8] {
-        &self.min_prefix[..self.min_prefix_len as usize]
+        if self.has_empty() {
+            &[]
+        } else {
+            let len = (self.min_prefix_len & STRING_ZM_LEN_MASK) as usize;
+            &self.min_prefix[..len]
+        }
+    }
+
+    /// Lower-bound prefix across all *non-empty* strings in this granule, or `None` if
+    /// the granule contains no non-empty strings at all.
+    pub(crate) fn min_non_empty_bytes(&self) -> Option<&[u8]> {
+        let len = (self.min_prefix_len & STRING_ZM_LEN_MASK) as usize;
+        if len == 0 {
+            None
+        } else {
+            Some(&self.min_prefix[..len])
+        }
     }
 
     pub(crate) fn max_bytes(&self) -> Option<&[u8]> {

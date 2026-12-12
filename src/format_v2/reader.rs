@@ -20,7 +20,7 @@ use arrow::{
 };
 
 use crate::format_v2::{
-    col_bin_name, col_dict_name, col_mm_name, col_mrk_name, decompress_block,
+    col_bin_name, col_dict_name, col_lmrk_name, col_mm_name, col_mrk_name, decompress_block,
     index::{ColumnZoneMaps, PrimaryKeyIndex},
     ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
 };
@@ -71,6 +71,7 @@ impl StringDictionary {
 
 struct LazyColumnHandles {
     marks: OnceLock<Vec<MarkEntry>>,
+    len_marks: OnceLock<Option<Vec<MarkEntry>>>,
     zone_maps: OnceLock<ColumnZoneMaps>,
     dict: OnceLock<Option<Arc<StringDictionary>>>,
 }
@@ -79,6 +80,7 @@ impl LazyColumnHandles {
     fn new() -> Self {
         Self {
             marks: OnceLock::new(),
+            len_marks: OnceLock::new(),
             zone_maps: OnceLock::new(),
             dict: OnceLock::new(),
         }
@@ -173,6 +175,29 @@ impl PartReader {
             .collect();
         let _ = handle.marks.set(entries);
         Ok(handle.marks.get().unwrap())
+    }
+
+    pub(crate) fn len_marks(&self, col_idx: usize) -> Result<Option<&[MarkEntry]>, String> {
+        let handle = &self.cols[col_idx];
+        if let Some(m) = handle.len_marks.get() {
+            return Ok(m.as_deref());
+        }
+        let path = self.dir.join(col_lmrk_name(col_idx));
+        let loaded = if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            if bytes.len() % MARK_ENTRY_BYTES != 0 {
+                return Err(format!("corrupt .lmrk file {}", path.display()));
+            }
+            let entries: Vec<MarkEntry> = bytes
+                .chunks_exact(MARK_ENTRY_BYTES)
+                .map(MarkEntry::read_from)
+                .collect();
+            Some(entries)
+        } else {
+            None
+        };
+        let _ = handle.len_marks.set(loaded);
+        Ok(handle.len_marks.get().and_then(|o| o.as_deref()))
     }
 
     pub(crate) fn dict(&self, col_idx: usize) -> Result<Option<&Arc<StringDictionary>>, String> {

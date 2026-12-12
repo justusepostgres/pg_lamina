@@ -1742,6 +1742,14 @@ fn run_utf8_distinct_i64(
         }
     }
 
+    let fused_nonempty = matches!(
+        filter,
+        Some(NativePred::Cmp {
+            col: fc,
+            op: crate::exec_v2::plan::CmpOp::Neq,
+            val: KeyValue::Utf8(s),
+        }) if *fc == str_col && s.is_empty()
+    );
     let needed = [str_col, dist_col];
     let num_schema_cols = desc.schema.fields().len();
     let next_chunk = AtomicUsize::new(0);
@@ -1762,6 +1770,7 @@ fn run_utf8_distinct_i64(
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
+                let mut nonempty_rows: Vec<u16> = Vec::with_capacity(1024);
 
                 loop {
                     if err_ref.lock().unwrap().is_some() {
@@ -1777,14 +1786,64 @@ fn run_utf8_distinct_i64(
                         pool.clear();
                         cur_part = Some(p_idx);
                         ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        if !fused_nonempty {
+                            if let Some(f) = filter {
+                                split_conjuncts(f, &mut ordered_preds);
+                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                            }
                         }
                     }
                     let res = (|| -> Result<(), String> {
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
+                            if fused_nonempty {
+                                // Late-materialize `dist_col` (e.g. Zstd UserID): decode cheap
+                                // LZ4 `str_col` first and skip granules with 0 non-empty strings!
+                                let s_raw = crate::exec_v2::filter::decode_col(
+                                    part,
+                                    &mut pool.cursors,
+                                    str_col,
+                                    g,
+                                    g_rows,
+                                )?;
+                                nonempty_rows.clear();
+                                for r in 0..g_rows {
+                                    if let Some(sb) = s_raw.get_str_bytes(r) {
+                                        if !sb.is_empty() {
+                                            nonempty_rows.push(r as u16);
+                                        }
+                                    }
+                                }
+                                if nonempty_rows.is_empty() {
+                                    continue;
+                                }
+                                let decoded = pool.load_and_decode(
+                                    part,
+                                    &needed,
+                                    g,
+                                    g_rows,
+                                    num_schema_cols,
+                                )?;
+                                let s_raw = decoded[str_col].as_ref().unwrap();
+                                let d_raw = decoded[dist_col].as_ref().unwrap();
+                                for &r16 in &nonempty_rows {
+                                    let r = r16 as usize;
+                                    let Some(dv) = d_raw.get_i64(r) else {
+                                        continue;
+                                    };
+                                    let slice = s_raw.get_str_bytes(r).unwrap();
+                                    let h = hs.hash_one(slice);
+                                    let b = &mut buckets[(h >> 56) as usize];
+                                    let nid = &mut b.next_id;
+                                    let id = *b.dict.get_or_insert_with(h, slice, || {
+                                        let assigned = *nid;
+                                        *nid += 1;
+                                        assigned
+                                    });
+                                    b.pairs.push((id, dv));
+                                }
+                                continue;
+                            }
                             let sel = if ordered_preds.is_empty() {
                                 Selection::All
                             } else {
@@ -2171,6 +2230,14 @@ fn run_arena_count_unordered_limit(
     }
 
     // Phase 2: All 16 threads count exact occurrences of ONLY those `<= k` keys (0 allocations!).
+    // Late-materialize heavy string columns: pre-filter each granule against the first integer
+    // pruner (e.g., the <= 10 target UserIDs in Q17), skipping 99.5%+ of granules without ever
+    // decoding `SearchPhrase` or calling `encode_key_row`!
+    let lead_int_pruner: Option<(usize, &[i64])> = if needed_cols.len() > 1 {
+        int_pruners.first().map(|(c, v)| (*c, v.as_slice()))
+    } else {
+        None
+    };
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(pruned_chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -2189,6 +2256,7 @@ fn run_arena_count_unordered_limit(
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(256);
             let mut rx_scratch = Vec::new();
+            let mut matched_rows: Vec<u16> = Vec::with_capacity(64);
 
             loop {
                 if err_ref.lock().unwrap().is_some() {
@@ -2212,7 +2280,7 @@ fn run_arena_count_unordered_limit(
                 let res = (|| -> Result<(), String> {
                     for &g in granules {
                         let g_rows = part.meta().granule_row_count(g);
-                        let sel = if ordered_preds.is_empty() {
+                        let mut sel = if ordered_preds.is_empty() {
                             Selection::All
                         } else {
                             eval_conjuncts_on_granule(
@@ -2225,6 +2293,34 @@ fn run_arena_count_unordered_limit(
                         };
                         if sel.is_empty() {
                             continue;
+                        }
+                        if let Some((pcol, pvals)) = lead_int_pruner {
+                            let iraw = crate::exec_v2::filter::decode_col(
+                                part,
+                                &mut pool.cursors,
+                                pcol,
+                                g,
+                                g_rows,
+                            )?;
+                            matched_rows.clear();
+                            let mut check_i = |r: usize| {
+                                if let Some(v) = iraw.get_i64(r) {
+                                    if pvals.contains(&v) {
+                                        matched_rows.push(r as u16);
+                                    }
+                                }
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut check_i),
+                                Selection::Rows(rs) => {
+                                    rs.iter().for_each(|&r| check_i(r as usize))
+                                }
+                                Selection::None => {}
+                            }
+                            if matched_rows.is_empty() {
+                                continue;
+                            }
+                            sel = Selection::Rows(matched_rows.clone());
                         }
                         let decoded =
                             pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;

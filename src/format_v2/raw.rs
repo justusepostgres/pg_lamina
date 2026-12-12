@@ -15,7 +15,7 @@ use std::{
 use memchr::memmem;
 
 use crate::format_v2::{
-    col_bin_name,
+    col_bin_name, col_lbin_name,
     reader::{PartReader, StringDictionary},
     ColEncoding, ColType, CompressionCodec, MarkEntry,
 };
@@ -65,6 +65,18 @@ impl RawBlockCursor {
         Ok(Self {
             file,
             codec,
+            cached_off: None,
+            raw: Vec::new(),
+            comp: Vec::new(),
+        })
+    }
+
+    pub(crate) fn open_len(part: &PartReader, col_idx: usize) -> Result<Self, String> {
+        let path = part.dir().join(col_lbin_name(col_idx));
+        let file = open_cached_bin_file(path)?;
+        Ok(Self {
+            file,
+            codec: CompressionCodec::Zstd,
             cached_off: None,
             raw: Vec::new(),
             comp: Vec::new(),
@@ -554,6 +566,67 @@ impl<'a> RawGranule<'a> {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Decoded zero-copy view of a string length subcolumn granule (`col_<n>.lbin`).
+pub(crate) struct RawLenGranule<'a> {
+    pub(crate) all_ascii: bool,
+    is_u32: bool,
+    valid: Option<&'a [u8]>,
+    payload: &'a [u8],
+}
+
+impl<'a> RawLenGranule<'a> {
+    pub(crate) fn decode(rows: usize, slice: &'a [u8]) -> Result<Self, String> {
+        if slice.is_empty() {
+            return Err("empty len subcolumn granule".into());
+        }
+        let flags = slice[0];
+        let has_nulls = (flags & 1) != 0;
+        let all_ascii = (flags & 2) != 0;
+        let is_u32 = (flags & 4) != 0;
+        let mut pos = 1usize;
+        let valid = if has_nulls {
+            let bm_len = rows.div_ceil(8);
+            if slice.len() < pos + bm_len {
+                return Err("truncated len subcolumn bitmap".into());
+            }
+            let bm = &slice[pos..pos + bm_len];
+            pos += bm_len;
+            Some(bm)
+        } else {
+            None
+        };
+        let elem_bytes = if is_u32 { 4 } else { 2 };
+        let need = rows * elem_bytes;
+        if slice.len() < pos + need {
+            return Err("truncated len subcolumn payload".into());
+        }
+        Ok(Self {
+            all_ascii,
+            is_u32,
+            valid,
+            payload: &slice[pos..pos + need],
+        })
+    }
+
+    #[inline]
+    pub(crate) fn get_char_len(&self, row: usize) -> Option<u32> {
+        if let Some(bm) = self.valid {
+            if !bit_is_set(bm, row) {
+                return None;
+            }
+        }
+        if self.is_u32 {
+            let o = row * 4;
+            Some(u32::from_le_bytes(
+                self.payload[o..o + 4].try_into().unwrap(),
+            ))
+        } else {
+            let o = row * 2;
+            Some(u16::from_le_bytes([self.payload[o], self.payload[o + 1]]) as u32)
         }
     }
 }

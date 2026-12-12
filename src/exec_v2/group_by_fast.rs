@@ -671,6 +671,14 @@ fn run_i64_plus_str_count(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let i0_spec = plan.int_keys[0];
+    let fused_nonempty = matches!(
+        filter,
+        Some(NativePred::Cmp {
+            col: fc,
+            op: crate::exec_v2::plan::CmpOp::Neq,
+            val: KeyValue::Utf8(s),
+        }) if *fc == plan.str_col && s.is_empty()
+    );
 
     struct ThreadSplit64 {
         empty_buckets: Vec<Vec<i64>>,
@@ -683,7 +691,11 @@ fn run_i64_plus_str_count(
         let next_ref = &next_chunk;
         let hs = hasher_state.clone();
         {
-            let mut empty_buckets: Vec<Vec<i64>> = (0..RADIX_1024).map(|_| Vec::new()).collect();
+            let mut empty_buckets: Vec<Vec<i64>> = if fused_nonempty {
+                Vec::new()
+            } else {
+                (0..NUM_BUCKETS).map(|_| Vec::new()).collect()
+            };
             let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
                 (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
@@ -705,9 +717,11 @@ fn run_i64_plus_str_count(
                     pool.clear();
                     cur_part = Some(p_idx);
                     ordered_preds.clear();
-                    if let Some(f) = filter {
-                        split_conjuncts(f, &mut ordered_preds);
-                        ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                    if !fused_nonempty {
+                        if let Some(f) = filter {
+                            split_conjuncts(f, &mut ordered_preds);
+                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        }
                     }
                 }
                 let res = (|| -> Result<(), String> {
@@ -732,16 +746,31 @@ fn run_i64_plus_str_count(
                         let s_raw = decoded[plan.str_col].as_ref().unwrap();
                         let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
                         let mut step = |r: usize| {
-                            let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
-                            if i0_spec.2 {
-                                v0 = v0.div_euclid(60_000_000).rem_euclid(60);
-                            }
                             let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
                             if sb.is_empty() {
+                                if fused_nonempty {
+                                    return;
+                                }
+                                let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                                if i0_spec.2 {
+                                    v0 = if v0 >= 0 {
+                                        ((v0 as u64 / 60_000_000) % 60) as i64
+                                    } else {
+                                        v0.div_euclid(60_000_000).rem_euclid(60)
+                                    };
+                                }
                                 let b =
-                                    (((v0 as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 54) as usize;
+                                    (((v0 as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize;
                                 empty_buckets[b].push(v0);
                             } else {
+                                let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                                if i0_spec.2 {
+                                    v0 = if v0 >= 0 {
+                                        ((v0 as u64 / 60_000_000) % 60) as i64
+                                    } else {
+                                        v0.div_euclid(60_000_000).rem_euclid(60)
+                                    };
+                                }
                                 key_buf.clear();
                                 key_buf.extend_from_slice(&v0.to_le_bytes());
                                 key_buf.extend_from_slice(sb);
@@ -780,7 +809,8 @@ fn run_i64_plus_str_count(
         return Err(e);
     }
 
-    let mut per_empty: Vec<Vec<Vec<i64>>> = (0..RADIX_1024)
+    let empty_count = if fused_nonempty { 0 } else { NUM_BUCKETS };
+    let mut per_empty: Vec<Vec<Vec<i64>>> = (0..empty_count)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
@@ -839,7 +869,7 @@ fn run_i64_plus_str_count(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = ne_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= RADIX_1024 {
+                    if b >= empty_count {
                         break;
                     }
                     let evecs = es_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -1004,7 +1034,7 @@ pub(super) fn run_int_plus_str_count(
         let next_ref = &next_chunk;
         let hs = hasher_state.clone();
         {
-            let mut empty_buckets: Vec<Vec<u128>> = (0..RADIX_1024).map(|_| Vec::new()).collect();
+            let mut empty_buckets: Vec<Vec<u128>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
             let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
                 (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
@@ -1059,13 +1089,21 @@ pub(super) fn run_int_plus_str_count(
                         let mut step = |r: usize| {
                             let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
                             if i0_spec.2 {
-                                v0 = v0.div_euclid(60_000_000).rem_euclid(60);
+                                v0 = if v0 >= 0 {
+                                    ((v0 as u64 / 60_000_000) % 60) as i64
+                                } else {
+                                    v0.div_euclid(60_000_000).rem_euclid(60)
+                                };
                             }
                             let v1 = match (i1_spec, i1_raw) {
                                 (Some((_, _, is_min)), Some(raw1)) => {
                                     let x = raw1.get_i64(r).unwrap_or(0);
                                     if is_min {
-                                        x.div_euclid(60_000_000).rem_euclid(60)
+                                        if x >= 0 {
+                                            ((x as u64 / 60_000_000) % 60) as i64
+                                        } else {
+                                            x.div_euclid(60_000_000).rem_euclid(60)
+                                        }
                                     } else {
                                         x
                                     }
@@ -1075,7 +1113,7 @@ pub(super) fn run_int_plus_str_count(
                             let packed = ((v0 as u64 as u128) << 64) | (v1 as u64 as u128);
                             let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
                             if sb.is_empty() {
-                                empty_buckets[hash_u128_bucket_1024(packed)].push(packed);
+                                empty_buckets[hash_u128_bucket(packed)].push(packed);
                             } else {
                                 key_buf.clear();
                                 key_buf.extend_from_slice(&packed.to_le_bytes());
@@ -1115,7 +1153,7 @@ pub(super) fn run_int_plus_str_count(
         return Err(e);
     }
 
-    let mut per_empty: Vec<Vec<Vec<u128>>> = (0..RADIX_1024)
+    let mut per_empty: Vec<Vec<Vec<u128>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
@@ -1183,7 +1221,7 @@ pub(super) fn run_int_plus_str_count(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = ne_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= RADIX_1024 {
+                    if b >= NUM_BUCKETS {
                         break;
                     }
                     // 1. Aggregate empty-string integer bucket `b` in ONE pre-sized L3-resident map.
@@ -2777,6 +2815,7 @@ pub(super) fn run_i32_avg_len_count(
                     HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
+                let mut len_cursor: Option<crate::format_v2::raw::RawBlockCursor> = None;
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                 loop {
@@ -2791,6 +2830,7 @@ pub(super) fn run_i32_avg_len_count(
                     let part = &parts[p_idx];
                     if cur_part != Some(p_idx) {
                         pool.clear();
+                        len_cursor = None;
                         cur_part = Some(p_idx);
                         ordered_preds.clear();
                         if !fused_nonempty_filter {
@@ -2801,6 +2841,13 @@ pub(super) fn run_i32_avg_len_count(
                         }
                     }
                     let res = (|| -> Result<(), String> {
+                        let len_marks = part.len_marks(str_col)?;
+                        if len_marks.is_some() && len_cursor.is_none() {
+                            len_cursor = Some(crate::format_v2::raw::RawBlockCursor::open_len(
+                                part, str_col,
+                            )?);
+                        }
+                        let key_zm = part.zone_maps(key_col).ok();
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
                             let sel = if ordered_preds.is_empty() {
@@ -2816,6 +2863,97 @@ pub(super) fn run_i32_avg_len_count(
                             };
                             if sel.is_empty() {
                                 continue;
+                            }
+                            // Fast subcolumn path: read compact `col_<n>.lbin` instead of heavy
+                            // `col_<n>.bin` string payload (like ClickHouse String.size0)!
+                            if let (Some(lmarks), Some(lcur)) = (len_marks, len_cursor.as_mut()) {
+                                let lslice = lcur.read_granule_bytes(lmarks, g)?;
+                                let lr =
+                                    crate::format_v2::raw::RawLenGranule::decode(g_rows, lslice)?;
+                                if plan.char_len || lr.all_ascii {
+                                    // Constant key_col granule (very common when sorted by CounterID!):
+                                    let const_key = match key_zm {
+                                        Some(crate::format_v2::index::ColumnZoneMaps::Fixed(v)) => {
+                                            v.get(g).and_then(|m| {
+                                                if m.min_i64() == m.max_i64() {
+                                                    Some(m.min_i64() as i32)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(ck) = const_key {
+                                        if qkeys_ref.is_some_and(|qs| !qs.contains(&ck)) {
+                                            continue;
+                                        }
+                                        let (mut cnt, mut slen, mut ncnt) = (0u64, 0u64, 0u64);
+                                        let mut acc_row = |r: usize| match lr.get_char_len(r) {
+                                            None => {
+                                                if !fused_nonempty_filter {
+                                                    cnt += 1;
+                                                }
+                                            }
+                                            Some(0) if fused_nonempty_filter => {}
+                                            Some(l) => {
+                                                cnt += 1;
+                                                slen += l as u64;
+                                                ncnt += 1;
+                                            }
+                                        };
+                                        match &sel {
+                                            Selection::All => (0..g_rows).for_each(&mut acc_row),
+                                            Selection::Rows(rs) => {
+                                                rs.iter().for_each(|&r| acc_row(r as usize))
+                                            }
+                                            Selection::None => {}
+                                        }
+                                        if cnt > 0 {
+                                            let e = map.entry(ck).or_insert((0, 0, 0));
+                                            e.0 += cnt;
+                                            e.1 += slen;
+                                            e.2 += ncnt;
+                                        }
+                                        continue;
+                                    }
+                                    let kr = crate::exec_v2::filter::decode_col(
+                                        part,
+                                        &mut pool.cursors,
+                                        key_col,
+                                        g,
+                                        g_rows,
+                                    )?;
+                                    let mut step_len = |r: usize| match lr.get_char_len(r) {
+                                        None => {
+                                            if !fused_nonempty_filter {
+                                                let k = kr.get_i64(r).unwrap_or(0) as i32;
+                                                if qkeys_ref.is_none_or(|qs| qs.contains(&k)) {
+                                                    map.entry(k).or_insert((0, 0, 0)).0 += 1;
+                                                }
+                                            }
+                                        }
+                                        Some(0) if fused_nonempty_filter => {}
+                                        Some(l) => {
+                                            let k = kr.get_i64(r).unwrap_or(0) as i32;
+                                            if qkeys_ref.is_some_and(|qs| !qs.contains(&k)) {
+                                                return;
+                                            }
+                                            let e = map.entry(k).or_insert((0, 0, 0));
+                                            e.0 += 1;
+                                            e.1 += l as u64;
+                                            e.2 += 1;
+                                        }
+                                    };
+                                    match &sel {
+                                        Selection::All => (0..g_rows).for_each(&mut step_len),
+                                        Selection::Rows(rs) => {
+                                            rs.iter().for_each(|&r| step_len(r as usize))
+                                        }
+                                        Selection::None => {}
+                                    }
+                                    continue;
+                                }
                             }
                             let decoded =
                                 pool.load_and_decode(part, &cols_pair, g, g_rows, num_schema_cols)?;

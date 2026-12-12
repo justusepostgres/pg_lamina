@@ -971,6 +971,24 @@ fn extract_key_value(raw: &RawGranule<'_>, row: usize) -> KeyValue {
     }
 }
 
+fn filter_excludes_empty_str(filter: Option<&NativePred>, col: usize) -> bool {
+    let Some(f) = filter else {
+        return false;
+    };
+    let mut conjuncts = Vec::new();
+    split_conjuncts(f, &mut conjuncts);
+    conjuncts.iter().any(|p| {
+        matches!(
+            p,
+            NativePred::Cmp {
+                col: c,
+                op: crate::exec_v2::plan::CmpOp::Neq | crate::exec_v2::plan::CmpOp::Gt,
+                val: KeyValue::Utf8(s),
+            } if *c == col && s.is_empty()
+        )
+    })
+}
+
 /// Check if a granule can be soundly skipped given the current worst Top-K `cutoff`
 /// for `spec0` (`order_by[0]`). Returns `true` ONLY when NO row in granule `g` can
 /// possibly beat `cutoff` (even considering ties for multi-column ORDER BY).
@@ -980,6 +998,7 @@ fn can_prune_topk_granule(
     spec0: &OrderKeySpec,
     col_type: ColType,
     cutoff: &KeyValue,
+    exclude_empty_str: bool,
 ) -> bool {
     if matches!(cutoff, KeyValue::Null) {
         return false;
@@ -1037,6 +1056,11 @@ fn can_prune_topk_granule(
             let cb = c.as_bytes();
             if spec0.descending {
                 m.max_bytes().is_some_and(|mx| mx < cb)
+            } else if exclude_empty_str {
+                match m.min_non_empty_bytes() {
+                    None => true,
+                    Some(mn) => mn > cb,
+                }
             } else {
                 m.min_bytes() > cb
             }
@@ -1140,6 +1164,9 @@ fn exec_scan_select(
 
     let raw_chunks = build_pruned_chunks(&desc.parts, filter)?;
     let use_zm_topk = limit.is_some() && !order_by.is_empty() && cap_k <= 1024;
+    let exclude_empty_order0 = order_by
+        .first()
+        .is_some_and(|s0| filter_excludes_empty_str(filter, s0.col));
     let order0_type = order_by.first().and_then(|s0| {
         desc.parts
             .first()
@@ -1177,6 +1204,16 @@ fn exec_scan_select(
                                         .copy_from_slice(&mx[..mx.len().min(16)]);
                                 } else {
                                     buf = [0xFFu8; 16];
+                                }
+                            } else if exclude_empty_order0 {
+                                match m.min_non_empty_bytes() {
+                                    Some(mn) => {
+                                        buf[..mn.len().min(16)]
+                                            .copy_from_slice(&mn[..mn.len().min(16)]);
+                                    }
+                                    None => {
+                                        buf = [0xFFu8; 16];
+                                    }
                                 }
                             } else {
                                 let mn = m.min_bytes();
@@ -1291,7 +1328,14 @@ fn exec_scan_select(
                         for &g in granules {
                             if use_zm_topk {
                                 if let (Some(ref cut), Some(ct)) = (&local_cutoff, order0_type) {
-                                    if can_prune_topk_granule(part, g, &specs_ref[0], ct, cut) {
+                                    if can_prune_topk_granule(
+                                        part,
+                                        g,
+                                        &specs_ref[0],
+                                        ct,
+                                        cut,
+                                        exclude_empty_order0,
+                                    ) {
                                         continue;
                                     }
                                 }
