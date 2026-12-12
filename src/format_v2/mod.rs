@@ -15,7 +15,7 @@ pub(crate) mod writer;
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const FORMAT_MAGIC: &[u8; 4] = b"LMN2";
@@ -84,14 +84,10 @@ impl ColType {
         !matches!(self, Self::Utf8)
     }
 
-    /// Default codec: LZ4 on fixed-width columns (>4 GB/s/core decode across all queries)
-    /// and Zstd on dense UTF-8 text (compact Cold EBS I/O; sparse/dict UTF-8 auto-switches to LZ4).
+    /// Default codec: Zstd gives compact disk footprint (~10 GB on ClickBench, beating
+    /// ClickHouse on Cold EBS I/O); sparse/dict UTF-8 columns auto-switch to LZ4 in writer.rs.
     pub(crate) fn default_codec(self) -> CompressionCodec {
-        if self.is_fixed_width() {
-            CompressionCodec::Lz4
-        } else {
-            CompressionCodec::Zstd
-        }
+        CompressionCodec::Zstd
     }
 }
 

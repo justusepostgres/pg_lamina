@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use datafusion::arrow::{
+use arrow::{
     array::{
         ArrayBuilder, BooleanBuilder, Date32Builder, Float64Builder, Int16Builder, Int32Builder,
         Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
@@ -14,7 +14,7 @@ use datafusion::arrow::{
 use pgrx::prelude::*;
 use serde_json::{json, Value};
 
-use super::{config::TableConfig, regex_columns, Result, SORT_COLUMNS_METADATA};
+use super::Result;
 
 pub(crate) fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -324,77 +324,6 @@ pub(crate) fn has_v030_segment_meta_columns() -> Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('lamina.segments') AND attname = 'zone_map' AND NOT attisdropped)",
     )?
     .unwrap_or(false))
-}
-
-pub(crate) struct TargetSchemas {
-    pub cursor_schema: SchemaRef,
-    pub parquet_schema: Schema,
-    pub regex_columns: BTreeMap<String, String>,
-    pub length_indices: Vec<usize>,
-    pub sort_expressions: Vec<String>,
-}
-
-pub(crate) fn build_target_schemas(
-    source_schema: &Schema,
-    config: &TableConfig,
-    sort_keys: &[String],
-) -> Result<TargetSchemas> {
-    let regex_columns =
-        regex_columns::projections_for_config(source_schema, &config.regexp_replace_columns)?;
-    let mut cursor_fields = source_schema.fields().to_vec();
-    cursor_fields.extend(
-        regex_columns
-            .keys()
-            .map(|name| Arc::new(Field::new(name, DataType::Utf8, true))),
-    );
-    let cursor_schema = Arc::new(Schema::new(cursor_fields));
-    let (mut parquet_schema, length_indices) =
-        crate::byte_lengths::layout(&cursor_schema, config.byte_length_columns.clone())?;
-
-    let mut seen = BTreeSet::new();
-    let mut sort_expressions = Vec::new();
-    for key in sort_keys {
-        if !seen.insert(key) {
-            return Err(format!("duplicate sort key: {key}").into());
-        }
-        let field = cursor_schema.field_with_name(key)?;
-        let expression = match field.data_type() {
-            DataType::Utf8 => format!(
-                "{}::text COLLATE \"C\"",
-                regex_columns
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(|| identifier(key))
-            ),
-            DataType::Boolean
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Date32
-            | DataType::Timestamp(TimeUnit::Microsecond, None) => identifier(key),
-            _ => {
-                return Err(format!(
-                "unsupported sort key type for {key}; floating point sort keys are not supported"
-            )
-                .into())
-            }
-        };
-        sort_expressions.push(format!("{expression} ASC NULLS LAST"));
-    }
-    if !sort_keys.is_empty() {
-        parquet_schema = parquet_schema.with_metadata(HashMap::from([(
-            SORT_COLUMNS_METADATA.to_owned(),
-            serde_json::to_string(sort_keys)?,
-        )]));
-    }
-
-    Ok(TargetSchemas {
-        cursor_schema,
-        parquet_schema,
-        regex_columns,
-        length_indices,
-        sort_expressions,
-    })
 }
 
 #[cfg(test)]

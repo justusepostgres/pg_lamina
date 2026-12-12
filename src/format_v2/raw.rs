@@ -3,7 +3,13 @@
 //! Decodes compressed granules directly into caller-owned reusable scratch buffers
 //! (`RawColumnGranule`), avoiding Arrow `RecordBatch` allocation and UTF-8 revalidation.
 
-use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::unix::fs::FileExt,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use memchr::memmem;
 
@@ -13,11 +19,31 @@ use crate::format_v2::{
     ColEncoding, ColType, CompressionCodec, MarkEntry,
 };
 
+const MAX_OPEN_BIN_FILES: usize = 256;
+
+fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<File>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(MAX_OPEN_BIN_FILES)));
+    {
+        let g = cache.lock().unwrap();
+        if let Some(f) = g.get(&path) {
+            return Ok(f.clone());
+        }
+    }
+    let opened = Arc::new(File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?);
+    let mut g = cache.lock().unwrap();
+    if g.len() >= MAX_OPEN_BIN_FILES {
+        g.clear();
+    }
+    g.insert(path, opened.clone());
+    Ok(opened)
+}
+
 /// Reusable per-thread decompression scratch buffers for a single column scan.
-/// Keeps a persistent `zstd::bulk::Decompressor` so `ZSTD_DCtx` is allocated ONCE per
-/// column instead of once per compressed block (eliminates 12,000+ ctx mallocs per scan!).
+/// Keeps a persistent `zstd::bulk::Decompressor` and shares a bounded 256-FD `Arc<File>`
+/// cache (lock-free `pread`) so `open()`/`close()` and `ZSTD_DCtx` mallocs are eliminated!
 pub(crate) struct RawBlockCursor {
-    file: File,
+    file: Arc<File>,
     codec: CompressionCodec,
     cached_off: Option<u64>,
     raw: Vec<u8>,
@@ -28,7 +54,7 @@ pub(crate) struct RawBlockCursor {
 impl RawBlockCursor {
     pub(crate) fn open(part: &PartReader, col_idx: usize) -> Result<Self, String> {
         let path = part.dir().join(col_bin_name(col_idx));
-        let file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file = open_cached_bin_file(path)?;
         let codec = part.meta().columns[col_idx].codec;
         let zstd_dec = if codec == CompressionCodec::Zstd {
             Some(

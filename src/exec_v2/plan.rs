@@ -5,17 +5,15 @@
 //! Any unsupported SQL construct (joins, GROUP BY in M2, CTEs, window functions,
 //! unknown expressions) returns `None` and falls back seamlessly to DataFusion.
 
-use datafusion::{
-    arrow::datatypes::Schema,
-    sql::sqlparser::{
-        ast::{
-            BinaryOperator, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments,
-            Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
-            Value as SqlValue,
-        },
-        dialect::PostgreSqlDialect,
-        parser::Parser,
+use arrow::datatypes::Schema;
+use sqlparser::{
+    ast::{
+        BinaryOperator, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+        ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
+        Value as SqlValue,
     },
+    dialect::PostgreSqlDialect,
+    parser::Parser,
 };
 
 use crate::format_v2::{index::KeyValue, ColType};
@@ -508,7 +506,7 @@ fn lower_agg_expr(
     }
     let is_distinct = matches!(
         arg_list.duplicate_treatment,
-        Some(datafusion::sql::sqlparser::ast::DuplicateTreatment::Distinct)
+        Some(sqlparser::ast::DuplicateTreatment::Distinct)
     );
     let arg = match &arg_list.args[0] {
         FunctionArg::Unnamed(a) => a,
@@ -656,10 +654,7 @@ fn lower_group_key_expr(
         }
     }
     if let SqlExpr::Extract { field, expr, .. } = expr {
-        if matches!(
-            field,
-            datafusion::sql::sqlparser::ast::DateTimeField::Minute
-        ) {
+        if matches!(field, sqlparser::ast::DateTimeField::Minute) {
             let col = resolve_col(schema, expr)?;
             if col_types[col] == ColType::TsMicro {
                 return Some((
@@ -895,7 +890,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
 
     // Check if this is a GROUP BY query.
     let group_by_exprs: &[SqlExpr] = match &select.group_by {
-        datafusion::sql::sqlparser::ast::GroupByExpr::Expressions(v, mods) if mods.is_empty() => v,
+        sqlparser::ast::GroupByExpr::Expressions(v, mods) if mods.is_empty() => v,
         _ => return None,
     };
 
@@ -979,7 +974,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
 
     let mut order_by = Vec::new();
     if let Some(ob) = &query.order_by {
-        if let datafusion::sql::sqlparser::ast::OrderByKind::Expressions(exprs) = &ob.kind {
+        if let sqlparser::ast::OrderByKind::Expressions(exprs) = &ob.kind {
             for o in exprs {
                 let col = resolve_col(schema, &o.expr)?;
                 let descending = o.options.asc == Some(false);
@@ -998,7 +993,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
 
     let (limit, offset) = match &query.limit_clause {
         None => (None, 0usize),
-        Some(datafusion::sql::sqlparser::ast::LimitClause::LimitOffset {
+        Some(sqlparser::ast::LimitClause::LimitOffset {
             limit,
             offset,
             limit_by,
@@ -1033,7 +1028,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
 
 fn lower_group_by_query(
     query: &Query,
-    select: &datafusion::sql::sqlparser::ast::Select,
+    select: &sqlparser::ast::Select,
     expected_table: &str,
     schema: &Schema,
     col_types: &[ColType],
@@ -1141,7 +1136,7 @@ fn lower_group_by_query(
     // 4. Optional ORDER BY referencing any output item (by alias, column name, or expression).
     let mut order_by = Vec::new();
     if let Some(ob) = &query.order_by {
-        let datafusion::sql::sqlparser::ast::OrderByKind::Expressions(exprs) = &ob.kind else {
+        let sqlparser::ast::OrderByKind::Expressions(exprs) = &ob.kind else {
             return None;
         };
         for o in exprs {
@@ -1189,7 +1184,7 @@ fn lower_group_by_query(
 
     let (limit, offset) = match &query.limit_clause {
         None => (None, 0usize),
-        Some(datafusion::sql::sqlparser::ast::LimitClause::LimitOffset {
+        Some(sqlparser::ast::LimitClause::LimitOffset {
             limit,
             offset,
             limit_by,

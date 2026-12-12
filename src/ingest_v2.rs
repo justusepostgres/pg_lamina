@@ -16,18 +16,16 @@ use std::{
     },
 };
 
-use datafusion::{
-    arrow::{
-        array::{
-            Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array,
-            Int64Array, StringArray, TimestampMicrosecondArray,
-        },
-        datatypes::{DataType, SchemaRef},
+use arrow::{
+    array::{
+        Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array,
+        Int64Array, StringArray, TimestampMicrosecondArray,
     },
-    parquet::arrow::{
-        arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
-        ProjectionMask,
-    },
+    datatypes::{DataType, SchemaRef},
+};
+use parquet::arrow::{
+    arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
+    ProjectionMask,
 };
 use pgrx::prelude::*;
 

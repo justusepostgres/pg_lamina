@@ -1,14 +1,14 @@
 [package]
 name = "pg_lamina"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.99.1"
-description = "Columnar Parquet analytics inside PostgreSQL 17, 18, and 19 via Apache DataFusion"
+description = "Native columnar OLAP storage and vectorized SIMD query engine inside PostgreSQL 17, 18, and 19"
 license = "MIT"
 repository = "https://github.com/justusepostgres/pg_lamina"
 homepage = "https://github.com/justusepostgres/pg_lamina"
 readme = "README.md"
-keywords = ["postgresql", "postgres", "columnar", "parquet", "datafusion"]
+keywords = ["postgresql", "postgres", "columnar", "olap", "analytics"]
 categories = ["database"]
 
 [lib]
@@ -20,31 +20,23 @@ pg17 = ["pgrx/pg17"]
 pg18 = ["pgrx/pg18"]
 pg19 = ["pgrx/pg19"]
 pg_test = []
-diagnostics = []
 
 [dependencies]
 pgrx = { version = "=0.20.1", default-features = false }
-datafusion = { version = "=55.0.0", default-features = false, features = ["parquet", "string_expressions", "datetime_expressions", "regex_expressions", "sql"] }
-datafusion-proto = "=55.0.0"
-datafusion-datasource = { version = "=55.2.0", default-features = false }
-datafusion-datasource-parquet = { version = "=55.2.0", default-features = false }
-prost = { version = "=0.14.4", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-object_store = "0.13.2"
+arrow = { version = "59.3.2", default-features = false, features = ["json", "csv"] }
+arrow-json = "59.3.2"
+parquet = { version = "59.3.2", features = ["arrow"] }
+sqlparser = "0.62.0"
 bytes = "1"
 memchr = "2"
 regex = "1"
-regex-syntax = "0.8"
-url = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-arrow-json = "59.2.0"
-async-trait = "0.1"
-futures = "0.3"
 ahash = "=0.8.12"
 hashbrown = "=0.17.1"
 lz4_flex = "0.14.0"
 zstd = "0.13.3"
-serde = { version = "1", features = ["derive"] }
+rayon = "1.10"
 
 [profile.dev]
 debug = 0
@@ -53,17 +45,7 @@ debug = 0
 debug = 0
 codegen-units = 16
 
-# Portable candidate for measured release tuning. Keep normal release builds
-# fast while testing whether cross-crate optimization improves query execution.
 [profile.performance]
 inherits = "release"
 lto = "thin"
 codegen-units = 1
-
-[[bin]]
-name = "local-parquet-profile"
-path = "tools/local_parquet_profile.rs"
-required-features = ["diagnostics"]
-
-[patch.crates-io]
-datafusion-physical-plan = { path = "vendor/datafusion-physical-plan-packed-sort" }

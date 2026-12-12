@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use datafusion::arrow::{
+use arrow::{
     array::{
         ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
         StringArray, TimestampMicrosecondArray,
@@ -211,17 +211,16 @@ impl PartReader {
             .iter()
             .map(|&i| {
                 let c = &self.meta.columns[i];
-                datafusion::arrow::datatypes::Field::new(&c.name, c.col_type.to_arrow(), c.nullable)
+                arrow::datatypes::Field::new(&c.name, c.col_type.to_arrow(), c.nullable)
             })
             .collect();
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(projected_fields));
+        let schema = Arc::new(arrow::datatypes::Schema::new(projected_fields));
 
         if projection.is_empty() {
             return RecordBatch::try_new_with_options(
                 schema,
                 Vec::new(),
-                &datafusion::arrow::record_batch::RecordBatchOptions::new()
-                    .with_row_count(Some(total_rows)),
+                &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(total_rows)),
             )
             .map_err(|e| format!("build empty-projection batch: {e}"));
         }
@@ -523,7 +522,7 @@ mod tests {
         },
         ColumnMeta, GRANULE_ROWS,
     };
-    use datafusion::arrow::array::Array;
+    use arrow::array::Array;
 
     #[test]
     fn roundtrip_all_types_and_pruning() {

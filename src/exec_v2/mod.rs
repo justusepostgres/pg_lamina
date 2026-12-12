@@ -8,6 +8,7 @@ pub(crate) mod filter;
 pub(crate) mod group_by;
 mod group_by_fast;
 pub(crate) mod plan;
+pub(crate) mod pool;
 
 use std::{
     cmp::Ordering,
@@ -19,7 +20,7 @@ use std::{
 };
 
 use ahash::{AHashSet, RandomState};
-use datafusion::arrow::{
+use arrow::{
     array::{
         ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
         StringArray, TimestampMicrosecondArray,
@@ -349,99 +350,88 @@ fn exec_ungrouped_agg(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
-    let thread_results: Vec<ThreadAgg> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
-            let parts = &desc.parts;
-            let chunks_ref = &chunks;
-            let next_ref = &next_chunk;
-            let agg_cols_ref = &agg_col_list;
-            let dist_cols_ref = &distinct_col_list;
-            let col_types_ref = &col_types;
-            let err_ref = &first_err;
-            let hs = hasher_state.clone();
+    let thread_results: Vec<ThreadAgg> = pool::run_parallel(thread_count, |_| {
+        let parts = &desc.parts;
+        let chunks_ref = &chunks;
+        let next_ref = &next_chunk;
+        let agg_cols_ref = &agg_col_list;
+        let dist_cols_ref = &distinct_col_list;
+        let col_types_ref = &col_types;
+        let err_ref = &first_err;
+        let hs = hasher_state.clone();
+        {
+            let mut local = ThreadAgg {
+                count_star: 0,
+                cols: agg_cols_ref.iter().map(|_| ColAggState::new()).collect(),
+                distincts: dist_cols_ref
+                    .iter()
+                    .map(|&c| DistinctState::new(col_types_ref[c]))
+                    .collect(),
+            };
+            let mut cur_part_idx: Option<usize> = None;
+            let mut cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
+            let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
-            handles.push(s.spawn(move || {
-                let mut local = ThreadAgg {
-                    count_star: 0,
-                    cols: agg_cols_ref.iter().map(|_| ColAggState::new()).collect(),
-                    distincts: dist_cols_ref
-                        .iter()
-                        .map(|&c| DistinctState::new(col_types_ref[c]))
-                        .collect(),
-                };
-                let mut cur_part_idx: Option<usize> = None;
-                let mut cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                let mut ordered_preds: Vec<&NativePred> = Vec::new();
-
-                loop {
-                    if err_ref.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if idx >= chunks_ref.len() {
-                        break;
-                    }
-                    let (p_idx, ref granules) = chunks_ref[idx];
-                    let part = &parts[p_idx];
-                    if cur_part_idx != Some(p_idx) {
-                        cursors.clear();
-                        cur_part_idx = Some(p_idx);
-                        ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                        }
-                    }
-
-                    let res = (|| -> Result<(), String> {
-                        for &g in granules {
-                            let g_rows = part.meta().granule_row_count(g);
-                            let sel = if ordered_preds.is_empty() {
-                                Selection::All
-                            } else {
-                                eval_conjuncts_on_granule(
-                                    part,
-                                    &mut cursors,
-                                    g,
-                                    g_rows,
-                                    &ordered_preds,
-                                )?
-                            };
-                            if sel.is_empty() {
-                                continue;
-                            }
-                            local.count_star += sel.count(g_rows) as u64;
-
-                            for (ci, &col_idx) in agg_cols_ref.iter().enumerate() {
-                                let raw = decode_col(part, &mut cursors, col_idx, g, g_rows)?;
-                                accumulate_col(&raw, &sel, g_rows, &mut local.cols[ci]);
-                            }
-                            for (di, &col_idx) in dist_cols_ref.iter().enumerate() {
-                                let raw = decode_col(part, &mut cursors, col_idx, g, g_rows)?;
-                                accumulate_distinct(
-                                    &raw,
-                                    &sel,
-                                    g_rows,
-                                    &mut local.distincts[di],
-                                    &hs,
-                                );
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        let mut eg = err_ref.lock().unwrap();
-                        if eg.is_none() {
-                            *eg = Some(e);
-                        }
-                        break;
+            loop {
+                if err_ref.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if idx >= chunks_ref.len() {
+                    break;
+                }
+                let (p_idx, ref granules) = chunks_ref[idx];
+                let part = &parts[p_idx];
+                if cur_part_idx != Some(p_idx) {
+                    cursors.clear();
+                    cur_part_idx = Some(p_idx);
+                    ordered_preds.clear();
+                    if let Some(f) = filter {
+                        split_conjuncts(f, &mut ordered_preds);
+                        ordered_preds.sort_by_key(|p| pred_cost(p, part));
                     }
                 }
-                local
-            }));
+
+                let res = (|| -> Result<(), String> {
+                    for &g in granules {
+                        let g_rows = part.meta().granule_row_count(g);
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
+                                part,
+                                &mut cursors,
+                                g,
+                                g_rows,
+                                &ordered_preds,
+                            )?
+                        };
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        local.count_star += sel.count(g_rows) as u64;
+
+                        for (ci, &col_idx) in agg_cols_ref.iter().enumerate() {
+                            let raw = decode_col(part, &mut cursors, col_idx, g, g_rows)?;
+                            accumulate_col(&raw, &sel, g_rows, &mut local.cols[ci]);
+                        }
+                        for (di, &col_idx) in dist_cols_ref.iter().enumerate() {
+                            let raw = decode_col(part, &mut cursors, col_idx, g, g_rows)?;
+                            accumulate_distinct(&raw, &sel, g_rows, &mut local.distincts[di], &hs);
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let mut eg = err_ref.lock().unwrap();
+                    if eg.is_none() {
+                        *eg = Some(e);
+                    }
+                    break;
+                }
+            }
+            local
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     if let Some(e) = first_err.into_inner().unwrap() {

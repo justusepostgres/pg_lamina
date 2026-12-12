@@ -215,6 +215,7 @@ fn handle_client(
 #[no_mangle]
 pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
+    exec_v2::pool::warm_up();
 
     let sock_path = match socket_path() {
         Ok(p) => p,

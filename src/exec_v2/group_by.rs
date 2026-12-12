@@ -20,7 +20,7 @@ use std::{
 };
 
 use ahash::{AHashSet, RandomState};
-use datafusion::arrow::{
+use arrow::{
     array::{
         ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
         StringArray, TimestampMicrosecondArray,
