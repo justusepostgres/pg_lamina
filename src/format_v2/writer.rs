@@ -43,6 +43,7 @@ pub(crate) struct WrittenColumn {
 /// Low-level block-packing writer for `col_<n>.bin` + `col_<n>.mrk`.
 struct BlockPacker {
     codec: CompressionCodec,
+    target_block_bytes: usize,
     bin_file: BufWriter<File>,
     bin_offset: u64,
     mrk_buf: Vec<u8>,
@@ -54,14 +55,15 @@ struct BlockPacker {
 
 impl BlockPacker {
     fn create(dir: &Path, col_idx: usize, codec: CompressionCodec) -> Result<Self, String> {
-        Self::create_with_level(dir, col_idx, codec, 1)
+        Self::create_with_opts(dir, col_idx, codec, 1, TARGET_BLOCK_BYTES)
     }
 
-    fn create_with_level(
+    fn create_with_opts(
         dir: &Path,
         col_idx: usize,
         codec: CompressionCodec,
         zstd_level: i32,
+        target_block_bytes: usize,
     ) -> Result<Self, String> {
         let bin_path = dir.join(col_bin_name(col_idx));
         let file =
@@ -76,10 +78,11 @@ impl BlockPacker {
         };
         Ok(Self {
             codec,
+            target_block_bytes,
             bin_file: BufWriter::with_capacity(256 * 1024, file),
             bin_offset: 0,
             mrk_buf: Vec::new(),
-            pending_raw: Vec::with_capacity(TARGET_BLOCK_BYTES * 2),
+            pending_raw: Vec::with_capacity(target_block_bytes * 2),
             pending_granules: Vec::with_capacity(16),
             zstd_comp,
         })
@@ -87,7 +90,7 @@ impl BlockPacker {
 
     fn push_granule(&mut self, payload: &[u8]) -> Result<(), String> {
         if !self.pending_raw.is_empty()
-            && self.pending_raw.len() + payload.len() > TARGET_BLOCK_BYTES * 2
+            && self.pending_raw.len() + payload.len() > self.target_block_bytes * 2
         {
             self.flush_block()?;
         }
@@ -95,7 +98,7 @@ impl BlockPacker {
         let len = payload.len() as u32;
         self.pending_raw.extend_from_slice(payload);
         self.pending_granules.push((off, len));
-        if self.pending_raw.len() >= TARGET_BLOCK_BYTES {
+        if self.pending_raw.len() >= self.target_block_bytes {
             self.flush_block()?;
         }
         Ok(())
@@ -317,7 +320,14 @@ fn write_int_column_impl<T: Copy>(
     to_i64: impl Fn(&T) -> i64,
     write_le: impl Fn(&T, &mut Vec<u8>),
 ) -> Result<WrittenColumn, String> {
-    let mut packer = BlockPacker::create(dir, col_idx, codec)?;
+    let (lvl, blk) = if std::mem::size_of::<T>() >= 8 {
+        (3, 512 * 1024)
+    } else if std::mem::size_of::<T>() >= 4 {
+        (3, TARGET_BLOCK_BYTES)
+    } else {
+        (1, TARGET_BLOCK_BYTES)
+    };
+    let mut packer = BlockPacker::create_with_opts(dir, col_idx, codec, lvl, blk)?;
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(GRANULE_ROWS * std::mem::size_of::<T>() + 1025);
     let mut any_nulls = false;
@@ -528,7 +538,7 @@ pub(crate) fn write_utf8_column<'a>(
         }
     }
 
-    let mut packer = BlockPacker::create_with_level(
+    let mut packer = BlockPacker::create_with_opts(
         dir,
         col_idx,
         if use_dict {
@@ -536,7 +546,12 @@ pub(crate) fn write_utf8_column<'a>(
         } else {
             codec
         },
-        2,
+        3,
+        if use_dict {
+            TARGET_BLOCK_BYTES
+        } else {
+            1024 * 1024
+        },
     )?;
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(64 * 1024);

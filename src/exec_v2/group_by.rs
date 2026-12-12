@@ -1158,6 +1158,39 @@ pub(crate) fn exec_group_by(
                 )?,
                 Err(e) => return Err(e),
             }
+        } else if let Some(avglen_plan) =
+            super::group_by_fast::detect_i32_avg_len_count(group_keys, aggs, &col_types)
+        {
+            match super::group_by_fast::run_i32_avg_len_count(
+                desc,
+                filter,
+                &chunks,
+                &avglen_plan,
+                aggs,
+                &col_types,
+                outputs,
+                having,
+                workers,
+            ) {
+                Ok(rows) => rows,
+                Err(e) if e == "FALLBACK_NULLS" => run_i64_general(
+                    desc,
+                    filter,
+                    &chunks,
+                    col,
+                    is_trunc_min,
+                    group_keys,
+                    aggs,
+                    &needed_col_list,
+                    num_schema_cols,
+                    &col_types,
+                    outputs,
+                    having,
+                    topk_mode,
+                    workers,
+                )?,
+                Err(e) => return Err(e),
+            }
         } else {
             run_i64_general(
                 desc,

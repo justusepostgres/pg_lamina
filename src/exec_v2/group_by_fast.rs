@@ -41,11 +41,20 @@ struct RadixNumItem16 {
     s1: i16,
 }
 
+const RADIX_1024: usize = 1024;
+
 #[inline]
 fn hash_k0_k1_bucket(k0: i64, k1: i32) -> usize {
     let mixed = (k0 as u64).wrapping_mul(0x9E3779B97F4A7C15)
         ^ ((k1 as u32 as u64).wrapping_mul(0xBF58476D1CE4E5B9));
     ((mixed ^ (mixed >> 30)).wrapping_mul(0x94D049BB133111EB) >> 56) as usize
+}
+
+#[inline]
+fn hash_k0_k1_bucket_1024(k0: i64, k1: i32) -> usize {
+    let mixed = (k0 as u64).wrapping_mul(0x9E3779B97F4A7C15)
+        ^ ((k1 as u32 as u64).wrapping_mul(0xBF58476D1CE4E5B9));
+    ((mixed ^ (mixed >> 30)).wrapping_mul(0x94D049BB133111EB) >> 54) as usize
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -80,7 +89,7 @@ fn run_u128_radix_inline_num_16(
             let next_ref = &next_chunk;
             handles.push(s.spawn(move || {
                 let mut buckets: Vec<Vec<RadixNumItem16>> =
-                    (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+                    (0..RADIX_1024).map(|_| Vec::new()).collect();
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -138,7 +147,7 @@ fn run_u128_radix_inline_num_16(
                                 let k1 = r1.get_i64(r).unwrap_or(0) as i32;
                                 let s0 = a0.map_or(0, |raw0| raw0.get_i64(r).unwrap_or(0) as i16);
                                 let s1 = a1.map_or(0, |raw1| raw1.get_i64(r).unwrap_or(0) as i16);
-                                buckets[hash_k0_k1_bucket(k0, k1)].push(RadixNumItem16 {
+                                buckets[hash_k0_k1_bucket_1024(k0, k1)].push(RadixNumItem16 {
                                     k0,
                                     k1,
                                     s0,
@@ -171,7 +180,7 @@ fn run_u128_radix_inline_num_16(
         return Err(e);
     }
 
-    let mut per_bucket: Vec<Vec<Vec<RadixNumItem16>>> = (0..NUM_BUCKETS)
+    let mut per_bucket: Vec<Vec<Vec<RadixNumItem16>>> = (0..RADIX_1024)
         .map(|_| Vec::with_capacity(thread_parts.len()))
         .collect();
     for tb in thread_parts {
@@ -187,7 +196,7 @@ fn run_u128_radix_inline_num_16(
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
-    let merge_workers = workers.min(NUM_BUCKETS);
+    let merge_workers = workers.min(RADIX_1024);
 
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(merge_workers);
@@ -198,7 +207,7 @@ fn run_u128_radix_inline_num_16(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= NUM_BUCKETS {
+                    if b >= RADIX_1024 {
                         break;
                     }
                     let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -983,7 +992,22 @@ pub(super) fn detect_regexp_host_agg(
 struct InlineHostAcc {
     count: u64,
     sum_len: u64,
-    min_str: Option<Vec<u8>>,
+    min_off: u32,
+    min_len: u32, // u32::MAX means None
+}
+
+struct HostBucket {
+    ab: ArenaBucket<InlineHostAcc>,
+    min_arena: Vec<u8>,
+}
+
+impl HostBucket {
+    fn new() -> Self {
+        Self {
+            ab: ArenaBucket::new(),
+            min_arena: Vec::new(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1003,7 +1027,18 @@ pub(super) fn run_regexp_host_agg(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let col = plan.col;
 
-    let thread_buckets: Vec<Vec<ArenaBucket<InlineHostAcc>>> = std::thread::scope(|s| {
+    // Fast fuse when filter is simply `col <> ''` (Q28: `WHERE Referer <> ''`), avoiding
+    // double pass + `Selection::Rows` allocation on every granule!
+    let fused_nonempty_filter = matches!(
+        filter,
+        Some(NativePred::Cmp {
+            col: fc,
+            op: crate::exec_v2::plan::CmpOp::Neq,
+            val: KeyValue::Utf8(s),
+        }) if *fc == col && s.is_empty()
+    );
+
+    let thread_buckets: Vec<Vec<HostBucket>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(thread_count);
         for _ in 0..thread_count {
             let parts = &desc.parts;
@@ -1011,8 +1046,8 @@ pub(super) fn run_regexp_host_agg(
             let next_ref = &next_chunk;
             let hs = hasher_state.clone();
             handles.push(s.spawn(move || {
-                let mut buckets: Vec<ArenaBucket<InlineHostAcc>> =
-                    (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                let mut buckets: Vec<HostBucket> =
+                    (0..NUM_BUCKETS).map(|_| HostBucket::new()).collect();
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -1032,9 +1067,11 @@ pub(super) fn run_regexp_host_agg(
                         pool.clear();
                         cur_part = Some(p_idx);
                         ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                        if !fused_nonempty_filter {
+                            if let Some(f) = filter {
+                                split_conjuncts(f, &mut ordered_preds);
+                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                            }
                         }
                     }
                     let res = (|| -> Result<(), String> {
@@ -1061,30 +1098,49 @@ pub(super) fn run_regexp_host_agg(
                                 g,
                                 g_rows,
                             )?;
+                            // Check ASCII once per granule (avoid 8,192 per-row is_ascii scans!).
+                            let granule_all_ascii = !plan.char_len
+                                || match &raw {
+                                    crate::format_v2::raw::RawGranule::Utf8Plain {
+                                        data, ..
+                                    } => data.is_ascii(),
+                                    _ => false,
+                                };
                             let mut step = |r: usize| {
                                 let Some(slice) = raw.get_str_bytes(r) else {
                                     return;
                                 };
+                                if fused_nonempty_filter && slice.is_empty() {
+                                    return;
+                                }
                                 let host = plan.compiled.apply(slice, &mut rx_scratch);
                                 let h = hs.hash_one(host);
-                                let acc =
-                                    buckets[(h >> 56) as usize].get_or_insert_with(h, host, || {
-                                        InlineHostAcc {
-                                            count: 0,
-                                            sum_len: 0,
-                                            min_str: None,
-                                        }
-                                    });
+                                let hb = &mut buckets[(h >> 56) as usize];
+                                let acc = hb.ab.get_or_insert_with(h, host, || InlineHostAcc {
+                                    count: 0,
+                                    sum_len: 0,
+                                    min_off: 0,
+                                    min_len: u32::MAX,
+                                });
                                 acc.count += 1;
-                                acc.sum_len += if plan.char_len {
-                                    crate::exec_v2::utf8_char_len(slice) as u64
-                                } else {
+                                acc.sum_len += if granule_all_ascii {
                                     slice.len() as u64
+                                } else {
+                                    crate::exec_v2::utf8_char_len(slice) as u64
                                 };
-                                if plan.has_min
-                                    && acc.min_str.as_deref().map_or(true, |cur| slice < cur)
-                                {
-                                    acc.min_str = Some(slice.to_vec());
+                                if plan.has_min {
+                                    let replace = if acc.min_len == u32::MAX {
+                                        true
+                                    } else {
+                                        let cur = &hb.min_arena[acc.min_off as usize
+                                            ..(acc.min_off + acc.min_len) as usize];
+                                        slice < cur
+                                    };
+                                    if replace {
+                                        acc.min_off = hb.min_arena.len() as u32;
+                                        acc.min_len = slice.len() as u32;
+                                        hb.min_arena.extend_from_slice(slice);
+                                    }
                                 }
                             };
                             match &sel {
@@ -1113,17 +1169,17 @@ pub(super) fn run_regexp_host_agg(
         return Err(e);
     }
 
-    let mut per_bucket: Vec<Vec<ArenaBucket<InlineHostAcc>>> = (0..NUM_BUCKETS)
+    let mut per_bucket: Vec<Vec<HostBucket>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
         .collect();
     for tb in thread_buckets {
-        for (b, ab) in tb.into_iter().enumerate() {
-            if !ab.table.is_empty() {
-                per_bucket[b].push(ab);
+        for (b, hb) in tb.into_iter().enumerate() {
+            if !hb.ab.table.is_empty() {
+                per_bucket[b].push(hb);
             }
         }
     }
-    let bucket_slots: Vec<Mutex<Option<Vec<ArenaBucket<InlineHostAcc>>>>> = per_bucket
+    let bucket_slots: Vec<Mutex<Option<Vec<HostBucket>>>> = per_bucket
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -1142,34 +1198,46 @@ pub(super) fn run_regexp_host_agg(
                     if b >= NUM_BUCKETS {
                         break;
                     }
-                    let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) else {
+                    let mut hbs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut hbs, |a| a.ab.table.len()) else {
                         continue;
                     };
-                    for ab in abs {
-                        for (h, off, len, acc) in ab.table {
-                            let key = &ab.arena[off as usize..(off + len) as usize];
-                            let dst = merged.get_or_insert_with(h, key, || InlineHostAcc {
+                    for hb in hbs {
+                        for (h, off, len, acc) in hb.ab.table {
+                            let key = &hb.ab.arena[off as usize..(off + len) as usize];
+                            let dst = merged.ab.get_or_insert_with(h, key, || InlineHostAcc {
                                 count: 0,
                                 sum_len: 0,
-                                min_str: None,
+                                min_off: 0,
+                                min_len: u32::MAX,
                             });
                             dst.count += acc.count;
                             dst.sum_len += acc.sum_len;
-                            if let Some(m) = acc.min_str {
-                                if dst.min_str.as_ref().map_or(true, |cur| &m < cur) {
-                                    dst.min_str = Some(m);
+                            if acc.min_len != u32::MAX {
+                                let m = &hb.min_arena
+                                    [acc.min_off as usize..(acc.min_off + acc.min_len) as usize];
+                                let replace = if dst.min_len == u32::MAX {
+                                    true
+                                } else {
+                                    let cur = &merged.min_arena[dst.min_off as usize
+                                        ..(dst.min_off + dst.min_len) as usize];
+                                    m < cur
+                                };
+                                if replace {
+                                    dst.min_off = merged.min_arena.len() as u32;
+                                    dst.min_len = m.len() as u32;
+                                    merged.min_arena.extend_from_slice(m);
                                 }
                             }
                         }
                     }
-                    for (_, off, len, acc) in merged.table {
+                    for (_, off, len, acc) in merged.ab.table {
                         if !passes_having(having, acc.count) {
                             continue;
                         }
                         let host = unsafe {
                             std::str::from_utf8_unchecked(
-                                &merged.arena[off as usize..(off + len) as usize],
+                                &merged.ab.arena[off as usize..(off + len) as usize],
                             )
                         }
                         .to_string();
@@ -1183,13 +1251,18 @@ pub(super) fn run_regexp_host_agg(
                                         AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => {
                                             KeyValue::F64(acc.sum_len as f64 / acc.count as f64)
                                         }
-                                        AggKind::MinCol(_) => match &acc.min_str {
-                                            Some(b) => KeyValue::Utf8(
-                                                unsafe { std::str::from_utf8_unchecked(b) }
-                                                    .to_string(),
-                                            ),
-                                            None => KeyValue::Null,
-                                        },
+                                        AggKind::MinCol(_) => {
+                                            if acc.min_len == u32::MAX {
+                                                KeyValue::Null
+                                            } else {
+                                                let m = &merged.min_arena[acc.min_off as usize
+                                                    ..(acc.min_off + acc.min_len) as usize];
+                                                KeyValue::Utf8(
+                                                    unsafe { std::str::from_utf8_unchecked(m) }
+                                                        .to_string(),
+                                                )
+                                            }
+                                        }
                                         _ => KeyValue::Null,
                                     },
                                 })
@@ -1204,6 +1277,35 @@ pub(super) fn run_regexp_host_agg(
     });
 
     Ok(bucket_rows.into_iter().flatten().collect())
+}
+
+/// Single-pass 128-bit hash over `b` (reads each cache line ONCE instead of twice!).
+#[inline]
+fn fast_hash128(b: &[u8]) -> (u64, u64) {
+    let mut h1 = 0x517cc1b727220a95u64 ^ (b.len() as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    let mut h2 = 0x9e3779b97f4a7c15u64 ^ (b.len() as u64).wrapping_mul(0xBF58476D1CE4E5B9);
+    let mut chunks = b.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h1 = (h1 ^ w).wrapping_mul(0x9E3779B97F4A7C15);
+        h2 = (h2.rotate_left(13) ^ w).wrapping_mul(0xBF58476D1CE4E5B9);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &byte) in rem.iter().enumerate() {
+            tail |= (byte as u64) << (i * 8);
+        }
+        h1 = (h1 ^ tail).wrapping_mul(0x9E3779B97F4A7C15);
+        h2 = (h2.rotate_left(13) ^ tail).wrapping_mul(0xBF58476D1CE4E5B9);
+    }
+    h1 ^= h1 >> 30;
+    h1 = h1.wrapping_mul(0x94D049BB133111EB);
+    h1 ^= h1 >> 31;
+    h2 ^= h2 >> 29;
+    h2 = h2.wrapping_mul(0x9E3779B97F4A7C15);
+    h2 ^= h2 >> 32;
+    (h1, h2)
 }
 
 #[derive(Clone, Copy)]
@@ -1346,9 +1448,7 @@ pub(super) fn run_utf8_count_topk_radix(
                                     empty_cnt += 1;
                                     return;
                                 }
-                                let h1 = hs1_c.hash_one(b);
-                                let h2 = hs2_c.hash_one(b)
-                                    ^ ((b.len() as u64).wrapping_mul(0x9E3779B97F4A7C15));
+                                let (h1, h2) = fast_hash128(b);
                                 buckets[(h1 >> 56) as usize].push(RadixStrItem {
                                     h1,
                                     h2,
@@ -1729,7 +1829,7 @@ pub(super) fn run_i32_distinct_num(
                             let mut step = |r: usize| {
                                 let k = kr.get_i64(r).unwrap_or(0) as i32;
                                 if let Some(dv) = dr.get_i64(r) {
-                                    buckets[hash_i32_bucket(k)].push((k, dv));
+                                    buckets[hash_k0_k1_bucket(dv, k)].push((k, dv));
                                 }
                                 if need_nums {
                                     let acc = nums.entry(k).or_insert_with(InlineNumAcc::default);
@@ -1851,7 +1951,7 @@ pub(super) fn run_i32_distinct_num(
         HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
     for bd in bucket_distincts {
         for (k, dcnt) in bd {
-            distinct_map.insert(k, dcnt);
+            *distinct_map.entry(k).or_insert(0) += dcnt;
         }
     }
 
@@ -2112,4 +2212,254 @@ pub(super) fn run_i64_count_topk_radix(
         ));
     }
     Ok(all_rows)
+}
+
+/// Plan for `Q27`-style `GROUP BY single_i32_col` with `COUNT(*)` + `AVG(length(str_col))`
+/// (or `AVG(octet_length(str_col))`).
+pub(super) struct I32AvgLenPlan {
+    pub(super) key_col: usize,
+    pub(super) str_col: usize,
+    pub(super) char_len: bool,
+}
+
+pub(super) fn detect_i32_avg_len_count(
+    group_keys: &[GroupKeyExpr],
+    aggs: &[AggItem],
+    col_types: &[ColType],
+) -> Option<I32AvgLenPlan> {
+    if group_keys.len() != 1 {
+        return None;
+    }
+    let GroupKeyExpr::Col(key_col) = group_keys[0] else {
+        return None;
+    };
+    if !matches!(
+        col_types[key_col],
+        ColType::I16 | ColType::I32 | ColType::Date32
+    ) {
+        return None;
+    }
+    let mut str_col: Option<(usize, bool)> = None;
+    for a in aggs {
+        match a.kind {
+            AggKind::CountStar => {}
+            AggKind::AvgOctetLength(c) => {
+                if let Some(prev) = str_col {
+                    if prev != (c, false) {
+                        return None;
+                    }
+                } else {
+                    str_col = Some((c, false));
+                }
+            }
+            AggKind::AvgCharLength(c) => {
+                if let Some(prev) = str_col {
+                    if prev != (c, true) {
+                        return None;
+                    }
+                } else {
+                    str_col = Some((c, true));
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (sc, char_len) = str_col?;
+    Some(I32AvgLenPlan {
+        key_col,
+        str_col: sc,
+        char_len,
+    })
+}
+
+/// Inline zero-`Vec<AggSlot>` + fused `str_col <> ''` + granule-level `data.is_ascii()` fast path
+/// for `Q27` (`SELECT CounterID, AVG(length(URL)), COUNT(*) FROM hits WHERE URL <> '' GROUP BY CounterID`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_i32_avg_len_count(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    plan: &I32AvgLenPlan,
+    aggs: &[AggItem],
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    workers: usize,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    let any_key_nulls = desc
+        .parts
+        .iter()
+        .any(|p| p.meta().columns[plan.key_col].has_nulls);
+    if any_key_nulls {
+        return Err("FALLBACK_NULLS".into());
+    }
+
+    let key_col = plan.key_col;
+    let str_col = plan.str_col;
+    let fused_nonempty_filter = matches!(
+        filter,
+        Some(NativePred::Cmp {
+            col: fc,
+            op: crate::exec_v2::plan::CmpOp::Neq,
+            val: KeyValue::Utf8(s),
+        }) if *fc == str_col && s.is_empty()
+    );
+
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let cols_pair = [key_col, str_col];
+    let num_schema_cols = col_types.len();
+
+    // Per-thread HashMap<i32, (u64 count, u64 sum_len, u64 non_null_str_cnt)>
+    let thread_maps: Vec<HashMap<i32, (u64, u64, u64), RandomState>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let parts = &desc.parts;
+            let err_ref = &first_err;
+            let next_ref = &next_chunk;
+            handles.push(s.spawn(move || {
+                let mut map: HashMap<i32, (u64, u64, u64), RandomState> =
+                    HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if !fused_nonempty_filter {
+                            if let Some(f) = filter {
+                                split_conjuncts(f, &mut ordered_preds);
+                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                            }
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let decoded =
+                                pool.load_and_decode(part, &cols_pair, g, g_rows, num_schema_cols)?;
+                            let kr = decoded[key_col].as_ref().unwrap();
+                            let sr = decoded[str_col].as_ref().unwrap();
+                            let granule_all_ascii = !plan.char_len
+                                || match sr {
+                                    crate::format_v2::raw::RawGranule::Utf8Plain {
+                                        data, ..
+                                    } => data.is_ascii(),
+                                    _ => false,
+                                };
+                            let mut step = |r: usize| {
+                                let Some(sb) = sr.get_str_bytes(r) else {
+                                    if !fused_nonempty_filter {
+                                        let k = kr.get_i64(r).unwrap_or(0) as i32;
+                                        map.entry(k).or_insert((0, 0, 0)).0 += 1;
+                                    }
+                                    return;
+                                };
+                                if fused_nonempty_filter && sb.is_empty() {
+                                    return;
+                                }
+                                let k = kr.get_i64(r).unwrap_or(0) as i32;
+                                let len = if granule_all_ascii {
+                                    sb.len() as u64
+                                } else {
+                                    crate::exec_v2::utf8_char_len(sb) as u64
+                                };
+                                let e = map.entry(k).or_insert((0, 0, 0));
+                                e.0 += 1;
+                                e.1 += len;
+                                e.2 += 1;
+                            };
+                            match &sel {
+                                Selection::All => (0..g_rows).for_each(&mut step),
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::None => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                map
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut thread_maps = thread_maps;
+    let Some(mut merged) = take_largest(&mut thread_maps, |m| m.len()) else {
+        return Ok(Vec::new());
+    };
+    for hm in thread_maps {
+        for (k, (c, sl, sc)) in hm {
+            let e = merged.entry(k).or_insert((0, 0, 0));
+            e.0 += c;
+            e.1 += sl;
+            e.2 += sc;
+        }
+    }
+
+    let mut rows_out = Vec::new();
+    for (k, (cnt, sum_len, str_cnt)) in merged {
+        if !passes_having(having, cnt) {
+            continue;
+        }
+        let key_kv = i64_to_typed_kv(Some(k as i64), col_types[key_col], 0);
+        rows_out.push(
+            outputs
+                .iter()
+                .map(|o| match o.item_ref {
+                    GroupOutputRef::Key(_) => key_kv.clone(),
+                    GroupOutputRef::Agg(ai) => match aggs[ai].kind {
+                        AggKind::CountStar => KeyValue::I64(cnt as i64),
+                        AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => {
+                            if str_cnt == 0 {
+                                KeyValue::Null
+                            } else {
+                                KeyValue::F64(sum_len as f64 / str_cnt as f64)
+                            }
+                        }
+                        _ => KeyValue::Null,
+                    },
+                })
+                .collect(),
+        );
+    }
+    Ok(rows_out)
 }
