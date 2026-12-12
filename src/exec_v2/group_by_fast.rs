@@ -43,6 +43,54 @@ struct RadixNumItem16 {
 
 const RADIX_1024: usize = 1024;
 
+/// 2-cycle multiply-xor-shift hasher for Pass-2 integer `HashMap`s (`Q15, Q16, Q18, Q30–Q32`).
+#[derive(Default, Clone, Copy)]
+struct FastIntBuildHasher;
+
+#[derive(Default)]
+struct FastIntHasher(u64);
+
+impl std::hash::BuildHasher for FastIntBuildHasher {
+    type Hasher = FastIntHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIntHasher(0x517cc1b727220a95)
+    }
+}
+
+impl std::hash::Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0x94D049BB133111EB);
+        h ^ (h >> 31)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks_exact(8) {
+            self.write_u64(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9E3779B97F4A7C15);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u32 as u64);
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+}
+
 #[inline]
 fn hash_k0_k1_bucket(k0: i64, k1: i32) -> usize {
     let mixed = (k0 as u64).wrapping_mul(0x9E3779B97F4A7C15)
@@ -81,13 +129,12 @@ fn run_u128_radix_inline_num_16(
     let has_s0 = slot0_col.is_some();
     let has_s1 = slot1_col.is_some();
 
-    let thread_parts: Vec<Vec<Vec<RadixNumItem16>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_parts: Vec<Vec<Vec<RadixNumItem16>>> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
-            handles.push(s.spawn(move || {
+            {
                 let mut buckets: Vec<Vec<RadixNumItem16>> =
                     (0..RADIX_1024).map(|_| Vec::new()).collect();
                 let mut cur_part: Option<usize> = None;
@@ -171,10 +218,8 @@ fn run_u128_radix_inline_num_16(
                     }
                 }
                 buckets
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
@@ -198,12 +243,11 @@ fn run_u128_radix_inline_num_16(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(RADIX_1024);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
-            handles.push(s.spawn(move || {
+            {
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -215,10 +259,10 @@ fn run_u128_radix_inline_num_16(
                     if total_items == 0 {
                         continue;
                     }
-                    let mut map: HashMap<(i64, i32), InlineNumAcc, RandomState> =
+                    let mut map: HashMap<(i64, i32), InlineNumAcc, FastIntBuildHasher> =
                         HashMap::with_capacity_and_hasher(
                             total_items.min(1 << 20),
-                            RandomState::with_seeds(1, 2, 3, 4),
+                            FastIntBuildHasher,
                         );
                     for v in vecs {
                         for it in v {
@@ -277,10 +321,8 @@ fn run_u128_radix_inline_num_16(
                     }
                 }
                 rows_out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     Ok(bucket_rows.into_iter().flatten().collect())
 }
@@ -342,13 +384,12 @@ pub(super) fn run_u128_radix_inline_num(
     let slot1_col = plan.num_slots.get(1).map(|&(c, _)| c);
 
     // Pass 1: Parallel radix scatter into 256 partition buffers per thread.
-    let thread_parts: Vec<Vec<Vec<RadixNumItem>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_parts: Vec<Vec<Vec<RadixNumItem>>> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
-            handles.push(s.spawn(move || {
+            {
                 let mut buckets: Vec<Vec<RadixNumItem>> =
                     (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
                 let mut cur_part: Option<usize> = None;
@@ -446,10 +487,8 @@ pub(super) fn run_u128_radix_inline_num(
                     }
                 }
                 buckets
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
@@ -474,12 +513,11 @@ pub(super) fn run_u128_radix_inline_num(
     let merge_workers = workers.min(NUM_BUCKETS);
 
     // Pass 2: Parallel single-map pre-sized aggregation per bucket (0 rehashes, 0 merge copy!).
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
-            handles.push(s.spawn(move || {
+            {
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -549,10 +587,8 @@ pub(super) fn run_u128_radix_inline_num(
                     }
                 }
                 rows_out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     Ok(bucket_rows.into_iter().flatten().collect())
 }
@@ -641,112 +677,103 @@ fn run_i64_plus_str_count(
         nonempty_buckets: Vec<ArenaBucket<u32>>,
     }
 
-    let thread_res: Vec<ThreadSplit64> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
-            let parts = &desc.parts;
-            let err_ref = &first_err;
-            let next_ref = &next_chunk;
-            let hs = hasher_state.clone();
-            handles.push(s.spawn(move || {
-                let mut empty_buckets: Vec<Vec<i64>> =
-                    (0..RADIX_1024).map(|_| Vec::new()).collect();
-                let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                    (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
-                let mut cur_part: Option<usize> = None;
-                let mut pool = PartCursorPool::new();
-                let mut ordered_preds: Vec<&NativePred> = Vec::new();
-                let mut key_buf = Vec::with_capacity(128);
+    let thread_res: Vec<ThreadSplit64> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
+        let parts = &desc.parts;
+        let err_ref = &first_err;
+        let next_ref = &next_chunk;
+        let hs = hasher_state.clone();
+        {
+            let mut empty_buckets: Vec<Vec<i64>> = (0..RADIX_1024).map(|_| Vec::new()).collect();
+            let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
+                (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+            let mut cur_part: Option<usize> = None;
+            let mut pool = PartCursorPool::new();
+            let mut ordered_preds: Vec<&NativePred> = Vec::new();
+            let mut key_buf = Vec::with_capacity(128);
 
-                loop {
-                    if err_ref.lock().unwrap().is_some() {
-                        break;
+            loop {
+                if err_ref.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if idx >= chunks.len() {
+                    break;
+                }
+                let (p_idx, ref granules) = chunks[idx];
+                let part = &parts[p_idx];
+                if cur_part != Some(p_idx) {
+                    pool.clear();
+                    cur_part = Some(p_idx);
+                    ordered_preds.clear();
+                    if let Some(f) = filter {
+                        split_conjuncts(f, &mut ordered_preds);
+                        ordered_preds.sort_by_key(|p| pred_cost(p, part));
                     }
-                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if idx >= chunks.len() {
-                        break;
-                    }
-                    let (p_idx, ref granules) = chunks[idx];
-                    let part = &parts[p_idx];
-                    if cur_part != Some(p_idx) {
-                        pool.clear();
-                        cur_part = Some(p_idx);
-                        ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                        }
-                    }
-                    let res = (|| -> Result<(), String> {
-                        for &g in granules {
-                            let g_rows = part.meta().granule_row_count(g);
-                            let sel = if ordered_preds.is_empty() {
-                                Selection::All
-                            } else {
-                                eval_conjuncts_on_granule(
-                                    part,
-                                    &mut pool.cursors,
-                                    g,
-                                    g_rows,
-                                    &ordered_preds,
-                                )?
-                            };
-                            if sel.is_empty() {
-                                continue;
-                            }
-                            let decoded = pool.load_and_decode(
+                }
+                let res = (|| -> Result<(), String> {
+                    for &g in granules {
+                        let g_rows = part.meta().granule_row_count(g);
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
                                 part,
-                                needed_cols,
+                                &mut pool.cursors,
                                 g,
                                 g_rows,
-                                num_schema_cols,
-                            )?;
-                            let s_raw = decoded[plan.str_col].as_ref().unwrap();
-                            let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
-                            let mut step =
-                                |r: usize| {
-                                    let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
-                                    if i0_spec.2 {
-                                        v0 = v0.div_euclid(60_000_000).rem_euclid(60);
-                                    }
-                                    let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
-                                    if sb.is_empty() {
-                                        let b = (((v0 as u64).wrapping_mul(0x9E3779B97F4A7C15))
-                                            >> 54)
-                                            as usize;
-                                        empty_buckets[b].push(v0);
-                                    } else {
-                                        key_buf.clear();
-                                        key_buf.extend_from_slice(&v0.to_le_bytes());
-                                        key_buf.extend_from_slice(sb);
-                                        let h = hs.hash_one(key_buf.as_slice());
-                                        *nonempty_buckets[(h >> 56) as usize]
-                                            .get_or_insert_with(h, &key_buf, || 0u32) += 1;
-                                    }
-                                };
-                            match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
-                                Selection::None => {}
+                                &ordered_preds,
+                            )?
+                        };
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        let decoded =
+                            pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+                        let s_raw = decoded[plan.str_col].as_ref().unwrap();
+                        let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
+                        let mut step = |r: usize| {
+                            let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                            if i0_spec.2 {
+                                v0 = v0.div_euclid(60_000_000).rem_euclid(60);
                             }
+                            let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
+                            if sb.is_empty() {
+                                let b =
+                                    (((v0 as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 54) as usize;
+                                empty_buckets[b].push(v0);
+                            } else {
+                                key_buf.clear();
+                                key_buf.extend_from_slice(&v0.to_le_bytes());
+                                key_buf.extend_from_slice(sb);
+                                let h = hs.hash_one(key_buf.as_slice());
+                                *nonempty_buckets[(h >> 56) as usize].get_or_insert_with(
+                                    h,
+                                    &key_buf,
+                                    || 0u32,
+                                ) += 1;
+                            }
+                        };
+                        match &sel {
+                            Selection::All => (0..g_rows).for_each(&mut step),
+                            Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                            Selection::None => {}
                         }
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        let mut eg = err_ref.lock().unwrap();
-                        if eg.is_none() {
-                            *eg = Some(e);
-                        }
-                        break;
                     }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let mut eg = err_ref.lock().unwrap();
+                    if eg.is_none() {
+                        *eg = Some(e);
+                    }
+                    break;
                 }
-                ThreadSplit64 {
-                    empty_buckets,
-                    nonempty_buckets,
-                }
-            }));
+            }
+            ThreadSplit64 {
+                empty_buckets,
+                nonempty_buckets,
+            }
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     if let Some(e) = first_err.into_inner().unwrap() {
@@ -801,15 +828,14 @@ fn run_i64_plus_str_count(
     let next_e = AtomicUsize::new(0);
     let next_n = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let es_ref = &empty_slots;
             let ns_ref = &nonempty_slots;
             let ne_ref = &next_e;
             let nn_ref = &next_n;
             let emit_ref = &emit_row;
-            handles.push(s.spawn(move || {
+            {
                 let mut rows_out = Vec::new();
                 loop {
                     let b = ne_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -819,10 +845,10 @@ fn run_i64_plus_str_count(
                     let evecs = es_ref[b].lock().unwrap().take().unwrap_or_default();
                     let total_e: usize = evecs.iter().map(|v| v.len()).sum();
                     if total_e > 0 {
-                        let mut merged: HashMap<i64, u32, RandomState> =
+                        let mut merged: HashMap<i64, u32, FastIntBuildHasher> =
                             HashMap::with_capacity_and_hasher(
                                 (total_e / 2).max(64),
-                                RandomState::with_seeds(1, 2, 3, 4),
+                                FastIntBuildHasher,
                             );
                         for v in evecs {
                             for x in v {
@@ -909,10 +935,8 @@ fn run_i64_plus_str_count(
                     }
                 }
                 rows_out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     Ok(bucket_rows.into_iter().flatten().collect())
 }
@@ -974,125 +998,117 @@ pub(super) fn run_int_plus_str_count(
         nonempty_buckets: Vec<ArenaBucket<u32>>,
     }
 
-    let thread_res: Vec<ThreadSplit> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
-            let parts = &desc.parts;
-            let err_ref = &first_err;
-            let next_ref = &next_chunk;
-            let hs = hasher_state.clone();
-            handles.push(s.spawn(move || {
-                let mut empty_buckets: Vec<Vec<u128>> =
-                    (0..RADIX_1024).map(|_| Vec::new()).collect();
-                let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                    (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
-                let mut cur_part: Option<usize> = None;
-                let mut pool = PartCursorPool::new();
-                let mut ordered_preds: Vec<&NativePred> = Vec::new();
-                let mut key_buf = Vec::with_capacity(128);
+    let thread_res: Vec<ThreadSplit> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
+        let parts = &desc.parts;
+        let err_ref = &first_err;
+        let next_ref = &next_chunk;
+        let hs = hasher_state.clone();
+        {
+            let mut empty_buckets: Vec<Vec<u128>> = (0..RADIX_1024).map(|_| Vec::new()).collect();
+            let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
+                (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+            let mut cur_part: Option<usize> = None;
+            let mut pool = PartCursorPool::new();
+            let mut ordered_preds: Vec<&NativePred> = Vec::new();
+            let mut key_buf = Vec::with_capacity(128);
 
-                loop {
-                    if err_ref.lock().unwrap().is_some() {
-                        break;
+            loop {
+                if err_ref.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if idx >= chunks.len() {
+                    break;
+                }
+                let (p_idx, ref granules) = chunks[idx];
+                let part = &parts[p_idx];
+                if cur_part != Some(p_idx) {
+                    pool.clear();
+                    cur_part = Some(p_idx);
+                    ordered_preds.clear();
+                    if let Some(f) = filter {
+                        split_conjuncts(f, &mut ordered_preds);
+                        ordered_preds.sort_by_key(|p| pred_cost(p, part));
                     }
-                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if idx >= chunks.len() {
-                        break;
-                    }
-                    let (p_idx, ref granules) = chunks[idx];
-                    let part = &parts[p_idx];
-                    if cur_part != Some(p_idx) {
-                        pool.clear();
-                        cur_part = Some(p_idx);
-                        ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                        }
-                    }
-                    let res = (|| -> Result<(), String> {
-                        for &g in granules {
-                            let g_rows = part.meta().granule_row_count(g);
-                            let sel = if ordered_preds.is_empty() {
-                                Selection::All
-                            } else {
-                                eval_conjuncts_on_granule(
-                                    part,
-                                    &mut pool.cursors,
-                                    g,
-                                    g_rows,
-                                    &ordered_preds,
-                                )?
-                            };
-                            if sel.is_empty() {
-                                continue;
-                            }
-                            let decoded = pool.load_and_decode(
+                }
+                let res = (|| -> Result<(), String> {
+                    for &g in granules {
+                        let g_rows = part.meta().granule_row_count(g);
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
                                 part,
-                                needed_cols,
+                                &mut pool.cursors,
                                 g,
                                 g_rows,
-                                num_schema_cols,
-                            )?;
-                            let s_raw = decoded[plan.str_col].as_ref().unwrap();
-                            let i0_spec = plan.int_keys[0];
-                            let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
-                            let i1_spec = plan.int_keys.get(1).copied();
-                            let i1_raw = i1_spec.map(|(_, c, _)| decoded[c].as_ref().unwrap());
+                                &ordered_preds,
+                            )?
+                        };
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        let decoded =
+                            pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+                        let s_raw = decoded[plan.str_col].as_ref().unwrap();
+                        let i0_spec = plan.int_keys[0];
+                        let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
+                        let i1_spec = plan.int_keys.get(1).copied();
+                        let i1_raw = i1_spec.map(|(_, c, _)| decoded[c].as_ref().unwrap());
 
-                            let mut step =
-                                |r: usize| {
-                                    let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
-                                    if i0_spec.2 {
-                                        v0 = v0.div_euclid(60_000_000).rem_euclid(60);
-                                    }
-                                    let v1 = match (i1_spec, i1_raw) {
-                                        (Some((_, _, is_min)), Some(raw1)) => {
-                                            let x = raw1.get_i64(r).unwrap_or(0);
-                                            if is_min {
-                                                x.div_euclid(60_000_000).rem_euclid(60)
-                                            } else {
-                                                x
-                                            }
-                                        }
-                                        _ => 0,
-                                    };
-                                    let packed = ((v0 as u64 as u128) << 64) | (v1 as u64 as u128);
-                                    let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
-                                    if sb.is_empty() {
-                                        empty_buckets[hash_u128_bucket_1024(packed)].push(packed);
-                                    } else {
-                                        key_buf.clear();
-                                        key_buf.extend_from_slice(&packed.to_le_bytes());
-                                        key_buf.extend_from_slice(sb);
-                                        let h = hs.hash_one(key_buf.as_slice());
-                                        *nonempty_buckets[(h >> 56) as usize]
-                                            .get_or_insert_with(h, &key_buf, || 0u32) += 1;
-                                    }
-                                };
-                            match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
-                                Selection::None => {}
+                        let mut step = |r: usize| {
+                            let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                            if i0_spec.2 {
+                                v0 = v0.div_euclid(60_000_000).rem_euclid(60);
                             }
+                            let v1 = match (i1_spec, i1_raw) {
+                                (Some((_, _, is_min)), Some(raw1)) => {
+                                    let x = raw1.get_i64(r).unwrap_or(0);
+                                    if is_min {
+                                        x.div_euclid(60_000_000).rem_euclid(60)
+                                    } else {
+                                        x
+                                    }
+                                }
+                                _ => 0,
+                            };
+                            let packed = ((v0 as u64 as u128) << 64) | (v1 as u64 as u128);
+                            let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
+                            if sb.is_empty() {
+                                empty_buckets[hash_u128_bucket_1024(packed)].push(packed);
+                            } else {
+                                key_buf.clear();
+                                key_buf.extend_from_slice(&packed.to_le_bytes());
+                                key_buf.extend_from_slice(sb);
+                                let h = hs.hash_one(key_buf.as_slice());
+                                *nonempty_buckets[(h >> 56) as usize].get_or_insert_with(
+                                    h,
+                                    &key_buf,
+                                    || 0u32,
+                                ) += 1;
+                            }
+                        };
+                        match &sel {
+                            Selection::All => (0..g_rows).for_each(&mut step),
+                            Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                            Selection::None => {}
                         }
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        let mut eg = err_ref.lock().unwrap();
-                        if eg.is_none() {
-                            *eg = Some(e);
-                        }
-                        break;
                     }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let mut eg = err_ref.lock().unwrap();
+                    if eg.is_none() {
+                        *eg = Some(e);
+                    }
+                    break;
                 }
-                ThreadSplit {
-                    empty_buckets,
-                    nonempty_buckets,
-                }
-            }));
+            }
+            ThreadSplit {
+                empty_buckets,
+                nonempty_buckets,
+            }
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     if let Some(e) = first_err.into_inner().unwrap() {
@@ -1156,15 +1172,14 @@ pub(super) fn run_int_plus_str_count(
     let next_e = AtomicUsize::new(0);
     let next_n = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let es_ref = &empty_slots;
             let ns_ref = &nonempty_slots;
             let ne_ref = &next_e;
             let nn_ref = &next_n;
             let emit_ref = &emit_row;
-            handles.push(s.spawn(move || {
+            {
                 let mut rows_out = Vec::new();
                 loop {
                     let b = ne_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -1175,10 +1190,10 @@ pub(super) fn run_int_plus_str_count(
                     let evecs = es_ref[b].lock().unwrap().take().unwrap_or_default();
                     let total_e: usize = evecs.iter().map(|v| v.len()).sum();
                     if total_e > 0 {
-                        let mut merged: HashMap<u128, u32, RandomState> =
+                        let mut merged: HashMap<u128, u32, FastIntBuildHasher> =
                             HashMap::with_capacity_and_hasher(
                                 (total_e / 2).max(64),
-                                RandomState::with_seeds(1, 2, 3, 4),
+                                FastIntBuildHasher,
                             );
                         for v in evecs {
                             for packed in v {
@@ -1268,10 +1283,8 @@ pub(super) fn run_int_plus_str_count(
                     }
                 }
                 rows_out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     Ok(bucket_rows.into_iter().flatten().collect())
 }
@@ -1373,14 +1386,13 @@ pub(super) fn run_regexp_host_agg(
         }) if *fc == col && s.is_empty()
     );
 
-    let thread_buckets: Vec<Vec<HostBucket>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_buckets: Vec<Vec<HostBucket>> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
             let hs = hasher_state.clone();
-            handles.push(s.spawn(move || {
+            {
                 let mut buckets: Vec<HostBucket> =
                     (0..NUM_BUCKETS).map(|_| HostBucket::new()).collect();
                 let mut cur_part: Option<usize> = None;
@@ -1495,10 +1507,8 @@ pub(super) fn run_regexp_host_agg(
                     }
                 }
                 buckets
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
@@ -1521,12 +1531,11 @@ pub(super) fn run_regexp_host_agg(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
-            handles.push(s.spawn(move || {
+            {
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -1606,10 +1615,8 @@ pub(super) fn run_regexp_host_agg(
                     }
                 }
                 rows_out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     Ok(bucket_rows.into_iter().flatten().collect())
 }
@@ -1710,15 +1717,14 @@ pub(super) fn run_utf8_count_topk_radix(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
     // Pass 1: parallel scatter into 256 flat Vecs (zero hash probes, zero string copies).
-    let thread_scatters: Vec<(Vec<Vec<RadixStrItem>>, u64, u64)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_scatters: Vec<(Vec<Vec<RadixStrItem>>, u64, u64)> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
             let hs1_c = hs1.clone();
             let hs2_c = hs2.clone();
-            handles.push(s.spawn(move || {
+            {
                 let mut buckets: Vec<Vec<RadixStrItem>> =
                     (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
                 let mut empty_cnt = 0u64;
@@ -1805,10 +1811,8 @@ pub(super) fn run_utf8_count_topk_radix(
                     }
                 }
                 (buckets, empty_cnt, null_cnt)
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
@@ -1836,12 +1840,11 @@ pub(super) fn run_utf8_count_topk_radix(
     let merge_workers = workers.min(NUM_BUCKETS);
 
     // Pass 2: each thread processes buckets in parallel with a single L3-resident HashMap.
-    let bucket_winners: Vec<Vec<(u64, u64)>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_winners: Vec<Vec<(u64, u64)>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
-            handles.push(s.spawn(move || {
+            {
                 let mut local_top: BinaryHeap<Reverse<(u64, u64)>> =
                     BinaryHeap::with_capacity(k + 1);
                 loop {
@@ -1882,10 +1885,8 @@ pub(super) fn run_utf8_count_topk_radix(
                     }
                 }
                 local_top.into_iter().map(|Reverse(x)| x).collect()
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     // Global top-K merge (keep a small margin k + 4 for deterministic tie-breaking).
     let keep = k.saturating_add(4);
@@ -2096,111 +2097,101 @@ pub(super) fn run_i32_distinct_num(
     let thread_res: Vec<(
         Vec<Vec<(i32, i64)>>,
         HashMap<i32, InlineNumAcc, RandomState>,
-    )> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
-            let parts = &desc.parts;
-            let err_ref = &first_err;
-            let next_ref = &next_chunk;
-            handles.push(s.spawn(move || {
-                let mut buckets: Vec<Vec<(i32, i64)>> =
-                    (0..RADIX_1024).map(|_| Vec::new()).collect();
-                let mut nums: HashMap<i32, InlineNumAcc, RandomState> =
-                    HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
-                let mut cur_part: Option<usize> = None;
-                let mut pool = PartCursorPool::new();
-                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+    )> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
+        let parts = &desc.parts;
+        let err_ref = &first_err;
+        let next_ref = &next_chunk;
+        {
+            let mut buckets: Vec<Vec<(i32, i64)>> = (0..RADIX_1024).map(|_| Vec::new()).collect();
+            let mut nums: HashMap<i32, InlineNumAcc, RandomState> =
+                HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
+            let mut cur_part: Option<usize> = None;
+            let mut pool = PartCursorPool::new();
+            let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
-                loop {
-                    if err_ref.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if idx >= chunks.len() {
-                        break;
-                    }
-                    let (p_idx, ref granules) = chunks[idx];
-                    let part = &parts[p_idx];
-                    if cur_part != Some(p_idx) {
-                        pool.clear();
-                        cur_part = Some(p_idx);
-                        ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                        }
-                    }
-                    let res = (|| -> Result<(), String> {
-                        for &g in granules {
-                            let g_rows = part.meta().granule_row_count(g);
-                            let sel = if ordered_preds.is_empty() {
-                                Selection::All
-                            } else {
-                                eval_conjuncts_on_granule(
-                                    part,
-                                    &mut pool.cursors,
-                                    g,
-                                    g_rows,
-                                    &ordered_preds,
-                                )?
-                            };
-                            if sel.is_empty() {
-                                continue;
-                            }
-                            let decoded = pool.load_and_decode(
-                                part,
-                                needed_cols,
-                                g,
-                                g_rows,
-                                num_schema_cols,
-                            )?;
-                            let kr = decoded[key_col].as_ref().unwrap();
-                            let dr = decoded[dist_col].as_ref().unwrap();
-                            let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
-                            let a1 = slot1_col.map(|c| decoded[c].as_ref().unwrap());
-
-                            let mut step = |r: usize| {
-                                let k = kr.get_i64(r).unwrap_or(0) as i32;
-                                if let Some(dv) = dr.get_i64(r) {
-                                    buckets[hash_k0_k1_bucket_1024(dv, k)].push((k, dv));
-                                }
-                                if need_nums {
-                                    let acc = nums.entry(k).or_insert_with(InlineNumAcc::default);
-                                    acc.count += 1;
-                                    if let Some(raw0) = a0 {
-                                        if let Some(x) = raw0.get_i64(r) {
-                                            acc.s0 += x;
-                                            acc.c0 += 1;
-                                        }
-                                    }
-                                    if let Some(raw1) = a1 {
-                                        if let Some(x) = raw1.get_i64(r) {
-                                            acc.s1 += x;
-                                            acc.c1 += 1;
-                                        }
-                                    }
-                                }
-                            };
-                            match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
-                                Selection::None => {}
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        let mut eg = err_ref.lock().unwrap();
-                        if eg.is_none() {
-                            *eg = Some(e);
-                        }
-                        break;
+            loop {
+                if err_ref.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if idx >= chunks.len() {
+                    break;
+                }
+                let (p_idx, ref granules) = chunks[idx];
+                let part = &parts[p_idx];
+                if cur_part != Some(p_idx) {
+                    pool.clear();
+                    cur_part = Some(p_idx);
+                    ordered_preds.clear();
+                    if let Some(f) = filter {
+                        split_conjuncts(f, &mut ordered_preds);
+                        ordered_preds.sort_by_key(|p| pred_cost(p, part));
                     }
                 }
-                (buckets, nums)
-            }));
+                let res = (|| -> Result<(), String> {
+                    for &g in granules {
+                        let g_rows = part.meta().granule_row_count(g);
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
+                                part,
+                                &mut pool.cursors,
+                                g,
+                                g_rows,
+                                &ordered_preds,
+                            )?
+                        };
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        let decoded =
+                            pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+                        let kr = decoded[key_col].as_ref().unwrap();
+                        let dr = decoded[dist_col].as_ref().unwrap();
+                        let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
+                        let a1 = slot1_col.map(|c| decoded[c].as_ref().unwrap());
+
+                        let mut step = |r: usize| {
+                            let k = kr.get_i64(r).unwrap_or(0) as i32;
+                            if let Some(dv) = dr.get_i64(r) {
+                                buckets[hash_k0_k1_bucket_1024(dv, k)].push((k, dv));
+                            }
+                            if need_nums {
+                                let acc = nums.entry(k).or_insert_with(InlineNumAcc::default);
+                                acc.count += 1;
+                                if let Some(raw0) = a0 {
+                                    if let Some(x) = raw0.get_i64(r) {
+                                        acc.s0 += x;
+                                        acc.c0 += 1;
+                                    }
+                                }
+                                if let Some(raw1) = a1 {
+                                    if let Some(x) = raw1.get_i64(r) {
+                                        acc.s1 += x;
+                                        acc.c1 += 1;
+                                    }
+                                }
+                            }
+                        };
+                        match &sel {
+                            Selection::All => (0..g_rows).for_each(&mut step),
+                            Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                            Selection::None => {}
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let mut eg = err_ref.lock().unwrap();
+                    if eg.is_none() {
+                        *eg = Some(e);
+                    }
+                    break;
+                }
+            }
+            (buckets, nums)
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     if let Some(e) = first_err.into_inner().unwrap() {
@@ -2236,12 +2227,11 @@ pub(super) fn run_i32_distinct_num(
     let merge_workers = workers.min(RADIX_1024);
 
     // Pass 2: sort-dedup each L3-resident bucket in parallel (zero hash tables!).
-    let bucket_distincts: Vec<Vec<(i32, u64)>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_distincts: Vec<Vec<(i32, u64)>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
-            handles.push(s.spawn(move || {
+            {
                 let mut out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -2275,10 +2265,8 @@ pub(super) fn run_i32_distinct_num(
                     }
                 }
                 out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     let mut distinct_map: HashMap<i32, u64, RandomState> =
         HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
@@ -2366,13 +2354,12 @@ pub(super) fn run_i64_count_topk_radix(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
-    let thread_scatters: Vec<(Vec<Vec<i64>>, u64)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_scatters: Vec<(Vec<Vec<i64>>, u64)> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
-            handles.push(s.spawn(move || {
+            {
                 let mut buckets: Vec<Vec<i64>> = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
                 let mut null_cnt = 0u64;
                 let mut cur_part: Option<usize> = None;
@@ -2451,10 +2438,8 @@ pub(super) fn run_i64_count_topk_radix(
                     }
                 }
                 (buckets, null_cnt)
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
@@ -2479,12 +2464,11 @@ pub(super) fn run_i64_count_topk_radix(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(merge_workers);
-        for _ in 0..merge_workers {
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
-            handles.push(s.spawn(move || {
+            {
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -2533,10 +2517,8 @@ pub(super) fn run_i64_count_topk_radix(
                     }
                 }
                 rows_out
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     let mut all_rows: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
     if total_null > 0 && passes_having(having, total_null) {
@@ -2652,13 +2634,12 @@ pub(super) fn run_i32_avg_len_count(
         let next_s1 = AtomicUsize::new(0);
         let s1_threads = workers.min(chunks.len().max(1));
         let s1_err: Mutex<Option<String>> = Mutex::new(None);
-        let s1_maps: Vec<HashMap<i32, u64, RandomState>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(s1_threads);
-            for _ in 0..s1_threads {
+        let s1_maps: Vec<HashMap<i32, u64, RandomState>> =
+            crate::exec_v2::pool::run_parallel(s1_threads, |_| {
                 let parts = &desc.parts;
                 let err_ref = &s1_err;
                 let next_ref = &next_s1;
-                handles.push(s.spawn(move || {
+                {
                     let mut counts: HashMap<i32, u64, RandomState> =
                         HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
                     let mut cur_part: Option<usize> = None;
@@ -2715,10 +2696,8 @@ pub(super) fn run_i32_avg_len_count(
                         }
                     }
                     counts
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+                }
+            });
         if let Some(e) = s1_err.into_inner().unwrap() {
             return Err(e);
         }
@@ -2788,13 +2767,12 @@ pub(super) fn run_i32_avg_len_count(
     let num_schema_cols = col_types.len();
 
     // Per-thread HashMap<i32, (u64 count, u64 sum_len, u64 non_null_str_cnt)>
-    let thread_maps: Vec<HashMap<i32, (u64, u64, u64), RandomState>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_maps: Vec<HashMap<i32, (u64, u64, u64), RandomState>> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
-            handles.push(s.spawn(move || {
+            {
                 let mut map: HashMap<i32, (u64, u64, u64), RandomState> =
                     HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4));
                 let mut cur_part: Option<usize> = None;
@@ -2894,10 +2872,8 @@ pub(super) fn run_i32_avg_len_count(
                     }
                 }
                 map
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);

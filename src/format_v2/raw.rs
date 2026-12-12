@@ -4,6 +4,7 @@
 //! (`RawColumnGranule`), avoiding Arrow `RecordBatch` allocation and UTF-8 revalidation.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     os::unix::fs::FileExt,
@@ -18,6 +19,12 @@ use crate::format_v2::{
     reader::{PartReader, StringDictionary},
     ColEncoding, ColType, CompressionCodec, MarkEntry,
 };
+
+thread_local! {
+    /// Persistent per-worker-thread `ZSTD_DCtx` (allocated once per persistent rayon thread
+    /// for the lifetime of the bgworker — zero `ZSTD_DCtx` mallocs/frees across parts or queries!).
+    static TLS_ZSTD_DEC: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+}
 
 const MAX_OPEN_BIN_FILES: usize = 256;
 
@@ -40,15 +47,14 @@ fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
 }
 
 /// Reusable per-thread decompression scratch buffers for a single column scan.
-/// Keeps a persistent `zstd::bulk::Decompressor` and shares a bounded 256-FD `Arc<File>`
-/// cache (lock-free `pread`) so `open()`/`close()` and `ZSTD_DCtx` mallocs are eliminated!
+/// Uses thread-local `ZSTD_DCtx` and shares a bounded 256-FD `Arc<File>` cache
+/// (lock-free `pread`) so `open()`/`close()` and `ZSTD_DCtx` mallocs are eliminated!
 pub(crate) struct RawBlockCursor {
     file: Arc<File>,
     codec: CompressionCodec,
     cached_off: Option<u64>,
     raw: Vec<u8>,
     comp: Vec<u8>,
-    zstd_dec: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl RawBlockCursor {
@@ -56,21 +62,12 @@ impl RawBlockCursor {
         let path = part.dir().join(col_bin_name(col_idx));
         let file = open_cached_bin_file(path)?;
         let codec = part.meta().columns[col_idx].codec;
-        let zstd_dec = if codec == CompressionCodec::Zstd {
-            Some(
-                zstd::bulk::Decompressor::new()
-                    .map_err(|e| format!("create zstd decompressor: {e}"))?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
             file,
             codec,
             cached_off: None,
             raw: Vec::new(),
             comp: Vec::new(),
-            zstd_dec,
         })
     }
 
@@ -90,11 +87,22 @@ impl RawBlockCursor {
                 CompressionCodec::Zstd => {
                     self.raw.clear();
                     self.raw.reserve(uncomp_len);
-                    self.zstd_dec
-                        .as_mut()
-                        .unwrap()
-                        .decompress_to_buffer(&self.comp, &mut self.raw)
-                        .map_err(|e| format!("zstd decompress failed: {e}"))?;
+                    let comp = &self.comp;
+                    let raw = &mut self.raw;
+                    TLS_ZSTD_DEC.with(|cell| -> Result<(), String> {
+                        let mut opt = cell.borrow_mut();
+                        let dec = match opt.as_mut() {
+                            Some(d) => d,
+                            None => {
+                                let d = zstd::bulk::Decompressor::new()
+                                    .map_err(|e| format!("create zstd decompressor: {e}"))?;
+                                opt.insert(d)
+                            }
+                        };
+                        dec.decompress_to_buffer(comp, raw)
+                            .map_err(|e| format!("zstd decompress failed: {e}"))?;
+                        Ok(())
+                    })?;
                 }
                 CompressionCodec::Lz4 => {
                     self.raw.resize(uncomp_len, 0);

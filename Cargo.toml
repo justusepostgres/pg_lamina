@@ -43,7 +43,9 @@ debug = 0
 
 [profile.release]
 debug = 0
-codegen-units = 16
+opt-level = 3
+lto = "thin"
+codegen-units = 1
 
 [profile.performance]
 inherits = "release"

@@ -480,36 +480,31 @@ fn exec_ungrouped_agg(
                 .collect();
             let next_b = AtomicUsize::new(0);
             let merge_workers = workers.min(DISTINCT_BUCKETS);
-            let bucket_counts: Vec<u64> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(merge_workers);
-                for _ in 0..merge_workers {
-                    let slots_ref = &slots;
-                    let nb_ref = &next_b;
-                    handles.push(s.spawn(move || {
-                        let mut sum = 0u64;
-                        loop {
-                            let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                            if b >= DISTINCT_BUCKETS {
-                                break;
-                            }
-                            let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                            let Some(mut merged) =
-                                group_by::take_largest(&mut abs, |a| a.table.len())
-                            else {
-                                continue;
-                            };
-                            for ab in abs {
-                                for (h, off, len, ()) in ab.table {
-                                    let key = &ab.arena[off as usize..(off + len) as usize];
-                                    merged.get_or_insert_with(h, key, || ());
-                                }
-                            }
-                            sum += merged.table.len() as u64;
+            let bucket_counts: Vec<u64> = crate::exec_v2::pool::run_parallel(merge_workers, |_| {
+                let slots_ref = &slots;
+                let nb_ref = &next_b;
+                {
+                    let mut sum = 0u64;
+                    loop {
+                        let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                        if b >= DISTINCT_BUCKETS {
+                            break;
                         }
-                        sum
-                    }));
+                        let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                        let Some(mut merged) = group_by::take_largest(&mut abs, |a| a.table.len())
+                        else {
+                            continue;
+                        };
+                        for ab in abs {
+                            for (h, off, len, ()) in ab.table {
+                                let key = &ab.arena[off as usize..(off + len) as usize];
+                                merged.get_or_insert_with(h, key, || ());
+                            }
+                        }
+                        sum += merged.table.len() as u64;
+                    }
+                    sum
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             distinct_counts.insert(
                 col_idx,
@@ -534,32 +529,28 @@ fn exec_ungrouped_agg(
                 .collect();
             let next_b = AtomicUsize::new(0);
             let merge_workers = workers.min(DISTINCT_BUCKETS);
-            let bucket_counts: Vec<u64> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(merge_workers);
-                for _ in 0..merge_workers {
-                    let slots_ref = &slots;
-                    let nb_ref = &next_b;
-                    handles.push(s.spawn(move || {
-                        let mut sum = 0u64;
-                        loop {
-                            let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                            if b >= DISTINCT_BUCKETS {
-                                break;
-                            }
-                            let mut sets = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                            let Some(mut merged) = group_by::take_largest(&mut sets, |s| s.len())
-                            else {
-                                continue;
-                            };
-                            for s in sets {
-                                merged.extend(s);
-                            }
-                            sum += merged.len() as u64;
+            let bucket_counts: Vec<u64> = crate::exec_v2::pool::run_parallel(merge_workers, |_| {
+                let slots_ref = &slots;
+                let nb_ref = &next_b;
+                {
+                    let mut sum = 0u64;
+                    loop {
+                        let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                        if b >= DISTINCT_BUCKETS {
+                            break;
                         }
-                        sum
-                    }));
+                        let mut sets = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                        let Some(mut merged) = group_by::take_largest(&mut sets, |s| s.len())
+                        else {
+                            continue;
+                        };
+                        for s in sets {
+                            merged.extend(s);
+                        }
+                        sum += merged.len() as u64;
+                    }
+                    sum
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             distinct_counts.insert(col_idx, bucket_counts.into_iter().sum());
         }
@@ -1239,9 +1230,8 @@ fn exec_scan_select(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let global_cutoff: Mutex<Option<KeyValue>> = Mutex::new(None);
 
-    let thread_winners: Vec<Vec<TopKCandidate>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
+    let thread_winners: Vec<Vec<TopKCandidate>> =
+        crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let chunks_ref = &chunks;
             let next_ref = &next_chunk;
@@ -1249,7 +1239,7 @@ fn exec_scan_select(
             let err_ref = &first_err;
             let cutoff_ref = &global_cutoff;
 
-            handles.push(s.spawn(move || {
+            {
                 let mut heap: BinaryHeap<TopKCandidate> =
                     BinaryHeap::with_capacity(cap_k.min(1024));
                 let mut plain_rows: Vec<TopKCandidate> = Vec::new();
@@ -1473,10 +1463,8 @@ fn exec_scan_select(
                 } else {
                     heap.into_vec()
                 }
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            }
+        });
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
