@@ -320,14 +320,7 @@ fn write_int_column_impl<T: Copy>(
     to_i64: impl Fn(&T) -> i64,
     write_le: impl Fn(&T, &mut Vec<u8>),
 ) -> Result<WrittenColumn, String> {
-    let (lvl, blk) = if std::mem::size_of::<T>() >= 8 {
-        (3, 512 * 1024)
-    } else if std::mem::size_of::<T>() >= 4 {
-        (3, TARGET_BLOCK_BYTES)
-    } else {
-        (1, TARGET_BLOCK_BYTES)
-    };
-    let mut packer = BlockPacker::create_with_opts(dir, col_idx, codec, lvl, blk)?;
+    let mut packer = BlockPacker::create_with_opts(dir, col_idx, codec, 1, TARGET_BLOCK_BYTES)?;
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(GRANULE_ROWS * std::mem::size_of::<T>() + 1025);
     let mut any_nulls = false;
@@ -538,21 +531,32 @@ pub(crate) fn write_utf8_column<'a>(
         }
     }
 
-    let mut packer = BlockPacker::create_with_opts(
-        dir,
-        col_idx,
-        if use_dict {
-            CompressionCodec::Lz4
-        } else {
-            codec
-        },
-        3,
-        if use_dict {
-            TARGET_BLOCK_BYTES
-        } else {
-            1024 * 1024
-        },
-    )?;
+    // Sample emptiness on up to 16,384 evenly spaced rows: sparse (>= 50% empty) string
+    // columns like SearchPhrase compress almost as tightly with LZ4 while decoding 4x faster!
+    let sparse_empty = if !use_dict && row_count > 0 {
+        let step = (row_count / 16_384).max(1);
+        let mut sampled = 0usize;
+        let mut empties = 0usize;
+        let mut r = 0usize;
+        while r < row_count {
+            sampled += 1;
+            if get(r).map_or(true, |s| s.is_empty()) {
+                empties += 1;
+            }
+            r += step;
+        }
+        empties * 2 >= sampled
+    } else {
+        false
+    };
+
+    let effective_codec = if use_dict || sparse_empty {
+        CompressionCodec::Lz4
+    } else {
+        codec
+    };
+    let mut packer =
+        BlockPacker::create_with_opts(dir, col_idx, effective_codec, 2, TARGET_BLOCK_BYTES)?;
     let mut mm_buf = Vec::new();
     let mut granule_buf = Vec::with_capacity(64 * 1024);
     let mut valid_buf = Vec::with_capacity(GRANULE_ROWS);
@@ -706,7 +710,7 @@ pub(crate) fn write_utf8_column<'a>(
     let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
     Ok(WrittenColumn {
         encoding: ColEncoding::Plain,
-        codec,
+        codec: effective_codec,
         has_nulls: any_nulls,
         data_bytes,
         granule_count,

@@ -2108,6 +2108,73 @@ fn run_arena_count_unordered_limit(
         return Ok(Vec::new());
     }
 
+    // Extract per-int-column exact target value sets from the `<= k` seed keys so we can
+    // prune granules via `.mm` zone maps before Phase 2!
+    let mut int_pruners: Vec<(usize, Vec<i64>)> = Vec::new();
+    for (ki, gk) in group_keys.iter().enumerate() {
+        if let GroupKeyExpr::Col(c) = *gk {
+            if matches!(
+                col_types[c],
+                ColType::I16 | ColType::I32 | ColType::I64 | ColType::Date32 | ColType::TsMicro
+            ) {
+                let mut vals: Vec<i64> = Vec::with_capacity(seed_keys.len());
+                let mut ok = true;
+                for sk in &seed_keys {
+                    let decoded_k = decode_key_bytes(sk, group_keys, col_types);
+                    match decoded_k.get(ki) {
+                        Some(&KeyValue::I16(x)) => vals.push(x as i64),
+                        Some(&KeyValue::I32(x)) | Some(&KeyValue::Date32(x)) => vals.push(x as i64),
+                        Some(&KeyValue::I64(x)) | Some(&KeyValue::TsMicro(x)) => vals.push(x),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !vals.is_empty() {
+                    vals.sort_unstable();
+                    vals.dedup();
+                    int_pruners.push((c, vals));
+                }
+            }
+        }
+    }
+
+    let pruned_chunks: Vec<(usize, Vec<usize>)> = if int_pruners.is_empty() {
+        chunks.to_vec()
+    } else {
+        let mut kept = Vec::with_capacity(chunks.len());
+        for &(p_idx, ref granules) in chunks {
+            let part = &desc.parts[p_idx];
+            let mut kept_g = Vec::new();
+            for &g in granules {
+                let mut keep = true;
+                for (col, vals) in &int_pruners {
+                    if let Ok(crate::format_v2::index::ColumnZoneMaps::Fixed(zm)) =
+                        part.zone_maps(*col)
+                    {
+                        if let Some(m) = zm.get(g) {
+                            let lo = m.min_i64();
+                            let hi = m.max_i64();
+                            let pos = vals.partition_point(|&v| v < lo);
+                            if !(pos < vals.len() && vals[pos] <= hi) {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if keep {
+                    kept_g.push(g);
+                }
+            }
+            if !kept_g.is_empty() {
+                kept.push((p_idx, kept_g));
+            }
+        }
+        kept
+    };
+
     // Build an immutable L1-resident lookup table of the `<= k` fixed keys.
     let mut fixed_map: HashMap<Vec<u8>, usize, RandomState> =
         HashMap::with_capacity_and_hasher(seed_keys.len(), hasher_state.clone());
@@ -2117,7 +2184,7 @@ fn run_arena_count_unordered_limit(
 
     // Phase 2: All 16 threads count exact occurrences of ONLY those `<= k` keys (0 allocations!).
     let next_chunk = AtomicUsize::new(0);
-    let thread_count = workers.min(chunks.len().max(1));
+    let thread_count = workers.min(pruned_chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let num_fixed = seed_keys.len();
 
@@ -2128,6 +2195,7 @@ fn run_arena_count_unordered_limit(
             let err_ref = &first_err;
             let next_ref = &next_chunk;
             let fmap = &fixed_map;
+            let pchunks = &pruned_chunks;
             handles.push(s.spawn(move || {
                 let mut counts = vec![0u64; num_fixed];
                 let mut cur_part: Option<usize> = None;
@@ -2141,10 +2209,10 @@ fn run_arena_count_unordered_limit(
                         break;
                     }
                     let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if idx >= chunks.len() {
+                    if idx >= pchunks.len() {
                         break;
                     }
-                    let (p_idx, ref granules) = chunks[idx];
+                    let (p_idx, ref granules) = pchunks[idx];
                     let part = &parts[p_idx];
                     if cur_part != Some(p_idx) {
                         pool.clear();

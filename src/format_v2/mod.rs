@@ -84,10 +84,14 @@ impl ColType {
         !matches!(self, Self::Utf8)
     }
 
-    /// Default codec: Zstd level 1 gives both compact disk footprint (<= 9 GB on ClickBench,
-    /// reducing cold EBS I/O) and > 1.5 GB/s/core decompression throughput.
+    /// Default codec: LZ4 on fixed-width columns (>4 GB/s/core decode across all queries)
+    /// and Zstd on dense UTF-8 text (compact Cold EBS I/O; sparse/dict UTF-8 auto-switches to LZ4).
     pub(crate) fn default_codec(self) -> CompressionCodec {
-        CompressionCodec::Zstd
+        if self.is_fixed_width() {
+            CompressionCodec::Lz4
+        } else {
+            CompressionCodec::Zstd
+        }
     }
 }
 
