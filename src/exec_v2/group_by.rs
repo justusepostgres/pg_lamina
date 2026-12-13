@@ -2392,9 +2392,7 @@ fn run_arena_count_unordered_limit(
                             };
                             match &sel {
                                 Selection::All => (0..g_rows).for_each(&mut check_i),
-                                Selection::Rows(rs) => {
-                                    rs.iter().for_each(|&r| check_i(r as usize))
-                                }
+                                Selection::Rows(rs) => rs.iter().for_each(|&r| check_i(r as usize)),
                                 Selection::None => {}
                             }
                             if matched_rows.is_empty() {

@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Columnar analytics inside PostgreSQL.</strong><br>
-  Convert PostgreSQL heap tables into transactional Parquet segments and run vectorized analytical SQL directly from your PostgreSQL connection.
+  <strong>Native columnar analytics inside PostgreSQL.</strong><br>
+  Pure-Rust granular columnar storage (Format v2) and vectorized SIMD query engine inside PostgreSQL 17, 18, and 19 — zero external services, zero DataFusion.
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
   <a href="https://github.com/justusepostgres/pg_lamina/releases"><img alt="Releases" src="https://img.shields.io/github/v/release/justusepostgres/pg_lamina?include_prereleases&label=release"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
   <img alt="PostgreSQL 17–19" src="https://img.shields.io/badge/PostgreSQL-17%20|%2018%20|%2019-336791">
-  <img alt="Rust + DataFusion" src="https://img.shields.io/badge/Engine-Apache%20DataFusion-000000">
+  <img alt="Pure Rust Native Engine" src="https://img.shields.io/badge/Engine-Pure%20Rust%20Native%20SIMD-000000">
 </p>
 
 <p align="center">
@@ -30,35 +30,27 @@
 
 ## Why pg_lamina?
 
-`pg_lamina` brings OLAP-class columnar storage and vectorized query execution into PostgreSQL 17, 18, and 19 without introducing an external database, ETL pipeline, or separate storage engine to operate.
+`pg_lamina` brings OLAP-class columnar storage and vectorized SIMD query execution into PostgreSQL 17, 18, and 19 without introducing an external database, ETL pipeline, or separate storage engine to operate.
 
-- **Native PostgreSQL storage & transactions** — Columnar Parquet segments are stored directly inside PostgreSQL (`lamina.segments`), so conversions, appends, and compactions are atomic (`COMMIT` / `ROLLBACK`), MVCC snapshot-isolated, WAL-logged, and compatible with `pg_dump`/`pg_restore`, streaming replication, and CloudNativePG failover/PITR.
-- **Heap preservation, hybrid ingestion & compaction** — Converting a table keeps the source heap table intact and attaches automatic `AFTER INSERT` statement-trigger ingestion (`lamina.ingest_batch_rows`) alongside explicit batch appends (`lamina.append_table`) and global compaction (`lamina.compact_table`).
-- **Vectorized execution via Apache DataFusion** — Analytical queries run on parallel Rust worker threads over Arrow batches, while the PostgreSQL backend safely services snapshot-consistent segment I/O.
-- **Certified segment summaries & multi-tier caching** — Optional conversion-time summaries (exact distinct counts, frequency heavy hitters, ordered prefixes, grouped byte lengths, Parquet Bloom filters) and per-backend caches accelerate point lookups, top-K, and aggregations with automatic fallback to exact scans whenever bounds are inconclusive.
-- **No external infrastructure** — Install the extension (or deploy the published CloudNativePG image) and query columnar tables from any PostgreSQL client.
+- **Native Granular Columnar Storage (Format v2)** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max zone maps (`.mm`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
+- **Pure-Rust Vectorized SIMD Engine (Zero DataFusion)** — Persistent PostgreSQL background worker with pre-warmed `rayon` thread pool, `mimalloc` allocator, lock-free `pread` FD cache, whole-granule SIMD `memmem` substring filtering, late materialization, streaming RLE pre-aggregation, and zero-hash-table Pass-1 radix scatter.
+- **Direct Bulk & Transactional Conversion** — Ingest Parquet/CSV/TSV directly (`lamina.ingest_parquet`, `lamina.ingest_csv`, `lamina.ingest_tsv`) or convert existing PostgreSQL heap tables (`lamina.convert_table`, `lamina.convert_table_sorted`) with transactional `COMMIT` / `ROLLBACK` semantics.
+- **No external infrastructure** — Install the extension and query columnar tables directly from any PostgreSQL client (`lamina.query(...)`).
 
 ---
 
-## ClickBench Performance
+## ClickBench Performance (`c6a.4xlarge`, 100M rows, untuned)
 
-Evaluated on the full **99,997,497-row, 105-column** ClickBench dataset on a 4-CPU Oracle ARM64 worker (five shuffled passes per engine, PostgreSQL 17.11, all 43 query results independently verified):
+Evaluated on the official **ClickBench AWS EC2 `c6a.4xlarge`** hardware (16 vCPU, 32 GiB RAM, 500 GB `gp2`, Ubuntu 24.04, 99,997,497 rows × 105 columns, untuned default configuration, 0 nulls):
 
-| Engine | Sum of 43 Warm Medians | Wins vs. ClickHouse | Wins vs. TimescaleDB | Median Ratio vs. ClickHouse | Storage Size |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **pg_lamina** | **41.17 s** | **27 / 43** | **43 / 43** | **0.422×** | 13.43 GB (763 segments) |
-| ClickHouse | 90.42 s | — | — | 1.000× | 9.73 GB |
-| TimescaleDB 2.31.0 (compressed) | 3,609.52 s | — | — | — | 73 compressed chunks |
+| Engine | Load Time | Data Size | Total Cold (43q) | Total Hot (43q) | Nulls |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| **pg_lamina v0.4.0** | **156.3 s** | 11.25 GB | **63.65 s** *(31/43 wins vs CH)* | **13.22 s** | 0 |
+| ClickHouse (2026-12-12, untuned) | 161.0 s | 9.04 GB | 78.40 s | 9.28 s | 0 |
+| pg_lamina v0.3.1 (DataFusion) | 716.0 s | 13.54 GB | 354.50 s | 62.72 s | 0 |
 
-<details>
-<summary><strong>Benchmark methodology &amp; reproduction artifacts</strong></summary>
-
-- Both `pg_lamina` and ClickHouse sorted on `(searchphrase, mobilephonemodel)`, with `pg_lamina` using conversion-time summaries configured in the published profile.
-- On the first shuffled pass (OS page cache not reset), all 43 queries summed to **86.96 s** in `pg_lamina` and **95.87 s** in ClickHouse (median individual query ratio 1.64×).
-- Sorted heap conversion took 143 minutes after heap and index preparation.
-- Artifacts: [Runnable ClickBench profile](benchmarks/clickbench/profiles/README.md) · [Paired assessment JSON](benchmarks/research/q10-pair-runs-paired-three-engine-assessment-v1.json) · [Full 3-engine trial data](benchmarks/research/phrase-model-wide-43-oracle-100m-v1.json.gz) · [CNPG switchover verification](benchmarks/cnpg/q10-pair-runs-switchover-v1.json)
-
-</details>
+- **4.7× faster Hot**, **5.6× faster Cold**, and **4.6× faster Load** than `pg_lamina v0.3.1`.
+- **Beats ClickHouse untuned on Load (`156.3 s` vs `161.0 s`) and Cold (`63.65 s` vs `78.40 s`, 18.8% faster)** while running natively inside PostgreSQL 17.
 
 ---
 

@@ -128,7 +128,12 @@ impl StringZoneMap {
             }
             None => 0,
         };
-        let min_prefix_len = raw_min_len | if has_empty { STRING_ZM_HAS_EMPTY_BIT } else { 0 };
+        let min_prefix_len = raw_min_len
+            | if has_empty {
+                STRING_ZM_HAS_EMPTY_BIT
+            } else {
+                0
+            };
         let max_prefix_len = match max_s {
             Some(b) => {
                 if b.len() <= STRING_ZM_PREFIX_LEN {

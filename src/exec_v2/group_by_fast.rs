@@ -706,16 +706,18 @@ fn run_i64_plus_str_count(
             } else {
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect()
             };
-            let mut nonempty_buckets: Vec<StrScatterBucket> =
-                (0..NUM_STR_BUCKETS).map(|_| StrScatterBucket::new()).collect();
+            let mut nonempty_buckets: Vec<StrScatterBucket> = (0..NUM_STR_BUCKETS)
+                .map(|_| StrScatterBucket::new())
+                .collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
             let mut dict_map: HashMap<(i64, i32), u32, FastIntBuildHasher> =
                 HashMap::with_hasher(FastIntBuildHasher);
-            let mut dict_part_ref: Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>> =
-                None;
+            let mut dict_part_ref: Option<
+                std::sync::Arc<crate::format_v2::reader::StringDictionary>,
+            > = None;
 
             let flush_dict_map =
                 |dmap: &mut HashMap<(i64, i32), u32, FastIntBuildHasher>,
@@ -1213,16 +1215,18 @@ fn run_i64_i32_plus_str_count(
         {
             let mut empty_buckets: Vec<Vec<EmptyRun16>> =
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
-            let mut nonempty_buckets: Vec<StrScatterBucket> =
-                (0..NUM_STR_BUCKETS).map(|_| StrScatterBucket::new()).collect();
+            let mut nonempty_buckets: Vec<StrScatterBucket> = (0..NUM_STR_BUCKETS)
+                .map(|_| StrScatterBucket::new())
+                .collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
             let mut dict_map: HashMap<(i64, i32), u32, FastIntBuildHasher> =
                 HashMap::with_hasher(FastIntBuildHasher);
-            let mut dict_part_ref: Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>> =
-                None;
+            let mut dict_part_ref: Option<
+                std::sync::Arc<crate::format_v2::reader::StringDictionary>,
+            > = None;
 
             let flush_dict_map =
                 |dmap: &mut HashMap<(i64, i32), u32, FastIntBuildHasher>,
@@ -1311,10 +1315,12 @@ fn run_i64_i32_plus_str_count(
                             {
                                 let mut prev_e: Option<EmptyRun16> = None;
                                 for r in 0..g_rows {
-                                    let v0 =
-                                        i64::from_le_bytes(b0[r * 8..r * 8 + 8].try_into().unwrap());
-                                    let ts =
-                                        i64::from_le_bytes(b1[r * 8..r * 8 + 8].try_into().unwrap());
+                                    let v0 = i64::from_le_bytes(
+                                        b0[r * 8..r * 8 + 8].try_into().unwrap(),
+                                    );
+                                    let ts = i64::from_le_bytes(
+                                        b1[r * 8..r * 8 + 8].try_into().unwrap(),
+                                    );
                                     let v1 = if ts >= 0 {
                                         ((ts as u64 / 60_000_000) % 60) as i32
                                     } else {
@@ -1690,16 +1696,18 @@ pub(super) fn run_int_plus_str_count(
         {
             let mut empty_buckets: Vec<Vec<(u128, u32)>> =
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
-            let mut nonempty_buckets: Vec<StrScatterBucket> =
-                (0..NUM_STR_BUCKETS).map(|_| StrScatterBucket::new()).collect();
+            let mut nonempty_buckets: Vec<StrScatterBucket> = (0..NUM_STR_BUCKETS)
+                .map(|_| StrScatterBucket::new())
+                .collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
             let mut dict_map: HashMap<(i64, i32), u32, FastIntBuildHasher> =
                 HashMap::with_hasher(FastIntBuildHasher);
-            let mut dict_part_ref: Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>> =
-                None;
+            let mut dict_part_ref: Option<
+                std::sync::Arc<crate::format_v2::reader::StringDictionary>,
+            > = None;
 
             let flush_dict_map =
                 |dmap: &mut HashMap<(i64, i32), u32, FastIntBuildHasher>,
@@ -3158,7 +3166,8 @@ pub(super) fn run_i64_count_topk_radix(
                                             return;
                                         }
                                         let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15))
-                                            >> 56) as usize;
+                                            >> 56)
+                                            as usize;
                                         buckets[b].push((pv, *pc));
                                     }
                                     prev_run = Some((v, 1));
@@ -3172,8 +3181,8 @@ pub(super) fn run_i64_count_topk_radix(
                                 Selection::None => {}
                             }
                             if let Some((pv, pc)) = prev_run {
-                                let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
-                                    as usize;
+                                let b =
+                                    (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize;
                                 buckets[b].push((pv, pc));
                             }
                         }

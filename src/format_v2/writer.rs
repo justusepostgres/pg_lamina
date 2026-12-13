@@ -595,7 +595,7 @@ pub(crate) fn write_utf8_column<'a>(
         codec
     };
     let mut packer =
-        BlockPacker::create_with_opts(dir, col_idx, effective_codec, -1, TARGET_BLOCK_BYTES)?;
+        BlockPacker::create_with_opts(dir, col_idx, effective_codec, 1, TARGET_BLOCK_BYTES)?;
     let mut len_packer = if emit_len_subcol {
         let lbin_path = dir.join(col_lbin_name(col_idx));
         Some(BlockPacker::create_path(
