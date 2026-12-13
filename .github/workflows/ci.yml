@@ -111,13 +111,11 @@ jobs:
           "/usr/lib/postgresql/${{ matrix.pg }}/bin/initdb" -D "$smoke_dir/pgdata" -U postgres --auth-local=trust --auth-host=reject
           trap '"/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_ctl" -D "$smoke_dir/pgdata" -m immediate -w stop || true' EXIT
           "/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_ctl" -D "$smoke_dir/pgdata" -o "-k $smoke_dir/socket -c listen_addresses=" -w start
-          "/usr/lib/postgresql/${{ matrix.pg }}/bin/psql" -h "$smoke_dir/socket" -U postgres -d postgres -XAtq -v ON_ERROR_STOP=1 <<'SQL'
+          "/usr/lib/postgresql/${{ matrix.pg }}/bin/psql" -h "$smoke_dir/socket" -U postgres -d postgres -XAtq -v ON_ERROR_STOP=1 -v events_parquet="$PWD/tests/fixtures/events.parquet" <<'SQL'
           CREATE EXTENSION pg_lamina;
-          CREATE TABLE tarball_smoke(id bigint);
-          INSERT INTO tarball_smoke VALUES (1), (2);
-          SELECT lamina.convert_table('tarball_smoke', 'tarball_smoke');
+          SELECT lamina.ingest_parquet(:'events_parquet', 'tarball_smoke', NULL, NULL);
           DO $$ BEGIN
-            ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM tarball_smoke') q) = '2';
+            ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM tarball_smoke') q) = '4';
           END $$;
           SQL
       - uses: actions/upload-artifact@v4
