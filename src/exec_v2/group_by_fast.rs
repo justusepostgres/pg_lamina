@@ -22,7 +22,7 @@ use crate::{
         group_by::{
             format_inline_num_row, hash_u128_bucket, i64_to_typed_kv, passes_having, take_largest,
             ArenaBucket, BucketTopKMode, CompiledRegexpReplace, InlineNumAcc, InlineNumPlan,
-            PartCursorPool, NUM_BUCKETS,
+            PartCursorPool, StrScatterBucket, NUM_BUCKETS,
         },
         plan::{
             AggItem, AggKind, GroupKeyExpr, GroupOutputItem, GroupOutputRef, HavingPred, NativePred,
@@ -692,7 +692,7 @@ fn run_i64_plus_str_count(
 
     struct ThreadSplit64 {
         empty_buckets: Vec<Vec<(i64, u32)>>,
-        nonempty_buckets: Vec<ArenaBucket<u32>>,
+        nonempty_buckets: Vec<StrScatterBucket>,
     }
 
     let thread_res: Vec<ThreadSplit64> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
@@ -706,8 +706,8 @@ fn run_i64_plus_str_count(
             } else {
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect()
             };
-            let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                (0..NUM_STR_BUCKETS).map(|_| ArenaBucket::new()).collect();
+            let mut nonempty_buckets: Vec<StrScatterBucket> =
+                (0..NUM_STR_BUCKETS).map(|_| StrScatterBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -802,11 +802,7 @@ fn run_i64_plus_str_count(
                                     key_buf.extend_from_slice(&v0.to_le_bytes());
                                     key_buf.extend_from_slice(&data[s..e]);
                                     let h = hs.hash_one(key_buf.as_slice());
-                                    *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
-                                        h,
-                                        &key_buf,
-                                        || 0u32,
-                                    ) += 1;
+                                    nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                                 }
                                 continue;
                             }
@@ -850,11 +846,7 @@ fn run_i64_plus_str_count(
                                         key_buf.extend_from_slice(&v0.to_le_bytes());
                                         key_buf.extend_from_slice(&data[s..e]);
                                         let h = hs.hash_one(key_buf.as_slice());
-                                        *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
-                                            h,
-                                            &key_buf,
-                                            || 0u32,
-                                        ) += 1;
+                                        nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                                     }
                                 }
                                 if let Some((pv, pc)) = prev_e {
@@ -903,11 +895,7 @@ fn run_i64_plus_str_count(
                                 key_buf.extend_from_slice(&v0.to_le_bytes());
                                 key_buf.extend_from_slice(sb);
                                 let h = hs.hash_one(key_buf.as_slice());
-                                *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
-                                    h,
-                                    &key_buf,
-                                    || 0u32,
-                                ) += 1;
+                                nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                             }
                         };
                         match &sel {
@@ -945,7 +933,7 @@ fn run_i64_plus_str_count(
     let mut per_empty: Vec<Vec<Vec<(i64, u32)>>> = (0..empty_count)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
-    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_STR_BUCKETS)
+    let mut per_nonempty: Vec<Vec<StrScatterBucket>> = (0..NUM_STR_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     for tr in thread_res {
@@ -954,16 +942,16 @@ fn run_i64_plus_str_count(
                 per_empty[b].push(v);
             }
         }
-        for (b, ab) in tr.nonempty_buckets.into_iter().enumerate() {
-            if !ab.table.is_empty() {
-                per_nonempty[b].push(ab);
+        for (b, sb) in tr.nonempty_buckets.into_iter().enumerate() {
+            if !sb.entries.is_empty() {
+                per_nonempty[b].push(sb);
             }
         }
     }
 
     let empty_slots: Vec<Mutex<Option<Vec<Vec<(i64, u32)>>>>> =
         per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
-    let nonempty_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_nonempty
+    let nonempty_slots: Vec<Mutex<Option<Vec<StrScatterBucket>>>> = per_nonempty
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -1053,12 +1041,18 @@ fn run_i64_plus_str_count(
                     if b >= NUM_STR_BUCKETS {
                         break;
                     }
-                    let mut abs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
-                    if let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) {
-                        for ab in abs {
-                            for (h, off, len, cnt) in ab.table {
-                                let key = &ab.arena[off as usize..(off + len) as usize];
-                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
+                    let sbs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total_entries: usize = sbs.iter().map(|s| s.entries.len()).sum();
+                    if total_entries > 0 {
+                        let total_arena: usize = sbs.iter().map(|s| s.arena.len()).sum();
+                        let mut merged: ArenaBucket<u32> = ArenaBucket::with_capacity(
+                            (total_entries / 2).max(64),
+                            (total_arena / 2).max(1024),
+                        );
+                        for sb in sbs {
+                            for (h, off, len) in sb.entries {
+                                let key = &sb.arena[off as usize..(off + len) as usize];
+                                *merged.get_or_insert_with(h, key, || 0u32) += 1;
                             }
                         }
                         match topk_mode {
@@ -1129,7 +1123,7 @@ fn run_i64_i32_plus_str_count(
 
     struct ThreadSplit16 {
         empty_buckets: Vec<Vec<EmptyRun16>>,
-        nonempty_buckets: Vec<ArenaBucket<u32>>,
+        nonempty_buckets: Vec<StrScatterBucket>,
     }
 
     let thread_res: Vec<ThreadSplit16> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
@@ -1140,8 +1134,8 @@ fn run_i64_i32_plus_str_count(
         {
             let mut empty_buckets: Vec<Vec<EmptyRun16>> =
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
-            let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                (0..NUM_STR_BUCKETS).map(|_| ArenaBucket::new()).collect();
+            let mut nonempty_buckets: Vec<StrScatterBucket> =
+                (0..NUM_STR_BUCKETS).map(|_| StrScatterBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -1243,11 +1237,7 @@ fn run_i64_i32_plus_str_count(
                                         key_buf.extend_from_slice(&v1.to_le_bytes());
                                         key_buf.extend_from_slice(&data[s..e]);
                                         let h = hs.hash_one(key_buf.as_slice());
-                                        *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
-                                            h,
-                                            &key_buf,
-                                            || 0u32,
-                                        ) += 1;
+                                        nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                                     }
                                 }
                                 if let Some(pr) = prev_e {
@@ -1297,11 +1287,7 @@ fn run_i64_i32_plus_str_count(
                                 key_buf.extend_from_slice(&v1.to_le_bytes());
                                 key_buf.extend_from_slice(sb);
                                 let h = hs.hash_one(key_buf.as_slice());
-                                *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
-                                    h,
-                                    &key_buf,
-                                    || 0u32,
-                                ) += 1;
+                                nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                             }
                         };
                         match &sel {
@@ -1337,7 +1323,7 @@ fn run_i64_i32_plus_str_count(
     let mut per_empty: Vec<Vec<Vec<EmptyRun16>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
-    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_STR_BUCKETS)
+    let mut per_nonempty: Vec<Vec<StrScatterBucket>> = (0..NUM_STR_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     for tr in thread_res {
@@ -1346,16 +1332,16 @@ fn run_i64_i32_plus_str_count(
                 per_empty[b].push(v);
             }
         }
-        for (b, ab) in tr.nonempty_buckets.into_iter().enumerate() {
-            if !ab.table.is_empty() {
-                per_nonempty[b].push(ab);
+        for (b, sb) in tr.nonempty_buckets.into_iter().enumerate() {
+            if !sb.entries.is_empty() {
+                per_nonempty[b].push(sb);
             }
         }
     }
 
     let empty_slots: Vec<Mutex<Option<Vec<Vec<EmptyRun16>>>>> =
         per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
-    let nonempty_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_nonempty
+    let nonempty_slots: Vec<Mutex<Option<Vec<StrScatterBucket>>>> = per_nonempty
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -1451,12 +1437,18 @@ fn run_i64_i32_plus_str_count(
                     if b >= NUM_STR_BUCKETS {
                         break;
                     }
-                    let mut abs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
-                    if let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) {
-                        for ab in abs {
-                            for (h, off, len, cnt) in ab.table {
-                                let key = &ab.arena[off as usize..(off + len) as usize];
-                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
+                    let sbs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total_entries: usize = sbs.iter().map(|s| s.entries.len()).sum();
+                    if total_entries > 0 {
+                        let total_arena: usize = sbs.iter().map(|s| s.arena.len()).sum();
+                        let mut merged: ArenaBucket<u32> = ArenaBucket::with_capacity(
+                            (total_entries / 2).max(64),
+                            (total_arena / 2).max(1024),
+                        );
+                        for sb in sbs {
+                            for (h, off, len) in sb.entries {
+                                let key = &sb.arena[off as usize..(off + len) as usize];
+                                *merged.get_or_insert_with(h, key, || 0u32) += 1;
                             }
                         }
                         match topk_mode {
@@ -1582,7 +1574,7 @@ pub(super) fn run_int_plus_str_count(
 
     struct ThreadSplit {
         empty_buckets: Vec<Vec<(u128, u32)>>,
-        nonempty_buckets: Vec<ArenaBucket<u32>>,
+        nonempty_buckets: Vec<StrScatterBucket>,
     }
 
     let thread_res: Vec<ThreadSplit> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
@@ -1593,8 +1585,8 @@ pub(super) fn run_int_plus_str_count(
         {
             let mut empty_buckets: Vec<Vec<(u128, u32)>> =
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
-            let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                (0..NUM_STR_BUCKETS).map(|_| ArenaBucket::new()).collect();
+            let mut nonempty_buckets: Vec<StrScatterBucket> =
+                (0..NUM_STR_BUCKETS).map(|_| StrScatterBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -1685,11 +1677,7 @@ pub(super) fn run_int_plus_str_count(
                                 key_buf.extend_from_slice(&packed.to_le_bytes());
                                 key_buf.extend_from_slice(sb);
                                 let h = hs.hash_one(key_buf.as_slice());
-                                *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
-                                    h,
-                                    &key_buf,
-                                    || 0u32,
-                                ) += 1;
+                                nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                             }
                         };
                         match &sel {
@@ -1725,7 +1713,7 @@ pub(super) fn run_int_plus_str_count(
     let mut per_empty: Vec<Vec<Vec<(u128, u32)>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
-    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_STR_BUCKETS)
+    let mut per_nonempty: Vec<Vec<StrScatterBucket>> = (0..NUM_STR_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     for tr in thread_res {
@@ -1734,16 +1722,16 @@ pub(super) fn run_int_plus_str_count(
                 per_empty[b].push(v);
             }
         }
-        for (b, ab) in tr.nonempty_buckets.into_iter().enumerate() {
-            if !ab.table.is_empty() {
-                per_nonempty[b].push(ab);
+        for (b, sb) in tr.nonempty_buckets.into_iter().enumerate() {
+            if !sb.entries.is_empty() {
+                per_nonempty[b].push(sb);
             }
         }
     }
 
     let empty_slots: Vec<Mutex<Option<Vec<Vec<(u128, u32)>>>>> =
         per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
-    let nonempty_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_nonempty
+    let nonempty_slots: Vec<Mutex<Option<Vec<StrScatterBucket>>>> = per_nonempty
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -1845,12 +1833,18 @@ pub(super) fn run_int_plus_str_count(
                         break;
                     }
                     // 2. Merge non-empty-string arena bucket `b`.
-                    let mut nabs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
-                    if let Some(mut merged) = take_largest(&mut nabs, |a| a.table.len()) {
-                        for ab in nabs {
-                            for (h, off, len, cnt) in ab.table {
-                                let key = &ab.arena[off as usize..(off + len) as usize];
-                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
+                    let sbs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total_entries: usize = sbs.iter().map(|s| s.entries.len()).sum();
+                    if total_entries > 0 {
+                        let total_arena: usize = sbs.iter().map(|s| s.arena.len()).sum();
+                        let mut merged: ArenaBucket<u32> = ArenaBucket::with_capacity(
+                            (total_entries / 2).max(64),
+                            (total_arena / 2).max(1024),
+                        );
+                        for sb in sbs {
+                            for (h, off, len) in sb.entries {
+                                let key = &sb.arena[off as usize..(off + len) as usize];
+                                *merged.get_or_insert_with(h, key, || 0u32) += 1;
                             }
                         }
                         match topk_mode {

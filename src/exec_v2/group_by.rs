@@ -234,6 +234,13 @@ impl<V> ArenaBucket<V> {
         }
     }
 
+    pub(super) fn with_capacity(entries: usize, arena_bytes: usize) -> Self {
+        Self {
+            arena: Vec::with_capacity(arena_bytes),
+            table: HashTable::with_capacity(entries),
+        }
+    }
+
     #[inline]
     pub(super) fn get_or_insert_with(
         &mut self,
@@ -255,6 +262,31 @@ impl<V> ArenaBucket<V> {
                 &mut v.insert((hash, off, len, init())).into_mut().3
             }
         }
+    }
+}
+
+/// Zero-hash-table flat sequential scatter bucket for high-cardinality string keys
+/// (`Q05, Q14, Q16, Q18`): Pass 1 appends sequentially with ZERO random hash probes or
+/// table resizes; Pass 2 builds ONE pre-sized `ArenaBucket` per bucket.
+pub(crate) struct StrScatterBucket {
+    pub(crate) entries: Vec<(u64, u32, u32)>,
+    pub(crate) arena: Vec<u8>,
+}
+
+impl StrScatterBucket {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            arena: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, hash: u64, key: &[u8]) {
+        let off = self.arena.len() as u32;
+        let len = key.len() as u32;
+        self.arena.extend_from_slice(key);
+        self.entries.push((hash, off, len));
     }
 }
 
@@ -1731,18 +1763,23 @@ fn run_utf8_distinct_i64(
     workers: usize,
     hasher_state: &RandomState,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
-    struct ThreadDistinctBucket {
-        dict: ArenaBucket<u32>,
-        next_id: u32,
-        pairs: Vec<(u32, i64)>,
+    struct ThreadDistinctScatter {
+        entries: Vec<(u64, u32, u32, i64)>,
+        arena: Vec<u8>,
     }
-    impl ThreadDistinctBucket {
+    impl ThreadDistinctScatter {
         fn new() -> Self {
             Self {
-                dict: ArenaBucket::new(),
-                next_id: 0,
-                pairs: Vec::new(),
+                entries: Vec::new(),
+                arena: Vec::new(),
             }
+        }
+        #[inline]
+        fn push(&mut self, hash: u64, key: &[u8], dv: i64) {
+            let off = self.arena.len() as u32;
+            let len = key.len() as u32;
+            self.arena.extend_from_slice(key);
+            self.entries.push((hash, off, len, dv));
         }
     }
 
@@ -1761,15 +1798,15 @@ fn run_utf8_distinct_i64(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
     const Q13_BUCKETS: usize = 64;
-    let thread_buckets: Vec<(Vec<ThreadDistinctBucket>, Vec<i64>)> =
+    let thread_buckets: Vec<(Vec<ThreadDistinctScatter>, Vec<i64>)> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
             let hs = hasher_state.clone();
             {
-                let mut buckets: Vec<ThreadDistinctBucket> = (0..Q13_BUCKETS)
-                    .map(|_| ThreadDistinctBucket::new())
+                let mut buckets: Vec<ThreadDistinctScatter> = (0..Q13_BUCKETS)
+                    .map(|_| ThreadDistinctScatter::new())
                     .collect();
                 let mut null_vals: Vec<i64> = Vec::new();
                 let mut cur_part: Option<usize> = None;
@@ -1863,14 +1900,7 @@ fn run_utf8_distinct_i64(
                                     prev_dv = dv;
                                     prev_slice = slice;
                                     let h = hs.hash_one(slice);
-                                    let b = &mut buckets[(h >> 58) as usize];
-                                    let nid = &mut b.next_id;
-                                    let id = *b.dict.get_or_insert_with(h, slice, || {
-                                        let assigned = *nid;
-                                        *nid += 1;
-                                        assigned
-                                    });
-                                    b.pairs.push((id, dv));
+                                    buckets[(h >> 58) as usize].push(h, slice, dv);
                                 }
                                 continue;
                             }
@@ -1899,14 +1929,7 @@ fn run_utf8_distinct_i64(
                                 };
                                 if let Some(slice) = s_raw.get_str_bytes(r) {
                                     let h = hs.hash_one(slice);
-                                    let b = &mut buckets[(h >> 58) as usize];
-                                    let nid = &mut b.next_id;
-                                    let id = *b.dict.get_or_insert_with(h, slice, || {
-                                        let assigned = *nid;
-                                        *nid += 1;
-                                        assigned
-                                    });
-                                    b.pairs.push((id, dv));
+                                    buckets[(h >> 58) as usize].push(h, slice, dv);
                                 } else {
                                     null_vals.push(dv);
                                 }
@@ -1936,18 +1959,18 @@ fn run_utf8_distinct_i64(
     }
 
     let mut null_all: Vec<i64> = Vec::new();
-    let mut per_bucket: Vec<Vec<ThreadDistinctBucket>> = (0..Q13_BUCKETS)
+    let mut per_bucket: Vec<Vec<ThreadDistinctScatter>> = (0..Q13_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
         .collect();
     for (tb, mut nv) in thread_buckets {
         null_all.append(&mut nv);
-        for (b, tdb) in tb.into_iter().enumerate() {
-            if !tdb.pairs.is_empty() {
-                per_bucket[b].push(tdb);
+        for (b, tds) in tb.into_iter().enumerate() {
+            if !tds.entries.is_empty() {
+                per_bucket[b].push(tds);
             }
         }
     }
-    let bucket_slots: Vec<Mutex<Option<Vec<ThreadDistinctBucket>>>> = per_bucket
+    let bucket_slots: Vec<Mutex<Option<Vec<ThreadDistinctScatter>>>> = per_bucket
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
@@ -1965,42 +1988,36 @@ fn run_utf8_distinct_i64(
                     if b >= Q13_BUCKETS {
                         break;
                     }
-                    let mut tdbs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let Some(first) = take_largest(&mut tdbs, |x| x.pairs.len()) else {
+                    let tdss = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total_pairs: usize = tdss.iter().map(|x| x.entries.len()).sum();
+                    if total_pairs == 0 {
                         continue;
-                    };
-                    let mut merged_dict = first.dict;
-                    let mut next_gid = first.next_id;
-                    let total_pairs: usize =
-                        first.pairs.len() + tdbs.iter().map(|x| x.pairs.len()).sum::<usize>();
-                    let mut all_pairs = Vec::with_capacity(total_pairs);
-                    all_pairs.extend_from_slice(&first.pairs);
-
-                    // Build global_id -> (off, len) table while merging other threads' dicts.
-                    let mut id_to_slice: Vec<(u32, u32)> = vec![(0, 0); next_gid as usize];
-                    for &(_, off, len, lid) in &merged_dict.table {
-                        id_to_slice[lid as usize] = (off, len);
                     }
+                    let total_arena: usize = tdss.iter().map(|x| x.arena.len()).sum();
+                    let mut merged_dict: ArenaBucket<u32> = ArenaBucket::with_capacity(
+                        (total_pairs / 2).max(64),
+                        (total_arena / 2).max(1024),
+                    );
+                    let mut next_gid = 0u32;
+                    let mut id_to_slice: Vec<(u32, u32)> =
+                        Vec::with_capacity((total_pairs / 2).max(64));
+                    let mut all_pairs: Vec<(u32, i64)> = Vec::with_capacity(total_pairs);
 
-                    for tdb in tdbs {
-                        let mut remap = vec![0u32; tdb.next_id as usize];
-                        for (h, off, len, lid) in tdb.dict.table {
-                            let key = &tdb.dict.arena[off as usize..(off + len) as usize];
+                    for tds in tdss {
+                        for (h, off, len, dv) in tds.entries {
+                            let key = &tds.arena[off as usize..(off + len) as usize];
+                            let mut is_new = false;
                             let gid = *merged_dict.get_or_insert_with(h, key, || {
+                                is_new = true;
                                 let assigned = next_gid;
                                 next_gid += 1;
                                 assigned
                             });
-                            if gid as usize >= id_to_slice.len() {
-                                id_to_slice.resize(gid as usize + 1, (0, 0));
-                                // Find the newly inserted entry's arena offset (end - len).
+                            if is_new {
                                 let new_off = (merged_dict.arena.len() - key.len()) as u32;
-                                id_to_slice[gid as usize] = (new_off, len);
+                                id_to_slice.push((new_off, len));
                             }
-                            remap[lid as usize] = gid;
-                        }
-                        for (lid, dv) in tdb.pairs {
-                            all_pairs.push((remap[lid as usize], dv));
+                            all_pairs.push((gid, dv));
                         }
                     }
 

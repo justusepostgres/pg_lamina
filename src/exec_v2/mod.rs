@@ -232,7 +232,7 @@ enum DistinctState {
     Int(Vec<AHashSet<i64>>),
     Utf8 {
         has_empty: bool,
-        buckets: Vec<group_by::ArenaBucket<()>>,
+        buckets: Vec<group_by::StrScatterBucket>,
     },
 }
 
@@ -244,7 +244,7 @@ impl DistinctState {
             Self::Utf8 {
                 has_empty: false,
                 buckets: (0..DISTINCT_STR_BUCKETS)
-                    .map(|_| group_by::ArenaBucket::new())
+                    .map(|_| group_by::StrScatterBucket::new())
                     .collect(),
             }
         } else {
@@ -459,7 +459,7 @@ fn exec_ungrouped_agg(
         let is_utf8 = col_types[col_idx] == ColType::Utf8;
         if is_utf8 {
             let mut any_empty = false;
-            let mut per_bucket: Vec<Vec<group_by::ArenaBucket<()>>> = (0..DISTINCT_STR_BUCKETS)
+            let mut per_bucket: Vec<Vec<group_by::StrScatterBucket>> = (0..DISTINCT_STR_BUCKETS)
                 .map(|_| Vec::with_capacity(thread_results.len()))
                 .collect();
             for tr in &mut thread_results {
@@ -469,14 +469,14 @@ fn exec_ungrouped_agg(
                 } = tr.distincts[di]
                 {
                     any_empty |= has_empty;
-                    for (b, ab) in std::mem::take(buckets).into_iter().enumerate() {
-                        if !ab.table.is_empty() {
-                            per_bucket[b].push(ab);
+                    for (b, sb) in std::mem::take(buckets).into_iter().enumerate() {
+                        if !sb.entries.is_empty() {
+                            per_bucket[b].push(sb);
                         }
                     }
                 }
             }
-            let slots: Vec<Mutex<Option<Vec<group_by::ArenaBucket<()>>>>> = per_bucket
+            let slots: Vec<Mutex<Option<Vec<group_by::StrScatterBucket>>>> = per_bucket
                 .into_iter()
                 .map(|v| Mutex::new(Some(v)))
                 .collect();
@@ -492,14 +492,20 @@ fn exec_ungrouped_agg(
                         if b >= DISTINCT_STR_BUCKETS {
                             break;
                         }
-                        let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                        let Some(mut merged) = group_by::take_largest(&mut abs, |a| a.table.len())
-                        else {
+                        let sbs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                        let total_entries: usize = sbs.iter().map(|s| s.entries.len()).sum();
+                        if total_entries == 0 {
                             continue;
-                        };
-                        for ab in abs {
-                            for (h, off, len, ()) in ab.table {
-                                let key = &ab.arena[off as usize..(off + len) as usize];
+                        }
+                        let total_arena: usize = sbs.iter().map(|s| s.arena.len()).sum();
+                        let mut merged: group_by::ArenaBucket<()> =
+                            group_by::ArenaBucket::with_capacity(
+                                (total_entries / 2).max(64),
+                                (total_arena / 2).max(1024),
+                            );
+                        for sb in sbs {
+                            for (h, off, len) in sb.entries {
+                                let key = &sb.arena[off as usize..(off + len) as usize];
                                 merged.get_or_insert_with(h, key, || ());
                             }
                         }
@@ -756,7 +762,7 @@ fn accumulate_distinct(
                     if b != prev_b {
                         prev_b = b;
                         let h = hs.hash_one(b);
-                        buckets[(h >> 58) as usize].get_or_insert_with(h, b, || ());
+                        buckets[(h >> 58) as usize].push(h, b);
                     }
                 }
                 return;
@@ -769,7 +775,7 @@ fn accumulate_distinct(
                     } else if b != prev_b {
                         prev_b = b;
                         let h = hs.hash_one(b);
-                        buckets[(h >> 58) as usize].get_or_insert_with(h, b, || ());
+                        buckets[(h >> 58) as usize].push(h, b);
                     }
                 }
             };
