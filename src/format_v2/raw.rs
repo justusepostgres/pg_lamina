@@ -53,6 +53,7 @@ pub(crate) struct RawBlockCursor {
     file: Arc<File>,
     codec: CompressionCodec,
     cached_off: Option<u64>,
+    cached_utf8_key: Option<(u64, usize)>,
     raw: Vec<u8>,
     comp: Vec<u8>,
     utf8_offsets: Vec<u32>,
@@ -68,6 +69,7 @@ impl RawBlockCursor {
             file,
             codec,
             cached_off: None,
+            cached_utf8_key: None,
             raw: Vec::new(),
             comp: Vec::new(),
             utf8_offsets: Vec::new(),
@@ -82,6 +84,7 @@ impl RawBlockCursor {
             file,
             codec: CompressionCodec::Zstd,
             cached_off: None,
+            cached_utf8_key: None,
             raw: Vec::new(),
             comp: Vec::new(),
             utf8_offsets: Vec::new(),
@@ -129,6 +132,7 @@ impl RawBlockCursor {
                 }
             }
             self.cached_off = Some(m.block_offset);
+            self.cached_utf8_key = None;
         }
         let start = m.offset_in_block as usize;
         let end = start + m.granule_len as usize;
@@ -140,6 +144,42 @@ impl RawBlockCursor {
         &self.raw[start..end]
     }
 
+    /// Fast-path scan for `Utf8Plain` non-empty rows (`col <> ''`) without decoding
+    /// `utf8_offsets`: returns `Some(true)` if the granule is null-free + varint-encoded
+    /// and all non-empty row indices have been pushed into `out`.
+    pub(crate) fn scan_nonempty_varint(
+        &self,
+        start: usize,
+        end: usize,
+        rows: usize,
+        out: &mut Vec<u16>,
+    ) -> bool {
+        let slice = &self.raw[start..end];
+        if slice.is_empty() {
+            return false;
+        }
+        let flags = slice[0];
+        if (flags & 1) != 0 || (flags & 2) == 0 {
+            return false;
+        }
+        let payload = &slice[1..];
+        let mut pos = 0usize;
+        for r in 0..rows {
+            let b0 = payload[pos];
+            pos += 1;
+            if b0 != 0 {
+                out.push(r as u16);
+                if b0 >= 0x80 {
+                    while payload[pos] >= 0x80 {
+                        pos += 1;
+                    }
+                    pos += 1;
+                }
+            }
+        }
+        true
+    }
+
     /// Populate `self.utf8_offsets` for a `Utf8Plain` granule at `raw[start..end]`,
     /// decoding either varint string lengths (`flags & 2 != 0`) or legacy `u32` offsets.
     pub(crate) fn prepare_utf8_offsets(
@@ -148,6 +188,13 @@ impl RawBlockCursor {
         end: usize,
         rows: usize,
     ) -> Result<(), String> {
+        let cache_key = self.cached_off.map(|o| (o, start));
+        if cache_key.is_some()
+            && self.cached_utf8_key == cache_key
+            && self.utf8_offsets.len() == rows + 1
+        {
+            return Ok(());
+        }
         let slice = &self.raw[start..end];
         if slice.is_empty() {
             return Err("empty utf8 plain granule".into());
@@ -197,6 +244,7 @@ impl RawBlockCursor {
             }
             self.utf8_data_rel = payload_off + off_len;
         }
+        self.cached_utf8_key = cache_key;
         Ok(())
     }
 

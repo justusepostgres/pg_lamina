@@ -300,8 +300,128 @@ pub(crate) fn eval_pred_on_granule(
             Ok(subtract_selection(in_sel, matched, rows))
         }
         NativePred::Cmp { col, op, val } => {
+            // Fast path 1: `col <> ''` on Utf8Plain / Utf8Dict!
+            if *op == CmpOp::Neq {
+                if let KeyValue::Utf8(ref target) = val {
+                    if target.is_empty() {
+                        let cm = &part.meta().columns[*col];
+                        if cm.col_type == ColType::Utf8 && !cm.has_nulls {
+                            if let Ok(ColumnZoneMaps::Utf8(zm_vec)) = part.zone_maps(*col) {
+                                if !zm_vec[g].has_empty() {
+                                    return Ok(in_sel);
+                                }
+                            }
+                            if cm.encoding == crate::format_v2::ColEncoding::Plain
+                                && matches!(in_sel, Selection::All)
+                            {
+                                if !cursors.contains_key(col) {
+                                    cursors.insert(*col, RawBlockCursor::open(part, *col)?);
+                                }
+                                let marks = part.marks(*col)?;
+                                let cur = cursors.get_mut(col).unwrap();
+                                let (st, en) = cur.load_granule(marks, g)?;
+                                let mut out = Vec::new();
+                                if cur.scan_nonempty_varint(st, en, rows, &mut out) {
+                                    return Ok(vec_to_sel(out, rows));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let raw = decode_col(part, cursors, *col, g, rows)?;
             let mut out = Vec::new();
+
+            // Fast path 2: Direct typed slice comparison for null-free fixed-width & DictU16!
+            match (&raw, *op, val) {
+                (
+                    RawGranule::Utf8Dict {
+                        valid: None,
+                        codes_bytes,
+                        dict,
+                        ..
+                    },
+                    CmpOp::Neq,
+                    KeyValue::Utf8(target),
+                ) if target.is_empty() => {
+                    if let Some(ec) = dict.empty_code() {
+                        match &in_sel {
+                            Selection::All => {
+                                for (r, c2) in codes_bytes.chunks_exact(2).enumerate() {
+                                    if u16::from_le_bytes([c2[0], c2[1]]) != ec {
+                                        out.push(r as u16);
+                                    }
+                                }
+                            }
+                            Selection::Rows(sel) => {
+                                for &r in sel {
+                                    let o = (r as usize) * 2;
+                                    if u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]])
+                                        != ec
+                                    {
+                                        out.push(r);
+                                    }
+                                }
+                            }
+                            Selection::None => {}
+                        }
+                        return Ok(vec_to_sel(out, rows));
+                    } else {
+                        return Ok(in_sel);
+                    }
+                }
+                (
+                    RawGranule::I16 {
+                        valid: None, bytes, ..
+                    },
+                    op,
+                    val,
+                ) => {
+                    if let Some(yv) = val.to_raw_i64() {
+                        let y = yv as i16;
+                        if y as i64 == yv {
+                            filter_i16_slice(bytes, op, y, &in_sel, &mut out);
+                            return Ok(vec_to_sel(out, rows));
+                        }
+                    }
+                }
+                (
+                    RawGranule::I32 {
+                        valid: None, bytes, ..
+                    }
+                    | RawGranule::Date32 {
+                        valid: None, bytes, ..
+                    },
+                    op,
+                    val,
+                ) => {
+                    if let Some(yv) = val.to_raw_i64() {
+                        let y = yv as i32;
+                        if y as i64 == yv {
+                            filter_i32_slice(bytes, op, y, &in_sel, &mut out);
+                            return Ok(vec_to_sel(out, rows));
+                        }
+                    }
+                }
+                (
+                    RawGranule::I64 {
+                        valid: None, bytes, ..
+                    }
+                    | RawGranule::TsMicro {
+                        valid: None, bytes, ..
+                    },
+                    op,
+                    val,
+                ) => {
+                    if let Some(y) = val.to_raw_i64() {
+                        filter_i64_slice(bytes, op, y, &in_sel, &mut out);
+                        return Ok(vec_to_sel(out, rows));
+                    }
+                }
+                _ => {}
+            }
+
             let check = |r: usize| -> bool {
                 match raw {
                     RawGranule::Utf8Plain { .. } | RawGranule::Utf8Dict { .. } => {
@@ -422,26 +542,34 @@ pub(crate) fn eval_pred_on_granule(
             negated,
         } => {
             // Fast pre-check on raw granule bytes BEFORE decoding 8,192 varint offsets:
-            // If `needle` does not appear anywhere in the granule slice, `LIKE` matches 0 rows
-            // and `NOT LIKE` (on non-null columns) matches all `in_sel` rows!
-            if let LikePattern::Contains(needle) = pattern {
-                if !needle.is_empty() {
-                    let cm = &part.meta().columns[*col];
-                    if cm.col_type == ColType::Utf8
-                        && cm.encoding == crate::format_v2::ColEncoding::Plain
-                    {
-                        if !cursors.contains_key(col) {
-                            cursors.insert(*col, RawBlockCursor::open(part, *col)?);
-                        }
-                        let marks = part.marks(*col)?;
-                        let cur = cursors.get_mut(col).unwrap();
-                        let (st, en) = cur.load_granule(marks, g)?;
-                        let finder = memmem::Finder::new(needle);
-                        if finder.find(cur.slice(st, en)).is_none() {
-                            if !*negated {
-                                return Ok(Selection::None);
-                            } else if !cm.has_nulls {
-                                return Ok(in_sel);
+            // Only run whole-granule scan when `in_sel` is dense (All or >= 25% of rows).
+            // When `in_sel` is sparse (e.g. Q21/Q22 after `SearchPhrase <> ''`), scanning all
+            // 750 KB of URL wastes time; checking only the selected rows directly is much faster!
+            let sel_is_dense = match &in_sel {
+                Selection::All => true,
+                Selection::Rows(v) => v.len() * 4 >= rows,
+                Selection::None => return Ok(Selection::None),
+            };
+            if sel_is_dense {
+                if let LikePattern::Contains(needle) = pattern {
+                    if !needle.is_empty() {
+                        let cm = &part.meta().columns[*col];
+                        if cm.col_type == ColType::Utf8
+                            && cm.encoding == crate::format_v2::ColEncoding::Plain
+                        {
+                            if !cursors.contains_key(col) {
+                                cursors.insert(*col, RawBlockCursor::open(part, *col)?);
+                            }
+                            let marks = part.marks(*col)?;
+                            let cur = cursors.get_mut(col).unwrap();
+                            let (st, en) = cur.load_granule(marks, g)?;
+                            let finder = memmem::Finder::new(needle);
+                            if finder.find(cur.slice(st, en)).is_none() {
+                                if !*negated {
+                                    return Ok(Selection::None);
+                                } else if !cm.has_nulls {
+                                    return Ok(in_sel);
+                                }
                             }
                         }
                     }
@@ -539,6 +667,206 @@ fn cmp_ord(ord: std::cmp::Ordering, op: CmpOp) -> bool {
         CmpOp::Gt => ord == Greater,
         CmpOp::GtEq => ord != Less,
     }
+}
+
+macro_rules! impl_filter_fixed_slice {
+    ($fn_name:ident, $count_name:ident, $ty:ty, $width:expr) => {
+        #[inline]
+        fn $fn_name(bytes: &[u8], op: CmpOp, y: $ty, in_sel: &Selection, out: &mut Vec<u16>) {
+            match in_sel {
+                Selection::All => match op {
+                    CmpOp::Eq => {
+                        for (r, c) in bytes.chunks_exact($width).enumerate() {
+                            if <$ty>::from_le_bytes(c.try_into().unwrap()) == y {
+                                out.push(r as u16);
+                            }
+                        }
+                    }
+                    CmpOp::Neq => {
+                        for (r, c) in bytes.chunks_exact($width).enumerate() {
+                            if <$ty>::from_le_bytes(c.try_into().unwrap()) != y {
+                                out.push(r as u16);
+                            }
+                        }
+                    }
+                    CmpOp::Lt => {
+                        for (r, c) in bytes.chunks_exact($width).enumerate() {
+                            if <$ty>::from_le_bytes(c.try_into().unwrap()) < y {
+                                out.push(r as u16);
+                            }
+                        }
+                    }
+                    CmpOp::LtEq => {
+                        for (r, c) in bytes.chunks_exact($width).enumerate() {
+                            if <$ty>::from_le_bytes(c.try_into().unwrap()) <= y {
+                                out.push(r as u16);
+                            }
+                        }
+                    }
+                    CmpOp::Gt => {
+                        for (r, c) in bytes.chunks_exact($width).enumerate() {
+                            if <$ty>::from_le_bytes(c.try_into().unwrap()) > y {
+                                out.push(r as u16);
+                            }
+                        }
+                    }
+                    CmpOp::GtEq => {
+                        for (r, c) in bytes.chunks_exact($width).enumerate() {
+                            if <$ty>::from_le_bytes(c.try_into().unwrap()) >= y {
+                                out.push(r as u16);
+                            }
+                        }
+                    }
+                },
+                Selection::Rows(sel) => match op {
+                    CmpOp::Eq => {
+                        for &r in sel {
+                            let o = (r as usize) * $width;
+                            if <$ty>::from_le_bytes(bytes[o..o + $width].try_into().unwrap()) == y {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    CmpOp::Neq => {
+                        for &r in sel {
+                            let o = (r as usize) * $width;
+                            if <$ty>::from_le_bytes(bytes[o..o + $width].try_into().unwrap()) != y {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    CmpOp::Lt => {
+                        for &r in sel {
+                            let o = (r as usize) * $width;
+                            if <$ty>::from_le_bytes(bytes[o..o + $width].try_into().unwrap()) < y {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    CmpOp::LtEq => {
+                        for &r in sel {
+                            let o = (r as usize) * $width;
+                            if <$ty>::from_le_bytes(bytes[o..o + $width].try_into().unwrap()) <= y {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    CmpOp::Gt => {
+                        for &r in sel {
+                            let o = (r as usize) * $width;
+                            if <$ty>::from_le_bytes(bytes[o..o + $width].try_into().unwrap()) > y {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    CmpOp::GtEq => {
+                        for &r in sel {
+                            let o = (r as usize) * $width;
+                            if <$ty>::from_le_bytes(bytes[o..o + $width].try_into().unwrap()) >= y {
+                                out.push(r);
+                            }
+                        }
+                    }
+                },
+                Selection::None => {}
+            }
+        }
+
+        #[inline]
+        fn $count_name(bytes: &[u8], op: CmpOp, y: $ty) -> u64 {
+            let mut cnt = 0u64;
+            match op {
+                CmpOp::Eq => {
+                    for c in bytes.chunks_exact($width) {
+                        cnt += u64::from(<$ty>::from_le_bytes(c.try_into().unwrap()) == y);
+                    }
+                }
+                CmpOp::Neq => {
+                    for c in bytes.chunks_exact($width) {
+                        cnt += u64::from(<$ty>::from_le_bytes(c.try_into().unwrap()) != y);
+                    }
+                }
+                CmpOp::Lt => {
+                    for c in bytes.chunks_exact($width) {
+                        cnt += u64::from(<$ty>::from_le_bytes(c.try_into().unwrap()) < y);
+                    }
+                }
+                CmpOp::LtEq => {
+                    for c in bytes.chunks_exact($width) {
+                        cnt += u64::from(<$ty>::from_le_bytes(c.try_into().unwrap()) <= y);
+                    }
+                }
+                CmpOp::Gt => {
+                    for c in bytes.chunks_exact($width) {
+                        cnt += u64::from(<$ty>::from_le_bytes(c.try_into().unwrap()) > y);
+                    }
+                }
+                CmpOp::GtEq => {
+                    for c in bytes.chunks_exact($width) {
+                        cnt += u64::from(<$ty>::from_le_bytes(c.try_into().unwrap()) >= y);
+                    }
+                }
+            }
+            cnt
+        }
+    };
+}
+
+impl_filter_fixed_slice!(filter_i16_slice, count_i16_slice, i16, 2);
+impl_filter_fixed_slice!(filter_i32_slice, count_i32_slice, i32, 4);
+impl_filter_fixed_slice!(filter_i64_slice, count_i64_slice, i64, 8);
+
+/// Zero-allocation direct slice counter for `SELECT COUNT(*) WHERE col <op> val` (`Q01` etc.).
+/// Returns `Ok(Some(count))` when handled by a direct null-free fixed-width loop.
+pub(crate) fn try_count_single_pred_on_granule(
+    part: &PartReader,
+    cursors: &mut BTreeMap<usize, RawBlockCursor>,
+    g: usize,
+    rows: usize,
+    pred: &NativePred,
+) -> Result<Option<u64>, String> {
+    let NativePred::Cmp { col, op, val } = pred else {
+        return Ok(None);
+    };
+    let cm = &part.meta().columns[*col];
+    if cm.has_nulls || !cm.col_type.is_fixed_width() || cm.col_type == ColType::F64 {
+        return Ok(None);
+    }
+    let Some(yv) = val.to_raw_i64() else {
+        return Ok(None);
+    };
+    let raw = decode_col(part, cursors, *col, g, rows)?;
+    let cnt = match raw {
+        RawGranule::I16 {
+            valid: None, bytes, ..
+        } => {
+            let y = yv as i16;
+            if y as i64 != yv {
+                return Ok(None);
+            }
+            count_i16_slice(bytes, *op, y)
+        }
+        RawGranule::I32 {
+            valid: None, bytes, ..
+        }
+        | RawGranule::Date32 {
+            valid: None, bytes, ..
+        } => {
+            let y = yv as i32;
+            if y as i64 != yv {
+                return Ok(None);
+            }
+            count_i32_slice(bytes, *op, y)
+        }
+        RawGranule::I64 {
+            valid: None, bytes, ..
+        }
+        | RawGranule::TsMicro {
+            valid: None, bytes, ..
+        } => count_i64_slice(bytes, *op, yv),
+        _ => return Ok(None),
+    };
+    Ok(Some(cnt))
 }
 
 #[inline]

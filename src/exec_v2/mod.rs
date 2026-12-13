@@ -410,8 +410,25 @@ fn exec_ungrouped_agg(
                 }
 
                 let res = (|| -> Result<(), String> {
+                    let pure_count_single = agg_cols_ref.is_empty()
+                        && dist_cols_ref.is_empty()
+                        && ordered_preds.len() == 1;
                     for &g in granules {
                         let g_rows = part.meta().granule_row_count(g);
+                        if pure_count_single {
+                            if let Some(cnt) =
+                                crate::exec_v2::filter::try_count_single_pred_on_granule(
+                                    part,
+                                    &mut cursors,
+                                    g,
+                                    g_rows,
+                                    ordered_preds[0],
+                                )?
+                            {
+                                local.count_star += cnt;
+                                continue;
+                            }
+                        }
                         let sel = if ordered_preds.is_empty() {
                             Selection::All
                         } else {

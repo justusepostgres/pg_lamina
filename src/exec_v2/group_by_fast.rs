@@ -199,6 +199,90 @@ fn run_u128_radix_inline_num_16(
                             let a0 = slot0_col.map(|c| decoded[c].as_ref().unwrap());
                             let a1 = slot1_col.map(|c| decoded[c].as_ref().unwrap());
 
+                            // Direct raw-slice fast path for Q30/Q31/Q32 (I16/I64 + I32 + I16 + I16):
+                            // avoids 4 virtual RawGranule enum matches + null checks per row!
+                            let mut handled_direct = false;
+                            if let (
+                                crate::format_v2::raw::RawGranule::I32 {
+                                    valid: None,
+                                    bytes: b1,
+                                    ..
+                                },
+                                Some(crate::format_v2::raw::RawGranule::I16 {
+                                    valid: None,
+                                    bytes: ba0,
+                                    ..
+                                }),
+                                Some(crate::format_v2::raw::RawGranule::I16 {
+                                    valid: None,
+                                    bytes: ba1,
+                                    ..
+                                }),
+                            ) = (r1, a0, a1)
+                            {
+                                match r0 {
+                                    crate::format_v2::raw::RawGranule::I16 {
+                                        valid: None,
+                                        bytes: b0,
+                                        ..
+                                    } => {
+                                        let mut push_r = |r: usize| {
+                                            let k0 = i16::from_le_bytes([b0[r * 2], b0[r * 2 + 1]])
+                                                as i64;
+                                            let k1 = i32::from_le_bytes(
+                                                b1[r * 4..r * 4 + 4].try_into().unwrap(),
+                                            );
+                                            let s0 =
+                                                i16::from_le_bytes([ba0[r * 2], ba0[r * 2 + 1]]);
+                                            let s1 =
+                                                i16::from_le_bytes([ba1[r * 2], ba1[r * 2 + 1]]);
+                                            buckets[hash_k0_k1_bucket_1024(k0, k1)]
+                                                .push(RadixNumItem16 { k0, k1, s0, s1 });
+                                        };
+                                        match &sel {
+                                            Selection::All => (0..g_rows).for_each(&mut push_r),
+                                            Selection::Rows(rs) => {
+                                                rs.iter().for_each(|&r| push_r(r as usize))
+                                            }
+                                            Selection::None => {}
+                                        }
+                                        handled_direct = true;
+                                    }
+                                    crate::format_v2::raw::RawGranule::I64 {
+                                        valid: None,
+                                        bytes: b0,
+                                        ..
+                                    } => {
+                                        let mut push_r = |r: usize| {
+                                            let k0 = i64::from_le_bytes(
+                                                b0[r * 8..r * 8 + 8].try_into().unwrap(),
+                                            );
+                                            let k1 = i32::from_le_bytes(
+                                                b1[r * 4..r * 4 + 4].try_into().unwrap(),
+                                            );
+                                            let s0 =
+                                                i16::from_le_bytes([ba0[r * 2], ba0[r * 2 + 1]]);
+                                            let s1 =
+                                                i16::from_le_bytes([ba1[r * 2], ba1[r * 2 + 1]]);
+                                            buckets[hash_k0_k1_bucket_1024(k0, k1)]
+                                                .push(RadixNumItem16 { k0, k1, s0, s1 });
+                                        };
+                                        match &sel {
+                                            Selection::All => (0..g_rows).for_each(&mut push_r),
+                                            Selection::Rows(rs) => {
+                                                rs.iter().for_each(|&r| push_r(r as usize))
+                                            }
+                                            Selection::None => {}
+                                        }
+                                        handled_direct = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if handled_direct {
+                                continue;
+                            }
+
                             let mut step = |r: usize| {
                                 let k0 = r0.get_i64(r).unwrap_or(0);
                                 let k1 = r1.get_i64(r).unwrap_or(0) as i32;
@@ -1214,7 +1298,7 @@ fn run_i64_i32_plus_str_count(
         let hs = hasher_state.clone();
         {
             let mut empty_buckets: Vec<Vec<EmptyRun16>> =
-                (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+                (0..RADIX_1024).map(|_| Vec::new()).collect();
             let mut nonempty_buckets: Vec<StrScatterBucket> = (0..NUM_STR_BUCKETS)
                 .map(|_| StrScatterBucket::new())
                 .collect();
@@ -1314,6 +1398,9 @@ fn run_i64_i32_plus_str_count(
                             ) = (i0_raw, i1_raw, s_raw)
                             {
                                 let mut prev_e: Option<EmptyRun16> = None;
+                                let mut min_lo: i64 = i64::MAX;
+                                let mut min_hi: i64 = i64::MIN;
+                                let mut cached_min: i32 = 0;
                                 for r in 0..g_rows {
                                     let v0 = i64::from_le_bytes(
                                         b0[r * 8..r * 8 + 8].try_into().unwrap(),
@@ -1321,10 +1408,22 @@ fn run_i64_i32_plus_str_count(
                                     let ts = i64::from_le_bytes(
                                         b1[r * 8..r * 8 + 8].try_into().unwrap(),
                                     );
-                                    let v1 = if ts >= 0 {
-                                        ((ts as u64 / 60_000_000) % 60) as i32
+                                    let v1 = if ts >= min_lo && ts < min_hi {
+                                        cached_min
                                     } else {
-                                        ts.div_euclid(60_000_000).rem_euclid(60) as i32
+                                        let m = if ts >= 0 {
+                                            let q = (ts as u64) / 60_000_000;
+                                            min_lo = (q * 60_000_000) as i64;
+                                            min_hi = min_lo.saturating_add(60_000_000);
+                                            (q % 60) as i32
+                                        } else {
+                                            let q = ts.div_euclid(60_000_000);
+                                            min_lo = q * 60_000_000;
+                                            min_hi = min_lo + 60_000_000;
+                                            q.rem_euclid(60) as i32
+                                        };
+                                        cached_min = m;
+                                        m
                                     };
                                     let s = offsets[r] as usize;
                                     let e = offsets[r + 1] as usize;
@@ -1334,7 +1433,7 @@ fn run_i64_i32_plus_str_count(
                                                 pr.cnt += 1;
                                                 continue;
                                             }
-                                            empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)]
+                                            empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)]
                                                 .push(*pr);
                                         }
                                         prev_e = Some(EmptyRun16 {
@@ -1352,7 +1451,7 @@ fn run_i64_i32_plus_str_count(
                                     }
                                 }
                                 if let Some(pr) = prev_e {
-                                    empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)].push(pr);
+                                    empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(pr);
                                 }
                                 continue;
                             }
@@ -1385,7 +1484,7 @@ fn run_i64_i32_plus_str_count(
                                         pr.cnt += 1;
                                         return;
                                     }
-                                    empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)].push(*pr);
+                                    empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(*pr);
                                 }
                                 prev_e = Some(EmptyRun16 {
                                     k0: v0,
@@ -1407,7 +1506,7 @@ fn run_i64_i32_plus_str_count(
                             Selection::None => {}
                         }
                         if let Some(pr) = prev_e {
-                            empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)].push(pr);
+                            empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(pr);
                         }
                     }
                     Ok(())
@@ -1431,7 +1530,7 @@ fn run_i64_i32_plus_str_count(
         return Err(e);
     }
 
-    let mut per_empty: Vec<Vec<Vec<EmptyRun16>>> = (0..NUM_BUCKETS)
+    let mut per_empty: Vec<Vec<Vec<EmptyRun16>>> = (0..RADIX_1024)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut per_nonempty: Vec<Vec<StrScatterBucket>> = (0..NUM_STR_BUCKETS)
@@ -1496,7 +1595,7 @@ fn run_i64_i32_plus_str_count(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = ne_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= NUM_BUCKETS {
+                    if b >= RADIX_1024 {
                         break;
                     }
                     let evecs = es_ref[b].lock().unwrap().take().unwrap_or_default();

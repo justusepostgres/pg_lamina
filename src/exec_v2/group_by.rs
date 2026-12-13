@@ -2531,6 +2531,187 @@ fn run_i64_count_only(
     topk_mode: BucketTopKMode,
     workers: usize,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
+    // Ultra-fast direct-array path for I16 keys (e.g. Q07 `GROUP BY AdvEngineID`):
+    // 0 HashMaps, 0 hashing, and fuses `col <> val` directly in a tight 2-byte slice loop!
+    if col_types[col] == ColType::I16 && !is_trunc_min {
+        let fused_neq: Option<i16> = match filter {
+            Some(NativePred::Cmp {
+                col: fc,
+                op: crate::exec_v2::plan::CmpOp::Neq,
+                val,
+            }) if *fc == col => val.to_raw_i64().and_then(|yv| {
+                let y = yv as i16;
+                if y as i64 == yv {
+                    Some(y)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        let next_chunk = AtomicUsize::new(0);
+        let thread_count = workers.min(chunks.len().max(1));
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let thread_counts: Vec<(Vec<u64>, u64)> =
+            crate::exec_v2::pool::run_parallel(thread_count, |_| {
+                let parts = &desc.parts;
+                let err_ref = &first_err;
+                let next_ref = &next_chunk;
+                let mut counts = vec![0u64; 65536];
+                let mut null_cnt = 0u64;
+                let mut cur_part: Option<usize> = None;
+                let mut pool = PartCursorPool::new();
+                let mut ordered_preds: Vec<&NativePred> = Vec::new();
+                loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (p_idx, ref granules) = chunks[idx];
+                    let part = &parts[p_idx];
+                    if cur_part != Some(p_idx) {
+                        pool.clear();
+                        cur_part = Some(p_idx);
+                        ordered_preds.clear();
+                        if fused_neq.is_none() {
+                            if let Some(f) = filter {
+                                split_conjuncts(f, &mut ordered_preds);
+                                ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                            }
+                        }
+                    }
+                    let res = (|| -> Result<(), String> {
+                        for &g in granules {
+                            let g_rows = part.meta().granule_row_count(g);
+                            if let Some(excl) = fused_neq {
+                                let raw = decode_col(part, &mut pool.cursors, col, g, g_rows)?;
+                                if let RawGranule::I16 {
+                                    valid: None, bytes, ..
+                                } = raw
+                                {
+                                    for c2 in bytes.chunks_exact(2) {
+                                        let v = i16::from_le_bytes([c2[0], c2[1]]);
+                                        if v != excl {
+                                            counts[v as u16 as usize] += 1;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for r in 0..g_rows {
+                                    if let Some(v) = raw.get_i64(r) {
+                                        let vi = v as i16;
+                                        if vi != excl {
+                                            counts[vi as u16 as usize] += 1;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let sel = if ordered_preds.is_empty() {
+                                Selection::All
+                            } else {
+                                eval_conjuncts_on_granule(
+                                    part,
+                                    &mut pool.cursors,
+                                    g,
+                                    g_rows,
+                                    &ordered_preds,
+                                )?
+                            };
+                            if sel.is_empty() {
+                                continue;
+                            }
+                            let raw = decode_col(part, &mut pool.cursors, col, g, g_rows)?;
+                            match (&raw, &sel) {
+                                (
+                                    RawGranule::I16 {
+                                        valid: None, bytes, ..
+                                    },
+                                    Selection::All,
+                                ) => {
+                                    for c2 in bytes.chunks_exact(2) {
+                                        let v = i16::from_le_bytes([c2[0], c2[1]]);
+                                        counts[v as u16 as usize] += 1;
+                                    }
+                                }
+                                (
+                                    RawGranule::I16 {
+                                        valid: None, bytes, ..
+                                    },
+                                    Selection::Rows(rs),
+                                ) => {
+                                    for &r in rs {
+                                        let o = (r as usize) * 2;
+                                        let v = i16::from_le_bytes([bytes[o], bytes[o + 1]]);
+                                        counts[v as u16 as usize] += 1;
+                                    }
+                                }
+                                _ => {
+                                    let mut step = |r: usize| {
+                                        if let Some(v) = raw.get_i64(r) {
+                                            counts[v as i16 as u16 as usize] += 1;
+                                        } else {
+                                            null_cnt += 1;
+                                        }
+                                    };
+                                    match &sel {
+                                        Selection::All => (0..g_rows).for_each(&mut step),
+                                        Selection::Rows(rs) => {
+                                            rs.iter().for_each(|&r| step(r as usize))
+                                        }
+                                        Selection::None => {}
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let mut eg = err_ref.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                }
+                (counts, null_cnt)
+            });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        let mut merged = vec![0u64; 65536];
+        let mut total_null = 0u64;
+        for (tc, nc) in thread_counts {
+            total_null += nc;
+            for (m, &c) in merged.iter_mut().zip(tc.iter()) {
+                *m += c;
+            }
+        }
+        let mut out_rows = Vec::new();
+        for (u, &cnt) in merged.iter().enumerate() {
+            if cnt > 0 && passes_having(having, cnt) {
+                let key = (u as u16) as i16 as i64;
+                out_rows.push(build_i64_output_row(
+                    Some(key),
+                    cnt,
+                    col,
+                    group_keys,
+                    col_types,
+                    outputs,
+                ));
+            }
+        }
+        if total_null > 0 && passes_having(having, total_null) {
+            out_rows.push(build_i64_output_row(
+                None, total_null, col, group_keys, col_types, outputs,
+            ));
+        }
+        return Ok(out_rows);
+    }
+
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);

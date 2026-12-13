@@ -742,7 +742,6 @@ pub(crate) fn write_utf8_column<'a>(
         let mut min_ne: Option<&[u8]> = None;
         let mut max_s: Option<&[u8]> = None;
         let mut max_str_len = 0usize;
-        let mut bf_granule = [0u8; BLOOM_BYTES_PER_GRANULE];
         offsets_buf.push(0);
 
         for r in chunk_start..chunk_end {
@@ -755,9 +754,6 @@ pub(crate) fn write_utf8_column<'a>(
                     } else {
                         if b.len() > max_str_len {
                             max_str_len = b.len();
-                        }
-                        if emit_len_subcol {
-                            crate::format_v2::index::trigram_bloom_insert(&mut bf_granule, b);
                         }
                         min_ne = Some(match min_ne {
                             Some(cur) if cur <= b => cur,
@@ -777,9 +773,6 @@ pub(crate) fn write_utf8_column<'a>(
                     offsets_buf.push(bytes_buf.len() as u32);
                 }
             }
-        }
-        if emit_len_subcol {
-            bf_buf.extend_from_slice(&bf_granule);
         }
 
         // Flags byte: bit 0 = has_nulls, bit 1 = varint string lengths (1B for < 128B strings).
