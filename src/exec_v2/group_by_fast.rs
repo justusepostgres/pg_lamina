@@ -146,7 +146,7 @@ fn run_u128_radix_inline_num_16(
             let next_ref = &next_chunk;
             {
                 let mut buckets: Vec<Vec<RadixNumItem16>> =
-                    (0..RADIX_1024).map(|_| Vec::new()).collect();
+                    (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -204,7 +204,7 @@ fn run_u128_radix_inline_num_16(
                                 let k1 = r1.get_i64(r).unwrap_or(0) as i32;
                                 let s0 = a0.map_or(0, |raw0| raw0.get_i64(r).unwrap_or(0) as i16);
                                 let s1 = a1.map_or(0, |raw1| raw1.get_i64(r).unwrap_or(0) as i16);
-                                buckets[hash_k0_k1_bucket_1024(k0, k1)].push(RadixNumItem16 {
+                                buckets[hash_k0_k1_bucket(k0, k1)].push(RadixNumItem16 {
                                     k0,
                                     k1,
                                     s0,
@@ -235,7 +235,7 @@ fn run_u128_radix_inline_num_16(
         return Err(e);
     }
 
-    let mut per_bucket: Vec<Vec<Vec<RadixNumItem16>>> = (0..RADIX_1024)
+    let mut per_bucket: Vec<Vec<Vec<RadixNumItem16>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_parts.len()))
         .collect();
     for tb in thread_parts {
@@ -251,7 +251,7 @@ fn run_u128_radix_inline_num_16(
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
-    let merge_workers = workers.min(RADIX_1024);
+    let merge_workers = workers.min(NUM_BUCKETS);
 
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
@@ -261,7 +261,7 @@ fn run_u128_radix_inline_num_16(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= RADIX_1024 {
+                    if b >= NUM_BUCKETS {
                         break;
                     }
                     let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -761,15 +761,33 @@ fn run_i64_plus_str_count(
                                 g,
                                 g_rows,
                             )?;
-                            if let crate::format_v2::raw::RawGranule::Utf8Plain {
-                                valid: None,
-                                offsets,
-                                ..
-                            } = s_only
-                            {
-                                if offsets[g_rows] == 0 {
-                                    continue;
+                            match s_only {
+                                crate::format_v2::raw::RawGranule::Utf8Plain {
+                                    valid: None,
+                                    offsets,
+                                    ..
+                                } => {
+                                    if offsets[g_rows] == 0 {
+                                        continue;
+                                    }
                                 }
+                                crate::format_v2::raw::RawGranule::Utf8Dict {
+                                    valid: None,
+                                    codes_bytes,
+                                    dict,
+                                    ..
+                                } => {
+                                    if let Some(ec) = dict.empty_code() {
+                                        let ec_le = ec.to_le_bytes();
+                                        let any_ne = codes_bytes
+                                            .chunks_exact(2)
+                                            .any(|c2| c2[0] != ec_le[0] || c2[1] != ec_le[1]);
+                                        if !any_ne {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         let decoded =
@@ -777,34 +795,65 @@ fn run_i64_plus_str_count(
                         let s_raw = decoded[plan.str_col].as_ref().unwrap();
                         let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
                         if fused_nonempty && matches!(sel, Selection::All) {
-                            if let crate::format_v2::raw::RawGranule::Utf8Plain {
-                                valid: None,
-                                offsets,
-                                data,
-                                ..
-                            } = s_raw
-                            {
-                                for r in 0..g_rows {
-                                    let s = offsets[r] as usize;
-                                    let e = offsets[r + 1] as usize;
-                                    if s == e {
-                                        continue;
+                            match s_raw {
+                                crate::format_v2::raw::RawGranule::Utf8Plain {
+                                    valid: None,
+                                    offsets,
+                                    data,
+                                    ..
+                                } => {
+                                    for r in 0..g_rows {
+                                        let s = offsets[r] as usize;
+                                        let e = offsets[r + 1] as usize;
+                                        if s == e {
+                                            continue;
+                                        }
+                                        let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                                        if i0_spec.2 {
+                                            v0 = if v0 >= 0 {
+                                                ((v0 as u64 / 60_000_000) % 60) as i64
+                                            } else {
+                                                v0.div_euclid(60_000_000).rem_euclid(60)
+                                            };
+                                        }
+                                        key_buf.clear();
+                                        key_buf.extend_from_slice(&v0.to_le_bytes());
+                                        key_buf.extend_from_slice(&data[s..e]);
+                                        let h = hs.hash_one(key_buf.as_slice());
+                                        nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                                     }
-                                    let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
-                                    if i0_spec.2 {
-                                        v0 = if v0 >= 0 {
-                                            ((v0 as u64 / 60_000_000) % 60) as i64
-                                        } else {
-                                            v0.div_euclid(60_000_000).rem_euclid(60)
-                                        };
-                                    }
-                                    key_buf.clear();
-                                    key_buf.extend_from_slice(&v0.to_le_bytes());
-                                    key_buf.extend_from_slice(&data[s..e]);
-                                    let h = hs.hash_one(key_buf.as_slice());
-                                    nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
+                                    continue;
                                 }
-                                continue;
+                                crate::format_v2::raw::RawGranule::Utf8Dict {
+                                    valid: None,
+                                    codes_bytes,
+                                    dict,
+                                    ..
+                                } => {
+                                    let ec = dict.empty_code();
+                                    for (r, c2) in codes_bytes.chunks_exact(2).enumerate() {
+                                        let code = u16::from_le_bytes([c2[0], c2[1]]);
+                                        if ec == Some(code) {
+                                            continue;
+                                        }
+                                        let sb = dict.get_bytes(code);
+                                        let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                                        if i0_spec.2 {
+                                            v0 = if v0 >= 0 {
+                                                ((v0 as u64 / 60_000_000) % 60) as i64
+                                            } else {
+                                                v0.div_euclid(60_000_000).rem_euclid(60)
+                                            };
+                                        }
+                                        key_buf.clear();
+                                        key_buf.extend_from_slice(&v0.to_le_bytes());
+                                        key_buf.extend_from_slice(sb);
+                                        let h = hs.hash_one(key_buf.as_slice());
+                                        nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
+                                    }
+                                    continue;
+                                }
+                                _ => {}
                             }
                         }
                         if !fused_nonempty && !i0_spec.2 && matches!(sel, Selection::All) {

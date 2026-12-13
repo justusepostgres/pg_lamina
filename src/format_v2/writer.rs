@@ -572,7 +572,7 @@ pub(crate) fn write_utf8_column<'a>(
     //   `AVG(length(col))` / `col <> ''` queries avoid reading the heavy string payload.
     // - All UTF-8 columns use LZ4 + varint string lengths (4-5x faster decode than Zstd while
     //   varint lengths eliminate 4B/row u32 offset bloat!).
-    let (emit_len_subcol, very_wide_lz4) = if !use_dict && row_count > 0 {
+    let emit_len_subcol = if !use_dict && row_count > 0 {
         let step = (row_count / 16_384).max(1);
         let mut sampled = 0usize;
         let mut sample_bytes = 0usize;
@@ -584,12 +584,12 @@ pub(crate) fn write_utf8_column<'a>(
             }
             r += step;
         }
-        (sample_bytes >= sampled * 16, sample_bytes >= sampled * 64)
+        sample_bytes >= sampled * 16
     } else {
-        (false, false)
+        false
     };
 
-    let effective_codec = if use_dict || !emit_len_subcol || very_wide_lz4 {
+    let effective_codec = if use_dict || !emit_len_subcol {
         CompressionCodec::Lz4
     } else {
         codec

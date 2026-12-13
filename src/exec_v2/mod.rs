@@ -229,7 +229,7 @@ impl ColAggState {
 }
 
 enum DistinctState {
-    Int(Vec<AHashSet<i64>>),
+    Int(Vec<Vec<i64>>),
     Utf8 {
         has_empty: bool,
         buckets: Vec<group_by::StrScatterBucket>,
@@ -248,7 +248,7 @@ impl DistinctState {
                     .collect(),
             }
         } else {
-            Self::Int((0..DISTINCT_BUCKETS).map(|_| AHashSet::new()).collect())
+            Self::Int((0..DISTINCT_BUCKETS).map(|_| Vec::new()).collect())
         }
     }
 }
@@ -519,19 +519,19 @@ fn exec_ungrouped_agg(
                 bucket_counts.into_iter().sum::<u64>() + u64::from(any_empty),
             );
         } else {
-            let mut per_bucket: Vec<Vec<AHashSet<i64>>> = (0..DISTINCT_BUCKETS)
+            let mut per_bucket: Vec<Vec<Vec<i64>>> = (0..DISTINCT_BUCKETS)
                 .map(|_| Vec::with_capacity(thread_results.len()))
                 .collect();
             for tr in &mut thread_results {
                 if let DistinctState::Int(ref mut buckets) = tr.distincts[di] {
-                    for (b, hs) in std::mem::take(buckets).into_iter().enumerate() {
-                        if !hs.is_empty() {
-                            per_bucket[b].push(hs);
+                    for (b, v) in std::mem::take(buckets).into_iter().enumerate() {
+                        if !v.is_empty() {
+                            per_bucket[b].push(v);
                         }
                     }
                 }
             }
-            let slots: Vec<Mutex<Option<Vec<AHashSet<i64>>>>> = per_bucket
+            let slots: Vec<Mutex<Option<Vec<Vec<i64>>>>> = per_bucket
                 .into_iter()
                 .map(|v| Mutex::new(Some(v)))
                 .collect();
@@ -542,20 +542,32 @@ fn exec_ungrouped_agg(
                 let nb_ref = &next_b;
                 {
                     let mut sum = 0u64;
+                    let mut all: Vec<i64> = Vec::new();
                     loop {
                         let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
                         if b >= DISTINCT_BUCKETS {
                             break;
                         }
-                        let mut sets = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                        let Some(mut merged) = group_by::take_largest(&mut sets, |s| s.len())
-                        else {
+                        let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                        let total: usize = vecs.iter().map(|v| v.len()).sum();
+                        if total == 0 {
                             continue;
-                        };
-                        for s in sets {
-                            merged.extend(s);
                         }
-                        sum += merged.len() as u64;
+                        all.clear();
+                        all.reserve(total);
+                        for v in vecs {
+                            all.extend_from_slice(&v);
+                        }
+                        all.sort_unstable();
+                        let mut prev = all[0];
+                        let mut uniq = 1u64;
+                        for &x in &all[1..] {
+                            if x != prev {
+                                uniq += 1;
+                                prev = x;
+                            }
+                        }
+                        sum += uniq;
                     }
                     sum
                 }
@@ -709,7 +721,7 @@ fn accumulate_distinct(
                     return;
                 }
                 prev = Some(v);
-                buckets[hash_u64_bucket(v)].insert(v);
+                buckets[hash_u64_bucket(v)].push(v);
             };
             if let RawGranule::I64 {
                 valid: None, bytes, ..

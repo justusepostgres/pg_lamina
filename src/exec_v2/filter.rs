@@ -393,6 +393,32 @@ pub(crate) fn eval_pred_on_granule(
             pattern,
             negated,
         } => {
+            // Fast pre-check on raw granule bytes BEFORE decoding 8,192 varint offsets:
+            // If `needle` does not appear anywhere in the granule slice, `LIKE` matches 0 rows
+            // and `NOT LIKE` (on non-null columns) matches all `in_sel` rows!
+            if let LikePattern::Contains(needle) = pattern {
+                if !needle.is_empty() {
+                    let cm = &part.meta().columns[*col];
+                    if cm.col_type == ColType::Utf8
+                        && cm.encoding == crate::format_v2::ColEncoding::Plain
+                    {
+                        if !cursors.contains_key(col) {
+                            cursors.insert(*col, RawBlockCursor::open(part, *col)?);
+                        }
+                        let marks = part.marks(*col)?;
+                        let cur = cursors.get_mut(col).unwrap();
+                        let (st, en) = cur.load_granule(marks, g)?;
+                        let finder = memmem::Finder::new(needle);
+                        if finder.find(cur.slice(st, en)).is_none() {
+                            if !*negated {
+                                return Ok(Selection::None);
+                            } else if !cm.has_nulls {
+                                return Ok(in_sel);
+                            }
+                        }
+                    }
+                }
+            }
             let raw = decode_col(part, cursors, *col, g, rows)?;
             let mut out = Vec::new();
             match pattern {

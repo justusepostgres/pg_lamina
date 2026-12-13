@@ -29,6 +29,7 @@ use crate::format_v2::{
 pub(crate) struct StringDictionary {
     offsets: Vec<u32>,
     bytes: Vec<u8>,
+    empty_code: Option<u16>,
 }
 
 impl StringDictionary {
@@ -51,8 +52,24 @@ impl StringDictionary {
         for chunk in decompressed[4..off_end].chunks_exact(4) {
             offsets.push(u32::from_le_bytes(chunk.try_into().unwrap()));
         }
+        let mut empty_code = None;
+        for i in 0..count {
+            if offsets[i] == offsets[i + 1] {
+                empty_code = Some(i as u16);
+                break;
+            }
+        }
         let bytes = decompressed[off_end..].to_vec();
-        Ok(Self { offsets, bytes })
+        Ok(Self {
+            offsets,
+            bytes,
+            empty_code,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn empty_code(&self) -> Option<u16> {
+        self.empty_code
     }
 
     #[inline]

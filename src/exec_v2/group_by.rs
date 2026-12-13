@@ -1863,6 +1863,24 @@ fn run_utf8_distinct_i64(
                                             nonempty_rows.push(r as u16);
                                         }
                                     }
+                                } else if let RawGranule::Utf8Dict {
+                                    valid: None,
+                                    codes_bytes,
+                                    dict,
+                                    ..
+                                } = s_raw
+                                {
+                                    if let Some(ec) = dict.empty_code() {
+                                        for (r, c2) in codes_bytes.chunks_exact(2).enumerate() {
+                                            if u16::from_le_bytes([c2[0], c2[1]]) != ec {
+                                                nonempty_rows.push(r as u16);
+                                            }
+                                        }
+                                    } else {
+                                        for r in 0..g_rows {
+                                            nonempty_rows.push(r as u16);
+                                        }
+                                    }
                                 } else {
                                     for r in 0..g_rows {
                                         if let Some(sb) = s_raw.get_str_bytes(r) {
