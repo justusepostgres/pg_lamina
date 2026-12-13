@@ -42,6 +42,16 @@ struct RadixNumItem16 {
 }
 
 const RADIX_1024: usize = 1024;
+const NUM_STR_BUCKETS: usize = 64;
+
+/// Compact 16-byte RLE run for 2-key `(i64, i32)` empty-string radix (`Q18`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EmptyRun16 {
+    k0: i64,
+    k1: i32,
+    cnt: u32,
+}
 
 /// 2-cycle multiply-xor-shift hasher for Pass-2 integer `HashMap`s (`Q15, Q16, Q18, Q30–Q32`).
 #[derive(Default, Clone, Copy)]
@@ -697,7 +707,7 @@ fn run_i64_plus_str_count(
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect()
             };
             let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                (0..NUM_STR_BUCKETS).map(|_| ArenaBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -741,10 +751,120 @@ fn run_i64_plus_str_count(
                         if sel.is_empty() {
                             continue;
                         }
+                        if fused_nonempty && matches!(sel, Selection::All) {
+                            // Late-materialize `i0` (e.g. SearchEngineID in Q14): decode cheap LZ4
+                            // `str_col` first and skip all-empty granules completely!
+                            let s_only = crate::exec_v2::filter::decode_col(
+                                part,
+                                &mut pool.cursors,
+                                plan.str_col,
+                                g,
+                                g_rows,
+                            )?;
+                            if let crate::format_v2::raw::RawGranule::Utf8Plain {
+                                valid: None,
+                                offsets,
+                                ..
+                            } = s_only
+                            {
+                                if offsets[g_rows] == 0 {
+                                    continue;
+                                }
+                            }
+                        }
                         let decoded =
                             pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
                         let s_raw = decoded[plan.str_col].as_ref().unwrap();
                         let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
+                        if fused_nonempty && matches!(sel, Selection::All) {
+                            if let crate::format_v2::raw::RawGranule::Utf8Plain {
+                                valid: None,
+                                offsets,
+                                data,
+                                ..
+                            } = s_raw
+                            {
+                                for r in 0..g_rows {
+                                    let s = offsets[r] as usize;
+                                    let e = offsets[r + 1] as usize;
+                                    if s == e {
+                                        continue;
+                                    }
+                                    let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                                    if i0_spec.2 {
+                                        v0 = if v0 >= 0 {
+                                            ((v0 as u64 / 60_000_000) % 60) as i64
+                                        } else {
+                                            v0.div_euclid(60_000_000).rem_euclid(60)
+                                        };
+                                    }
+                                    key_buf.clear();
+                                    key_buf.extend_from_slice(&v0.to_le_bytes());
+                                    key_buf.extend_from_slice(&data[s..e]);
+                                    let h = hs.hash_one(key_buf.as_slice());
+                                    *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
+                                        h,
+                                        &key_buf,
+                                        || 0u32,
+                                    ) += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        if !fused_nonempty && !i0_spec.2 && matches!(sel, Selection::All) {
+                            if let (
+                                crate::format_v2::raw::RawGranule::I64 {
+                                    valid: None,
+                                    bytes: i0_bytes,
+                                    ..
+                                },
+                                crate::format_v2::raw::RawGranule::Utf8Plain {
+                                    valid: None,
+                                    offsets,
+                                    data,
+                                    ..
+                                },
+                            ) = (i0_raw, s_raw)
+                            {
+                                let mut prev_e: Option<(i64, u32)> = None;
+                                for r in 0..g_rows {
+                                    let v0 = i64::from_le_bytes(
+                                        i0_bytes[r * 8..r * 8 + 8].try_into().unwrap(),
+                                    );
+                                    let s = offsets[r] as usize;
+                                    let e = offsets[r + 1] as usize;
+                                    if s == e {
+                                        if let Some((pv, ref mut pc)) = prev_e {
+                                            if pv == v0 {
+                                                *pc += 1;
+                                                continue;
+                                            }
+                                            let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15))
+                                                >> 56)
+                                                as usize;
+                                            empty_buckets[b].push((pv, *pc));
+                                        }
+                                        prev_e = Some((v0, 1));
+                                    } else {
+                                        key_buf.clear();
+                                        key_buf.extend_from_slice(&v0.to_le_bytes());
+                                        key_buf.extend_from_slice(&data[s..e]);
+                                        let h = hs.hash_one(key_buf.as_slice());
+                                        *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
+                                            h,
+                                            &key_buf,
+                                            || 0u32,
+                                        ) += 1;
+                                    }
+                                }
+                                if let Some((pv, pc)) = prev_e {
+                                    let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
+                                        as usize;
+                                    empty_buckets[b].push((pv, pc));
+                                }
+                                continue;
+                            }
+                        }
                         let mut prev_e: Option<(i64, u32)> = None;
                         let mut step = |r: usize| {
                             let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
@@ -783,7 +903,7 @@ fn run_i64_plus_str_count(
                                 key_buf.extend_from_slice(&v0.to_le_bytes());
                                 key_buf.extend_from_slice(sb);
                                 let h = hs.hash_one(key_buf.as_slice());
-                                *nonempty_buckets[(h >> 56) as usize].get_or_insert_with(
+                                *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
                                     h,
                                     &key_buf,
                                     || 0u32,
@@ -825,7 +945,7 @@ fn run_i64_plus_str_count(
     let mut per_empty: Vec<Vec<Vec<(i64, u32)>>> = (0..empty_count)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
-    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
+    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_STR_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     for tr in thread_res {
@@ -930,7 +1050,7 @@ fn run_i64_plus_str_count(
                 }
                 loop {
                     let b = nn_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= NUM_BUCKETS {
+                    if b >= NUM_STR_BUCKETS {
                         break;
                     }
                     let mut abs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -970,6 +1090,406 @@ fn run_i64_plus_str_count(
                                         let kb = &merged.arena[off as usize..(off + len) as usize];
                                         let v0 = i64::from_le_bytes(kb[..8].try_into().unwrap());
                                         rows_out.push(emit_ref(v0, &kb[8..], cnt as u64));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                rows_out
+            }
+        });
+
+    Ok(bucket_rows.into_iter().flatten().collect())
+}
+
+/// Compact 16-byte RLE fast path for `Q18` (`(i64, i32/minute, str)` + `COUNT(*)`):
+/// Uses `EmptyRun16` (16 bytes vs 32 bytes for `(u128, u32)`) + direct raw-slice loop
+/// + 64-bucket `ArenaBucket` for non-empty strings.
+#[allow(clippy::too_many_arguments)]
+fn run_i64_i32_plus_str_count(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    plan: &IntPlusStrPlan,
+    needed_cols: &[usize],
+    num_schema_cols: usize,
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    topk_mode: BucketTopKMode,
+    workers: usize,
+    hasher_state: &RandomState,
+) -> Result<Vec<Vec<KeyValue>>, String> {
+    let next_chunk = AtomicUsize::new(0);
+    let thread_count = workers.min(chunks.len().max(1));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let i0_spec = plan.int_keys[0];
+    let i1_spec = plan.int_keys[1];
+
+    struct ThreadSplit16 {
+        empty_buckets: Vec<Vec<EmptyRun16>>,
+        nonempty_buckets: Vec<ArenaBucket<u32>>,
+    }
+
+    let thread_res: Vec<ThreadSplit16> = crate::exec_v2::pool::run_parallel(thread_count, |_| {
+        let parts = &desc.parts;
+        let err_ref = &first_err;
+        let next_ref = &next_chunk;
+        let hs = hasher_state.clone();
+        {
+            let mut empty_buckets: Vec<Vec<EmptyRun16>> =
+                (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+            let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
+                (0..NUM_STR_BUCKETS).map(|_| ArenaBucket::new()).collect();
+            let mut cur_part: Option<usize> = None;
+            let mut pool = PartCursorPool::new();
+            let mut ordered_preds: Vec<&NativePred> = Vec::new();
+            let mut key_buf = Vec::with_capacity(128);
+
+            loop {
+                if err_ref.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if idx >= chunks.len() {
+                    break;
+                }
+                let (p_idx, ref granules) = chunks[idx];
+                let part = &parts[p_idx];
+                if cur_part != Some(p_idx) {
+                    pool.clear();
+                    cur_part = Some(p_idx);
+                    ordered_preds.clear();
+                    if let Some(f) = filter {
+                        split_conjuncts(f, &mut ordered_preds);
+                        ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                    }
+                }
+                let res = (|| -> Result<(), String> {
+                    for &g in granules {
+                        let g_rows = part.meta().granule_row_count(g);
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
+                                part,
+                                &mut pool.cursors,
+                                g,
+                                g_rows,
+                                &ordered_preds,
+                            )?
+                        };
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        let decoded =
+                            pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+                        let s_raw = decoded[plan.str_col].as_ref().unwrap();
+                        let i0_raw = decoded[i0_spec.1].as_ref().unwrap();
+                        let i1_raw = decoded[i1_spec.1].as_ref().unwrap();
+
+                        // Direct raw-slice fast path for Q18: I64 + TsMicro(minute) + Utf8Plain!
+                        if !i0_spec.2 && i1_spec.2 && matches!(sel, Selection::All) {
+                            if let (
+                                crate::format_v2::raw::RawGranule::I64 {
+                                    valid: None,
+                                    bytes: b0,
+                                    ..
+                                },
+                                crate::format_v2::raw::RawGranule::TsMicro {
+                                    valid: None,
+                                    bytes: b1,
+                                    ..
+                                },
+                                crate::format_v2::raw::RawGranule::Utf8Plain {
+                                    valid: None,
+                                    offsets,
+                                    data,
+                                    ..
+                                },
+                            ) = (i0_raw, i1_raw, s_raw)
+                            {
+                                let mut prev_e: Option<EmptyRun16> = None;
+                                for r in 0..g_rows {
+                                    let v0 =
+                                        i64::from_le_bytes(b0[r * 8..r * 8 + 8].try_into().unwrap());
+                                    let ts =
+                                        i64::from_le_bytes(b1[r * 8..r * 8 + 8].try_into().unwrap());
+                                    let v1 = if ts >= 0 {
+                                        ((ts as u64 / 60_000_000) % 60) as i32
+                                    } else {
+                                        ts.div_euclid(60_000_000).rem_euclid(60) as i32
+                                    };
+                                    let s = offsets[r] as usize;
+                                    let e = offsets[r + 1] as usize;
+                                    if s == e {
+                                        if let Some(ref mut pr) = prev_e {
+                                            if pr.k0 == v0 && pr.k1 == v1 {
+                                                pr.cnt += 1;
+                                                continue;
+                                            }
+                                            empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)]
+                                                .push(*pr);
+                                        }
+                                        prev_e = Some(EmptyRun16 {
+                                            k0: v0,
+                                            k1: v1,
+                                            cnt: 1,
+                                        });
+                                    } else {
+                                        key_buf.clear();
+                                        key_buf.extend_from_slice(&v0.to_le_bytes());
+                                        key_buf.extend_from_slice(&v1.to_le_bytes());
+                                        key_buf.extend_from_slice(&data[s..e]);
+                                        let h = hs.hash_one(key_buf.as_slice());
+                                        *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
+                                            h,
+                                            &key_buf,
+                                            || 0u32,
+                                        ) += 1;
+                                    }
+                                }
+                                if let Some(pr) = prev_e {
+                                    empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)].push(pr);
+                                }
+                                continue;
+                            }
+                        }
+
+                        let mut prev_e: Option<EmptyRun16> = None;
+                        let mut step = |r: usize| {
+                            let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
+                            if i0_spec.2 {
+                                v0 = if v0 >= 0 {
+                                    ((v0 as u64 / 60_000_000) % 60) as i64
+                                } else {
+                                    v0.div_euclid(60_000_000).rem_euclid(60)
+                                };
+                            }
+                            let x1 = i1_raw.get_i64(r).unwrap_or(0);
+                            let v1 = if i1_spec.2 {
+                                if x1 >= 0 {
+                                    ((x1 as u64 / 60_000_000) % 60) as i32
+                                } else {
+                                    x1.div_euclid(60_000_000).rem_euclid(60) as i32
+                                }
+                            } else {
+                                x1 as i32
+                            };
+                            let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
+                            if sb.is_empty() {
+                                if let Some(ref mut pr) = prev_e {
+                                    if pr.k0 == v0 && pr.k1 == v1 {
+                                        pr.cnt += 1;
+                                        return;
+                                    }
+                                    empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)].push(*pr);
+                                }
+                                prev_e = Some(EmptyRun16 {
+                                    k0: v0,
+                                    k1: v1,
+                                    cnt: 1,
+                                });
+                            } else {
+                                key_buf.clear();
+                                key_buf.extend_from_slice(&v0.to_le_bytes());
+                                key_buf.extend_from_slice(&v1.to_le_bytes());
+                                key_buf.extend_from_slice(sb);
+                                let h = hs.hash_one(key_buf.as_slice());
+                                *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
+                                    h,
+                                    &key_buf,
+                                    || 0u32,
+                                ) += 1;
+                            }
+                        };
+                        match &sel {
+                            Selection::All => (0..g_rows).for_each(&mut step),
+                            Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                            Selection::None => {}
+                        }
+                        if let Some(pr) = prev_e {
+                            empty_buckets[hash_k0_k1_bucket(pr.k0, pr.k1)].push(pr);
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let mut eg = err_ref.lock().unwrap();
+                    if eg.is_none() {
+                        *eg = Some(e);
+                    }
+                    break;
+                }
+            }
+            ThreadSplit16 {
+                empty_buckets,
+                nonempty_buckets,
+            }
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut per_empty: Vec<Vec<Vec<EmptyRun16>>> = (0..NUM_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_res.len()))
+        .collect();
+    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_STR_BUCKETS)
+        .map(|_| Vec::with_capacity(thread_res.len()))
+        .collect();
+    for tr in thread_res {
+        for (b, v) in tr.empty_buckets.into_iter().enumerate() {
+            if !v.is_empty() {
+                per_empty[b].push(v);
+            }
+        }
+        for (b, ab) in tr.nonempty_buckets.into_iter().enumerate() {
+            if !ab.table.is_empty() {
+                per_nonempty[b].push(ab);
+            }
+        }
+    }
+
+    let empty_slots: Vec<Mutex<Option<Vec<Vec<EmptyRun16>>>>> =
+        per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
+    let nonempty_slots: Vec<Mutex<Option<Vec<ArenaBucket<u32>>>>> = per_nonempty
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
+
+    let emit_row = |v0: i64, v1: i32, s_bytes: &[u8], cnt: u64| -> Vec<KeyValue> {
+        let mut kvs = vec![KeyValue::Null; 3];
+        let (kp0, c0, is_min0) = i0_spec;
+        kvs[kp0] = if is_min0 {
+            KeyValue::I32(v0 as i32)
+        } else {
+            i64_to_typed_kv(Some(v0), col_types[c0], 0)
+        };
+        let (kp1, c1, is_min1) = i1_spec;
+        kvs[kp1] = if is_min1 {
+            KeyValue::I32(v1)
+        } else {
+            i64_to_typed_kv(Some(v1 as i64), col_types[c1], 0)
+        };
+        kvs[plan.str_key_pos] =
+            KeyValue::Utf8(unsafe { std::str::from_utf8_unchecked(s_bytes) }.to_string());
+        outputs
+            .iter()
+            .map(|o| match o.item_ref {
+                GroupOutputRef::Key(ki) => kvs[ki].clone(),
+                GroupOutputRef::Agg(_) => KeyValue::I64(cnt as i64),
+            })
+            .collect()
+    };
+
+    let next_e = AtomicUsize::new(0);
+    let next_n = AtomicUsize::new(0);
+    let merge_workers = workers.min(NUM_BUCKETS);
+    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+        crate::exec_v2::pool::run_parallel(merge_workers, |_| {
+            let es_ref = &empty_slots;
+            let ns_ref = &nonempty_slots;
+            let ne_ref = &next_e;
+            let nn_ref = &next_n;
+            let emit_ref = &emit_row;
+            {
+                let mut rows_out = Vec::new();
+                loop {
+                    let b = ne_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_BUCKETS {
+                        break;
+                    }
+                    let evecs = es_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let total_e: usize = evecs.iter().map(|v| v.len()).sum();
+                    if total_e > 0 {
+                        let mut merged: HashMap<(i64, i32), u32, FastIntBuildHasher> =
+                            HashMap::with_capacity_and_hasher(
+                                (total_e / 2).max(64),
+                                FastIntBuildHasher,
+                            );
+                        for v in evecs {
+                            for item in v {
+                                *merged.entry((item.k0, item.k1)).or_insert(0) += item.cnt;
+                            }
+                        }
+                        match topk_mode {
+                            BucketTopKMode::CountDescLimit(k) => {
+                                let mut heap: BinaryHeap<Reverse<(u32, i64, i32)>> =
+                                    BinaryHeap::with_capacity(k + 1);
+                                for ((k0, k1), cnt) in merged {
+                                    if !passes_having(having, cnt as u64) {
+                                        continue;
+                                    }
+                                    if heap.len() < k {
+                                        heap.push(Reverse((cnt, k0, k1)));
+                                    } else if let Some(&Reverse((min_c, _, _))) = heap.peek() {
+                                        if cnt > min_c {
+                                            heap.pop();
+                                            heap.push(Reverse((cnt, k0, k1)));
+                                        }
+                                    }
+                                }
+                                for Reverse((cnt, k0, k1)) in heap {
+                                    rows_out.push(emit_ref(k0, k1, b"", cnt as u64));
+                                }
+                            }
+                            _ => {
+                                for ((k0, k1), cnt) in merged {
+                                    if passes_having(having, cnt as u64) {
+                                        rows_out.push(emit_ref(k0, k1, b"", cnt as u64));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                loop {
+                    let b = nn_ref.fetch_add(1, AtomOrd::Relaxed);
+                    if b >= NUM_STR_BUCKETS {
+                        break;
+                    }
+                    let mut abs = ns_ref[b].lock().unwrap().take().unwrap_or_default();
+                    if let Some(mut merged) = take_largest(&mut abs, |a| a.table.len()) {
+                        for ab in abs {
+                            for (h, off, len, cnt) in ab.table {
+                                let key = &ab.arena[off as usize..(off + len) as usize];
+                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
+                            }
+                        }
+                        match topk_mode {
+                            BucketTopKMode::CountDescLimit(k) => {
+                                let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
+                                    BinaryHeap::with_capacity(k + 1);
+                                for (_, off, len, cnt) in &merged.table {
+                                    if !passes_having(having, *cnt as u64) {
+                                        continue;
+                                    }
+                                    if heap.len() < k {
+                                        heap.push(Reverse((*cnt, *off, *len)));
+                                    } else if let Some(&Reverse((min_c, _, _))) = heap.peek() {
+                                        if *cnt > min_c {
+                                            heap.pop();
+                                            heap.push(Reverse((*cnt, *off, *len)));
+                                        }
+                                    }
+                                }
+                                for Reverse((cnt, off, len)) in heap {
+                                    let kb = &merged.arena[off as usize..(off + len) as usize];
+                                    let v0 = i64::from_le_bytes(kb[..8].try_into().unwrap());
+                                    let v1 = i32::from_le_bytes(kb[8..12].try_into().unwrap());
+                                    rows_out.push(emit_ref(v0, v1, &kb[12..], cnt as u64));
+                                }
+                            }
+                            _ => {
+                                for (_, off, len, cnt) in merged.table {
+                                    if passes_having(having, cnt as u64) {
+                                        let kb = &merged.arena[off as usize..(off + len) as usize];
+                                        let v0 = i64::from_le_bytes(kb[..8].try_into().unwrap());
+                                        let v1 = i32::from_le_bytes(kb[8..12].try_into().unwrap());
+                                        rows_out.push(emit_ref(v0, v1, &kb[12..], cnt as u64));
                                     }
                                 }
                             }
@@ -1030,6 +1550,31 @@ pub(super) fn run_int_plus_str_count(
         );
     }
 
+    if plan.int_keys.len() == 2 {
+        let (_, c1, is_min1) = plan.int_keys[1];
+        if is_min1
+            || matches!(
+                col_types[c1],
+                ColType::Bool | ColType::I16 | ColType::I32 | ColType::Date32
+            )
+        {
+            return run_i64_i32_plus_str_count(
+                desc,
+                filter,
+                chunks,
+                plan,
+                needed_cols,
+                num_schema_cols,
+                col_types,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+                hasher_state,
+            );
+        }
+    }
+
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -1049,7 +1594,7 @@ pub(super) fn run_int_plus_str_count(
             let mut empty_buckets: Vec<Vec<(u128, u32)>> =
                 (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
             let mut nonempty_buckets: Vec<ArenaBucket<u32>> =
-                (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                (0..NUM_STR_BUCKETS).map(|_| ArenaBucket::new()).collect();
             let mut cur_part: Option<usize> = None;
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -1140,7 +1685,7 @@ pub(super) fn run_int_plus_str_count(
                                 key_buf.extend_from_slice(&packed.to_le_bytes());
                                 key_buf.extend_from_slice(sb);
                                 let h = hs.hash_one(key_buf.as_slice());
-                                *nonempty_buckets[(h >> 56) as usize].get_or_insert_with(
+                                *nonempty_buckets[(h >> 58) as usize].get_or_insert_with(
                                     h,
                                     &key_buf,
                                     || 0u32,
@@ -1180,7 +1725,7 @@ pub(super) fn run_int_plus_str_count(
     let mut per_empty: Vec<Vec<Vec<(u128, u32)>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
-    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
+    let mut per_nonempty: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_STR_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     for tr in thread_res {
@@ -1296,7 +1841,7 @@ pub(super) fn run_int_plus_str_count(
 
                 loop {
                     let b = nn_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= NUM_BUCKETS {
+                    if b >= NUM_STR_BUCKETS {
                         break;
                     }
                     // 2. Merge non-empty-string arena bucket `b`.

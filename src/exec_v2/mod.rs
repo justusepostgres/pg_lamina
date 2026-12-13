@@ -236,12 +236,14 @@ enum DistinctState {
     },
 }
 
+const DISTINCT_STR_BUCKETS: usize = 64;
+
 impl DistinctState {
     fn new(col_type: ColType) -> Self {
         if col_type == ColType::Utf8 {
             Self::Utf8 {
                 has_empty: false,
-                buckets: (0..DISTINCT_BUCKETS)
+                buckets: (0..DISTINCT_STR_BUCKETS)
                     .map(|_| group_by::ArenaBucket::new())
                     .collect(),
             }
@@ -457,7 +459,7 @@ fn exec_ungrouped_agg(
         let is_utf8 = col_types[col_idx] == ColType::Utf8;
         if is_utf8 {
             let mut any_empty = false;
-            let mut per_bucket: Vec<Vec<group_by::ArenaBucket<()>>> = (0..DISTINCT_BUCKETS)
+            let mut per_bucket: Vec<Vec<group_by::ArenaBucket<()>>> = (0..DISTINCT_STR_BUCKETS)
                 .map(|_| Vec::with_capacity(thread_results.len()))
                 .collect();
             for tr in &mut thread_results {
@@ -479,7 +481,7 @@ fn exec_ungrouped_agg(
                 .map(|v| Mutex::new(Some(v)))
                 .collect();
             let next_b = AtomicUsize::new(0);
-            let merge_workers = workers.min(DISTINCT_BUCKETS);
+            let merge_workers = workers.min(DISTINCT_STR_BUCKETS);
             let bucket_counts: Vec<u64> = crate::exec_v2::pool::run_parallel(merge_workers, |_| {
                 let slots_ref = &slots;
                 let nb_ref = &next_b;
@@ -487,7 +489,7 @@ fn exec_ungrouped_agg(
                     let mut sum = 0u64;
                     loop {
                         let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                        if b >= DISTINCT_BUCKETS {
+                        if b >= DISTINCT_STR_BUCKETS {
                             break;
                         }
                         let mut abs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -726,6 +728,39 @@ fn accumulate_distinct(
             }
         }
         DistinctState::Utf8 { has_empty, buckets } => {
+            if let (
+                RawGranule::Utf8Plain {
+                    valid: None,
+                    offsets,
+                    data,
+                    ..
+                },
+                Selection::All,
+            ) = (raw, sel)
+            {
+                if offsets[g_rows] == 0 {
+                    if g_rows > 0 {
+                        *has_empty = true;
+                    }
+                    return;
+                }
+                let mut prev_b: &[u8] = b"";
+                for r in 0..g_rows {
+                    let s = offsets[r] as usize;
+                    let e = offsets[r + 1] as usize;
+                    if s == e {
+                        *has_empty = true;
+                        continue;
+                    }
+                    let b = &data[s..e];
+                    if b != prev_b {
+                        prev_b = b;
+                        let h = hs.hash_one(b);
+                        buckets[(h >> 58) as usize].get_or_insert_with(h, b, || ());
+                    }
+                }
+                return;
+            }
             let mut prev_b: &[u8] = b"";
             let mut step = |r: usize| {
                 if let Some(b) = raw.get_str_bytes(r) {
@@ -734,7 +769,7 @@ fn accumulate_distinct(
                     } else if b != prev_b {
                         prev_b = b;
                         let h = hs.hash_one(b);
-                        buckets[(h >> 56) as usize].get_or_insert_with(h, b, || ());
+                        buckets[(h >> 58) as usize].get_or_insert_with(h, b, || ());
                     }
                 }
             };

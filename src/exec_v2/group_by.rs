@@ -1760,6 +1760,7 @@ fn run_utf8_distinct_i64(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
+    const Q13_BUCKETS: usize = 64;
     let thread_buckets: Vec<(Vec<ThreadDistinctBucket>, Vec<i64>)> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
@@ -1767,7 +1768,7 @@ fn run_utf8_distinct_i64(
             let next_ref = &next_chunk;
             let hs = hasher_state.clone();
             {
-                let mut buckets: Vec<ThreadDistinctBucket> = (0..NUM_BUCKETS)
+                let mut buckets: Vec<ThreadDistinctBucket> = (0..Q13_BUCKETS)
                     .map(|_| ThreadDistinctBucket::new())
                     .collect();
                 let mut null_vals: Vec<i64> = Vec::new();
@@ -1801,8 +1802,8 @@ fn run_utf8_distinct_i64(
                         for &g in granules {
                             let g_rows = part.meta().granule_row_count(g);
                             if fused_nonempty {
-                                // Late-materialize `dist_col` (e.g. Zstd UserID): decode cheap
-                                // LZ4 `str_col` first and skip granules with 0 non-empty strings!
+                                // Late-materialize `dist_col` (e.g. UserID): decode cheap LZ4
+                                // `str_col` first and skip granules with 0 non-empty strings!
                                 let s_raw = crate::exec_v2::filter::decode_col(
                                     part,
                                     &mut pool.cursors,
@@ -1811,10 +1812,26 @@ fn run_utf8_distinct_i64(
                                     g_rows,
                                 )?;
                                 nonempty_rows.clear();
-                                for r in 0..g_rows {
-                                    if let Some(sb) = s_raw.get_str_bytes(r) {
-                                        if !sb.is_empty() {
+                                if let RawGranule::Utf8Plain {
+                                    valid: None,
+                                    offsets,
+                                    ..
+                                } = s_raw
+                                {
+                                    if offsets[g_rows] == 0 {
+                                        continue;
+                                    }
+                                    for r in 0..g_rows {
+                                        if offsets[r] != offsets[r + 1] {
                                             nonempty_rows.push(r as u16);
+                                        }
+                                    }
+                                } else {
+                                    for r in 0..g_rows {
+                                        if let Some(sb) = s_raw.get_str_bytes(r) {
+                                            if !sb.is_empty() {
+                                                nonempty_rows.push(r as u16);
+                                            }
                                         }
                                     }
                                 }
@@ -1830,14 +1847,23 @@ fn run_utf8_distinct_i64(
                                 )?;
                                 let s_raw = decoded[str_col].as_ref().unwrap();
                                 let d_raw = decoded[dist_col].as_ref().unwrap();
+                                let mut prev_slice: &[u8] = b"";
+                                let mut prev_dv: i64 = 0;
+                                let mut has_prev = false;
                                 for &r16 in &nonempty_rows {
                                     let r = r16 as usize;
                                     let Some(dv) = d_raw.get_i64(r) else {
                                         continue;
                                     };
                                     let slice = s_raw.get_str_bytes(r).unwrap();
+                                    if has_prev && dv == prev_dv && slice == prev_slice {
+                                        continue;
+                                    }
+                                    has_prev = true;
+                                    prev_dv = dv;
+                                    prev_slice = slice;
                                     let h = hs.hash_one(slice);
-                                    let b = &mut buckets[(h >> 56) as usize];
+                                    let b = &mut buckets[(h >> 58) as usize];
                                     let nid = &mut b.next_id;
                                     let id = *b.dict.get_or_insert_with(h, slice, || {
                                         let assigned = *nid;
@@ -1873,7 +1899,7 @@ fn run_utf8_distinct_i64(
                                 };
                                 if let Some(slice) = s_raw.get_str_bytes(r) {
                                     let h = hs.hash_one(slice);
-                                    let b = &mut buckets[(h >> 56) as usize];
+                                    let b = &mut buckets[(h >> 58) as usize];
                                     let nid = &mut b.next_id;
                                     let id = *b.dict.get_or_insert_with(h, slice, || {
                                         let assigned = *nid;
@@ -1910,7 +1936,7 @@ fn run_utf8_distinct_i64(
     }
 
     let mut null_all: Vec<i64> = Vec::new();
-    let mut per_bucket: Vec<Vec<ThreadDistinctBucket>> = (0..NUM_BUCKETS)
+    let mut per_bucket: Vec<Vec<ThreadDistinctBucket>> = (0..Q13_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
         .collect();
     for (tb, mut nv) in thread_buckets {
@@ -1926,7 +1952,7 @@ fn run_utf8_distinct_i64(
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
-    let merge_workers = workers.min(NUM_BUCKETS);
+    let merge_workers = workers.min(Q13_BUCKETS);
 
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
@@ -1936,7 +1962,7 @@ fn run_utf8_distinct_i64(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= NUM_BUCKETS {
+                    if b >= Q13_BUCKETS {
                         break;
                     }
                     let mut tdbs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
