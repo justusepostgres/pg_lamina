@@ -811,4 +811,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ensure_v04_parquet_fixtures() {
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::create_dir_all(&fixtures_dir).unwrap();
+
+        let events_path = fixtures_dir.join("events.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("region_id", DataType::Int32, false),
+            Field::new("event_date", DataType::Date32, false),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("phrase", DataType::Utf8, false),
+            Field::new("url", DataType::Utf8, false),
+            Field::new("amount", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![10, 10, 10, 20])),
+                Arc::new(Int32Array::from(vec![100, 100, 200, 100])),
+                Arc::new(Date32Array::from(vec![20454, 20454, 20455, 20455])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    1_767_261_660_000_000i64,
+                    1_767_261_690_000_000,
+                    1_767_351_900_000_000,
+                    1_767_356_100_000_000,
+                ])),
+                Arc::new(StringArray::from(vec!["", "rust", "rust", "postgres"])),
+                Arc::new(StringArray::from(vec![
+                    "https://example.com/a",
+                    "https://google.com/search?q=rust",
+                    "https://example.com/b",
+                    "https://pg.org/docs",
+                ])),
+                Arc::new(Float64Array::from(vec![10.5, 20.5, 30.0, 40.0])),
+            ],
+        )
+        .unwrap();
+        let file = File::create(&events_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let crash_path = fixtures_dir.join("crash_source.parquet");
+        let crash_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let crash_batch = RecordBatch::try_new(
+            crash_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![42i64]))],
+        )
+        .unwrap();
+        let cfile = File::create(&crash_path).unwrap();
+        let mut cwriter = ArrowWriter::try_new(cfile, crash_schema, None).unwrap();
+        cwriter.write(&crash_batch).unwrap();
+        cwriter.close().unwrap();
+
+        assert!(events_path.exists());
+        assert!(crash_path.exists());
+    }
 }

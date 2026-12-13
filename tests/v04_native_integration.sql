@@ -13,15 +13,9 @@ CREATE TABLE src_events (
     amount double precision
 );
 
-INSERT INTO src_events VALUES
-    (1, 10, 100, '2026-01-01', '2026-01-01 10:01:00', '', 'https://example.com/a', 10.5),
-    (2, 10, 100, '2026-01-01', '2026-01-01 10:01:30', 'rust', 'https://google.com/search?q=rust', 20.5),
-    (3, 10, 200, '2026-01-02', '2026-01-02 11:05:00', 'rust', 'https://example.com/b', 30.0),
-    (4, 20, 100, '2026-01-02', '2026-01-02 12:15:00', 'postgres', 'https://pg.org/docs', 40.0);
-
--- Transactional rollback must discard uncommitted native conversion
+-- Transactional rollback must discard uncommitted native ingest
 BEGIN;
-SELECT lamina.convert_table('src_events', 'rolled_back_events');
+SELECT lamina.ingest_parquet(:'events_parquet', 'rolled_back_events', NULL, 'src_events'::regclass);
 ROLLBACK;
 
 DO $$ BEGIN
@@ -29,12 +23,14 @@ DO $$ BEGIN
         'rolled back table should not exist';
 END $$;
 
--- Unsorted conversion + basic queries
-SELECT lamina.convert_table('src_events', 'events');
+-- Unsorted native Format v2 ingest + core SQL queries
+SELECT lamina.ingest_parquet(:'events_parquet', 'events', NULL, 'src_events'::regclass);
 
 DO $$ BEGIN
     ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM events') q) = '4',
         'count(*) mismatch';
+    ASSERT (SELECT q->>'s' FROM lamina.query('SELECT sum(id) AS s FROM events') q) = '10',
+        'sum(id) zone-map metadata mismatch';
     ASSERT (SELECT q->>'d' FROM lamina.query('SELECT count(distinct region_id) AS d FROM events') q) = '2',
         'count(distinct) mismatch';
     ASSERT (SELECT q->>'c' FROM lamina.query('SELECT count(*) AS c FROM events WHERE url LIKE ''%google%''') q) = '1',
@@ -47,8 +43,13 @@ DO $$ BEGIN
         'profile_query engine mismatch';
 END $$;
 
--- Sorted conversion + zone-map pruning + HAVING + AVG(length(...))
-SELECT lamina.convert_table_sorted('src_events', 'sorted_events', ARRAY['counter_id', 'event_date', 'id']);
+-- Sorted native Format v2 ingest + zone-map pruning + HAVING + AVG(length(...))
+SELECT lamina.ingest_parquet(
+    :'events_parquet',
+    'sorted_events',
+    ARRAY['counter_id', 'event_date', 'id'],
+    'src_events'::regclass
+);
 
 DO $$ BEGIN
     ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM sorted_events WHERE counter_id = 10') q) = '3',

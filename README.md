@@ -32,7 +32,7 @@
 
 `pg_lamina` brings OLAP-class columnar storage and vectorized SIMD query execution into PostgreSQL 17, 18, and 19 without introducing an external database, ETL pipeline, or separate storage engine to operate.
 
-- **Native Granular Columnar Storage (Format v2)** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max zone maps (`.mm`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
+- **Native Granular Columnar Storage (Format v2)** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max/sum zone maps (`.mm`), 64 Kb per-granule trigram Bloom filters (`.bf`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
 - **Pure-Rust Vectorized SIMD Engine (Zero DataFusion)** — Persistent PostgreSQL background worker with pre-warmed `rayon` thread pool, `mimalloc` allocator, lock-free `pread` FD cache, whole-granule SIMD `memmem` substring filtering, late materialization, streaming RLE pre-aggregation, and zero-hash-table Pass-1 radix scatter.
 - **Direct Bulk & Transactional Conversion** — Ingest Parquet/CSV/TSV directly (`lamina.ingest_parquet`, `lamina.ingest_csv`, `lamina.ingest_tsv`) or convert existing PostgreSQL heap tables (`lamina.convert_table`, `lamina.convert_table_sorted`) with transactional `COMMIT` / `ROLLBACK` semantics.
 - **No external infrastructure** — Install the extension and query columnar tables directly from any PostgreSQL client (`lamina.query(...)`).
@@ -43,14 +43,17 @@
 
 Evaluated on the official **ClickBench AWS EC2 `c6a.4xlarge`** hardware (16 vCPU, 32 GiB RAM, 500 GB `gp2`, Ubuntu 24.04, 99,997,497 rows × 105 columns, untuned default configuration, 0 nulls):
 
-| Engine | Load Time | Data Size | Total Cold (43q) | Total Hot (43q) | Nulls |
-| --- | ---: | ---: | ---: | ---: | :---: |
-| **pg_lamina v0.4.0** | **153.1 s** | 11.25 GB | **63.21 s** *(31/43 wins vs CH)* | **13.19 s** | 0 |
-| ClickHouse (2026-12-12, untuned) | 161.0 s | 9.04 GB | 78.40 s | 9.28 s | 0 |
-| pg_lamina v0.3.1 (DataFusion) | 716.0 s | 13.54 GB | 354.50 s | 62.72 s | 0 |
+| Engine | Load Time | Data Size | Total Cold (43q) | Total Hot (43q) | UI Geomean Hot | Nulls |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **pg_lamina v0.4.0** | 162.0 s | 11.55 GB | **57.58 s** (`#11 / 165`) | **10.51 s** (`#10 / 165`) | **3.31×** (`#13 / 165`) | 0 |
+| ClickHouse (untuned) | 160.0 s | 9.04 GB | 81.55 s | 8.96 s | 2.51× | 0 |
+| pg_clickhouse (untuned) | 147.0 s | 9.04 GB | 76.43 s | 15.20 s | 4.89× | 0 |
+| DuckDB (untuned) | 55.6 s | 14.37 GB | 82.89 s | 24.88 s | 6.53× | 0 |
+| pg_lamina v0.3.1 (DataFusion) | 716.0 s | 13.54 GB | 354.50 s | 62.72 s | 16.4× | 0 |
 
-- **4.8× faster Hot**, **5.6× faster Cold**, and **4.7× faster Load** than `pg_lamina v0.3.1`.
-- **Beats ClickHouse untuned on Load (`153.1 s` vs `161.0 s`) and Cold (`63.21 s` vs `78.40 s`, 19.4% faster)** while running natively inside PostgreSQL 17.
+- **Global Top 10 on ClickBench Total Hot (`#10 / 165` complete `c6a.4xlarge` systems)** and **#1 fastest PostgreSQL analytics extension** — **31% faster Hot than `pg_clickhouse`** and **2.4× faster Hot than DuckDB**.
+- **6.0× faster Hot**, **6.2× faster Cold**, and **4.4× faster Load** than `pg_lamina v0.3.1`.
+- **24.0 seconds faster Cold than ClickHouse untuned (`57.58 s` vs `81.55 s`, 29.4% faster)** while running natively inside PostgreSQL 17.
 
 ---
 

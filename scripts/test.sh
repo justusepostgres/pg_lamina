@@ -19,5 +19,7 @@ cargo test --lib --locked --no-default-features --features "pg${PG_MAJOR}"
 
 "$PG_BIN/dropdb" --if-exists pg_lamina_test
 "$PG_BIN/createdb" pg_lamina_test
-"$PG_BIN/psql" -X -d pg_lamina_test -f "$ROOT/tests/v04_native_integration.sql"
+"$PG_BIN/psql" -X -d pg_lamina_test \
+  -v events_parquet="$ROOT/tests/fixtures/events.parquet" \
+  -f "$ROOT/tests/v04_native_integration.sql"
 echo "v0.4 native integration tests passed"

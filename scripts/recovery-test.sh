@@ -23,10 +23,11 @@ expect_four() {
 
 expect_four
 
-# Hold a completed conversion uncommitted, then crash. Recovery must retain the
+# Hold a completed ingest uncommitted, then crash. Recovery must retain the
 # original heap and discard its uncommitted analytical representation.
 "${PSQL[@]}" -c "CREATE TABLE crash_source(id bigint); INSERT INTO crash_source VALUES(42);"
-PGAPPNAME=pg_lamina_recovery_writer "${PSQL[@]}" -c "BEGIN; SELECT lamina.convert_table('crash_source','crash_uncommitted'); SELECT pg_sleep(60); COMMIT;" > "$ROOT/.local/crash-writer.log" 2>&1 &
+CRASH_PARQUET="$ROOT/tests/fixtures/crash_source.parquet"
+PGAPPNAME=pg_lamina_recovery_writer "${PSQL[@]}" -c "BEGIN; SELECT lamina.ingest_parquet('$CRASH_PARQUET','crash_uncommitted',NULL,'crash_source'::regclass); SELECT pg_sleep(60); COMMIT;" > "$ROOT/.local/crash-writer.log" 2>&1 &
 WRITER_PID=$!
 for attempt in $(seq 1 100); do
   ready=$("${PSQL[@]}" -c "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name='pg_lamina_recovery_writer' AND wait_event='PgSleep')")
