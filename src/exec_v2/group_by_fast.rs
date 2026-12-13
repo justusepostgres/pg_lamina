@@ -146,7 +146,7 @@ fn run_u128_radix_inline_num_16(
             let next_ref = &next_chunk;
             {
                 let mut buckets: Vec<Vec<RadixNumItem16>> =
-                    (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+                    (0..RADIX_1024).map(|_| Vec::new()).collect();
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -204,7 +204,7 @@ fn run_u128_radix_inline_num_16(
                                 let k1 = r1.get_i64(r).unwrap_or(0) as i32;
                                 let s0 = a0.map_or(0, |raw0| raw0.get_i64(r).unwrap_or(0) as i16);
                                 let s1 = a1.map_or(0, |raw1| raw1.get_i64(r).unwrap_or(0) as i16);
-                                buckets[hash_k0_k1_bucket(k0, k1)].push(RadixNumItem16 {
+                                buckets[hash_k0_k1_bucket_1024(k0, k1)].push(RadixNumItem16 {
                                     k0,
                                     k1,
                                     s0,
@@ -235,7 +235,7 @@ fn run_u128_radix_inline_num_16(
         return Err(e);
     }
 
-    let mut per_bucket: Vec<Vec<Vec<RadixNumItem16>>> = (0..NUM_BUCKETS)
+    let mut per_bucket: Vec<Vec<Vec<RadixNumItem16>>> = (0..RADIX_1024)
         .map(|_| Vec::with_capacity(thread_parts.len()))
         .collect();
     for tb in thread_parts {
@@ -251,7 +251,7 @@ fn run_u128_radix_inline_num_16(
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
-    let merge_workers = workers.min(NUM_BUCKETS);
+    let merge_workers = workers.min(RADIX_1024);
 
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
@@ -261,7 +261,7 @@ fn run_u128_radix_inline_num_16(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= NUM_BUCKETS {
+                    if b >= RADIX_1024 {
                         break;
                     }
                     let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -712,6 +712,26 @@ fn run_i64_plus_str_count(
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
+            let mut dict_map: HashMap<(i64, i32), u32, FastIntBuildHasher> =
+                HashMap::with_hasher(FastIntBuildHasher);
+            let mut dict_part_ref: Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>> =
+                None;
+
+            let flush_dict_map =
+                |dmap: &mut HashMap<(i64, i32), u32, FastIntBuildHasher>,
+                 dref: &mut Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>>,
+                 kbuf: &mut Vec<u8>,
+                 nbuckets: &mut [StrScatterBucket]| {
+                    if let Some(d) = dref.take() {
+                        for ((v0, code), cnt) in dmap.drain() {
+                            kbuf.clear();
+                            kbuf.extend_from_slice(&v0.to_le_bytes());
+                            kbuf.extend_from_slice(d.get_bytes(code as u16));
+                            let h = hs.hash_one(kbuf.as_slice());
+                            nbuckets[(h >> 58) as usize].push_cnt(h, kbuf, cnt);
+                        }
+                    }
+                };
 
             loop {
                 if err_ref.lock().unwrap().is_some() {
@@ -724,6 +744,12 @@ fn run_i64_plus_str_count(
                 let (p_idx, ref granules) = chunks[idx];
                 let part = &parts[p_idx];
                 if cur_part != Some(p_idx) {
+                    flush_dict_map(
+                        &mut dict_map,
+                        &mut dict_part_ref,
+                        &mut key_buf,
+                        &mut nonempty_buckets,
+                    );
                     pool.clear();
                     cur_part = Some(p_idx);
                     ordered_preds.clear();
@@ -830,13 +856,15 @@ fn run_i64_plus_str_count(
                                     dict,
                                     ..
                                 } => {
+                                    if dict_part_ref.is_none() {
+                                        dict_part_ref = Some(dict.clone());
+                                    }
                                     let ec = dict.empty_code();
                                     for (r, c2) in codes_bytes.chunks_exact(2).enumerate() {
                                         let code = u16::from_le_bytes([c2[0], c2[1]]);
                                         if ec == Some(code) {
                                             continue;
                                         }
-                                        let sb = dict.get_bytes(code);
                                         let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
                                         if i0_spec.2 {
                                             v0 = if v0 >= 0 {
@@ -845,11 +873,7 @@ fn run_i64_plus_str_count(
                                                 v0.div_euclid(60_000_000).rem_euclid(60)
                                             };
                                         }
-                                        key_buf.clear();
-                                        key_buf.extend_from_slice(&v0.to_le_bytes());
-                                        key_buf.extend_from_slice(sb);
-                                        let h = hs.hash_one(key_buf.as_slice());
-                                        nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
+                                        *dict_map.entry((v0, code as i32)).or_insert(0) += 1;
                                     }
                                     continue;
                                 }
@@ -967,6 +991,12 @@ fn run_i64_plus_str_count(
                     break;
                 }
             }
+            flush_dict_map(
+                &mut dict_map,
+                &mut dict_part_ref,
+                &mut key_buf,
+                &mut nonempty_buckets,
+            );
             ThreadSplit64 {
                 empty_buckets,
                 nonempty_buckets,
@@ -1099,9 +1129,9 @@ fn run_i64_plus_str_count(
                             (total_arena / 2).max(1024),
                         );
                         for sb in sbs {
-                            for (h, off, len) in sb.entries {
+                            for (h, off, len, cnt) in sb.entries {
                                 let key = &sb.arena[off as usize..(off + len) as usize];
-                                *merged.get_or_insert_with(h, key, || 0u32) += 1;
+                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
                             }
                         }
                         match topk_mode {
@@ -1189,6 +1219,26 @@ fn run_i64_i32_plus_str_count(
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
+            let mut dict_map: HashMap<(i64, i32), u32, FastIntBuildHasher> =
+                HashMap::with_hasher(FastIntBuildHasher);
+            let mut dict_part_ref: Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>> =
+                None;
+
+            let flush_dict_map =
+                |dmap: &mut HashMap<(i64, i32), u32, FastIntBuildHasher>,
+                 dref: &mut Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>>,
+                 kbuf: &mut Vec<u8>,
+                 nbuckets: &mut [StrScatterBucket]| {
+                    if let Some(d) = dref.take() {
+                        for ((v0, code), cnt) in dmap.drain() {
+                            kbuf.clear();
+                            kbuf.extend_from_slice(&v0.to_le_bytes());
+                            kbuf.extend_from_slice(d.get_bytes(code as u16));
+                            let h = hs.hash_one(kbuf.as_slice());
+                            nbuckets[(h >> 58) as usize].push_cnt(h, kbuf, cnt);
+                        }
+                    }
+                };
 
             loop {
                 if err_ref.lock().unwrap().is_some() {
@@ -1201,6 +1251,12 @@ fn run_i64_i32_plus_str_count(
                 let (p_idx, ref granules) = chunks[idx];
                 let part = &parts[p_idx];
                 if cur_part != Some(p_idx) {
+                    flush_dict_map(
+                        &mut dict_map,
+                        &mut dict_part_ref,
+                        &mut key_buf,
+                        &mut nonempty_buckets,
+                    );
                     pool.clear();
                     cur_part = Some(p_idx);
                     ordered_preds.clear();
@@ -1495,9 +1551,9 @@ fn run_i64_i32_plus_str_count(
                             (total_arena / 2).max(1024),
                         );
                         for sb in sbs {
-                            for (h, off, len) in sb.entries {
+                            for (h, off, len, cnt) in sb.entries {
                                 let key = &sb.arena[off as usize..(off + len) as usize];
-                                *merged.get_or_insert_with(h, key, || 0u32) += 1;
+                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
                             }
                         }
                         match topk_mode {
@@ -1640,6 +1696,26 @@ pub(super) fn run_int_plus_str_count(
             let mut pool = PartCursorPool::new();
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
+            let mut dict_map: HashMap<(i64, i32), u32, FastIntBuildHasher> =
+                HashMap::with_hasher(FastIntBuildHasher);
+            let mut dict_part_ref: Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>> =
+                None;
+
+            let flush_dict_map =
+                |dmap: &mut HashMap<(i64, i32), u32, FastIntBuildHasher>,
+                 dref: &mut Option<std::sync::Arc<crate::format_v2::reader::StringDictionary>>,
+                 kbuf: &mut Vec<u8>,
+                 nbuckets: &mut [StrScatterBucket]| {
+                    if let Some(d) = dref.take() {
+                        for ((v0, code), cnt) in dmap.drain() {
+                            kbuf.clear();
+                            kbuf.extend_from_slice(&v0.to_le_bytes());
+                            kbuf.extend_from_slice(d.get_bytes(code as u16));
+                            let h = hs.hash_one(kbuf.as_slice());
+                            nbuckets[(h >> 58) as usize].push_cnt(h, kbuf, cnt);
+                        }
+                    }
+                };
 
             loop {
                 if err_ref.lock().unwrap().is_some() {
@@ -1652,6 +1728,12 @@ pub(super) fn run_int_plus_str_count(
                 let (p_idx, ref granules) = chunks[idx];
                 let part = &parts[p_idx];
                 if cur_part != Some(p_idx) {
+                    flush_dict_map(
+                        &mut dict_map,
+                        &mut dict_part_ref,
+                        &mut key_buf,
+                        &mut nonempty_buckets,
+                    );
                     pool.clear();
                     cur_part = Some(p_idx);
                     ordered_preds.clear();
@@ -1891,9 +1973,9 @@ pub(super) fn run_int_plus_str_count(
                             (total_arena / 2).max(1024),
                         );
                         for sb in sbs {
-                            for (h, off, len) in sb.entries {
+                            for (h, off, len, cnt) in sb.entries {
                                 let key = &sb.arena[off as usize..(off + len) as usize];
-                                *merged.get_or_insert_with(h, key, || 0u32) += 1;
+                                *merged.get_or_insert_with(h, key, || 0u32) += cnt;
                             }
                         }
                         match topk_mode {

@@ -266,10 +266,11 @@ impl<V> ArenaBucket<V> {
 }
 
 /// Zero-hash-table flat sequential scatter bucket for high-cardinality string keys
-/// (`Q05, Q14, Q16, Q18`): Pass 1 appends sequentially with ZERO random hash probes or
-/// table resizes; Pass 2 builds ONE pre-sized `ArenaBucket` per bucket.
+/// (`Q05, Q14, Q16, Q18`): Pass 1 appends sequentially with automatic 1-element RLE
+/// collapse (ZERO random hash probes or table resizes!); Pass 2 builds ONE pre-sized
+/// `ArenaBucket` per bucket.
 pub(crate) struct StrScatterBucket {
-    pub(crate) entries: Vec<(u64, u32, u32)>,
+    pub(crate) entries: Vec<(u64, u32, u32, u32)>,
     pub(crate) arena: Vec<u8>,
 }
 
@@ -283,10 +284,24 @@ impl StrScatterBucket {
 
     #[inline]
     pub(crate) fn push(&mut self, hash: u64, key: &[u8]) {
+        self.push_cnt(hash, key, 1);
+    }
+
+    #[inline]
+    pub(crate) fn push_cnt(&mut self, hash: u64, key: &[u8], cnt: u32) {
+        if let Some(last) = self.entries.last_mut() {
+            if last.0 == hash
+                && last.2 as usize == key.len()
+                && &self.arena[last.1 as usize..(last.1 + last.2) as usize] == key
+            {
+                last.3 += cnt;
+                return;
+            }
+        }
         let off = self.arena.len() as u32;
         let len = key.len() as u32;
         self.arena.extend_from_slice(key);
-        self.entries.push((hash, off, len));
+        self.entries.push((hash, off, len, cnt));
     }
 }
 

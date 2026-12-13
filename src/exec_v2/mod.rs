@@ -504,7 +504,7 @@ fn exec_ungrouped_agg(
                                 (total_arena / 2).max(1024),
                             );
                         for sb in sbs {
-                            for (h, off, len) in sb.entries {
+                            for (h, off, len, _) in sb.entries {
                                 let key = &sb.arena[off as usize..(off + len) as usize];
                                 merged.get_or_insert_with(h, key, || ());
                             }
