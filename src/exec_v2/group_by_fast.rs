@@ -55,10 +55,10 @@ struct EmptyRun16 {
 
 /// 2-cycle multiply-xor-shift hasher for Pass-2 integer `HashMap`s (`Q15, Q16, Q18, Q30–Q32`).
 #[derive(Default, Clone, Copy)]
-struct FastIntBuildHasher;
+pub(super) struct FastIntBuildHasher;
 
 #[derive(Default)]
-struct FastIntHasher(u64);
+pub(super) struct FastIntHasher(u64);
 
 impl std::hash::BuildHasher for FastIntBuildHasher {
     type Hasher = FastIntHasher;
