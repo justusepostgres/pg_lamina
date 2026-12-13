@@ -45,12 +45,12 @@ Evaluated on the official **ClickBench AWS EC2 `c6a.4xlarge`** hardware (16 vCPU
 
 | Engine | Load Time | Data Size | Total Cold (43q) | Total Hot (43q) | Nulls |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **pg_lamina v0.4.0** | **156.3 s** | 11.25 GB | **63.65 s** *(31/43 wins vs CH)* | **13.22 s** | 0 |
+| **pg_lamina v0.4.0** | **153.1 s** | 11.25 GB | **63.21 s** *(31/43 wins vs CH)* | **13.19 s** | 0 |
 | ClickHouse (2026-12-12, untuned) | 161.0 s | 9.04 GB | 78.40 s | 9.28 s | 0 |
 | pg_lamina v0.3.1 (DataFusion) | 716.0 s | 13.54 GB | 354.50 s | 62.72 s | 0 |
 
-- **4.7× faster Hot**, **5.6× faster Cold**, and **4.6× faster Load** than `pg_lamina v0.3.1`.
-- **Beats ClickHouse untuned on Load (`156.3 s` vs `161.0 s`) and Cold (`63.65 s` vs `78.40 s`, 18.8% faster)** while running natively inside PostgreSQL 17.
+- **4.8× faster Hot**, **5.6× faster Cold**, and **4.7× faster Load** than `pg_lamina v0.3.1`.
+- **Beats ClickHouse untuned on Load (`153.1 s` vs `161.0 s`) and Cold (`63.21 s` vs `78.40 s`, 19.4% faster)** while running natively inside PostgreSQL 17.
 
 ---
 
