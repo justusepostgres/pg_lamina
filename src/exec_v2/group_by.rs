@@ -248,14 +248,11 @@ impl<V> ArenaBucket<V> {
         key: &[u8],
         init: impl FnOnce() -> V,
     ) -> &mut V {
-        // Rotate bucket-partitioning top bits (top 6..8 bits) out of SwissTable's
-        // top-7-bit `h2` control tag so SIMD probing gets 7 full independent tag bits!
-        let th = hash.rotate_left(13);
         let arena = &mut self.arena;
         match self.table.entry(
-            th,
+            hash,
             |&(h, off, len, _)| h == hash && &arena[off as usize..(off + len) as usize] == key,
-            |&(h, _, _, _)| h.rotate_left(13),
+            |&(h, _, _, _)| h,
         ) {
             hashbrown::hash_table::Entry::Occupied(o) => &mut o.into_mut().3,
             hashbrown::hash_table::Entry::Vacant(v) => {
@@ -2734,25 +2731,19 @@ fn run_i64_count_only(
         return Ok(out_rows);
     }
 
-    const RADIX_1024: usize = 1024;
-    #[inline]
-    fn hash_i64_bucket_1024(v: i64) -> usize {
-        (((v as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 54) as usize
-    }
-
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
-    // Pass 1: Zero-hash-table sequential scatter into 1024 flat Vecs with 1-element RLE!
-    let thread_maps: Vec<(Vec<Vec<(i64, u32)>>, u64)> =
+    let thread_maps: Vec<(Vec<HashMap<i64, u64, RandomState>>, u64)> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
             let next_ref = &next_chunk;
             {
-                let mut buckets: Vec<Vec<(i64, u32)>> =
-                    (0..RADIX_1024).map(|_| Vec::new()).collect();
+                let mut buckets: Vec<HashMap<i64, u64, RandomState>> = (0..NUM_BUCKETS)
+                    .map(|_| HashMap::with_hasher(RandomState::with_seeds(1, 2, 3, 4)))
+                    .collect();
                 let mut null_cnt = 0u64;
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
@@ -2800,7 +2791,7 @@ fn run_i64_count_only(
                                     RawGranule::I64 {
                                         valid: None, bytes, ..
                                     } => {
-                                        let mut prev: Option<(i64, u32)> = None;
+                                        let mut prev: Option<(i64, u64)> = None;
                                         for c8 in bytes.chunks_exact(8) {
                                             let v = i64::from_le_bytes(c8.try_into().unwrap());
                                             if let Some((pv, ref mut pc)) = prev {
@@ -2808,19 +2799,22 @@ fn run_i64_count_only(
                                                     *pc += 1;
                                                     continue;
                                                 }
-                                                buckets[hash_i64_bucket_1024(pv)].push((pv, *pc));
+                                                *buckets[hash_i64_bucket(pv)]
+                                                    .entry(pv)
+                                                    .or_insert(0) += *pc;
                                             }
                                             prev = Some((v, 1));
                                         }
                                         if let Some((pv, pc)) = prev {
-                                            buckets[hash_i64_bucket_1024(pv)].push((pv, pc));
+                                            *buckets[hash_i64_bucket(pv)].entry(pv).or_insert(0) +=
+                                                pc;
                                         }
                                         continue;
                                     }
                                     RawGranule::I32 {
                                         valid: None, bytes, ..
                                     } => {
-                                        let mut prev: Option<(i64, u32)> = None;
+                                        let mut prev: Option<(i64, u64)> = None;
                                         for c4 in bytes.chunks_exact(4) {
                                             let v =
                                                 i32::from_le_bytes(c4.try_into().unwrap()) as i64;
@@ -2829,32 +2823,27 @@ fn run_i64_count_only(
                                                     *pc += 1;
                                                     continue;
                                                 }
-                                                buckets[hash_i64_bucket_1024(pv)].push((pv, *pc));
+                                                *buckets[hash_i64_bucket(pv)]
+                                                    .entry(pv)
+                                                    .or_insert(0) += *pc;
                                             }
                                             prev = Some((v, 1));
                                         }
                                         if let Some((pv, pc)) = prev {
-                                            buckets[hash_i64_bucket_1024(pv)].push((pv, pc));
+                                            *buckets[hash_i64_bucket(pv)].entry(pv).or_insert(0) +=
+                                                pc;
                                         }
                                         continue;
                                     }
                                     _ => {}
                                 }
                             }
-                            let mut prev: Option<(i64, u32)> = None;
                             let mut step = |r: usize| {
                                 if let Some(mut v) = raw.get_i64(r) {
                                     if is_trunc_min {
                                         v -= v.rem_euclid(60_000_000);
                                     }
-                                    if let Some((pv, ref mut pc)) = prev {
-                                        if pv == v {
-                                            *pc += 1;
-                                            return;
-                                        }
-                                        buckets[hash_i64_bucket_1024(pv)].push((pv, *pc));
-                                    }
-                                    prev = Some((v, 1));
+                                    *buckets[hash_i64_bucket(v)].entry(v).or_insert(0) += 1;
                                 } else {
                                     null_cnt += 1;
                                 }
@@ -2863,9 +2852,6 @@ fn run_i64_count_only(
                                 Selection::All => (0..g_rows).for_each(&mut step),
                                 Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
                                 Selection::None => {}
-                            }
-                            if let Some((pv, pc)) = prev {
-                                buckets[hash_i64_bucket_1024(pv)].push((pv, pc));
                             }
                         }
                         Ok(())
@@ -2887,25 +2873,24 @@ fn run_i64_count_only(
     }
 
     let total_null: u64 = thread_maps.iter().map(|(_, nc)| *nc).sum();
-    let mut per_bucket: Vec<Vec<Vec<(i64, u32)>>> = (0..RADIX_1024)
+    let mut per_bucket: Vec<Vec<HashMap<i64, u64, RandomState>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_maps.len()))
         .collect();
     for (tb, _) in thread_maps {
-        for (b, v) in tb.into_iter().enumerate() {
-            if !v.is_empty() {
-                per_bucket[b].push(v);
+        for (b, hm) in tb.into_iter().enumerate() {
+            if !hm.is_empty() {
+                per_bucket[b].push(hm);
             }
         }
     }
-    let bucket_slots: Vec<Mutex<Option<Vec<Vec<(i64, u32)>>>>> = per_bucket
+    let bucket_slots: Vec<Mutex<Option<Vec<HashMap<i64, u64, RandomState>>>>> = per_bucket
         .into_iter()
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
     let found_unordered = AtomicUsize::new(0);
-    let merge_workers = workers.min(RADIX_1024);
+    let merge_workers = workers.min(NUM_BUCKETS);
 
-    // Pass 2: One L2-resident FastIntBuildHasher HashMap per bucket!
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
@@ -2920,22 +2905,16 @@ fn run_i64_count_only(
                         }
                     }
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= RADIX_1024 {
+                    if b >= NUM_BUCKETS {
                         break;
                     }
-                    let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                    let total_e: usize = vecs.iter().map(|v| v.len()).sum();
-                    if total_e == 0 {
+                    let mut maps = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                    let Some(mut merged) = take_largest(&mut maps, |m| m.len()) else {
                         continue;
-                    }
-                    let mut merged: HashMap<i64, u64, super::group_by_fast::FastIntBuildHasher> =
-                        HashMap::with_capacity_and_hasher(
-                            (total_e / 2).max(64),
-                            super::group_by_fast::FastIntBuildHasher,
-                        );
-                    for v in vecs {
-                        for (k, cnt) in v {
-                            *merged.entry(k).or_insert(0) += cnt as u64;
+                    };
+                    for hm in maps {
+                        for (k, cnt) in hm {
+                            *merged.entry(k).or_insert(0) += cnt;
                         }
                     }
                     match topk_mode {
