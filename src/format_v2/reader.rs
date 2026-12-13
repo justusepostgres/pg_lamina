@@ -20,7 +20,8 @@ use arrow::{
 };
 
 use crate::format_v2::{
-    col_bin_name, col_dict_name, col_lmrk_name, col_mm_name, col_mrk_name, decompress_block,
+    col_bf_name, col_bin_name, col_dict_name, col_lmrk_name, col_mm_name, col_mrk_name,
+    decompress_block,
     index::{ColumnZoneMaps, PrimaryKeyIndex},
     ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
 };
@@ -91,6 +92,7 @@ struct LazyColumnHandles {
     len_marks: OnceLock<Option<Vec<MarkEntry>>>,
     zone_maps: OnceLock<ColumnZoneMaps>,
     dict: OnceLock<Option<Arc<StringDictionary>>>,
+    bloom: OnceLock<Option<Vec<u8>>>,
 }
 
 impl LazyColumnHandles {
@@ -100,6 +102,7 @@ impl LazyColumnHandles {
             len_marks: OnceLock::new(),
             zone_maps: OnceLock::new(),
             dict: OnceLock::new(),
+            bloom: OnceLock::new(),
         }
     }
 }
@@ -215,6 +218,30 @@ impl PartReader {
         };
         let _ = handle.len_marks.set(loaded);
         Ok(handle.len_marks.get().and_then(|o| o.as_deref()))
+    }
+
+    pub(crate) fn bloom_filters(&self, col_idx: usize) -> Result<Option<&[u8]>, String> {
+        let handle = &self.cols[col_idx];
+        if let Some(b) = handle.bloom.get() {
+            return Ok(b.as_deref());
+        }
+        let path = self.dir.join(col_bf_name(col_idx));
+        let loaded = if path.exists() {
+            let raw = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            if raw.len() < 4 {
+                return Err(format!("truncated .bf file {}", path.display()));
+            }
+            let uncomp_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+            Some(decompress_block(
+                CompressionCodec::Zstd,
+                &raw[4..],
+                uncomp_len,
+            )?)
+        } else {
+            None
+        };
+        let _ = handle.bloom.set(loaded);
+        Ok(handle.bloom.get().and_then(|o| o.as_deref()))
     }
 
     pub(crate) fn dict(&self, col_idx: usize) -> Result<Option<&Arc<StringDictionary>>, String> {

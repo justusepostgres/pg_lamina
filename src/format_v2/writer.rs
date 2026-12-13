@@ -13,11 +13,11 @@ use std::{
 use ahash::AHashMap;
 
 use crate::format_v2::{
-    col_bin_name, col_dict_name, col_lbin_name, col_lmrk_name, col_mm_name, col_mrk_name,
-    compress_block,
+    col_bf_name, col_bin_name, col_dict_name, col_lbin_name, col_lmrk_name, col_mm_name,
+    col_mrk_name, compress_block,
     index::{FixedZoneMap, PrimaryKeyIndex, StringZoneMap},
-    ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, FORMAT_VERSION, GRANULE_ROWS,
-    TARGET_BLOCK_BYTES,
+    ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, BLOOM_BYTES_PER_GRANULE,
+    FORMAT_VERSION, GRANULE_ROWS, TARGET_BLOCK_BYTES,
 };
 
 pub(crate) fn fsync_file(file: &File) -> Result<(), String> {
@@ -209,6 +209,7 @@ pub(crate) fn write_bool_column(
         let mut null_count = 0u32;
         let mut min_v = 1i64;
         let mut max_v = 0i64;
+        let mut sum_v = 0i128;
         let mut has_non_null = false;
 
         if let Some(vs) = valids {
@@ -225,6 +226,7 @@ pub(crate) fn write_bool_column(
                     null_count += 1;
                 } else {
                     let x = i64::from(v);
+                    sum_v += x as i128;
                     if !has_non_null {
                         min_v = x;
                         max_v = x;
@@ -239,6 +241,7 @@ pub(crate) fn write_bool_column(
             granule_buf.push(0);
             for &v in vals {
                 let x = i64::from(v);
+                sum_v += x as i128;
                 if !has_non_null {
                     min_v = x;
                     max_v = x;
@@ -256,6 +259,7 @@ pub(crate) fn write_bool_column(
             null_count,
             min_raw: if has_non_null { min_v } else { 0 }.to_le_bytes(),
             max_raw: if has_non_null { max_v } else { 0 }.to_le_bytes(),
+            sum_raw: sum_v.to_le_bytes(),
         }
         .write_to(&mut mm_buf);
         granule_count += 1;
@@ -370,6 +374,7 @@ fn write_int_column_impl<T: Copy>(
         let mut null_count = 0u32;
         let mut min_v = i64::MAX;
         let mut max_v = i64::MIN;
+        let mut sum_v = 0i128;
         let mut has_non_null = false;
 
         if let Some(vs) = valids {
@@ -386,6 +391,7 @@ fn write_int_column_impl<T: Copy>(
                     null_count += 1;
                 } else {
                     let x = to_i64(v);
+                    sum_v += x as i128;
                     if !has_non_null {
                         min_v = x;
                         max_v = x;
@@ -401,6 +407,7 @@ fn write_int_column_impl<T: Copy>(
             granule_buf.push(0);
             for v in vals {
                 let x = to_i64(v);
+                sum_v += x as i128;
                 if !has_non_null {
                     min_v = x;
                     max_v = x;
@@ -418,6 +425,7 @@ fn write_int_column_impl<T: Copy>(
             null_count,
             min_raw: if has_non_null { min_v } else { 0 }.to_le_bytes(),
             max_raw: if has_non_null { max_v } else { 0 }.to_le_bytes(),
+            sum_raw: sum_v.to_le_bytes(),
         }
         .write_to(&mut mm_buf);
         granule_count += 1;
@@ -455,6 +463,7 @@ pub(crate) fn write_f64_column(
         let mut null_count = 0u32;
         let mut min_v = f64::INFINITY;
         let mut max_v = f64::NEG_INFINITY;
+        let mut sum_v = 0.0f64;
         let mut has_non_null = false;
 
         if let Some(vs) = valids {
@@ -470,6 +479,7 @@ pub(crate) fn write_f64_column(
                 if !ok {
                     null_count += 1;
                 } else if !v.is_nan() {
+                    sum_v += v;
                     if !has_non_null {
                         min_v = v;
                         max_v = v;
@@ -489,6 +499,7 @@ pub(crate) fn write_f64_column(
             granule_buf.push(0);
             for &v in vals {
                 if !v.is_nan() {
+                    sum_v += v;
                     if !has_non_null {
                         min_v = v;
                         max_v = v;
@@ -507,10 +518,13 @@ pub(crate) fn write_f64_column(
         }
 
         packer.push_granule(&granule_buf)?;
+        let mut sum_raw = [0u8; 16];
+        sum_raw[0..8].copy_from_slice(&sum_v.to_le_bytes());
         FixedZoneMap {
             null_count,
             min_raw: if has_non_null { min_v } else { 0.0 }.to_le_bytes(),
             max_raw: if has_non_null { max_v } else { 0.0 }.to_le_bytes(),
+            sum_raw,
         }
         .write_to(&mut mm_buf);
         granule_count += 1;
@@ -707,9 +721,14 @@ pub(crate) fn write_utf8_column<'a>(
         });
     }
 
-    // Plain UTF-8 encoding: [null_flag, optional bitmap, offsets: [u32; n+1], bytes]
+    // Plain UTF-8 encoding: [null_flag, optional bitmap, varint_lens, bytes]
     let mut offsets_buf: Vec<u32> = Vec::with_capacity(GRANULE_ROWS + 1);
     let mut bytes_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut bf_buf: Vec<u8> = if emit_len_subcol {
+        Vec::with_capacity(row_count.div_ceil(GRANULE_ROWS) * BLOOM_BYTES_PER_GRANULE)
+    } else {
+        Vec::new()
+    };
 
     for chunk_start in (0..row_count).step_by(GRANULE_ROWS) {
         let chunk_end = (chunk_start + GRANULE_ROWS).min(row_count);
@@ -723,6 +742,7 @@ pub(crate) fn write_utf8_column<'a>(
         let mut min_ne: Option<&[u8]> = None;
         let mut max_s: Option<&[u8]> = None;
         let mut max_str_len = 0usize;
+        let mut bf_granule = [0u8; BLOOM_BYTES_PER_GRANULE];
         offsets_buf.push(0);
 
         for r in chunk_start..chunk_end {
@@ -735,6 +755,9 @@ pub(crate) fn write_utf8_column<'a>(
                     } else {
                         if b.len() > max_str_len {
                             max_str_len = b.len();
+                        }
+                        if emit_len_subcol {
+                            crate::format_v2::index::trigram_bloom_insert(&mut bf_granule, b);
                         }
                         min_ne = Some(match min_ne {
                             Some(cur) if cur <= b => cur,
@@ -754,6 +777,9 @@ pub(crate) fn write_utf8_column<'a>(
                     offsets_buf.push(bytes_buf.len() as u32);
                 }
             }
+        }
+        if emit_len_subcol {
+            bf_buf.extend_from_slice(&bf_granule);
         }
 
         // Flags byte: bit 0 = has_nulls, bit 1 = varint string lengths (1B for < 128B strings).
@@ -827,6 +853,20 @@ pub(crate) fn write_utf8_column<'a>(
     if let Some(lp) = len_packer {
         let lmrk_path = dir.join(col_lmrk_name(col_idx));
         data_bytes += lp.finish_path(&lmrk_path)?;
+    }
+    if !bf_buf.is_empty() {
+        let bf_compressed = compress_block(CompressionCodec::Zstd, &bf_buf)?;
+        let bf_path = dir.join(col_bf_name(col_idx));
+        let mut bf_file =
+            File::create(&bf_path).map_err(|e| format!("create {}: {e}", bf_path.display()))?;
+        bf_file
+            .write_all(&(bf_buf.len() as u32).to_le_bytes())
+            .map_err(|e| format!("write bf len: {e}"))?;
+        bf_file
+            .write_all(&bf_compressed)
+            .map_err(|e| format!("write bf payload: {e}"))?;
+        fsync_file(&bf_file)?;
+        data_bytes += 4 + bf_compressed.len() as u64;
     }
     Ok(WrittenColumn {
         encoding: ColEncoding::Plain,

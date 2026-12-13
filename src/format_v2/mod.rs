@@ -23,9 +23,10 @@ pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const GRANULE_ROWS: usize = 8_192;
 pub(crate) const TARGET_BLOCK_BYTES: usize = 256 * 1024;
 pub(crate) const MARK_ENTRY_BYTES: usize = 24;
-pub(crate) const FIXED_ZM_ENTRY_BYTES: usize = 20;
+pub(crate) const FIXED_ZM_ENTRY_BYTES: usize = 36;
 pub(crate) const STRING_ZM_PREFIX_LEN: usize = 16;
 pub(crate) const STRING_ZM_ENTRY_BYTES: usize = 4 + 2 + 2 + STRING_ZM_PREFIX_LEN * 2; // 40 bytes
+pub(crate) const BLOOM_BYTES_PER_GRANULE: usize = 2048; // 16,384 bits per 8,192-row granule
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ColType {
@@ -246,4 +247,9 @@ pub(crate) fn col_lbin_name(col_idx: usize) -> String {
 #[inline]
 pub(crate) fn col_lmrk_name(col_idx: usize) -> String {
     format!("col_{col_idx}.lmrk")
+}
+
+#[inline]
+pub(crate) fn col_bf_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.bf")
 }

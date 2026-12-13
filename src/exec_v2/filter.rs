@@ -195,6 +195,34 @@ pub(crate) fn prune_granules_native(
                     }
                 });
             }
+            NativePred::Like {
+                col,
+                pattern,
+                negated: false,
+            } => {
+                let needle = match pattern {
+                    LikePattern::Contains(n)
+                    | LikePattern::Prefix(n)
+                    | LikePattern::Suffix(n)
+                    | LikePattern::Exact(n) => n.as_slice(),
+                };
+                if needle.len() >= 3 {
+                    if let Some(bf_all) = part.bloom_filters(*col)? {
+                        let stride = crate::format_v2::BLOOM_BYTES_PER_GRANULE;
+                        surviving.retain(|&g| {
+                            let off = g * stride;
+                            if off + stride <= bf_all.len() {
+                                crate::format_v2::index::trigram_bloom_may_contain(
+                                    &bf_all[off..off + stride],
+                                    needle,
+                                )
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+            }
             _ => {}
         }
         if surviving.is_empty() {
