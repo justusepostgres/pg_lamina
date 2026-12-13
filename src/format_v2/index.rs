@@ -8,23 +8,28 @@ use crate::format_v2::{
     STRING_ZM_PREFIX_LEN,
 };
 
-/// Two independent 14-bit hash positions (`0..16384`) for a 3-byte trigram.
+/// Two 16-bit hash positions (`0..65536`) for a 3-byte trigram from a single 32-bit multiply.
 #[inline]
 pub(crate) fn trigram_bloom_bits(b0: u8, b1: u8, b2: u8) -> (usize, usize) {
     let w = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16);
-    let h1 = (w.wrapping_mul(0x9E37_79B1) >> 18) as usize;
-    let h2 = (w.wrapping_mul(0x85EB_CA77) >> 18) as usize;
+    let h = w.wrapping_mul(0x9E37_79B1);
+    let h1 = (h >> 16) as usize;
+    let h2 = ((h ^ (h >> 11)) & 0xFFFF) as usize;
     (h1, h2)
 }
 
-/// Insert all 3-byte trigrams of `s` into a 16,384-bit (2 KiB) per-granule Bloom filter.
+/// Insert all 3-byte trigrams of `s` into a 65,536-bit (8 KiB) per-granule Bloom filter.
 #[inline]
 pub(crate) fn trigram_bloom_insert(bf: &mut [u8; BLOOM_BYTES_PER_GRANULE], s: &[u8]) {
     if s.len() < 3 {
         return;
     }
-    for w in s.windows(3) {
-        let (h1, h2) = trigram_bloom_bits(w[0], w[1], w[2]);
+    let mut w = ((s[0] as u32) << 8) | ((s[1] as u32) << 16);
+    for &b in &s[2..] {
+        w = (w >> 8) | ((b as u32) << 16);
+        let h = w.wrapping_mul(0x9E37_79B1);
+        let h1 = (h >> 16) as usize;
+        let h2 = ((h ^ (h >> 11)) & 0xFFFF) as usize;
         bf[h1 >> 3] |= 1u8 << (h1 & 7);
         bf[h2 >> 3] |= 1u8 << (h2 & 7);
     }

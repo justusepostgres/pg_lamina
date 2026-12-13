@@ -2767,6 +2767,58 @@ fn run_i64_count_only(
                                 continue;
                             }
                             let raw = decode_col(part, &mut pool.cursors, col, g, g_rows)?;
+                            if !is_trunc_min && matches!(sel, Selection::All) {
+                                match raw {
+                                    RawGranule::I64 {
+                                        valid: None, bytes, ..
+                                    } => {
+                                        let mut prev: Option<(i64, u64)> = None;
+                                        for c8 in bytes.chunks_exact(8) {
+                                            let v = i64::from_le_bytes(c8.try_into().unwrap());
+                                            if let Some((pv, ref mut pc)) = prev {
+                                                if pv == v {
+                                                    *pc += 1;
+                                                    continue;
+                                                }
+                                                *buckets[hash_i64_bucket(pv)]
+                                                    .entry(pv)
+                                                    .or_insert(0) += *pc;
+                                            }
+                                            prev = Some((v, 1));
+                                        }
+                                        if let Some((pv, pc)) = prev {
+                                            *buckets[hash_i64_bucket(pv)].entry(pv).or_insert(0) +=
+                                                pc;
+                                        }
+                                        continue;
+                                    }
+                                    RawGranule::I32 {
+                                        valid: None, bytes, ..
+                                    } => {
+                                        let mut prev: Option<(i64, u64)> = None;
+                                        for c4 in bytes.chunks_exact(4) {
+                                            let v =
+                                                i32::from_le_bytes(c4.try_into().unwrap()) as i64;
+                                            if let Some((pv, ref mut pc)) = prev {
+                                                if pv == v {
+                                                    *pc += 1;
+                                                    continue;
+                                                }
+                                                *buckets[hash_i64_bucket(pv)]
+                                                    .entry(pv)
+                                                    .or_insert(0) += *pc;
+                                            }
+                                            prev = Some((v, 1));
+                                        }
+                                        if let Some((pv, pc)) = prev {
+                                            *buckets[hash_i64_bucket(pv)].entry(pv).or_insert(0) +=
+                                                pc;
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let mut step = |r: usize| {
                                 if let Some(mut v) = raw.get_i64(r) {
                                     if is_trunc_min {

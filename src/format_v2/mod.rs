@@ -26,7 +26,7 @@ pub(crate) const MARK_ENTRY_BYTES: usize = 24;
 pub(crate) const FIXED_ZM_ENTRY_BYTES: usize = 36;
 pub(crate) const STRING_ZM_PREFIX_LEN: usize = 16;
 pub(crate) const STRING_ZM_ENTRY_BYTES: usize = 4 + 2 + 2 + STRING_ZM_PREFIX_LEN * 2; // 40 bytes
-pub(crate) const BLOOM_BYTES_PER_GRANULE: usize = 2048; // 16,384 bits per 8,192-row granule
+pub(crate) const BLOOM_BYTES_PER_GRANULE: usize = 8192; // 65,536 bits (8 KiB) per 8,192-row granule
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ColType {

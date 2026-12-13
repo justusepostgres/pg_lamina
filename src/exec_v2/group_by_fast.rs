@@ -788,7 +788,7 @@ fn run_i64_plus_str_count(
             let mut empty_buckets: Vec<Vec<(i64, u32)>> = if fused_nonempty {
                 Vec::new()
             } else {
-                (0..NUM_BUCKETS).map(|_| Vec::new()).collect()
+                (0..RADIX_1024).map(|_| Vec::new()).collect()
             };
             let mut nonempty_buckets: Vec<StrScatterBucket> = (0..NUM_STR_BUCKETS)
                 .map(|_| StrScatterBucket::new())
@@ -995,7 +995,7 @@ fn run_i64_plus_str_count(
                                                 continue;
                                             }
                                             let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15))
-                                                >> 56)
+                                                >> 54)
                                                 as usize;
                                             empty_buckets[b].push((pv, *pc));
                                         }
@@ -1009,7 +1009,7 @@ fn run_i64_plus_str_count(
                                     }
                                 }
                                 if let Some((pv, pc)) = prev_e {
-                                    let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
+                                    let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 54)
                                         as usize;
                                     empty_buckets[b].push((pv, pc));
                                 }
@@ -1036,7 +1036,7 @@ fn run_i64_plus_str_count(
                                         *pc += 1;
                                         return;
                                     }
-                                    let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56)
+                                    let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 54)
                                         as usize;
                                     empty_buckets[b].push((pv, *pc));
                                 }
@@ -1063,7 +1063,7 @@ fn run_i64_plus_str_count(
                             Selection::None => {}
                         }
                         if let Some((pv, pc)) = prev_e {
-                            let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 56) as usize;
+                            let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15)) >> 54) as usize;
                             empty_buckets[b].push((pv, pc));
                         }
                     }
@@ -1094,7 +1094,7 @@ fn run_i64_plus_str_count(
         return Err(e);
     }
 
-    let empty_count = if fused_nonempty { 0 } else { NUM_BUCKETS };
+    let empty_count = if fused_nonempty { 0 } else { RADIX_1024 };
     let mut per_empty: Vec<Vec<Vec<(i64, u32)>>> = (0..empty_count)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
