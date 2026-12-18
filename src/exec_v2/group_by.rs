@@ -29,7 +29,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use hashbrown::{HashMap, HashTable};
-use regex::bytes::Regex as BytesRegex;
+use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde_json::Value;
 
 use crate::{
@@ -43,7 +43,7 @@ use crate::{
         serialize_batch_to_json, MAX_RESULT_ROWS,
     },
     format_v2::{
-        index::KeyValue,
+        index::{canonical_f64_bits, pg_f64_max, pg_f64_min, KeyValue},
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
         ColType,
@@ -88,6 +88,7 @@ enum AggSlot {
     MinStr(Option<Vec<u8>>),
     MaxStr(Option<Vec<u8>>),
     DistinctI64(AHashSet<i64>),
+    DistinctF64(AHashSet<u64>),
     DistinctUtf8(AHashSet<Vec<u8>>),
 }
 
@@ -101,7 +102,7 @@ impl GeneralAcc {
         let slots = aggs
             .iter()
             .map(|a| match a.kind {
-                AggKind::CountStar | AggKind::CountCol(_) => AggSlot::Count(0),
+                AggKind::CountStar | AggKind::CountNull | AggKind::CountCol(_) => AggSlot::Count(0),
                 AggKind::SumCol { col, .. } | AggKind::AvgCol { col, .. } => {
                     if col_types[col] == ColType::F64 {
                         AggSlot::SumF64 { sum: 0.0, count: 0 }
@@ -126,6 +127,8 @@ impl GeneralAcc {
                 AggKind::CountDistinct(col) => {
                     if col_types[col] == ColType::Utf8 {
                         AggSlot::DistinctUtf8(AHashSet::new())
+                    } else if col_types[col] == ColType::F64 {
+                        AggSlot::DistinctF64(AHashSet::new())
                     } else {
                         AggSlot::DistinctI64(AHashSet::new())
                     }
@@ -177,10 +180,10 @@ impl GeneralAcc {
                     *a = Some(a.map_or(b, |c| c.max(b)));
                 }
                 (AggSlot::MinF64(a), AggSlot::MinF64(Some(b))) => {
-                    *a = Some(a.map_or(b, |c| c.min(b)));
+                    *a = Some(a.map_or(b, |c| pg_f64_min(c, b)));
                 }
                 (AggSlot::MaxF64(a), AggSlot::MaxF64(Some(b))) => {
-                    *a = Some(a.map_or(b, |c| c.max(b)));
+                    *a = Some(a.map_or(b, |c| pg_f64_max(c, b)));
                 }
                 (AggSlot::MinStr(a), AggSlot::MinStr(Some(b))) => {
                     if a.as_ref().map_or(true, |c| &b < c) {
@@ -193,6 +196,15 @@ impl GeneralAcc {
                     }
                 }
                 (AggSlot::DistinctI64(a), AggSlot::DistinctI64(b)) => {
+                    if a.len() < b.len() {
+                        let mut big = b;
+                        big.extend(a.iter().copied());
+                        *a = big;
+                    } else {
+                        a.extend(b);
+                    }
+                }
+                (AggSlot::DistinctF64(a), AggSlot::DistinctF64(b)) => {
                     if a.len() < b.len() {
                         let mut big = b;
                         big.extend(a.iter().copied());
@@ -426,24 +438,38 @@ impl CompiledRegexpReplace {
     pub(super) fn compile(pattern: &str, replacement: &str) -> Result<Self, String> {
         if (pattern == r"(?s)^https?://(?:www\.)?([^/]+)/.*$"
             || pattern == r"^https?://(?:www\.)?([^/]+)/.*$")
-            && (replacement == r"\1" || replacement == "$1")
+            && replacement == r"\1"
         {
             return Ok(Self::UrlHost);
         }
-        let regex = BytesRegex::new(pattern).map_err(|e| format!("compile regex: {e}"))?;
+        let regex = BytesRegexBuilder::new(pattern)
+            .dot_matches_new_line(true)
+            .build()
+            .map_err(|e| format!("compile regex: {e}"))?;
         let mut rust_repl = String::with_capacity(replacement.len());
         let mut chars = replacement.chars().peekable();
         while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if next.is_ascii_digit() {
-                        rust_repl.push('$');
-                        rust_repl.push(chars.next().unwrap());
-                        continue;
+            match c {
+                '$' => rust_repl.push_str("$$"),
+                '\\' => match chars.peek().copied() {
+                    Some('\\') => {
+                        chars.next();
+                        rust_repl.push('\\');
                     }
-                }
+                    Some('&') => {
+                        chars.next();
+                        rust_repl.push_str("${0}");
+                    }
+                    Some(d @ '1'..='9') => {
+                        chars.next();
+                        rust_repl.push_str("${");
+                        rust_repl.push(d);
+                        rust_repl.push('}');
+                    }
+                    _ => rust_repl.push('\\'),
+                },
+                _ => rust_repl.push(c),
             }
-            rust_repl.push(c);
         }
         Ok(Self::General {
             regex,
@@ -462,10 +488,13 @@ impl CompiledRegexpReplace {
                 } else {
                     return input;
                 };
-                let rest = rest.strip_prefix(b"www.").unwrap_or(rest);
-                if let Some(slash) = memchr::memchr(b'/', rest) {
+                let candidate = match rest.strip_prefix(b"www.") {
+                    Some(after) if !after.is_empty() && !after.starts_with(b"/") => after,
+                    _ => rest,
+                };
+                if let Some(slash) = memchr::memchr(b'/', candidate) {
                     if slash > 0 {
-                        return &rest[..slash];
+                        return &candidate[..slash];
                     }
                 }
                 input
@@ -489,7 +518,7 @@ fn encode_key_row(
     row: usize,
     out: &mut Vec<u8>,
     rx_scratch: &mut Vec<u8>,
-) {
+) -> Result<(), String> {
     out.clear();
     for (ki, expr) in group_keys.iter().enumerate() {
         match expr {
@@ -508,7 +537,7 @@ fn encode_key_row(
                         }
                         ColType::F64 => {
                             let v = raw.get_f64(row).unwrap();
-                            out.extend_from_slice(&v.to_bits().to_le_bytes());
+                            out.extend_from_slice(&canonical_f64_bits(v).to_le_bytes());
                         }
                         _ => {
                             let v = raw.get_i64(row).unwrap();
@@ -517,13 +546,16 @@ fn encode_key_row(
                     }
                 }
             }
-            GroupKeyExpr::ColAddConst { col, .. } => {
+            GroupKeyExpr::ColAddConst { col, add } => {
                 let raw = decoded[*col].as_ref().unwrap();
                 if !raw.is_valid(row) {
                     out.push(0);
                 } else {
+                    let v = raw.get_i64(row).unwrap();
+                    v.checked_add(*add)
+                        .ok_or_else(|| "integer out of range in col + const".to_string())?;
                     out.push(1);
-                    out.extend_from_slice(&raw.get_i64(row).unwrap().to_le_bytes());
+                    out.extend_from_slice(&v.to_le_bytes());
                 }
             }
             GroupKeyExpr::ExtractMinute(c) => {
@@ -591,13 +623,14 @@ fn encode_key_row(
             }
         }
     }
+    Ok(())
 }
 
 fn decode_key_bytes(
     bytes: &[u8],
     group_keys: &[GroupKeyExpr],
     col_types: &[ColType],
-) -> Vec<KeyValue> {
+) -> Result<Vec<KeyValue>, String> {
     let mut pos = 0usize;
     let mut vals = Vec::with_capacity(group_keys.len());
     for expr in group_keys {
@@ -658,19 +691,15 @@ fn decode_key_bytes(
                     }
                 }
             }
-            GroupKeyExpr::ColAddConst { col, add } => {
+            GroupKeyExpr::ColAddConst { add, .. } => {
                 let present = bytes[pos];
                 pos += 1;
                 if present == 0 {
                     vals.push(KeyValue::Null);
                 } else {
-                    let v = i64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) + *add;
+                    let v = i64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
                     pos += 8;
-                    vals.push(match col_types[*col] {
-                        ColType::I16 => KeyValue::I16(v as i16),
-                        ColType::I32 => KeyValue::I32(v as i32),
-                        _ => KeyValue::I64(v),
-                    });
+                    vals.push(col_add_const_kv(Some(v), *add)?);
                 }
             }
             GroupKeyExpr::ExtractMinute(_) => {
@@ -711,7 +740,7 @@ fn decode_key_bytes(
             }
         }
     }
-    vals
+    Ok(vals)
 }
 
 #[inline]
@@ -721,11 +750,12 @@ fn update_general_acc(
     col_types: &[ColType],
     decoded: &[Option<RawGranule<'_>>],
     row: usize,
-) {
+) -> Result<(), String> {
     acc.count_star += 1;
     for (ai, agg) in aggs.iter().enumerate() {
         match (&mut acc.slots[ai], &agg.kind) {
             (AggSlot::Count(c), AggKind::CountStar) => *c += 1,
+            (AggSlot::Count(_), AggKind::CountNull) => {}
             (AggSlot::Count(c), AggKind::CountCol(col)) => {
                 if decoded[*col].as_ref().unwrap().is_valid(row) {
                     *c += 1;
@@ -736,7 +766,11 @@ fn update_general_acc(
                 AggKind::SumCol { col, add_const } | AggKind::AvgCol { col, add_const },
             ) => {
                 if let Some(v) = decoded[*col].as_ref().unwrap().get_i64(row) {
-                    *sum += (v + *add_const) as i128;
+                    if *add_const != 0 {
+                        v.checked_add(*add_const)
+                            .ok_or_else(|| "bigint out of range".to_string())?;
+                    }
+                    *sum += (v as i128) + (*add_const as i128);
                     *count += 1;
                 }
             }
@@ -773,16 +807,12 @@ fn update_general_acc(
             }
             (AggSlot::MinF64(cur), AggKind::MinCol(col)) => {
                 if let Some(v) = decoded[*col].as_ref().unwrap().get_f64(row) {
-                    if !v.is_nan() {
-                        *cur = Some(cur.map_or(v, |c| c.min(v)));
-                    }
+                    *cur = Some(cur.map_or(v, |c| pg_f64_min(c, v)));
                 }
             }
             (AggSlot::MaxF64(cur), AggKind::MaxCol(col)) => {
                 if let Some(v) = decoded[*col].as_ref().unwrap().get_f64(row) {
-                    if !v.is_nan() {
-                        *cur = Some(cur.map_or(v, |c| c.max(v)));
-                    }
+                    *cur = Some(cur.map_or(v, |c| pg_f64_max(c, v)));
                 }
             }
             (AggSlot::MinStr(cur), AggKind::MinCol(col)) => {
@@ -804,6 +834,11 @@ fn update_general_acc(
                     set.insert(v);
                 }
             }
+            (AggSlot::DistinctF64(set), AggKind::CountDistinct(col)) => {
+                if let Some(v) = decoded[*col].as_ref().unwrap().get_f64(row) {
+                    set.insert(canonical_f64_bits(v));
+                }
+            }
             (AggSlot::DistinctUtf8(set), AggKind::CountDistinct(col)) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
                     if !set.contains(b) {
@@ -816,16 +851,23 @@ fn update_general_acc(
             }
         }
     }
+    Ok(())
 }
 
-fn agg_slot_to_key_value(slot: &AggSlot, agg: &AggItem, col_types: &[ColType]) -> KeyValue {
-    match (slot, &agg.kind) {
+fn agg_slot_to_key_value(
+    slot: &AggSlot,
+    agg: &AggItem,
+    col_types: &[ColType],
+) -> Result<KeyValue, String> {
+    Ok(match (slot, &agg.kind) {
         (AggSlot::Count(c), _) => KeyValue::I64(*c as i64),
         (AggSlot::SumI128 { sum, count }, AggKind::SumCol { .. }) => {
             if *count == 0 {
                 KeyValue::Null
             } else {
-                KeyValue::I64(*sum as i64)
+                i64::try_from(*sum)
+                    .map(KeyValue::I64)
+                    .map_err(|_| "SUM overflowed i64".to_string())?
             }
         }
         (AggSlot::SumI128 { sum, count }, AggKind::AvgCol { .. }) => {
@@ -877,9 +919,10 @@ fn agg_slot_to_key_value(slot: &AggSlot, agg: &AggItem, col_types: &[ColType]) -
             Some(b) => KeyValue::Utf8(unsafe { std::str::from_utf8_unchecked(b) }.to_string()),
         },
         (AggSlot::DistinctI64(s), _) => KeyValue::I64(s.len() as i64),
+        (AggSlot::DistinctF64(s), _) => KeyValue::I64(s.len() as i64),
         (AggSlot::DistinctUtf8(s), _) => KeyValue::I64(s.len() as i64),
         _ => KeyValue::Null,
-    }
+    })
 }
 
 #[inline]
@@ -916,7 +959,7 @@ fn try_build_inline_num_plan(aggs: &[AggItem], col_types: &[ColType]) -> Option<
         match a.kind {
             AggKind::CountStar => agg_map.push(None),
             AggKind::SumCol { col, add_const: 0 }
-                if matches!(col_types[col], ColType::I16 | ColType::I32 | ColType::I64) =>
+                if matches!(col_types[col], ColType::I16 | ColType::I32) =>
             {
                 if num_slots.len() >= 2 {
                     return None;
@@ -926,7 +969,7 @@ fn try_build_inline_num_plan(aggs: &[AggItem], col_types: &[ColType]) -> Option<
                 agg_map.push(Some(idx));
             }
             AggKind::AvgCol { col, add_const: 0 }
-                if matches!(col_types[col], ColType::I16 | ColType::I32 | ColType::I64) =>
+                if matches!(col_types[col], ColType::I16 | ColType::I32) =>
             {
                 if num_slots.len() >= 2 {
                     return None;
@@ -1050,7 +1093,7 @@ pub(crate) fn exec_group_by(
     }
     for a in aggs {
         match a.kind {
-            AggKind::CountStar => {}
+            AggKind::CountStar | AggKind::CountNull => {}
             AggKind::CountCol(c)
             | AggKind::CountDistinct(c)
             | AggKind::SumCol { col: c, .. }
@@ -1380,7 +1423,10 @@ pub(crate) fn exec_group_by(
                 )?
             }
         } else if let BucketTopKMode::UnorderedLimit(k) = topk_mode {
-            if having.is_none() && k > 0 && k <= 1000 {
+            let has_col_add_const = group_keys
+                .iter()
+                .any(|gk| matches!(gk, GroupKeyExpr::ColAddConst { .. }));
+            if having.is_none() && k > 0 && k <= 1000 && !has_col_add_const {
                 run_arena_count_unordered_limit(
                     desc,
                     filter,
@@ -1465,7 +1511,7 @@ pub(crate) fn exec_group_by(
             )?
         }
     } else if let Some(host_plan) = super::group_by_fast::detect_regexp_host_agg(group_keys, aggs) {
-        super::group_by_fast::run_regexp_host_agg(
+        match super::group_by_fast::run_regexp_host_agg(
             desc,
             filter,
             &chunks,
@@ -1475,7 +1521,26 @@ pub(crate) fn exec_group_by(
             having,
             workers,
             &hasher_state,
-        )?
+        ) {
+            Ok(rows) => rows,
+            Err(e) if e == "FALLBACK_NULLS" => run_arena_general(
+                desc,
+                filter,
+                &chunks,
+                group_keys,
+                aggs,
+                &regexes,
+                &needed_col_list,
+                num_schema_cols,
+                &col_types,
+                outputs,
+                having,
+                topk_mode,
+                workers,
+                &hasher_state,
+            )?,
+            Err(e) => return Err(e),
+        }
     } else {
         run_arena_general(
             desc,
@@ -1780,12 +1845,14 @@ fn run_utf8_distinct_i64(
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     struct ThreadDistinctScatter {
         entries: Vec<(u64, u32, u32, i64)>,
+        null_entries: Vec<(u64, u32, u32)>,
         arena: Vec<u8>,
     }
     impl ThreadDistinctScatter {
         fn new() -> Self {
             Self {
                 entries: Vec::new(),
+                null_entries: Vec::new(),
                 arena: Vec::new(),
             }
         }
@@ -1795,6 +1862,17 @@ fn run_utf8_distinct_i64(
             let len = key.len() as u32;
             self.arena.extend_from_slice(key);
             self.entries.push((hash, off, len, dv));
+        }
+        #[inline]
+        fn push_null(&mut self, hash: u64, key: &[u8]) {
+            let off = self.arena.len() as u32;
+            let len = key.len() as u32;
+            self.arena.extend_from_slice(key);
+            self.null_entries.push((hash, off, len));
+        }
+        #[inline]
+        fn is_empty(&self) -> bool {
+            self.entries.is_empty() && self.null_entries.is_empty()
         }
     }
 
@@ -1813,7 +1891,7 @@ fn run_utf8_distinct_i64(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
     const Q13_BUCKETS: usize = 64;
-    let thread_buckets: Vec<(Vec<ThreadDistinctScatter>, Vec<i64>)> =
+    let thread_buckets: Vec<(Vec<ThreadDistinctScatter>, Vec<i64>, bool)> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
             let err_ref = &first_err;
@@ -1824,6 +1902,7 @@ fn run_utf8_distinct_i64(
                     .map(|_| ThreadDistinctScatter::new())
                     .collect();
                 let mut null_vals: Vec<i64> = Vec::new();
+                let mut has_null_key = false;
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -1920,12 +1999,21 @@ fn run_utf8_distinct_i64(
                                 let mut prev_slice: &[u8] = b"";
                                 let mut prev_dv: i64 = 0;
                                 let mut has_prev = false;
+                                let mut prev_null_slice: &[u8] = b"";
+                                let mut has_prev_null = false;
                                 for &r16 in &nonempty_rows {
                                     let r = r16 as usize;
+                                    let slice = s_raw.get_str_bytes(r).unwrap();
                                     let Some(dv) = d_raw.get_i64(r) else {
+                                        if has_prev_null && slice == prev_null_slice {
+                                            continue;
+                                        }
+                                        has_prev_null = true;
+                                        prev_null_slice = slice;
+                                        let h = hs.hash_one(slice);
+                                        buckets[(h >> 58) as usize].push_null(h, slice);
                                         continue;
                                     };
-                                    let slice = s_raw.get_str_bytes(r).unwrap();
                                     if has_prev && dv == prev_dv && slice == prev_slice {
                                         continue;
                                     }
@@ -1956,17 +2044,24 @@ fn run_utf8_distinct_i64(
                             let s_raw = decoded[str_col].as_ref().unwrap();
                             let d_raw = decoded[dist_col].as_ref().unwrap();
 
-                            let mut step = |r: usize| {
-                                let Some(dv) = d_raw.get_i64(r) else {
-                                    return;
+                            let mut step =
+                                |r: usize| match (s_raw.get_str_bytes(r), d_raw.get_i64(r)) {
+                                    (Some(slice), Some(dv)) => {
+                                        let h = hs.hash_one(slice);
+                                        buckets[(h >> 58) as usize].push(h, slice, dv);
+                                    }
+                                    (Some(slice), None) => {
+                                        let h = hs.hash_one(slice);
+                                        buckets[(h >> 58) as usize].push_null(h, slice);
+                                    }
+                                    (None, Some(dv)) => {
+                                        has_null_key = true;
+                                        null_vals.push(dv);
+                                    }
+                                    (None, None) => {
+                                        has_null_key = true;
+                                    }
                                 };
-                                if let Some(slice) = s_raw.get_str_bytes(r) {
-                                    let h = hs.hash_one(slice);
-                                    buckets[(h >> 58) as usize].push(h, slice, dv);
-                                } else {
-                                    null_vals.push(dv);
-                                }
-                            };
                             match &sel {
                                 Selection::All => (0..g_rows).for_each(&mut step),
                                 Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
@@ -1983,7 +2078,7 @@ fn run_utf8_distinct_i64(
                         break;
                     }
                 }
-                (buckets, null_vals)
+                (buckets, null_vals, has_null_key)
             }
         });
 
@@ -1992,13 +2087,15 @@ fn run_utf8_distinct_i64(
     }
 
     let mut null_all: Vec<i64> = Vec::new();
+    let mut has_null_key = false;
     let mut per_bucket: Vec<Vec<ThreadDistinctScatter>> = (0..Q13_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
         .collect();
-    for (tb, mut nv) in thread_buckets {
+    for (tb, mut nv, t_null) in thread_buckets {
+        has_null_key |= t_null;
         null_all.append(&mut nv);
         for (b, tds) in tb.into_iter().enumerate() {
-            if !tds.entries.is_empty() {
+            if !tds.is_empty() {
                 per_bucket[b].push(tds);
             }
         }
@@ -2023,17 +2120,19 @@ fn run_utf8_distinct_i64(
                     }
                     let tdss = slots_ref[b].lock().unwrap().take().unwrap_or_default();
                     let total_pairs: usize = tdss.iter().map(|x| x.entries.len()).sum();
-                    if total_pairs == 0 {
+                    let total_nulls: usize = tdss.iter().map(|x| x.null_entries.len()).sum();
+                    if total_pairs == 0 && total_nulls == 0 {
                         continue;
                     }
+                    let total_keys = total_pairs + total_nulls;
                     let total_arena: usize = tdss.iter().map(|x| x.arena.len()).sum();
                     let mut merged_dict: ArenaBucket<u32> = ArenaBucket::with_capacity(
-                        (total_pairs / 2).max(64),
+                        (total_keys / 2).max(64),
                         (total_arena / 2).max(1024),
                     );
                     let mut next_gid = 0u32;
                     let mut id_to_slice: Vec<(u32, u32)> =
-                        Vec::with_capacity((total_pairs / 2).max(64));
+                        Vec::with_capacity((total_keys / 2).max(64));
                     let mut all_pairs: Vec<(u32, i64)> = Vec::with_capacity(total_pairs);
 
                     for tds in tdss {
@@ -2052,12 +2151,25 @@ fn run_utf8_distinct_i64(
                             }
                             all_pairs.push((gid, dv));
                         }
+                        for (h, off, len) in tds.null_entries {
+                            let key = &tds.arena[off as usize..(off + len) as usize];
+                            let mut is_new = false;
+                            let _ = merged_dict.get_or_insert_with(h, key, || {
+                                is_new = true;
+                                let assigned = next_gid;
+                                next_gid += 1;
+                                assigned
+                            });
+                            if is_new {
+                                let new_off = (merged_dict.arena.len() - key.len()) as u32;
+                                id_to_slice.push((new_off, len));
+                            }
+                        }
                     }
 
                     // Sort `(gid, dv)` in L2 cache and count distinct `dv` per `gid` in 1 linear pass!
                     all_pairs.sort_unstable();
-                    let mut top_heap: BinaryHeap<Reverse<(u64, u32)>> =
-                        BinaryHeap::with_capacity(top_k.unwrap_or(16) + 1);
+                    let mut distinct_counts = vec![0u64; next_gid as usize];
                     let mut i = 0usize;
                     while i < all_pairs.len() {
                         let gid = all_pairs[i].0;
@@ -2072,6 +2184,12 @@ fn run_utf8_distinct_i64(
                             }
                             i += 1;
                         }
+                        distinct_counts[gid as usize] = distinct_cnt;
+                    }
+                    let mut top_heap: BinaryHeap<Reverse<(u64, u32)>> =
+                        BinaryHeap::with_capacity(top_k.unwrap_or(16) + 1);
+                    for gid in 0..next_gid {
+                        let distinct_cnt = distinct_counts[gid as usize];
                         if let Some(k) = top_k {
                             if top_heap.len() < k {
                                 top_heap.push(Reverse((distinct_cnt, gid)));
@@ -2131,10 +2249,14 @@ fn run_utf8_distinct_i64(
         });
 
     let mut all: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
-    if !null_all.is_empty() {
-        null_all.sort_unstable();
-        null_all.dedup();
-        let cnt = null_all.len() as i64;
+    if has_null_key {
+        let cnt = if null_all.is_empty() {
+            0i64
+        } else {
+            null_all.sort_unstable();
+            null_all.dedup();
+            null_all.len() as i64
+        };
         all.push(
             outputs
                 .iter()
@@ -2192,7 +2314,7 @@ fn run_arena_count_unordered_limit(
             }
             let decoded =
                 seed_pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
-            let mut try_add = |r: usize| -> bool {
+            let mut try_add = |r: usize| -> Result<bool, String> {
                 encode_key_row(
                     group_keys,
                     col_types,
@@ -2201,27 +2323,27 @@ fn run_arena_count_unordered_limit(
                     r,
                     &mut key_buf,
                     &mut rx_scratch,
-                );
+                )?;
                 if !seed_set.contains(&key_buf) {
                     seed_set.insert(key_buf.clone());
                     seed_keys.push(key_buf.clone());
                     if seed_keys.len() >= k {
-                        return true;
+                        return Ok(true);
                     }
                 }
-                false
+                Ok(false)
             };
             match &sel {
                 Selection::All => {
                     for r in 0..g_rows {
-                        if try_add(r) {
+                        if try_add(r)? {
                             break 'seed;
                         }
                     }
                 }
                 Selection::Rows(rs) => {
                     for &r in rs {
-                        if try_add(r as usize) {
+                        if try_add(r as usize)? {
                             break 'seed;
                         }
                     }
@@ -2247,7 +2369,7 @@ fn run_arena_count_unordered_limit(
                 let mut vals: Vec<i64> = Vec::with_capacity(seed_keys.len());
                 let mut ok = true;
                 for sk in &seed_keys {
-                    let decoded_k = decode_key_bytes(sk, group_keys, col_types);
+                    let decoded_k = decode_key_bytes(sk, group_keys, col_types)?;
                     match decoded_k.get(ki) {
                         Some(&KeyValue::I16(x)) => vals.push(x as i64),
                         Some(&KeyValue::I32(x)) | Some(&KeyValue::Date32(x)) => vals.push(x as i64),
@@ -2421,7 +2543,7 @@ fn run_arena_count_unordered_limit(
                         }
                         let decoded =
                             pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
-                        let mut step = |r: usize| {
+                        let mut step = |r: usize| -> Result<(), String> {
                             encode_key_row(
                                 group_keys,
                                 col_types,
@@ -2430,14 +2552,23 @@ fn run_arena_count_unordered_limit(
                                 r,
                                 &mut key_buf,
                                 &mut rx_scratch,
-                            );
+                            )?;
                             if let Some(&slot) = fmap.get(key_buf.as_slice()) {
                                 counts[slot] += 1;
                             }
+                            Ok(())
                         };
                         match &sel {
-                            Selection::All => (0..g_rows).for_each(&mut step),
-                            Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                            Selection::All => {
+                                for r in 0..g_rows {
+                                    step(r)?;
+                                }
+                            }
+                            Selection::Rows(rs) => {
+                                for &r in rs {
+                                    step(r as usize)?;
+                                }
+                            }
                             Selection::None => {}
                         }
                     }
@@ -2468,7 +2599,7 @@ fn run_arena_count_unordered_limit(
 
     let mut rows = Vec::with_capacity(num_fixed);
     for (i, key) in seed_keys.iter().enumerate() {
-        let kvs = decode_key_bytes(key, group_keys, col_types);
+        let kvs = decode_key_bytes(key, group_keys, col_types)?;
         rows.push(
             outputs
                 .iter()
@@ -2518,6 +2649,26 @@ fn cmp_output_rows(a: &[KeyValue], b: &[KeyValue], order_by: &[GroupOrderSpec]) 
     Ordering::Equal
 }
 
+#[inline]
+pub(super) fn validate_col_add_const(v: i64, add_consts: &[i64]) -> Result<(), String> {
+    for &add in add_consts {
+        if v.checked_add(add).is_none() {
+            return Err("integer out of range in col + const".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn col_add_const_kv(v: Option<i64>, add: i64) -> Result<KeyValue, String> {
+    match v {
+        None => Ok(KeyValue::Null),
+        Some(x) => x
+            .checked_add(add)
+            .map(KeyValue::I64)
+            .ok_or_else(|| "integer out of range in col + const".to_string()),
+    }
+}
+
 pub(super) fn i64_to_typed_kv(v: Option<i64>, col_type: ColType, add: i64) -> KeyValue {
     match v {
         None => KeyValue::Null,
@@ -2550,6 +2701,13 @@ fn run_i64_count_only(
     topk_mode: BucketTopKMode,
     workers: usize,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
+    let add_consts: Vec<i64> = group_keys
+        .iter()
+        .filter_map(|gk| match gk {
+            GroupKeyExpr::ColAddConst { add, .. } => Some(*add),
+            _ => None,
+        })
+        .collect();
     // Ultra-fast direct-array path for I16 keys (e.g. Q07 `GROUP BY AdvEngineID`):
     // 0 HashMaps, 0 hashing, and fuses `col <> val` directly in a tight 2-byte slice loop!
     if col_types[col] == ColType::I16 && !is_trunc_min {
@@ -2711,22 +2869,27 @@ fn run_i64_count_only(
         }
         let mut out_rows = Vec::new();
         for (u, &cnt) in merged.iter().enumerate() {
-            if cnt > 0 && passes_having(having, cnt) {
+            if cnt > 0 {
                 let key = (u as u16) as i16 as i64;
-                out_rows.push(build_i64_output_row(
-                    Some(key),
-                    cnt,
-                    col,
-                    group_keys,
-                    col_types,
-                    outputs,
-                ));
+                if !add_consts.is_empty() {
+                    validate_col_add_const(key, &add_consts)?;
+                }
+                if passes_having(having, cnt) {
+                    out_rows.push(build_i64_output_row(
+                        Some(key),
+                        cnt,
+                        col,
+                        group_keys,
+                        col_types,
+                        outputs,
+                    )?);
+                }
             }
         }
         if total_null > 0 && passes_having(having, total_null) {
             out_rows.push(build_i64_output_row(
                 None, total_null, col, group_keys, col_types, outputs,
-            ));
+            )?);
         }
         return Ok(out_rows);
     }
@@ -2786,7 +2949,10 @@ fn run_i64_count_only(
                                 continue;
                             }
                             let raw = decode_col(part, &mut pool.cursors, col, g, g_rows)?;
-                            if !is_trunc_min && matches!(sel, Selection::All) {
+                            if !is_trunc_min
+                                && add_consts.is_empty()
+                                && matches!(sel, Selection::All)
+                            {
                                 match raw {
                                     RawGranule::I64 {
                                         valid: None, bytes, ..
@@ -2838,19 +3004,31 @@ fn run_i64_count_only(
                                     _ => {}
                                 }
                             }
-                            let mut step = |r: usize| {
+                            let mut step = |r: usize| -> Result<(), String> {
                                 if let Some(mut v) = raw.get_i64(r) {
                                     if is_trunc_min {
                                         v -= v.rem_euclid(60_000_000);
+                                    }
+                                    if !add_consts.is_empty() {
+                                        validate_col_add_const(v, &add_consts)?;
                                     }
                                     *buckets[hash_i64_bucket(v)].entry(v).or_insert(0) += 1;
                                 } else {
                                     null_cnt += 1;
                                 }
+                                Ok(())
                             };
                             match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::All => {
+                                    for r in 0..g_rows {
+                                        step(r)?;
+                                    }
+                                }
+                                Selection::Rows(rs) => {
+                                    for &r in rs {
+                                        step(r as usize)?;
+                                    }
+                                }
                                 Selection::None => {}
                             }
                         }
@@ -2891,7 +3069,7 @@ fn run_i64_count_only(
     let found_unordered = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+    let bucket_rows: Vec<Result<Vec<Vec<KeyValue>>, String>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
@@ -2942,7 +3120,7 @@ fn run_i64_count_only(
                                     group_keys,
                                     col_types,
                                     outputs,
-                                ));
+                                )?);
                             }
                         }
                         BucketTopKMode::UnorderedLimit(k) => {
@@ -2960,7 +3138,7 @@ fn run_i64_count_only(
                                     group_keys,
                                     col_types,
                                     outputs,
-                                ));
+                                )?);
                             }
                         }
                         BucketTopKMode::All => {
@@ -2975,20 +3153,23 @@ fn run_i64_count_only(
                                     group_keys,
                                     col_types,
                                     outputs,
-                                ));
+                                )?);
                             }
                         }
                     }
                 }
-                rows_out
+                Ok(rows_out)
             }
         });
 
-    let mut all: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
+    let mut all: Vec<Vec<KeyValue>> = Vec::new();
+    for res in bucket_rows {
+        all.extend(res?);
+    }
     if total_null > 0 && passes_having(having, total_null) {
         all.push(build_i64_output_row(
             None, total_null, col, group_keys, col_types, outputs,
-        ));
+        )?);
     }
     Ok(all)
 }
@@ -3000,17 +3181,17 @@ pub(super) fn build_i64_output_row(
     group_keys: &[GroupKeyExpr],
     col_types: &[ColType],
     outputs: &[GroupOutputItem],
-) -> Vec<KeyValue> {
+) -> Result<Vec<KeyValue>, String> {
     outputs
         .iter()
         .map(|o| match o.item_ref {
-            GroupOutputRef::Agg(_) => KeyValue::I64(cnt as i64),
+            GroupOutputRef::Agg(_) => Ok(KeyValue::I64(cnt as i64)),
             GroupOutputRef::Key(ki) => match &group_keys[ki] {
-                GroupKeyExpr::ColAddConst { add, .. } => {
-                    i64_to_typed_kv(key, col_types[base_col], *add)
+                GroupKeyExpr::ColAddConst { add, .. } => col_add_const_kv(key, *add),
+                GroupKeyExpr::DateTruncMinute(_) => {
+                    Ok(key.map_or(KeyValue::Null, KeyValue::TsMicro))
                 }
-                GroupKeyExpr::DateTruncMinute(_) => key.map_or(KeyValue::Null, KeyValue::TsMicro),
-                _ => i64_to_typed_kv(key, col_types[base_col], 0),
+                _ => Ok(i64_to_typed_kv(key, col_types[base_col], 0)),
             },
         })
         .collect()
@@ -3034,6 +3215,13 @@ fn run_i64_general(
     topk_mode: BucketTopKMode,
     workers: usize,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
+    let add_consts: Vec<i64> = group_keys
+        .iter()
+        .filter_map(|gk| match gk {
+            GroupKeyExpr::ColAddConst { add, .. } => Some(*add),
+            _ => None,
+        })
+        .collect();
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -3093,24 +3281,36 @@ fn run_i64_general(
                         let decoded =
                             pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
                         let key_raw = decoded[col].as_ref().unwrap();
-                        let mut step = |r: usize| {
+                        let mut step = |r: usize| -> Result<(), String> {
                             if let Some(mut v) = key_raw.get_i64(r) {
                                 if is_trunc_min {
                                     v -= v.rem_euclid(60_000_000);
                                 }
+                                if !add_consts.is_empty() {
+                                    validate_col_add_const(v, &add_consts)?;
+                                }
                                 let acc = buckets[hash_i64_bucket(v)]
                                     .entry(v)
                                     .or_insert_with(|| GeneralAcc::new_typed(aggs, col_types));
-                                update_general_acc(acc, aggs, col_types, &decoded, r);
+                                update_general_acc(acc, aggs, col_types, &decoded, r)?;
                             } else {
                                 let acc = null_acc
                                     .get_or_insert_with(|| GeneralAcc::new_typed(aggs, col_types));
-                                update_general_acc(acc, aggs, col_types, &decoded, r);
+                                update_general_acc(acc, aggs, col_types, &decoded, r)?;
                             }
+                            Ok(())
                         };
                         match &sel {
-                            Selection::All => (0..g_rows).for_each(&mut step),
-                            Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                            Selection::All => {
+                                for r in 0..g_rows {
+                                    step(r)?;
+                                }
+                            }
+                            Selection::Rows(rs) => {
+                                for &r in rs {
+                                    step(r as usize)?;
+                                }
+                            }
                             Selection::None => {}
                         }
                     }
@@ -3161,7 +3361,7 @@ fn run_i64_general(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+    let bucket_rows: Vec<Result<Vec<Vec<KeyValue>>, String>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
@@ -3208,35 +3408,35 @@ fn run_i64_general(
                             .collect(),
                     };
                     for (k, acc) in entries {
+                        let kvs = group_keys
+                            .iter()
+                            .map(|gk| match gk {
+                                GroupKeyExpr::ColAddConst { add, .. } => {
+                                    col_add_const_kv(Some(k), *add)
+                                }
+                                GroupKeyExpr::DateTruncMinute(_) => Ok(KeyValue::TsMicro(k)),
+                                _ => Ok(i64_to_typed_kv(Some(k), col_types[col], 0)),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         rows_out.push(build_general_output_row(
-                            &group_keys
-                                .iter()
-                                .map(|gk| match gk {
-                                    GroupKeyExpr::ColAddConst { add, .. } => {
-                                        i64_to_typed_kv(Some(k), col_types[col], *add)
-                                    }
-                                    GroupKeyExpr::DateTruncMinute(_) => KeyValue::TsMicro(k),
-                                    _ => i64_to_typed_kv(Some(k), col_types[col], 0),
-                                })
-                                .collect::<Vec<_>>(),
-                            &acc,
-                            aggs,
-                            col_types,
-                            outputs,
-                        ));
+                            &kvs, &acc, aggs, col_types, outputs,
+                        )?);
                     }
                 }
-                rows_out
+                Ok(rows_out)
             }
         });
 
-    let mut all: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
+    let mut all: Vec<Vec<KeyValue>> = Vec::new();
+    for res in bucket_rows {
+        all.extend(res?);
+    }
     if let Some(acc) = merged_null {
         if passes_having(having, acc.count_star) {
             let nulls = vec![KeyValue::Null; group_keys.len()];
             all.push(build_general_output_row(
                 &nulls, &acc, aggs, col_types, outputs,
-            ));
+            )?);
         }
     }
     Ok(all)
@@ -4047,7 +4247,7 @@ fn run_u128_general(
                             )?;
                             let r0 = decoded[c0].as_ref().unwrap();
                             let r1 = decoded[c1].as_ref().unwrap();
-                            let mut step = |r: usize| {
+                            let mut step = |r: usize| -> Result<(), String> {
                                 let v0 = r0.get_i64(r);
                                 let v1 = r1.get_i64(r);
                                 let nulls = u8::from(v0.is_none()) | (u8::from(v1.is_none()) << 1);
@@ -4056,11 +4256,19 @@ fn run_u128_general(
                                 let acc = buckets[hash_u128_bucket(packed)]
                                     .entry((packed, nulls))
                                     .or_insert_with(|| GeneralAcc::new_typed(aggs, col_types));
-                                update_general_acc(acc, aggs, col_types, &decoded, r);
+                                update_general_acc(acc, aggs, col_types, &decoded, r)
                             };
                             match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::All => {
+                                    for r in 0..g_rows {
+                                        step(r)?;
+                                    }
+                                }
+                                Selection::Rows(rs) => {
+                                    for &r in rs {
+                                        step(r as usize)?;
+                                    }
+                                }
                                 Selection::None => {}
                             }
                         }
@@ -4100,7 +4308,7 @@ fn run_u128_general(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+    let bucket_rows: Vec<Result<Vec<Vec<KeyValue>>, String>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
@@ -4163,14 +4371,18 @@ fn run_u128_general(
                         ];
                         rows_out.push(build_general_output_row(
                             &kvs, &acc, aggs, col_types, outputs,
-                        ));
+                        )?);
                     }
                 }
-                rows_out
+                Ok(rows_out)
             }
         });
 
-    Ok(bucket_rows.into_iter().flatten().collect())
+    let mut all = Vec::new();
+    for res in bucket_rows {
+        all.extend(res?);
+    }
+    Ok(all)
 }
 
 /// Arena-backed 256-bucket `COUNT(*)`-only hash aggregation for composite keys
@@ -4253,7 +4465,7 @@ fn run_arena_count_only(
                                 g_rows,
                                 num_schema_cols,
                             )?;
-                            let mut step = |r: usize| {
+                            let mut step = |r: usize| -> Result<(), String> {
                                 encode_key_row(
                                     group_keys,
                                     col_types,
@@ -4262,14 +4474,23 @@ fn run_arena_count_only(
                                     r,
                                     &mut key_buf,
                                     &mut rx_scratch,
-                                );
+                                )?;
                                 let h = hs.hash_one(key_buf.as_slice());
                                 let b = (h >> 56) as usize;
                                 *buckets[b].get_or_insert_with(h, &key_buf, || 0u32) += 1;
+                                Ok(())
                             };
                             match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::All => {
+                                    for r in 0..g_rows {
+                                        step(r)?;
+                                    }
+                                }
+                                Selection::Rows(rs) => {
+                                    for &r in rs {
+                                        step(r as usize)?;
+                                    }
+                                }
                                 Selection::None => {}
                             }
                         }
@@ -4309,7 +4530,7 @@ fn run_arena_count_only(
     let found_unordered = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+    let bucket_rows: Vec<Result<Vec<Vec<KeyValue>>, String>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
@@ -4356,7 +4577,7 @@ fn run_arena_count_only(
                             }
                             for Reverse((cnt, off, len)) in heap {
                                 let key = &merged.arena[off as usize..(off + len) as usize];
-                                let kvs = decode_key_bytes(key, group_keys, col_types);
+                                let kvs = decode_key_bytes(key, group_keys, col_types)?;
                                 rows_out.push(
                                     outputs
                                         .iter()
@@ -4377,7 +4598,7 @@ fn run_arena_count_only(
                                     break;
                                 }
                                 let key = &merged.arena[off as usize..(off + len) as usize];
-                                let kvs = decode_key_bytes(key, group_keys, col_types);
+                                let kvs = decode_key_bytes(key, group_keys, col_types)?;
                                 rows_out.push(
                                     outputs
                                         .iter()
@@ -4395,7 +4616,7 @@ fn run_arena_count_only(
                                     continue;
                                 }
                                 let key = &merged.arena[off as usize..(off + len) as usize];
-                                let kvs = decode_key_bytes(key, group_keys, col_types);
+                                let kvs = decode_key_bytes(key, group_keys, col_types)?;
                                 rows_out.push(
                                     outputs
                                         .iter()
@@ -4409,11 +4630,15 @@ fn run_arena_count_only(
                         }
                     }
                 }
-                rows_out
+                Ok(rows_out)
             }
         });
 
-    Ok(bucket_rows.into_iter().flatten().collect())
+    let mut all = Vec::new();
+    for res in bucket_rows {
+        all.extend(res?);
+    }
+    Ok(all)
 }
 
 /// Arena-backed 256-bucket general hash aggregation for string & composite keys
@@ -4497,7 +4722,7 @@ fn run_arena_general(
                                 g_rows,
                                 num_schema_cols,
                             )?;
-                            let mut step = |r: usize| {
+                            let mut step = |r: usize| -> Result<(), String> {
                                 encode_key_row(
                                     group_keys,
                                     col_types,
@@ -4506,17 +4731,25 @@ fn run_arena_general(
                                     r,
                                     &mut key_buf,
                                     &mut rx_scratch,
-                                );
+                                )?;
                                 let h = hs.hash_one(key_buf.as_slice());
                                 let b = (h >> 56) as usize;
                                 let acc = buckets[b].get_or_insert_with(h, &key_buf, || {
                                     GeneralAcc::new_typed(aggs, col_types)
                                 });
-                                update_general_acc(acc, aggs, col_types, &decoded, r);
+                                update_general_acc(acc, aggs, col_types, &decoded, r)
                             };
                             match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::All => {
+                                    for r in 0..g_rows {
+                                        step(r)?;
+                                    }
+                                }
+                                Selection::Rows(rs) => {
+                                    for &r in rs {
+                                        step(r as usize)?;
+                                    }
+                                }
                                 Selection::None => {}
                             }
                         }
@@ -4555,7 +4788,7 @@ fn run_arena_general(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+    let bucket_rows: Vec<Result<Vec<Vec<KeyValue>>, String>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
@@ -4604,17 +4837,21 @@ fn run_arena_general(
                     };
                     for (off, len, acc) in entries {
                         let key = &merged.arena[off as usize..(off + len) as usize];
-                        let kvs = decode_key_bytes(key, group_keys, col_types);
+                        let kvs = decode_key_bytes(key, group_keys, col_types)?;
                         rows_out.push(build_general_output_row(
                             &kvs, &acc, aggs, col_types, outputs,
-                        ));
+                        )?);
                     }
                 }
-                rows_out
+                Ok(rows_out)
             }
         });
 
-    Ok(bucket_rows.into_iter().flatten().collect())
+    let mut all = Vec::new();
+    for res in bucket_rows {
+        all.extend(res?);
+    }
+    Ok(all)
 }
 
 fn build_general_output_row(
@@ -4623,11 +4860,11 @@ fn build_general_output_row(
     aggs: &[AggItem],
     col_types: &[ColType],
     outputs: &[GroupOutputItem],
-) -> Vec<KeyValue> {
+) -> Result<Vec<KeyValue>, String> {
     outputs
         .iter()
         .map(|o| match o.item_ref {
-            GroupOutputRef::Key(ki) => key_vals[ki].clone(),
+            GroupOutputRef::Key(ki) => Ok(key_vals[ki].clone()),
             GroupOutputRef::Agg(ai) => agg_slot_to_key_value(&acc.slots[ai], &aggs[ai], col_types),
         })
         .collect()
@@ -4641,14 +4878,18 @@ fn output_col_type(
 ) -> ColType {
     match item.item_ref {
         GroupOutputRef::Key(ki) => match &group_keys[ki] {
-            GroupKeyExpr::Col(c) | GroupKeyExpr::ColAddConst { col: c, .. } => col_types[*c],
+            GroupKeyExpr::Col(c) => col_types[*c],
+            GroupKeyExpr::ColAddConst { .. } => ColType::I64,
             GroupKeyExpr::ConstI64(_) => ColType::I64,
             GroupKeyExpr::ExtractMinute(_) => ColType::I32,
             GroupKeyExpr::DateTruncMinute(_) => ColType::TsMicro,
             GroupKeyExpr::RegexpReplace { .. } | GroupKeyExpr::CaseWhenZero { .. } => ColType::Utf8,
         },
         GroupOutputRef::Agg(ai) => match aggs[ai].kind {
-            AggKind::CountStar | AggKind::CountCol(_) | AggKind::CountDistinct(_) => ColType::I64,
+            AggKind::CountStar
+            | AggKind::CountNull
+            | AggKind::CountCol(_)
+            | AggKind::CountDistinct(_) => ColType::I64,
             AggKind::SumCol { col, .. } => {
                 if col_types[col] == ColType::F64 {
                     ColType::F64
@@ -4752,4 +4993,223 @@ fn serialize_output_rows(
     let batch = RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), arrays)
         .map_err(|e| format!("build group_by batch: {e}"))?;
     serialize_batch_to_json(&batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompiledRegexpReplace;
+
+    fn apply_rr(pattern: &str, replacement: &str, input: &str) -> String {
+        let compiled = CompiledRegexpReplace::compile(pattern, replacement).unwrap();
+        let mut scratch = Vec::new();
+        let out = compiled.apply(input.as_bytes(), &mut scratch);
+        String::from_utf8(out.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn test_regexp_replace_url_host_and_www_backtracking() {
+        for pat in [
+            r"^https?://(?:www\.)?([^/]+)/.*$",
+            r"(?s)^https?://(?:www\.)?([^/]+)/.*$",
+        ] {
+            let compiled = CompiledRegexpReplace::compile(pat, r"\1").unwrap();
+            assert!(matches!(compiled, CompiledRegexpReplace::UrlHost));
+            assert_eq!(apply_rr(pat, r"\1", "http://www./foo"), "www.");
+            assert_eq!(apply_rr(pat, r"\1", "http://www.//foo"), "www.");
+            assert_eq!(apply_rr(pat, r"\1", "https://www./"), "www.");
+            assert_eq!(apply_rr(pat, r"\1", "http://www."), "http://www.");
+            assert_eq!(apply_rr(pat, r"\1", "http://www/foo"), "www");
+            assert_eq!(apply_rr(pat, r"\1", "http://www.a/b"), "a");
+            assert_eq!(apply_rr(pat, r"\1", "http://www.www./foo"), "www.");
+            assert_eq!(apply_rr(pat, r"\1", "http:///foo"), "http:///foo");
+            assert_eq!(
+                apply_rr(pat, r"\1", "https://example.com/foo\nbar"),
+                "example.com"
+            );
+            assert_eq!(
+                apply_rr(pat, r"\1", "https://ex\nample.com/foo"),
+                "ex\nample.com"
+            );
+            assert_eq!(apply_rr(pat, r"\1", ""), "");
+            assert_eq!(apply_rr(pat, r"\1", "abc"), "abc");
+        }
+    }
+
+    #[test]
+    fn test_regexp_replace_general_pg17_semantics() {
+        // $1 must NOT trigger UrlHost
+        let c = CompiledRegexpReplace::compile(r"^https?://(?:www\.)?([^/]+)/.*$", "$1").unwrap();
+        assert!(matches!(c, CompiledRegexpReplace::General { .. }));
+        assert_eq!(
+            apply_rr(
+                r"^https?://(?:www\.)?([^/]+)/.*$",
+                "$1",
+                "http://www.example.com/foo"
+            ),
+            "$1"
+        );
+        assert_eq!(
+            apply_rr(
+                r"^https?://(?:www\.)?([^/]+)/.*$",
+                "$1",
+                "https://example.com/foo\nbar"
+            ),
+            "$1"
+        );
+        assert_eq!(
+            apply_rr(r"^https?://(?:www\.)?([^/]+)/.*$", "$1", "abc"),
+            "abc"
+        );
+
+        // PG17 default ARE mode matches \n with '.'
+        assert_eq!(apply_rr("a.b", "X", "a\nb"), "X");
+        assert_eq!(apply_rr("^a.*b$", "X", "a\nb"), "X");
+        assert_eq!(apply_rr("^b", "X", "a\nb"), "a\nb");
+
+        // Literal $, \&, \\, \0, \x, trailing \, braced \1..\9, first-match-only
+        assert_eq!(apply_rr("a", "$1", "abc"), "$1bc");
+        assert_eq!(apply_rr("(a)", "$$1", "abc"), "$$1bc");
+        assert_eq!(apply_rr("(a)", r"\&", "abc"), "abc");
+        assert_eq!(apply_rr("foo", r"\\&", "foo_mid_bar"), r"\&_mid_bar");
+        assert_eq!(apply_rr("(a)", r"\\", "abc"), r"\bc");
+        assert_eq!(apply_rr("(a)", r"\\1", "abc"), r"\1bc");
+        assert_eq!(apply_rr("(a)", r"\\\1", "abc"), r"\abc");
+        assert_eq!(apply_rr("(a)", r"\0", "abc"), r"\0bc");
+        assert_eq!(apply_rr("(a)", r"\x", "abc"), r"\xbc");
+        assert_eq!(apply_rr("(a)", r"\", "abc"), r"\bc");
+        assert_eq!(
+            apply_rr(
+                "(a)(1)(b)(2)(c)(3)(d)(4)(e)(5)",
+                r"\10",
+                "a1b2c3d4e5f6g7h8i9j0"
+            ),
+            "a0f6g7h8i9j0"
+        );
+        assert_eq!(apply_rr("(a)", r"\1foo", "abc"), "afoobc");
+        assert_eq!(apply_rr("(a)|(z)", r"\1-\2", "abc"), "a-bc");
+        assert_eq!(apply_rr("a", "X", "aba"), "Xba");
+        assert_eq!(
+            apply_rr(r"^(https?)://([^/]+)/.*$", r"\1:$2:\2", "http://www./foo"),
+            "http:$2:www."
+        );
+    }
+
+    #[test]
+    fn test_utf8_distinct_i64_preserves_all_null_groups_and_null_keys() {
+        use std::sync::Arc;
+
+        use crate::{
+            exec_v2::try_execute_native,
+            format_v2::{
+                reader::PartReader,
+                writer::{finalize_part_dir, write_i64_column, write_utf8_column},
+                ColType, ColumnMeta, CompressionCodec,
+            },
+            provider_v2::V2TableDesc,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "pg_lamina_gb_m5_{}_{}",
+            std::process::id(),
+            "utf8_distinct_null"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let txts = vec![
+            Some("only_null"),
+            Some("only_null"),
+            None,
+            None,
+            Some(""),
+            Some("has_val"),
+            Some("has_val"),
+            Some("has_val"),
+        ];
+        let bi_vals = vec![0i64, 0, 0, 0, 1, 10, 0, 10];
+        let bi_valid = vec![false, false, false, false, true, true, false, true];
+
+        let w0 =
+            write_utf8_column(&dir, 0, txts.len(), |r| txts[r], CompressionCodec::Zstd).unwrap();
+        let w1 =
+            write_i64_column(&dir, 1, &bi_vals, Some(&bi_valid), CompressionCodec::Zstd).unwrap();
+
+        let cols = vec![
+            ColumnMeta {
+                name: "txt".into(),
+                col_type: ColType::Utf8,
+                pg_oid: 25,
+                nullable: true,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "bi".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: true,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, txts.len() as u64, vec![], cols, None).unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 2,
+            name: "t_utf8_dist".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: txts.len() as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            let rows = try_execute_native(
+                "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist GROUP BY txt ORDER BY txt ASC NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[0]["txt"], "");
+            assert_eq!(rows[0]["c"], 1);
+            assert_eq!(rows[1]["txt"], "has_val");
+            assert_eq!(rows[1]["c"], 1);
+            assert_eq!(rows[2]["txt"], "only_null");
+            assert_eq!(rows[2]["c"], 0);
+            assert!(rows[3].get("txt").is_none());
+            assert_eq!(rows[3]["c"], 0);
+
+            // Fused non-empty fast path: WHERE txt <> ''
+            let rows_fused = try_execute_native(
+                "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist WHERE txt <> '' GROUP BY txt ORDER BY txt ASC",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rows_fused.len(), 2);
+            assert_eq!(rows_fused[0]["txt"], "has_val");
+            assert_eq!(rows_fused[0]["c"], 1);
+            assert_eq!(rows_fused[1]["txt"], "only_null");
+            assert_eq!(rows_fused[1]["c"], 0);
+
+            // Top-K path: ORDER BY c DESC LIMIT 3
+            let rows_topk = try_execute_native(
+                "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist GROUP BY txt ORDER BY c DESC, txt ASC NULLS LAST LIMIT 4",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rows_topk.len(), 4);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

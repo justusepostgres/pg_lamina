@@ -5,8 +5,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use arrow::{
     array::{
         Array, ArrayRef, BinaryArray, Date32Array, Int16Array, Int32Array, Int64Array,
-        LargeBinaryArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt16Array,
-        UInt32Array,
+        LargeBinaryArray, StringBuilder, TimestampMicrosecondArray, UInt16Array, UInt32Array,
     },
     compute::{cast, cast_with_options, CastOptions},
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
@@ -18,23 +17,6 @@ use crate::convert::{
 };
 
 type AsyncError = Box<dyn std::error::Error + Send + Sync>;
-
-#[derive(Debug, Clone)]
-pub(crate) enum IngestFormat {
-    Parquet,
-    Csv { has_header: bool, delimiter: u8 },
-    Tsv { has_header: bool },
-}
-
-pub fn ingest_file(
-    _path: &str,
-    _destination: &str,
-    _raw_sort_keys: &[String],
-    _schema_table: Option<pgrx::pg_sys::Oid>,
-    format: IngestFormat,
-) -> Result<i64> {
-    Err(format!("unsupported format {format:?} in native v2 ingest; use ingest_parquet()").into())
-}
 
 pub(crate) fn normalize_arrow_type(dt: &DataType) -> Result<(DataType, u32)> {
     Ok(match dt {
@@ -251,6 +233,7 @@ pub(crate) fn resolve_columns_and_mapping(
             name: name.clone(),
             type_oid,
             arrow_type: schema::arrow_type_name(&target_dt)?.to_owned(),
+            attnum: None,
         });
         fields.push(Field::new(name, target_dt, true));
         indices.push(idx);

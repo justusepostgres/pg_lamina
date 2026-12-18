@@ -158,29 +158,49 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
         .op()
         .map_err(|e| format!("read trigger operation: {e}"))?;
 
-    // Check if the lamina table still exists and read its current sync state / delta metadata.
-    let meta = Spi::connect(
-        |client| -> Result<Option<(Option<String>, Option<String>, bool)>> {
-            let mut rows = client.select(
-                "SELECT t.delta_table, t.source_schema::text, COALESCE(s.needs_rebuild, false)
-             FROM lamina.tables t
-             LEFT JOIN lamina.sync_state s ON s.table_id = t.id
-             WHERE t.id = $1 AND t.format_version = 2",
+    // Lock `lamina.sync_state` row FOR UPDATE before reading `needs_rebuild` so any
+    // concurrent `reconcile_table` / `compact_table` completes first and READ COMMITTED
+    // EvalPlanQual returns the updated `needs_rebuild` state.
+    // Then re-read `lamina.tables` in a second `client.update` (`read_only = false`) so
+    // `t.delta_table` and `t.source_schema` reflect a fresh post-wait snapshot rather than
+    // the pre-wait EPQ snapshot.
+    let meta = Spi::connect_mut(
+        |client| -> Result<Option<(bool, Option<String>, Option<String>, Option<pg_sys::Oid>)>> {
+            let mut sync_rows = client.update(
+                "SELECT s.needs_rebuild
+                 FROM lamina.tables t
+                 JOIN lamina.sync_state s ON s.table_id = t.id
+                 WHERE t.id = $1 AND t.format_version = 2
+                 FOR UPDATE OF s",
                 None,
                 &[table_id.into()],
             )?;
-            let Some(row) = rows.next() else {
+            let Some(sync_row) = sync_rows.next() else {
+                return Ok(None);
+            };
+            let already_needs_rebuild = sync_row.get::<bool>(1)?.unwrap_or(false);
+
+            let mut tbl_rows = client.update(
+                "SELECT t.delta_table, t.source_schema::text, t.source_relid
+                 FROM lamina.tables t
+                 WHERE t.id = $1 AND t.format_version = 2",
+                None,
+                &[table_id.into()],
+            )?;
+            let Some(tbl_row) = tbl_rows.next() else {
                 return Ok(None);
             };
             Ok(Some((
-                row.get::<String>(1)?,
-                row.get::<String>(2)?,
-                row.get::<bool>(3)?.unwrap_or(false),
+                already_needs_rebuild,
+                tbl_row.get::<String>(1)?,
+                tbl_row.get::<String>(2)?,
+                tbl_row.get::<pg_sys::Oid>(3)?,
             )))
         },
     )?;
 
-    let Some((delta_table_opt, source_schema_opt, already_needs_rebuild)) = meta else {
+    let Some((already_needs_rebuild, delta_table_opt, source_schema_opt, source_relid_opt)) = meta
+    else {
         return Ok(());
     };
 
@@ -198,58 +218,95 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
                     Ok(())
                 })?;
             } else {
-                let delta_name =
-                    delta_table_opt.ok_or("missing delta_table for heap-backed lamina table")?;
                 let schema_str = source_schema_opt
                     .ok_or("missing source_schema for heap-backed lamina table")?;
                 let val: serde_json::Value = serde_json::from_str(&schema_str)?;
                 let cols = schema::source_schema_from_json(&val)?;
-                let col_list: String = cols
-                    .iter()
-                    .map(|c| identifier(&c.name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let qdelta = qualified_delta_table(&delta_name);
-                let transition = trigger
-                    .new_transition_table_name()
-                    .map_err(|e| format!("read transition table name: {e}"))?
-                    .unwrap_or("_lamina_new");
-                let qtrans = identifier(transition);
-                let tdata_ptr = trigger.trigger_data() as *const pg_sys::TriggerData
-                    as *mut pg_sys::TriggerData;
 
-                let added: i64 = Spi::connect_mut(|client| -> Result<i64> {
-                    let rc = unsafe { pg_sys::SPI_register_trigger_data(tdata_ptr) };
-                    if rc != pg_sys::SPI_OK_TD_REGISTER as i32 {
-                        return Err(format!("SPI_register_trigger_data failed: {rc}").into());
+                let schema_changed = if let Some(relid) = source_relid_opt {
+                    let rel = trigger
+                        .relation()
+                        .map_err(|e| format!("read trigger relation: {e}"))?;
+                    let live_res = if rel.oid() == relid {
+                        schema::inspect_live_columns_from_relation(&rel)
+                    } else {
+                        schema::inspect_live_columns(relid)
+                    };
+                    match live_res {
+                        Ok(live_cols) => {
+                            live_cols.is_empty() || !schema::heap_schema_matches(&cols, &live_cols)
+                        }
+                        // If a newly added column has an unsupported PG type, mark
+                        // needs_rebuild = true and skip `_delta_<id>` so the heap DML
+                        // still completes and reconcile surfaces the type error cleanly.
+                        Err(_) => true,
                     }
-                    let copy_sql = format!(
-                        "WITH ins AS (
-                             INSERT INTO {qdelta} ({col_list})
-                             SELECT {col_list} FROM {qtrans}
-                             RETURNING 1
-                         )
-                         SELECT count(*)::bigint FROM ins"
-                    );
-                    let mut rows = client.update(&copy_sql, None, &[])?;
-                    let cnt = rows
-                        .next()
-                        .and_then(|r| r.get::<i64>(1).ok().flatten())
-                        .unwrap_or(0);
-                    if cnt > 0 {
+                } else {
+                    false
+                };
+
+                if schema_changed {
+                    Spi::connect_mut(|client| -> Result<()> {
                         client.update(
                             "UPDATE lamina.sync_state
-                             SET pending_inserts = pending_inserts + $1,
+                             SET needs_rebuild = true,
                                  dirty_since = COALESCE(dirty_since, now())
-                             WHERE table_id = $2",
+                             WHERE table_id = $1",
                             None,
-                            &[cnt.into(), table_id.into()],
+                            &[table_id.into()],
                         )?;
+                        Ok(())
+                    })?;
+                } else {
+                    let delta_name = delta_table_opt
+                        .ok_or("missing delta_table for heap-backed lamina table")?;
+                    let col_list: String = cols
+                        .iter()
+                        .map(|c| identifier(&c.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let qdelta = qualified_delta_table(&delta_name);
+                    let transition = trigger
+                        .new_transition_table_name()
+                        .map_err(|e| format!("read transition table name: {e}"))?
+                        .unwrap_or("_lamina_new");
+                    let qtrans = identifier(transition);
+                    let tdata_ptr = trigger.trigger_data() as *const pg_sys::TriggerData
+                        as *mut pg_sys::TriggerData;
+
+                    let added: i64 = Spi::connect_mut(|client| -> Result<i64> {
+                        let rc = unsafe { pg_sys::SPI_register_trigger_data(tdata_ptr) };
+                        if rc != pg_sys::SPI_OK_TD_REGISTER as i32 {
+                            return Err(format!("SPI_register_trigger_data failed: {rc}").into());
+                        }
+                        let copy_sql = format!(
+                            "WITH ins AS (
+                                 INSERT INTO {qdelta} ({col_list})
+                                 SELECT {col_list} FROM {qtrans}
+                                 RETURNING 1
+                             )
+                             SELECT count(*)::bigint FROM ins"
+                        );
+                        let mut rows = client.update(&copy_sql, None, &[])?;
+                        let cnt = rows
+                            .next()
+                            .and_then(|r| r.get::<i64>(1).ok().flatten())
+                            .unwrap_or(0);
+                        if cnt > 0 {
+                            client.update(
+                                "UPDATE lamina.sync_state
+                                 SET pending_inserts = pending_inserts + $1,
+                                     dirty_since = COALESCE(dirty_since, now())
+                                 WHERE table_id = $2",
+                                None,
+                                &[cnt.into(), table_id.into()],
+                            )?;
+                        }
+                        Ok(cnt)
+                    })?;
+                    if added == 0 {
+                        return Ok(());
                     }
-                    Ok(cnt)
-                })?;
-                if added == 0 {
-                    return Ok(());
                 }
             }
         }
@@ -299,7 +356,47 @@ pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()
         let _ = Spi::run(&format!("DROP TABLE IF EXISTS {qdelta}"));
     }
     if let Ok(dir) = native_store::table_dir(table_id) {
-        native_store::schedule_remove_on_commit(dir);
+        if dir.exists() {
+            native_store::schedule_remove_on_commit(dir);
+        }
+    }
+    Ok(())
+}
+
+/// Statement-level `BEFORE TRUNCATE ON lamina.tables` cleanup trigger:
+/// detaches source triggers, drops delta tables, and schedules Format v2
+/// table directories for removal on commit.
+pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
+    let rows_to_clean = Spi::connect(
+        |client| -> Result<Vec<(i64, Option<pg_sys::Oid>, Option<String>)>> {
+            let rows = client.select(
+                "SELECT id, source_relid, delta_table FROM lamina.tables",
+                None,
+                &[],
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                if let Some(id) = r.get::<i64>(1)? {
+                    out.push((id, r.get::<pg_sys::Oid>(2)?, r.get::<String>(3)?));
+                }
+            }
+            Ok(out)
+        },
+    )?;
+
+    for (table_id, source_relid, delta_table) in rows_to_clean {
+        if let Some(relid) = source_relid {
+            let _ = detach_source_triggers(relid, table_id);
+        }
+        if let Some(dt) = delta_table {
+            let qdelta = qualified_delta_table(&dt);
+            let _ = Spi::run(&format!("DROP TABLE IF EXISTS {qdelta}"));
+        }
+        if let Ok(dir) = native_store::table_dir(table_id) {
+            if dir.exists() {
+                native_store::schedule_remove_on_commit(dir);
+            }
+        }
     }
     Ok(())
 }
@@ -314,8 +411,8 @@ struct TableSyncMeta {
 }
 
 fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
-    Spi::connect(|client| -> Result<Option<TableSyncMeta>> {
-        let mut rows = client.select(
+    Spi::connect_mut(|client| -> Result<Option<TableSyncMeta>> {
+        let mut rows = client.update(
             "SELECT t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
                     (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id)
              FROM lamina.tables t
@@ -345,16 +442,6 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
             part_count,
         }))
     })
-}
-
-fn resolve_qualified_relname(relid: pg_sys::Oid) -> Result<Option<String>> {
-    let oid_u32 = relid.to_u32();
-    Ok(Spi::get_one::<String>(&format!(
-        "SELECT format('%I.%I', n.nspname, c.relname)
-         FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.oid = {oid_u32}"
-    ))?)
 }
 
 /// Reconcile a single Format v2 table by `table_id`.
@@ -405,8 +492,20 @@ pub(crate) fn reconcile_table_by_id(
         return Ok(ReconcileOutcome::UpToDate(0));
     };
 
+    let (qualified_source, live_columns) = match meta.source_relid {
+        Some(relid) => match schema::inspect_open_source(relid)? {
+            Some((qualified, cols)) => (Some(qualified), Some(cols)),
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+    let schema_changed = live_columns
+        .as_ref()
+        .is_some_and(|live| !schema::heap_schema_matches(&meta.columns, live));
+
     let should_rebuild = force_rebuild
         || needs_rebuild
+        || schema_changed
         || (pending_inserts > 0
             && meta.part_count >= COMPACT_PART_THRESHOLD
             && meta.source_relid.is_some());
@@ -415,23 +514,31 @@ pub(crate) fn reconcile_table_by_id(
         return Ok(ReconcileOutcome::UpToDate(meta.row_count));
     }
 
-    let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
-    let sort_key_ordinals: Vec<usize> = meta
-        .sort_keys
-        .iter()
-        .map(|k| arrow_schema.index_of(k).unwrap())
-        .collect();
-
     if should_rebuild {
-        let relid = meta
-            .source_relid
-            .ok_or("table has no linked heap source table to rebuild from")?;
+        if meta.source_relid.is_none() {
+            return Err("table has no linked heap source table to rebuild from".into());
+        }
         let qualified_source =
-            resolve_qualified_relname(relid)?.ok_or("linked source heap table no longer exists")?;
+            qualified_source.ok_or("linked source heap table no longer exists")?;
+        let effective_columns = live_columns.unwrap_or_else(|| meta.columns.clone());
+        if effective_columns.is_empty() {
+            return Err("zero-column tables are unsupported".into());
+        }
+        let effective_sort_keys: Vec<String> = meta
+            .sort_keys
+            .iter()
+            .filter(|k| effective_columns.iter().any(|c| c.name == **k))
+            .cloned()
+            .collect();
+        let arrow_schema = schema::source_arrow_schema(&effective_columns)?;
+        let sort_key_ordinals: Vec<usize> = effective_sort_keys
+            .iter()
+            .filter_map(|k| arrow_schema.index_of(k).ok())
+            .collect();
 
         // Collect existing part paths before swapping them out.
-        let old_rel_paths: Vec<String> = Spi::connect(|client| -> Result<Vec<String>> {
-            let rows = client.select(
+        let old_rel_paths: Vec<String> = Spi::connect_mut(|client| -> Result<Vec<String>> {
+            let rows = client.update(
                 "SELECT rel_path FROM lamina.parts WHERE table_id = $1",
                 None,
                 &[table_id.into()],
@@ -446,15 +553,15 @@ pub(crate) fn reconcile_table_by_id(
         })?;
 
         let select_sql =
-            convert::build_select_sql(&qualified_source, &meta.columns, &meta.sort_keys);
+            convert::build_select_sql(&qualified_source, &effective_columns, &effective_sort_keys);
         let (new_total, new_parts, new_next_part_id) = convert::stream_query_to_parts(
             &select_sql,
             table_id,
             next_part_id,
-            &meta.columns,
+            &effective_columns,
             &arrow_schema,
             &sort_key_ordinals,
-            !meta.sort_keys.is_empty(),
+            !effective_sort_keys.is_empty(),
         )?;
 
         Spi::connect_mut(|client| -> Result<()> {
@@ -467,17 +574,74 @@ pub(crate) fn reconcile_table_by_id(
         })?;
         convert::insert_part_records(table_id, &new_parts)?;
 
-        if let Some(ref delta_name) = meta.delta_table {
-            let qdelta = qualified_delta_table(delta_name);
-            Spi::run(&format!("DELETE FROM {qdelta}"))?;
+        if schema_changed {
+            let new_delta_name = if let Some(ref old_delta) = meta.delta_table {
+                let qold = qualified_delta_table(old_delta);
+                Spi::run(&format!("DROP TABLE IF EXISTS {qold}"))?;
+                Some(create_delta_table(table_id, &effective_columns)?)
+            } else {
+                None
+            };
+            let schema_json = schema::source_schema_to_json(&effective_columns);
+            let sort_keys_opt: Option<Vec<String>> = if effective_sort_keys.is_empty() {
+                None
+            } else {
+                Some(effective_sort_keys)
+            };
+            Spi::connect_mut(|client| -> Result<()> {
+                client.update(
+                    "UPDATE lamina.tables
+                     SET row_count = $1,
+                         source_schema = $2::jsonb,
+                         sort_keys = $3,
+                         delta_table = $4
+                     WHERE id = $5",
+                    None,
+                    &[
+                        new_total.into(),
+                        pgrx::JsonB(schema_json).into(),
+                        sort_keys_opt.into(),
+                        new_delta_name.as_deref().into(),
+                        table_id.into(),
+                    ],
+                )?;
+                Ok(())
+            })?;
+        } else {
+            if let Some(ref delta_name) = meta.delta_table {
+                let qdelta = qualified_delta_table(delta_name);
+                Spi::run(&format!("DELETE FROM {qdelta}"))?;
+            }
+            if meta.columns != effective_columns {
+                let schema_json = schema::source_schema_to_json(&effective_columns);
+                Spi::connect_mut(|client| -> Result<()> {
+                    client.update(
+                        "UPDATE lamina.tables
+                         SET row_count = $1,
+                             source_schema = $2::jsonb
+                         WHERE id = $3",
+                        None,
+                        &[
+                            new_total.into(),
+                            pgrx::JsonB(schema_json).into(),
+                            table_id.into(),
+                        ],
+                    )?;
+                    Ok(())
+                })?;
+            } else {
+                Spi::connect_mut(|client| -> Result<()> {
+                    client.update(
+                        "UPDATE lamina.tables SET row_count = $1 WHERE id = $2",
+                        None,
+                        &[new_total.into(), table_id.into()],
+                    )?;
+                    Ok(())
+                })?;
+            }
         }
 
         Spi::connect_mut(|client| -> Result<()> {
-            client.update(
-                "UPDATE lamina.tables SET row_count = $1 WHERE id = $2",
-                None,
-                &[new_total.into(), table_id.into()],
-            )?;
             client.update(
                 "UPDATE lamina.sync_state
                  SET pending_inserts = 0,
@@ -501,6 +665,13 @@ pub(crate) fn reconcile_table_by_id(
 
         Ok(ReconcileOutcome::Rebuilt { total: new_total })
     } else {
+        let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
+        let sort_key_ordinals: Vec<usize> = meta
+            .sort_keys
+            .iter()
+            .filter_map(|k| arrow_schema.index_of(k).ok())
+            .collect();
+
         // Fast incremental insert flush from `lamina._delta_<table_id>`.
         let delta_name = meta
             .delta_table

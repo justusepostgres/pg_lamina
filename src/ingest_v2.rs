@@ -31,7 +31,7 @@ use pgrx::prelude::*;
 
 use crate::{
     convert::{schema, Result},
-    direct_ingest::{self, IngestFormat},
+    direct_ingest,
     format_v2::{
         index::{KeyValue, PrimaryKeyIndex},
         writer::{
@@ -1073,6 +1073,17 @@ fn compute_part_ranges(total_rows: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Validate destination table name so ingested tables are always SQL-addressable.
+pub(crate) fn validate_destination_name(destination: &str) -> Result<()> {
+    if !schema::valid_name(destination) {
+        return Err(format!(
+            "invalid destination table name '{destination}'; must match ^[a-z_][a-z0-9_]{{0,62}}$"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Ingest a Parquet file / directory / glob directly into Format v2 (`lamina.parts`).
 pub(crate) fn ingest_parquet_v2(
     path: &str,
@@ -1080,9 +1091,7 @@ pub(crate) fn ingest_parquet_v2(
     sort_keys: &[String],
     schema_table: Option<pg_sys::Oid>,
 ) -> Result<i64> {
-    if destination.is_empty() {
-        return Err("destination table name cannot be empty".into());
-    }
+    validate_destination_name(destination)?;
     let files = expand_local_paths(path, true)?;
 
     // Inspect schema and row count from Parquet footers (zero data read).
@@ -1143,6 +1152,7 @@ pub(crate) fn ingest_parquet_v2(
         row.get_one::<i64>()?
             .ok_or_else(|| "failed to insert lamina.tables row".into())
     })?;
+    native_store::prepare_table_dir(table_id)?;
 
     if total_rows == 0 {
         return Ok(0);
@@ -1343,17 +1353,30 @@ pub(crate) fn ingest_parquet_v2(
     Ok(total_rows as i64)
 }
 
-/// Dispatch Format v2 ingest: Parquet uses the zero-temp-I/O column-parallel path;
-/// CSV/TSV currently falls back to `direct_ingest::ingest_file` (v1) until streaming CSV v2 is needed.
-pub(crate) fn ingest_file_v2(
-    path: &str,
-    destination: &str,
-    sort_keys: &[String],
-    schema_table: Option<pg_sys::Oid>,
-    format: IngestFormat,
-) -> Result<i64> {
-    match format {
-        IngestFormat::Parquet => ingest_parquet_v2(path, destination, sort_keys, schema_table),
-        other => direct_ingest::ingest_file(path, destination, sort_keys, schema_table, other),
+#[cfg(test)]
+mod tests {
+    use super::validate_destination_name;
+
+    #[test]
+    fn test_ingest_parquet_destination_validation() {
+        for bad in [
+            "",
+            "BadName",
+            "bad-name",
+            "1events",
+            "events; drop table x",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                validate_destination_name(bad).is_err(),
+                "expected invalid destination name error for {bad:?}"
+            );
+        }
+        for good in ["events", "events_t5", "_hidden_1"] {
+            assert!(
+                validate_destination_name(good).is_ok(),
+                "expected valid destination name for {good:?}"
+            );
+        }
     }
 }

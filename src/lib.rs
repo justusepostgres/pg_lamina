@@ -13,10 +13,69 @@ mod reconcile;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 use pgrx::JsonB;
 pgrx::pg_module_magic!();
+
+static mut PREV_OBJECT_ACCESS_HOOK: pg_sys::object_access_hook_type = None;
+static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+unsafe fn cstr_eq_and_pfree(ptr: *mut std::ffi::c_char, expected: &str) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let matches = CStr::from_ptr(ptr).to_bytes() == expected.as_bytes();
+    pg_sys::pfree(ptr.cast());
+    matches
+}
+
+unsafe fn is_lamina_tables_rel(relid: pg_sys::Oid) -> bool {
+    if !cstr_eq_and_pfree(pg_sys::get_rel_name(relid), "tables") {
+        return false;
+    }
+    let nsp_oid = pg_sys::get_rel_namespace(relid);
+    if nsp_oid == pg_sys::InvalidOid {
+        return false;
+    }
+    cstr_eq_and_pfree(pg_sys::get_namespace_name(nsp_oid), "lamina")
+}
+
+unsafe fn is_pg_lamina_extension(ext_oid: pg_sys::Oid) -> bool {
+    cstr_eq_and_pfree(pg_sys::get_extension_name(ext_oid), "pg_lamina")
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn lamina_object_access_hook(
+    access: pg_sys::ObjectAccessType::Type,
+    class_id: pg_sys::Oid,
+    object_id: pg_sys::Oid,
+    sub_id: std::ffi::c_int,
+    arg: *mut std::ffi::c_void,
+) {
+    if let Some(prev) = PREV_OBJECT_ACCESS_HOOK {
+        prev(access, class_id, object_id, sub_id, arg);
+    }
+    if access == pg_sys::ObjectAccessType::OAT_DROP
+        && sub_id == 0
+        && pg_sys::IsTransactionState()
+        && pg_sys::MyDatabaseId != pg_sys::InvalidOid
+    {
+        let is_lamina_drop = if class_id == pg_sys::RelationRelationId {
+            is_lamina_tables_rel(object_id)
+        } else if class_id == pg_sys::ExtensionRelationId {
+            is_pg_lamina_extension(object_id)
+        } else {
+            false
+        };
+        if is_lamina_drop {
+            native_store::schedule_db_cleanup_on_commit(native_store::current_db_oid());
+        }
+    }
+}
 
 #[derive(pgrx::PostgresGucEnum, Copy, Clone)]
 pub(crate) enum StorageCompression {
@@ -93,6 +152,12 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::default(),
     );
     bgworker::register_bgworker_if_preloaded();
+    if !HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
+        unsafe {
+            PREV_OBJECT_ACCESS_HOOK = pg_sys::object_access_hook;
+            pg_sys::object_access_hook = Some(lamina_object_access_hook);
+        }
+    }
 }
 
 fn require_superuser() {
@@ -190,69 +255,34 @@ fn ingest_parquet(
     let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
     let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
     let keys = parse_optional_sort_keys(sort_keys);
-    ingest_v2::ingest_file_v2(
-        path,
-        destination,
-        &keys,
-        schema_table,
-        direct_ingest::IngestFormat::Parquet,
-    )
-    .unwrap_or_else(|e| error!("direct parquet ingest failed: {e}"))
+    ingest_v2::ingest_parquet_v2(path, destination, &keys, schema_table)
+        .unwrap_or_else(|e| error!("direct parquet ingest failed: {e}"))
 }
 
+// Legacy 0.3.x upgrade-ABI compatibility stubs (not exposed in `0.4.0.sql` and
+// dropped by `0.3.1--0.4.0.sql`); retained so PostgreSQL `fmgr_c_validator`
+// succeeds when loading `0.3.1` prior to `ALTER EXTENSION ... UPDATE TO '0.4.0'`.
 #[pg_extern]
 fn ingest_csv(
-    path: Option<&str>,
-    destination: Option<&str>,
-    sort_keys: Option<Vec<Option<String>>>,
-    schema_table: Option<pg_sys::Oid>,
-    has_header: Option<bool>,
-    delimiter: Option<&str>,
+    _path: Option<&str>,
+    _destination: Option<&str>,
+    _sort_keys: Option<Vec<Option<String>>>,
+    _schema_table: Option<pg_sys::Oid>,
+    _has_header: Option<bool>,
+    _delimiter: Option<&str>,
 ) -> i64 {
-    require_superuser();
-    let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
-    let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
-    let keys = parse_optional_sort_keys(sort_keys);
-    let has_header = has_header.unwrap_or(true);
-    let delim_str = delimiter.unwrap_or(",");
-    let delim_bytes = delim_str.as_bytes();
-    if delim_bytes.len() != 1 || !delim_bytes[0].is_ascii() {
-        error!("delimiter must be a single ASCII character");
-    }
-    direct_ingest::ingest_file(
-        path,
-        destination,
-        &keys,
-        schema_table,
-        direct_ingest::IngestFormat::Csv {
-            has_header,
-            delimiter: delim_bytes[0],
-        },
-    )
-    .unwrap_or_else(|e| error!("direct csv ingest failed: {e}"))
+    error!("lamina.ingest_csv was removed in 0.4.0; use lamina.ingest_parquet")
 }
 
 #[pg_extern]
 fn ingest_tsv(
-    path: Option<&str>,
-    destination: Option<&str>,
-    sort_keys: Option<Vec<Option<String>>>,
-    schema_table: Option<pg_sys::Oid>,
-    has_header: Option<bool>,
+    _path: Option<&str>,
+    _destination: Option<&str>,
+    _sort_keys: Option<Vec<Option<String>>>,
+    _schema_table: Option<pg_sys::Oid>,
+    _has_header: Option<bool>,
 ) -> i64 {
-    require_superuser();
-    let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
-    let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
-    let keys = parse_optional_sort_keys(sort_keys);
-    let has_header = has_header.unwrap_or(false);
-    direct_ingest::ingest_file(
-        path,
-        destination,
-        &keys,
-        schema_table,
-        direct_ingest::IngestFormat::Tsv { has_header },
-    )
-    .unwrap_or_else(|e| error!("direct tsv ingest failed: {e}"))
+    error!("lamina.ingest_tsv was removed in 0.4.0; use lamina.ingest_parquet")
 }
 
 #[pg_trigger]
@@ -276,6 +306,20 @@ fn _cleanup_table_trigger<'a>(
     reconcile::handle_cleanup_trigger(trigger)?;
     Ok(None)
 }
+
+#[pg_trigger]
+fn _cleanup_tables_truncate_trigger<'a>(
+    _trigger: &'a pgrx::PgTrigger<'a>,
+) -> std::result::Result<
+    Option<PgHeapTuple<'a, pgrx::AllocatedByPostgres>>,
+    Box<dyn std::error::Error>,
+> {
+    reconcile::handle_cleanup_tables_truncate()?;
+    Ok(None)
+}
+
+#[pg_extern]
+fn _ensure_loaded() {}
 
 #[pg_extern]
 fn query(sql: &str) -> SetOfIterator<'static, JsonB> {

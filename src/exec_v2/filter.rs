@@ -8,7 +8,7 @@ use memchr::memmem;
 use crate::{
     exec_v2::plan::{CmpOp, LikePattern, NativePred},
     format_v2::{
-        index::{ColumnZoneMaps, KeyValue},
+        index::{pg_f64_cmp, ColumnZoneMaps, KeyValue},
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
         ColType,
@@ -223,6 +223,10 @@ pub(crate) fn prune_granules_native(
                     }
                 }
             }
+            NativePred::Not(inner) => {
+                let sub = prune_granules_native(part, Some(&inner.clone().negated()))?;
+                surviving.retain(|g| sub.binary_search(g).is_ok());
+            }
             _ => {}
         }
         if surviving.is_empty() {
@@ -247,7 +251,8 @@ fn may_match_neq(
             }
             if ct == ColType::F64 {
                 if let KeyValue::F64(x) = val {
-                    return !(e.min_f64() == *x && e.max_f64() == *x);
+                    return !(pg_f64_cmp(e.min_f64(), *x) == std::cmp::Ordering::Equal
+                        && pg_f64_cmp(e.max_f64(), *x) == std::cmp::Ordering::Equal);
                 }
             } else if let Some(x) = val.to_raw_i64() {
                 return !(e.min_i64() == x && e.max_i64() == x);
@@ -296,8 +301,8 @@ pub(crate) fn eval_pred_on_granule(
             Ok(union_selection(s1, s2))
         }
         NativePred::Not(inner) => {
-            let matched = eval_pred_on_granule(part, cursors, g, rows, inner, in_sel.clone())?;
-            Ok(subtract_selection(in_sel, matched, rows))
+            let neg = inner.clone().negated();
+            eval_pred_on_granule(part, cursors, g, rows, &neg, in_sel)
         }
         NativePred::Cmp { col, op, val } => {
             // Fast path 1: `col <> ''` on Utf8Plain / Utf8Dict!
@@ -440,7 +445,7 @@ pub(crate) fn eval_pred_on_granule(
                         let KeyValue::F64(y) = val else {
                             return false;
                         };
-                        cmp_ord(x.total_cmp(y), *op)
+                        cmp_ord(pg_f64_cmp(x, *y), *op)
                     }
                     _ => {
                         let Some(x) = raw.get_i64(r) else {
@@ -482,7 +487,8 @@ pub(crate) fn eval_pred_on_granule(
                         let (KeyValue::F64(l), KeyValue::F64(h)) = (lo, hi) else {
                             return false;
                         };
-                        x >= *l && x <= *h
+                        pg_f64_cmp(x, *l) != std::cmp::Ordering::Less
+                            && pg_f64_cmp(x, *h) != std::cmp::Ordering::Greater
                     }
                     _ => {
                         let Some(x) = raw.get_i64(r) else {
@@ -515,8 +521,9 @@ pub(crate) fn eval_pred_on_granule(
                         let Some(x) = raw.get_f64(r) else {
                             return false;
                         };
-                        vals.iter()
-                            .any(|v| matches!(v, KeyValue::F64(y) if *y == x))
+                        vals.iter().any(|v| {
+                            matches!(v, KeyValue::F64(y) if pg_f64_cmp(x, *y) == std::cmp::Ordering::Equal)
+                        })
                     }
                     _ => {
                         let Some(x) = raw.get_i64(r) else {
@@ -924,41 +931,6 @@ fn union_selection(a: Selection, b: Selection) -> Selection {
             out.extend_from_slice(&va[i..]);
             out.extend_from_slice(&vb[j..]);
             Selection::Rows(out)
-        }
-    }
-}
-
-fn subtract_selection(base: Selection, sub: Selection, rows: usize) -> Selection {
-    match (base, sub) {
-        (Selection::None, _) | (_, Selection::All) => Selection::None,
-        (b, Selection::None) => b,
-        (Selection::All, Selection::Rows(sub_v)) => {
-            let mut out = Vec::with_capacity(rows.saturating_sub(sub_v.len()));
-            let mut si = 0;
-            for r in 0..rows as u16 {
-                while si < sub_v.len() && sub_v[si] < r {
-                    si += 1;
-                }
-                if si < sub_v.len() && sub_v[si] == r {
-                    continue;
-                }
-                out.push(r);
-            }
-            vec_to_sel(out, rows)
-        }
-        (Selection::Rows(base_v), Selection::Rows(sub_v)) => {
-            let mut out = Vec::with_capacity(base_v.len());
-            let mut si = 0;
-            for r in base_v {
-                while si < sub_v.len() && sub_v[si] < r {
-                    si += 1;
-                }
-                if si < sub_v.len() && sub_v[si] == r {
-                    continue;
-                }
-                out.push(r);
-            }
-            vec_to_sel(out, rows)
         }
     }
 }

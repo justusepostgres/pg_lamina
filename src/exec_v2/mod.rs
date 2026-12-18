@@ -22,8 +22,8 @@ use std::{
 use ahash::{AHashSet, RandomState};
 use arrow::{
     array::{
-        ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-        StringArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array,
+        Int64Array, StringArray, TimestampMicrosecondArray,
     },
     datatypes::{DataType, Field, Schema, TimeUnit},
     record_batch::RecordBatch,
@@ -41,7 +41,7 @@ use crate::{
         },
     },
     format_v2::{
-        index::{ColumnZoneMaps, KeyValue},
+        index::{canonical_f64_bits, pg_f64_cmp, pg_f64_max, pg_f64_min, ColumnZoneMaps, KeyValue},
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
         ColType,
@@ -118,7 +118,35 @@ fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     writer
         .finish()
         .map_err(|e| format!("arrow_json finish: {e}"))?;
-    serde_json::from_slice(&writer.into_inner()).map_err(|e| format!("json parse: {e}"))
+    let mut rows: Vec<Value> =
+        serde_json::from_slice(&writer.into_inner()).map_err(|e| format!("json parse: {e}"))?;
+    for (col_idx, field) in batch.schema().fields().iter().enumerate() {
+        if *field.data_type() == DataType::Float64 {
+            let arr = batch
+                .column(col_idx)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("Float64Array");
+            for (row_idx, row_val) in rows.iter_mut().enumerate() {
+                if arr.is_valid(row_idx) {
+                    let v = arr.value(row_idx);
+                    if !v.is_finite() {
+                        let label = if v.is_nan() {
+                            "NaN"
+                        } else if v.is_sign_negative() {
+                            "-Infinity"
+                        } else {
+                            "Infinity"
+                        };
+                        if let Some(obj) = row_val.as_object_mut() {
+                            obj.insert(field.name().clone(), Value::String(label.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(rows)
 }
 
 #[inline]
@@ -210,10 +238,10 @@ impl ColAggState {
             self.max_i64 = Some(self.max_i64.map_or(v, |cur| cur.max(v)));
         }
         if let Some(v) = other.min_f64 {
-            self.min_f64 = Some(self.min_f64.map_or(v, |cur| cur.min(v)));
+            self.min_f64 = Some(self.min_f64.map_or(v, |cur| pg_f64_min(cur, v)));
         }
         if let Some(v) = other.max_f64 {
-            self.max_f64 = Some(self.max_f64.map_or(v, |cur| cur.max(v)));
+            self.max_f64 = Some(self.max_f64.map_or(v, |cur| pg_f64_max(cur, v)));
         }
         if let Some(ref v) = other.min_str {
             if self.min_str.as_ref().map_or(true, |cur| v < cur) {
@@ -230,6 +258,7 @@ impl ColAggState {
 
 enum DistinctState {
     Int(Vec<Vec<i64>>),
+    F64(Vec<Vec<u64>>),
     Utf8 {
         has_empty: bool,
         buckets: Vec<group_by::StrScatterBucket>,
@@ -247,6 +276,8 @@ impl DistinctState {
                     .map(|_| group_by::StrScatterBucket::new())
                     .collect(),
             }
+        } else if col_type == ColType::F64 {
+            Self::F64((0..DISTINCT_BUCKETS).map(|_| Vec::new()).collect())
         } else {
             Self::Int((0..DISTINCT_BUCKETS).map(|_| Vec::new()).collect())
         }
@@ -270,7 +301,7 @@ fn exec_ungrouped_agg(
     // on fixed-width columns (answers Q00, Q02, Q03, Q06 in < 1 ms from `.mm` zone maps!).
     if filter.is_none()
         && aggs.iter().all(|a| match a.kind {
-            AggKind::CountStar => true,
+            AggKind::CountStar | AggKind::CountNull => true,
             AggKind::CountCol(c)
             | AggKind::MinCol(c)
             | AggKind::MaxCol(c)
@@ -312,8 +343,8 @@ fn exec_ungrouped_agg(
                             if ct == ColType::F64 {
                                 let lo = e.min_f64();
                                 let hi = e.max_f64();
-                                st.min_f64 = Some(st.min_f64.map_or(lo, |cur| cur.min(lo)));
-                                st.max_f64 = Some(st.max_f64.map_or(hi, |cur| cur.max(hi)));
+                                st.min_f64 = Some(st.min_f64.map_or(lo, |cur| pg_f64_min(cur, lo)));
+                                st.max_f64 = Some(st.max_f64.map_or(hi, |cur| pg_f64_max(cur, hi)));
                                 st.sum_f64 += e.sum_f64();
                             } else {
                                 let lo = e.min_i64();
@@ -336,7 +367,7 @@ fn exec_ungrouped_agg(
     let mut distinct_cols: BTreeSet<usize> = BTreeSet::new();
     for a in aggs {
         match a.kind {
-            AggKind::CountStar => {}
+            AggKind::CountStar | AggKind::CountNull => {}
             AggKind::CountCol(c)
             | AggKind::SumCol { col: c, .. }
             | AggKind::AvgCol { col: c, .. }
@@ -550,6 +581,61 @@ fn exec_ungrouped_agg(
                 col_idx,
                 bucket_counts.into_iter().sum::<u64>() + u64::from(any_empty),
             );
+        } else if col_types[col_idx] == ColType::F64 {
+            let mut per_bucket: Vec<Vec<Vec<u64>>> = (0..DISTINCT_BUCKETS)
+                .map(|_| Vec::with_capacity(thread_results.len()))
+                .collect();
+            for tr in &mut thread_results {
+                if let DistinctState::F64(ref mut buckets) = tr.distincts[di] {
+                    for (b, v) in std::mem::take(buckets).into_iter().enumerate() {
+                        if !v.is_empty() {
+                            per_bucket[b].push(v);
+                        }
+                    }
+                }
+            }
+            let slots: Vec<Mutex<Option<Vec<Vec<u64>>>>> = per_bucket
+                .into_iter()
+                .map(|v| Mutex::new(Some(v)))
+                .collect();
+            let next_b = AtomicUsize::new(0);
+            let merge_workers = workers.min(DISTINCT_BUCKETS);
+            let bucket_counts: Vec<u64> = crate::exec_v2::pool::run_parallel(merge_workers, |_| {
+                let slots_ref = &slots;
+                let nb_ref = &next_b;
+                {
+                    let mut sum = 0u64;
+                    let mut all: Vec<u64> = Vec::new();
+                    loop {
+                        let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
+                        if b >= DISTINCT_BUCKETS {
+                            break;
+                        }
+                        let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
+                        let total: usize = vecs.iter().map(|v| v.len()).sum();
+                        if total == 0 {
+                            continue;
+                        }
+                        all.clear();
+                        all.reserve(total);
+                        for v in vecs {
+                            all.extend_from_slice(&v);
+                        }
+                        all.sort_unstable();
+                        let mut prev = all[0];
+                        let mut uniq = 1u64;
+                        for &x in &all[1..] {
+                            if x != prev {
+                                uniq += 1;
+                                prev = x;
+                            }
+                        }
+                        sum += uniq;
+                    }
+                    sum
+                }
+            });
+            distinct_counts.insert(col_idx, bucket_counts.into_iter().sum());
         } else {
             let mut per_bucket: Vec<Vec<Vec<i64>>> = (0..DISTINCT_BUCKETS)
                 .map(|_| Vec::with_capacity(thread_results.len()))
@@ -624,10 +710,8 @@ fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut
                 if let Some(v) = raw.get_f64(r) {
                     st.count += 1;
                     st.sum_f64 += v;
-                    if !v.is_nan() {
-                        st.min_f64 = Some(st.min_f64.map_or(v, |c| c.min(v)));
-                        st.max_f64 = Some(st.max_f64.map_or(v, |c| c.max(v)));
-                    }
+                    st.min_f64 = Some(st.min_f64.map_or(v, |c| pg_f64_min(c, v)));
+                    st.max_f64 = Some(st.max_f64.map_or(v, |c| pg_f64_max(c, v)));
                 }
             };
             match sel {
@@ -777,6 +861,38 @@ fn accumulate_distinct(
                 Selection::None => {}
             }
         }
+        DistinctState::F64(buckets) => {
+            let mut prev: Option<u64> = None;
+            let mut insert_f64 = |v: f64| {
+                let bits = canonical_f64_bits(v);
+                if prev == Some(bits) {
+                    return;
+                }
+                prev = Some(bits);
+                buckets[hash_u64_bucket(bits as i64)].push(bits);
+            };
+            if let RawGranule::F64 {
+                valid: None, bytes, ..
+            } = raw
+            {
+                if matches!(sel, Selection::All) {
+                    for chunk in bytes.chunks_exact(8) {
+                        insert_f64(f64::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    return;
+                }
+            }
+            let mut step = |r: usize| {
+                if let Some(v) = raw.get_f64(r) {
+                    insert_f64(v);
+                }
+            };
+            match sel {
+                Selection::All => (0..g_rows).for_each(&mut step),
+                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                Selection::None => {}
+            }
+        }
         DistinctState::Utf8 { has_empty, buckets } => {
             if let (
                 RawGranule::Utf8Plain {
@@ -848,6 +964,10 @@ fn build_agg_result_json(
                 fields.push(Field::new(&a.output_name, DataType::Int64, false));
                 arrays.push(Arc::new(Int64Array::from(vec![count_star as i64])));
             }
+            AggKind::CountNull => {
+                fields.push(Field::new(&a.output_name, DataType::Int64, false));
+                arrays.push(Arc::new(Int64Array::from(vec![0i64])));
+            }
             AggKind::CountCol(c) => {
                 fields.push(Field::new(&a.output_name, DataType::Int64, false));
                 arrays.push(Arc::new(Int64Array::from(vec![cols[&c].count as i64])));
@@ -871,6 +991,15 @@ fn build_agg_result_json(
                     let val = if st.count == 0 {
                         None
                     } else {
+                        if add_const != 0 {
+                            if let (Some(lo), Some(hi)) = (st.min_i64, st.max_i64) {
+                                if lo.checked_add(add_const).is_none()
+                                    || hi.checked_add(add_const).is_none()
+                                {
+                                    return Err("bigint out of range".to_string());
+                                }
+                            }
+                        }
                         let total = st.sum_i128 + (add_const as i128) * (st.count as i128);
                         Some(i64::try_from(total).map_err(|_| "SUM overflowed i64".to_string())?)
                     };
@@ -885,6 +1014,15 @@ fn build_agg_result_json(
                 } else if col_types[col] == ColType::F64 {
                     Some((st.sum_f64 + (add_const as f64) * (st.count as f64)) / (st.count as f64))
                 } else {
+                    if add_const != 0 {
+                        if let (Some(lo), Some(hi)) = (st.min_i64, st.max_i64) {
+                            if lo.checked_add(add_const).is_none()
+                                || hi.checked_add(add_const).is_none()
+                            {
+                                return Err("bigint out of range".to_string());
+                            }
+                        }
+                    }
                     let total = st.sum_i128 + (add_const as i128) * (st.count as i128);
                     Some((total as f64) / (st.count as f64))
                 };
@@ -1111,13 +1249,10 @@ fn can_prune_topk_granule(
             }
             match (col_type, cutoff) {
                 (ColType::F64, KeyValue::F64(c)) => {
-                    if c.is_nan() || m.min_f64().is_nan() || m.max_f64().is_nan() {
-                        return false;
-                    }
                     if spec0.descending {
-                        m.max_f64() < *c
+                        pg_f64_cmp(m.max_f64(), *c) == Ordering::Less
                     } else {
-                        m.min_f64() > *c
+                        pg_f64_cmp(m.min_f64(), *c) == Ordering::Greater
                     }
                 }
                 (_, kv) => {
@@ -1199,7 +1334,7 @@ fn row_strictly_worse_than_cutoff(
         }
         (RawGranule::F64 { .. }, KeyValue::F64(w)) => {
             let v = raw0.get_f64(row).unwrap();
-            let ord = v.total_cmp(w);
+            let ord = pg_f64_cmp(v, *w);
             if spec0.descending {
                 ord == Ordering::Less
             } else {
@@ -1772,8 +1907,8 @@ mod tests {
     use super::*;
     use crate::format_v2::{
         writer::{
-            finalize_part_dir, write_i16_column, write_i32_column, write_i64_column,
-            write_utf8_column,
+            finalize_part_dir, write_f64_column, write_i16_column, write_i32_column,
+            write_i64_column, write_utf8_column,
         },
         ColumnMeta, CompressionCodec, GRANULE_ROWS,
     };
@@ -2079,6 +2214,816 @@ mod tests {
         )
         .unwrap();
         assert!(r_win.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_f64_nan_inf_neg_zero_and_distinct() {
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_exec_m3_f64_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let n = GRANULE_ROWS + 10;
+        let mut id = Vec::with_capacity(n);
+        let mut k = Vec::with_capacity(n);
+        let mut f = Vec::with_capacity(n);
+        let mut valid = Vec::with_capacity(n);
+        for i in 0..GRANULE_ROWS {
+            id.push(i as i32);
+            k.push(1i32);
+            f.push(if i % 2 == 0 { f64::NAN } else { neg_nan });
+            valid.push(true);
+        }
+        let specials = [
+            (0i32, -0.0f64, true),
+            (0, 0.0, true),
+            (2, 1.0, true),
+            (2, f64::NAN, true),
+            (3, f64::NEG_INFINITY, true),
+            (3, f64::INFINITY, true),
+            (3, 1e308, true),
+            (4, 0.0, false),
+            (4, 0.0, false),
+            (4, -0.0, true),
+        ];
+        for (idx, &(kv, fv, vv)) in specials.iter().enumerate() {
+            id.push((GRANULE_ROWS + idx) as i32);
+            k.push(kv);
+            f.push(fv);
+            valid.push(vv);
+        }
+
+        let w0 = write_i32_column(&dir, 0, &id, None, CompressionCodec::Lz4).unwrap();
+        let w1 = write_i32_column(&dir, 1, &k, None, CompressionCodec::Lz4).unwrap();
+        let w2 = write_f64_column(&dir, 2, &f, Some(&valid), CompressionCodec::Lz4).unwrap();
+        let cols = vec![
+            ColumnMeta {
+                name: "id".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "k".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+            ColumnMeta {
+                name: "f".into(),
+                col_type: ColType::F64,
+                pg_oid: 701,
+                nullable: true,
+                encoding: w2.encoding,
+                codec: w2.codec,
+                has_nulls: w2.has_nulls,
+                data_bytes: w2.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, n as u64, vec![], cols, None).unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 2,
+            name: "m3_f64".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            let meta_all = try_execute_native(
+                "SELECT min(f) AS mn, max(f) AS mx, sum(f) AS sm, avg(f) AS av, count(DISTINCT f) AS cd FROM m3_f64",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(meta_all[0]["mn"], "-Infinity");
+            assert_eq!(meta_all[0]["mx"], "NaN");
+            assert_eq!(meta_all[0]["sm"], "NaN");
+            assert_eq!(meta_all[0]["av"], "NaN");
+            assert_eq!(meta_all[0]["cd"], 6);
+
+            let zero_cnt = try_execute_native(
+                "SELECT count(*) AS c FROM m3_f64 WHERE f = 0.0",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(zero_cnt[0]["c"], 3);
+
+            let neg_zero_cnt = try_execute_native(
+                "SELECT count(*) AS c FROM m3_f64 WHERE f = -0.0",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(neg_zero_cnt[0]["c"], 3);
+
+            let nan_eq = try_execute_native(
+                "SELECT count(*) AS c FROM m3_f64 WHERE f = 'NaN'::double precision",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(nan_eq[0]["c"], (GRANULE_ROWS + 1) as i64);
+
+            let inf_eq = try_execute_native(
+                "SELECT count(*) AS c FROM m3_f64 WHERE f IN ('Infinity'::float8, '-Infinity'::float8)",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(inf_eq[0]["c"], 2);
+
+            let grp = try_execute_native(
+                "SELECT f, count(*) AS c FROM m3_f64 GROUP BY f ORDER BY f ASC NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(grp.len(), 7);
+            assert_eq!(grp[0]["f"], "-Infinity");
+            assert_eq!(grp[1]["c"], 3); // -0.0 and 0.0 merged
+            assert_eq!(grp[5]["f"], "NaN");
+            assert_eq!(grp[5]["c"], (GRANULE_ROWS + 1) as i64);
+            assert!(grp[6]["f"].is_null());
+            assert_eq!(grp[6]["c"], 2);
+
+            let topk = try_execute_native(
+                "SELECT id, f FROM m3_f64 ORDER BY f DESC NULLS FIRST, id ASC LIMIT 3",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(topk.len(), 3);
+            assert!(topk[0]["f"].is_null());
+            assert_eq!(topk[2]["f"], "NaN");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_3vl_not_count_null_min_int_groupby_like() {
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_exec_m3_mix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s_vals = vec![i16::MIN, 0, i16::MAX, 0];
+        let s_valid = vec![true, true, true, false];
+        let i_vals = vec![i32::MIN, 1, 2, 0];
+        let i_valid = vec![true, true, true, false];
+        let bi_vals = vec![i64::MIN, 10, 20, 0];
+        let bi_valid = vec![true, true, true, false];
+        let txt_vals: Vec<Option<&str>> = vec![Some("foo"), Some(""), Some("bar"), None];
+        let n = s_vals.len();
+
+        let w0 = write_i16_column(&dir, 0, &s_vals, Some(&s_valid), CompressionCodec::Lz4).unwrap();
+        let w1 = write_i32_column(&dir, 1, &i_vals, Some(&i_valid), CompressionCodec::Lz4).unwrap();
+        let w2 =
+            write_i64_column(&dir, 2, &bi_vals, Some(&bi_valid), CompressionCodec::Lz4).unwrap();
+        let w3 = write_utf8_column(&dir, 3, n, |r| txt_vals[r], CompressionCodec::Lz4).unwrap();
+        let cols = vec![
+            ColumnMeta {
+                name: "s".into(),
+                col_type: ColType::I16,
+                pg_oid: 21,
+                nullable: true,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "i".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: true,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+            ColumnMeta {
+                name: "bi".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: true,
+                encoding: w2.encoding,
+                codec: w2.codec,
+                has_nulls: w2.has_nulls,
+                data_bytes: w2.data_bytes,
+            },
+            ColumnMeta {
+                name: "txt".into(),
+                col_type: ColType::Utf8,
+                pg_oid: 25,
+                nullable: true,
+                encoding: w3.encoding,
+                codec: w3.codec,
+                has_nulls: w3.has_nulls,
+                data_bytes: w3.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, n as u64, vec![], cols, None).unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 3,
+            name: "m3_mix".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            // Bug #3: WHERE NOT (...) excludes NULL row
+            let not_eq = try_execute_native(
+                "SELECT count(*) AS c FROM m3_mix WHERE NOT (s = 0)",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(not_eq[0]["c"], 2);
+
+            // Bug #5: COUNT(NULL) & COUNT(DISTINCT NULL) return 0
+            let cnt_null = try_execute_native(
+                "SELECT count(NULL) AS cn, count((NULL)) AS cnp, count(DISTINCT NULL) AS cdn, count(*) AS ca FROM m3_mix",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(cnt_null[0]["cn"], 0);
+            assert_eq!(cnt_null[0]["cnp"], 0);
+            assert_eq!(cnt_null[0]["cdn"], 0);
+            assert_eq!(cnt_null[0]["ca"], 4);
+
+            // Bug #11: minimum signed integer literals
+            let min_ints = try_execute_native(
+                "SELECT count(*) AS c FROM m3_mix WHERE s = -32768 AND i = -2147483648 AND bi = -9223372036854775808",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(min_ints[0]["c"], 1);
+
+            // Bug #14: LIKE '%' and NOT LIKE '%'
+            let like_pct = try_execute_native(
+                "SELECT count(*) AS c FROM m3_mix WHERE txt LIKE '%'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(like_pct[0]["c"], 3);
+
+            let not_like_pct = try_execute_native(
+                "SELECT count(*) AS c FROM m3_mix WHERE txt NOT LIKE '%'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(not_like_pct[0]["c"], 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_bug8_bug9_integer_overflow_and_col_plus_const() {
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_exec_m4_int_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let k1 = vec![1i32, 1, 2, 2, 3, 3, 4, 5];
+        let k2 = vec![1i32, 1, 1, 1, 1, 1, 1, 1];
+        let s = vec![
+            Some(i16::MAX),
+            Some(i16::MAX),
+            Some(i16::MIN),
+            Some(i16::MIN),
+            Some(0),
+            Some(0),
+            Some(20),
+            None,
+        ];
+        let i = vec![i32::MAX, i32::MAX, i32::MIN, i32::MIN, 0, 0, 20, 0];
+        let bi = vec![
+            i64::MAX,
+            -10,
+            5_000_000_000_000_000_000i64,
+            5_000_000_000_000_000_000i64,
+            -5_000_000_000_000_000_000i64,
+            -5_000_000_000_000_000_000i64,
+            i64::MAX,
+            0,
+        ];
+        let d = vec![1.0f64, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 1.0];
+        let n = k1.len();
+
+        let s_vals: Vec<i16> = s.iter().map(|v| v.unwrap_or(0)).collect();
+        let s_valid: Vec<bool> = s.iter().map(|v| v.is_some()).collect();
+
+        let w0 = write_i32_column(&dir, 0, &k1, None, CompressionCodec::Lz4).unwrap();
+        let w1 = write_i32_column(&dir, 1, &k2, None, CompressionCodec::Lz4).unwrap();
+        let w2 = write_i16_column(&dir, 2, &s_vals, Some(&s_valid), CompressionCodec::Lz4).unwrap();
+        let w3 = write_i32_column(&dir, 3, &i, None, CompressionCodec::Lz4).unwrap();
+        let w4 = write_i64_column(&dir, 4, &bi, None, CompressionCodec::Lz4).unwrap();
+        let w5 = write_f64_column(&dir, 5, &d, None, CompressionCodec::Lz4).unwrap();
+        let cols = vec![
+            ColumnMeta {
+                name: "k1".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "k2".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+            ColumnMeta {
+                name: "s".into(),
+                col_type: ColType::I16,
+                pg_oid: 21,
+                nullable: true,
+                encoding: w2.encoding,
+                codec: w2.codec,
+                has_nulls: w2.has_nulls,
+                data_bytes: w2.data_bytes,
+            },
+            ColumnMeta {
+                name: "i".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w3.encoding,
+                codec: w3.codec,
+                has_nulls: w3.has_nulls,
+                data_bytes: w3.data_bytes,
+            },
+            ColumnMeta {
+                name: "bi".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: false,
+                encoding: w4.encoding,
+                codec: w4.codec,
+                has_nulls: w4.has_nulls,
+                data_bytes: w4.data_bytes,
+            },
+            ColumnMeta {
+                name: "d".into(),
+                col_type: ColType::F64,
+                pg_oid: 701,
+                nullable: false,
+                encoding: w5.encoding,
+                codec: w5.codec,
+                has_nulls: w5.has_nulls,
+                data_bytes: w5.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, n as u64, vec![], cols, None).unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 5,
+            name: "m4_int".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            // Bug #8: exact i64::MAX sum succeeds
+            let exact_max = try_execute_native(
+                "SELECT k1, sum(bi) AS sm FROM m4_int WHERE k1 = 4 GROUP BY k1",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(exact_max[0]["sm"], i64::MAX);
+
+            // Bug #8: GROUP BY SUM(bi) > i64::MAX and < i64::MIN fail
+            for q in [
+                "SELECT k1, sum(bi) FROM m4_int WHERE k1 = 2 GROUP BY k1",
+                "SELECT k1, sum(bi) FROM m4_int WHERE k1 = 3 GROUP BY k1",
+                // 2-key GROUP BY (used to hit InlineNumAcc)
+                "SELECT k1, k2, sum(bi), count(*) FROM m4_int WHERE k1 = 2 GROUP BY k1, k2",
+                // i32 + DISTINCT + SUM(bi) (used to hit detect_i32_distinct_num)
+                "SELECT k1, count(DISTINCT d), sum(bi) FROM m4_int WHERE k1 = 2 GROUP BY k1",
+            ] {
+                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                assert!(err.contains("overflow"), "q={q}, err={err}");
+            }
+
+            // Bug #8: SUM(bi + 1) & AVG(bi + 1) on cancelling [i64::MAX, -10]
+            for q in [
+                "SELECT k1, sum(bi + 1) FROM m4_int WHERE k1 = 1 GROUP BY k1",
+                "SELECT k1, avg(bi + 1) FROM m4_int WHERE k1 = 1 GROUP BY k1",
+                // Ungrouped filtered (scan path)
+                "SELECT sum(bi + 1) FROM m4_int WHERE k1 = 1",
+                "SELECT avg(bi + 1) FROM m4_int WHERE k1 = 1",
+                // Ungrouped unfiltered (metadata fast path)
+                "SELECT sum(bi + 1) FROM m4_int",
+                "SELECT avg(bi + 1) FROM m4_int",
+            ] {
+                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                assert!(err.contains("out of range"), "q={q}, err={err}");
+            }
+
+            // Bug #8: AVG(bi) without add_const does NOT overflow
+            let avg_2key = try_execute_native(
+                "SELECT k1, k2, avg(bi) AS av FROM m4_int WHERE k1 = 2 GROUP BY k1, k2",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert!((avg_2key[0]["av"].as_f64().unwrap() - 5e18).abs() < 1e6);
+
+            let avg_dist = try_execute_native(
+                "SELECT k1, count(DISTINCT d) AS cd, avg(bi) AS av FROM m4_int WHERE k1 = 2 GROUP BY k1",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(avg_dist[0]["cd"], 2);
+            assert!((avg_dist[0]["av"].as_f64().unwrap() - 5e18).abs() < 1e6);
+
+            // I16/I32 InlineNumAcc still works
+            let ok_inline = try_execute_native(
+                "SELECT k1, k2, sum(s) AS ss, avg(i) AS ai FROM m4_int WHERE k1 = 4 GROUP BY k1, k2",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ok_inline[0]["ss"], 20);
+            assert_eq!(ok_inline[0]["ai"], 20.0);
+
+            // Bug #9: GROUP BY s + 1 / s - 1 widens to i64 without wraparound
+            for q in [
+                "SELECT s + 1 AS k, count(*) AS c FROM m4_int GROUP BY s + 1 ORDER BY k",
+                "SELECT s + 1 AS k, count(*) AS c FROM m4_int GROUP BY s + 1 LIMIT 5",
+                "SELECT s + 1 AS k, sum(i) AS si FROM m4_int GROUP BY s + 1 ORDER BY k",
+            ] {
+                let res = try_execute_native(q, &desc, workers).unwrap().unwrap();
+                let keys: Vec<Option<i64>> = res.iter().map(|r| r["k"].as_i64()).collect();
+                assert!(keys.contains(&Some(32768)), "q={q}, res={res:?}");
+                assert!(keys.contains(&Some(-32767)), "q={q}, res={res:?}");
+                assert!(
+                    keys.contains(&None),
+                    "NULL group missing in q={q}, res={res:?}"
+                );
+            }
+
+            let s_sub = try_execute_native(
+                "SELECT s - 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 2 GROUP BY s - 1",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(s_sub[0]["k"], -32769);
+
+            // Multi-key on same column (hits run_i64_count_only I16 direct, run_i64_count_topk_radix, run_i64_general)
+            for q in [
+                "SELECT s, s + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1",
+                "SELECT s, s + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1 ORDER BY c DESC LIMIT 2",
+                "SELECT s, s + 1 AS k, sum(i) AS si FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1",
+            ] {
+                let res = try_execute_native(q, &desc, workers).unwrap().unwrap();
+                assert_eq!(res[0]["s"], 32767);
+                assert_eq!(res[0]["k"], 32768);
+            }
+
+            // I32 col + const widens cleanly
+            let i_plus = try_execute_native(
+                "SELECT i + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY i + 1",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(i_plus[0]["k"], 2_147_483_648_i64);
+
+            let i_minus = try_execute_native(
+                "SELECT i - 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 2 GROUP BY i - 1",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(i_minus[0]["k"], -2_147_483_649_i64);
+
+            // I64 col + const overflow returns error across all paths
+            for q in [
+                "SELECT bi + 1 AS k, count(*) FROM m4_int WHERE k1 = 1 GROUP BY bi + 1",
+                "SELECT bi + 1 AS k, sum(i) FROM m4_int WHERE k1 = 1 GROUP BY bi + 1",
+                "SELECT bi, bi + 1 AS k, count(*) FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1",
+                "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 2",
+                "SELECT bi, bi + 1 AS k, sum(i) FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1",
+            ] {
+                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                assert!(err.contains("out of range"), "q={q}, err={err}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_bug9_eager_overflow_under_pruning_and_limit() {
+        let mut tables = Vec::new();
+        for (tag, n_rows) in [
+            ("same_granule", 5001usize),
+            ("multi_granule", GRANULE_ROWS + 10),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("pg_lamina_exec_m4_b9_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut s_vals = Vec::with_capacity(n_rows);
+            let mut i_vals = Vec::with_capacity(n_rows);
+            let mut bi_vals = Vec::with_capacity(n_rows);
+            let mut txt_vals = Vec::with_capacity(n_rows);
+            for r in 0..n_rows - 1 {
+                let k = (r % 1000) + 1;
+                s_vals.push((r % 10) as i16);
+                i_vals.push(1i32);
+                bi_vals.push(k as i64);
+                txt_vals.push(format!("k_{k}"));
+            }
+            s_vals.push(1i16);
+            i_vals.push(1i32);
+            bi_vals.push(i64::MAX);
+            txt_vals.push("max_loser".to_string());
+
+            let w0 = write_i16_column(&dir, 0, &s_vals, None, CompressionCodec::Lz4).unwrap();
+            let w1 = write_i32_column(&dir, 1, &i_vals, None, CompressionCodec::Lz4).unwrap();
+            let w2 = write_i64_column(&dir, 2, &bi_vals, None, CompressionCodec::Lz4).unwrap();
+            let w3 = write_utf8_column(
+                &dir,
+                3,
+                n_rows,
+                |r| Some(txt_vals[r].as_str()),
+                CompressionCodec::Lz4,
+            )
+            .unwrap();
+            let cols = vec![
+                ColumnMeta {
+                    name: "s".into(),
+                    col_type: ColType::I16,
+                    pg_oid: 21,
+                    nullable: false,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "i".into(),
+                    col_type: ColType::I32,
+                    pg_oid: 23,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+                ColumnMeta {
+                    name: "bi".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w2.encoding,
+                    codec: w2.codec,
+                    has_nulls: w2.has_nulls,
+                    data_bytes: w2.data_bytes,
+                },
+                ColumnMeta {
+                    name: "txt".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 25,
+                    nullable: false,
+                    encoding: w3.encoding,
+                    codec: w3.codec,
+                    has_nulls: w3.has_nulls,
+                    data_bytes: w3.data_bytes,
+                },
+            ];
+            finalize_part_dir(&dir, n_rows as u64, vec![], cols, None).unwrap();
+            let part = Arc::new(PartReader::open(&dir).unwrap());
+            let desc = V2TableDesc {
+                table_id: 7,
+                name: "m4_b9_topk".into(),
+                schema: part.meta().arrow_schema(),
+                sort_keys: vec![],
+                row_count: n_rows as u64,
+                parts: vec![part],
+            };
+            tables.push((dir, desc));
+        }
+
+        let overflow_queries = [
+            "SELECT bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi + 1 AS k, sum(i) AS s, count(*) AS c FROM m4_b9_topk GROUP BY bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY bi + 1 HAVING count(*) > 2",
+            "SELECT bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY bi + 1 LIMIT 1",
+            "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi, bi + 1 AS k, sum(i) AS s, count(*) AS c FROM m4_b9_topk GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY bi, bi + 1 HAVING count(*) > 2",
+            "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY bi, bi + 1 LIMIT 1",
+            "SELECT txt, bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY txt, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT txt, bi + 1 AS k, sum(i) AS s, count(*) AS c FROM m4_b9_topk GROUP BY txt, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT txt, bi + 1 AS k, count(*) AS c FROM m4_b9_topk GROUP BY txt, bi + 1 LIMIT 1",
+            "SELECT s, s + 9223372036854775807 AS k, count(*) AS c FROM m4_b9_topk GROUP BY s, s + 9223372036854775807 HAVING count(*) > 9000",
+        ];
+
+        let filtered_ok_queries = [
+            "SELECT bi + 1 AS k, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi, bi + 1 AS k, sum(i) AS s, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT txt, bi + 1 AS k, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY txt, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT txt, bi + 1 AS k, sum(i) AS s, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY txt, bi + 1 ORDER BY c DESC LIMIT 1",
+            "SELECT bi + 1 AS k, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY bi + 1 HAVING count(*) > 2",
+            "SELECT bi + 1 AS k, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY bi + 1 LIMIT 1",
+            "SELECT txt, bi + 1 AS k, count(*) AS c FROM m4_b9_topk WHERE bi < 9223372036854775807 GROUP BY txt, bi + 1 LIMIT 1",
+        ];
+
+        for (_, desc) in &tables {
+            for workers in [1, 4] {
+                for q in overflow_queries {
+                    let err = try_execute_native(q, desc, workers).unwrap_err();
+                    assert!(
+                        err.contains("out of range"),
+                        "q={q}, workers={workers}, err={err}"
+                    );
+                }
+                for q in filtered_ok_queries {
+                    let rows = try_execute_native(q, desc, workers).unwrap().unwrap();
+                    assert!(!rows.is_empty(), "q={q}, workers={workers}");
+                }
+            }
+        }
+
+        for (dir, _) in tables {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn exec_bug12_regexp_replace_and_null_safety() {
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_exec_m4_b12_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let urls: Vec<Option<&str>> = vec![
+            Some("http://www./foo"),
+            Some("https://www./"),
+            Some("https://example.com/foo\nbar"),
+            Some("foo_mid_bar"),
+            Some(""),
+            None,
+        ];
+        let n = urls.len();
+        let w0 = write_utf8_column(&dir, 0, n, |r| urls[r], CompressionCodec::Lz4).unwrap();
+        finalize_part_dir(
+            &dir,
+            n as u64,
+            vec![],
+            vec![ColumnMeta {
+                name: "url".into(),
+                col_type: ColType::Utf8,
+                pg_oid: 25,
+                nullable: true,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            }],
+            None,
+        )
+        .unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 6,
+            name: "m4_rx".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            // Count-only (run_arena_count_only)
+            let cnt_res = try_execute_native(
+                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            let hosts: Vec<(Option<&str>, i64)> = cnt_res
+                .iter()
+                .map(|r| (r["host"].as_str(), r["c"].as_i64().unwrap()))
+                .collect();
+            assert_eq!(
+                hosts,
+                vec![
+                    (Some(""), 1),
+                    (Some("example.com"), 1),
+                    (Some("foo_mid_bar"), 1),
+                    (Some("www."), 2),
+                    (None, 1),
+                ]
+            );
+
+            // Fast path run_regexp_host_agg WITH fused filter (WHERE url <> '')
+            let fast_res = try_execute_native(
+                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c, min(url) AS mn FROM m4_rx WHERE url <> '' GROUP BY host ORDER BY host",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(fast_res.len(), 3);
+            assert_eq!(fast_res[2]["host"], "www.");
+            assert_eq!(fast_res[2]["c"], 2);
+            assert_eq!(fast_res[2]["mn"], "http://www./foo");
+
+            // Nullable column WITHOUT fused filter must preserve NULL group via fallback
+            let null_safe_res = try_execute_native(
+                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(null_safe_res.len(), 5);
+            assert!(null_safe_res[4]["host"].is_null());
+            assert_eq!(null_safe_res[4]["c"], 1);
+
+            // Literal $1 must NOT trigger UrlHost
+            let dollar_res = try_execute_native(
+                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '$1') AS host, count(*) AS c FROM m4_rx WHERE url = 'https://example.com/foo\nbar' GROUP BY host",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(dollar_res[0]["host"], "$1");
+            assert_eq!(dollar_res[0]["c"], 1);
+
+            // '\\&' -> literal '\&'
+            let amp_res = try_execute_native(
+                "SELECT REGEXP_REPLACE(url, 'foo', '\\\\&') AS host, count(*) AS c FROM m4_rx WHERE url = 'foo_mid_bar' GROUP BY host",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(amp_res[0]["host"], r"\&_mid_bar");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

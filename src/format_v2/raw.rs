@@ -6,8 +6,8 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    fs::File,
-    os::unix::fs::FileExt,
+    fs::{self, File, Metadata},
+    os::unix::fs::{FileExt, MetadataExt},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -28,22 +28,122 @@ thread_local! {
 
 const MAX_OPEN_BIN_FILES: usize = 256;
 
-fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<File>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(MAX_OPEN_BIN_FILES)));
-    {
-        let g = cache.lock().unwrap();
-        if let Some(f) = g.get(&path) {
-            return Ok(f.clone());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl FileStamp {
+    pub(crate) fn from_meta(meta: &Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
         }
     }
-    let opened = Arc::new(File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?);
-    let mut g = cache.lock().unwrap();
-    if g.len() >= MAX_OPEN_BIN_FILES {
-        g.clear();
+}
+
+struct CachedBinFile {
+    file: Arc<File>,
+    stamp: FileStamp,
+}
+
+fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinFile>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(MAX_OPEN_BIN_FILES)));
+
+    for attempt in 0..2 {
+        let disk_meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                let mut g = cache.lock().unwrap();
+                g.remove(&path);
+                return Err(format!("open {}: {e}", path.display()));
+            }
+        };
+        let disk_stamp = FileStamp::from_meta(&disk_meta);
+
+        {
+            let mut g = cache.lock().unwrap();
+            if let Some(entry) = g.get(&path) {
+                if entry.stamp == disk_stamp {
+                    return Ok(entry.file.clone());
+                }
+                g.remove(&path);
+            }
+        }
+
+        let opened =
+            Arc::new(File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?);
+        let opened_meta = opened
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let opened_stamp = FileStamp::from_meta(&opened_meta);
+
+        // If `path` was replaced between `stat` and `open`, retry once so we don't
+        // cache or serve an already-superseded inode.
+        if attempt == 0 && opened_stamp != disk_stamp {
+            if let Ok(fresh_meta) = fs::metadata(&path) {
+                if FileStamp::from_meta(&fresh_meta) != opened_stamp {
+                    continue;
+                }
+            }
+        }
+
+        let mut g = cache.lock().unwrap();
+        if let Some(existing) = g.get(&path) {
+            if existing.stamp == opened_stamp {
+                return Ok(existing.file.clone());
+            }
+            drop(g);
+            if let Ok(fresh_meta) = fs::metadata(&path) {
+                let fresh_stamp = FileStamp::from_meta(&fresh_meta);
+                let mut g = cache.lock().unwrap();
+                if let Some(cur) = g.get(&path) {
+                    if cur.stamp == fresh_stamp {
+                        return Ok(cur.file.clone());
+                    }
+                }
+                if opened_stamp == fresh_stamp {
+                    if g.len() >= MAX_OPEN_BIN_FILES && !g.contains_key(&path) {
+                        g.clear();
+                    }
+                    g.insert(
+                        path,
+                        CachedBinFile {
+                            file: opened.clone(),
+                            stamp: opened_stamp,
+                        },
+                    );
+                    return Ok(opened);
+                }
+                continue;
+            }
+            return Ok(opened);
+        }
+
+        if g.len() >= MAX_OPEN_BIN_FILES {
+            g.clear();
+        }
+        g.insert(
+            path,
+            CachedBinFile {
+                file: opened.clone(),
+                stamp: opened_stamp,
+            },
+        );
+        return Ok(opened);
     }
-    g.insert(path, opened.clone());
-    Ok(opened)
+
+    Ok(Arc::new(
+        File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?,
+    ))
 }
 
 /// Reusable per-thread decompression scratch buffers for a single column scan.
@@ -737,5 +837,216 @@ impl<'a> RawLenGranule<'a> {
             let o = row * 2;
             Some(u16::from_le_bytes([self.payload[o], self.payload[o + 1]]) as u32)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use crate::{
+        exec_v2::try_execute_native,
+        format_v2::{
+            writer::{finalize_part_dir, write_i32_column},
+            ColType, ColumnMeta,
+        },
+        provider_v2::V2TableDesc,
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestRoot {
+        root: PathBuf,
+    }
+
+    impl TestRoot {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(".local")
+                .join(format!("unit_raw_{label}_{}_{}", std::process::id(), seq));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn write_bytes(path: &PathBuf, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn read_exact_bytes(file: &File, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        file.read_exact_at(&mut buf, 0).unwrap();
+        buf
+    }
+
+    fn write_and_query_i32_part(part_dir: &PathBuf, values: &[i32]) -> Vec<i32> {
+        fs::create_dir_all(part_dir).unwrap();
+        let written = write_i32_column(part_dir, 0, values, None, CompressionCodec::Zstd).unwrap();
+        let col_meta = ColumnMeta {
+            name: "id".to_string(),
+            col_type: ColType::I32,
+            pg_oid: ColType::I32.default_pg_oid(),
+            nullable: false,
+            encoding: written.encoding,
+            codec: written.codec,
+            has_nulls: written.has_nulls,
+            data_bytes: written.data_bytes,
+        };
+        finalize_part_dir(part_dir, values.len() as u64, vec![], vec![col_meta], None).unwrap();
+
+        let part = Arc::new(PartReader::open(part_dir).unwrap());
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let desc = V2TableDesc {
+            table_id: 1,
+            name: "t".to_string(),
+            schema,
+            sort_keys: vec![],
+            row_count: values.len() as u64,
+            parts: vec![part],
+        };
+        let rows = try_execute_native("SELECT id FROM t", &desc, 2)
+            .unwrap()
+            .unwrap();
+        rows.iter()
+            .map(|v| v["id"].as_i64().unwrap() as i32)
+            .collect()
+    }
+
+    #[test]
+    fn open_cached_bin_file_reopens_after_replace_different_size() {
+        let tr = TestRoot::new("diff_size");
+        let path = tr.root.join("1/0/col_0.bin");
+
+        let p1 = b"old_payload1";
+        write_bytes(&path, p1);
+        let f1 = open_cached_bin_file(path.clone()).unwrap();
+        assert_eq!(read_exact_bytes(&f1, p1.len()), p1);
+
+        fs::remove_file(&path).unwrap();
+        let p2 = b"new_much_longer_payload_2";
+        write_bytes(&path, p2);
+        let f2 = open_cached_bin_file(path.clone()).unwrap();
+        assert_eq!(read_exact_bytes(&f2, p2.len()), p2);
+        assert!(!Arc::ptr_eq(&f1, &f2));
+    }
+
+    #[test]
+    fn open_cached_bin_file_reopens_after_replace_identical_size() {
+        let tr = TestRoot::new("same_size");
+        let path = tr.root.join("1/0/col_0.bin");
+
+        let p1 = b"AAA_OLD_1234";
+        write_bytes(&path, p1);
+        let f1 = open_cached_bin_file(path.clone()).unwrap();
+        assert_eq!(read_exact_bytes(&f1, p1.len()), p1);
+
+        fs::remove_file(&path).unwrap();
+        let p2 = b"BBB_NEW_5678";
+        assert_eq!(p1.len(), p2.len());
+        write_bytes(&path, p2);
+        let f2 = open_cached_bin_file(path.clone()).unwrap();
+        assert_eq!(read_exact_bytes(&f2, p2.len()), p2);
+        assert!(!Arc::ptr_eq(&f1, &f2));
+    }
+
+    #[test]
+    fn open_cached_bin_file_reopens_after_stash_and_savepoint_restore() {
+        let tr = TestRoot::new("stash_restore");
+        let tdir = tr.root.join("1");
+        let stash = tr.root.join("_tmp_stash_1");
+        let path = tdir.join("0/col_0.bin");
+
+        let v1 = b"orig_v1_data";
+        write_bytes(&path, v1);
+        let f1 = open_cached_bin_file(path.clone()).unwrap();
+        assert_eq!(read_exact_bytes(&f1, v1.len()), v1);
+
+        fs::rename(&tdir, &stash).unwrap();
+        let v2 = b"savepoint_v2";
+        write_bytes(&path, v2);
+        let f2 = open_cached_bin_file(path.clone()).unwrap();
+        assert_eq!(read_exact_bytes(&f2, v2.len()), v2);
+        assert!(!Arc::ptr_eq(&f1, &f2));
+
+        fs::remove_dir_all(&tdir).unwrap();
+        fs::rename(&stash, &tdir).unwrap();
+        let f3 = open_cached_bin_file(path).unwrap();
+        assert_eq!(read_exact_bytes(&f3, v1.len()), v1);
+    }
+
+    #[test]
+    fn open_cached_bin_file_evicts_deleted_path_and_supports_concurrent_openers() {
+        let tr = TestRoot::new("evict_concurrent");
+        let path = tr.root.join("1/0/col_0.bin");
+
+        let p1 = b"initial_concurrent_bytes";
+        write_bytes(&path, p1);
+        let _ = open_cached_bin_file(path.clone()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(open_cached_bin_file(path.clone()).is_err());
+
+        write_bytes(&path, p1);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let f = open_cached_bin_file(p).unwrap();
+                    read_exact_bytes(&f, p1.len())
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), p1);
+        }
+
+        fs::remove_file(&path).unwrap();
+        let p2 = b"replaced_concurrent_payload_99";
+        write_bytes(&path, p2);
+        let handles2: Vec<_> = (0..8)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let f = open_cached_bin_file(p).unwrap();
+                    read_exact_bytes(&f, p2.len())
+                })
+            })
+            .collect();
+        for h in handles2 {
+            assert_eq!(h.join().unwrap(), p2);
+        }
+    }
+
+    #[test]
+    fn raw_cursor_reads_fresh_part_after_same_path_replacement() {
+        let tr = TestRoot::new("raw_cursor_part");
+        let part_dir = tr.root.join("1/0");
+
+        let got1 = write_and_query_i32_part(&part_dir, &[777, 888, 999]);
+        assert_eq!(got1, vec![777, 888, 999]);
+
+        fs::remove_dir_all(&part_dir).unwrap();
+        let got2 = write_and_query_i32_part(&part_dir, &[111, 222, 333]);
+        assert_eq!(got2, vec![111, 222, 333]);
+
+        fs::remove_dir_all(&part_dir).unwrap();
+        let got3 = write_and_query_i32_part(&part_dir, &[777, 888, 999, 1000, 1001]);
+        assert_eq!(got3, vec![777, 888, 999, 1000, 1001]);
     }
 }

@@ -1,8 +1,5 @@
 //! Source relation inspection, Arrow/PG schema mapping, and persisted schema validation.
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use arrow::{
     array::{
@@ -11,7 +8,7 @@ use arrow::{
     },
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
 };
-use pgrx::prelude::*;
+use pgrx::{pg_sys, prelude::*, PgRelation};
 use serde_json::{json, Value};
 
 use super::Result;
@@ -92,6 +89,7 @@ pub(crate) struct SourceColumn {
     pub name: String,
     pub type_oid: u32,
     pub arrow_type: String,
+    pub attnum: Option<i16>,
 }
 
 pub(crate) fn source_schema_to_json(columns: &[SourceColumn]) -> Value {
@@ -99,11 +97,14 @@ pub(crate) fn source_schema_to_json(columns: &[SourceColumn]) -> Value {
         columns
             .iter()
             .map(|c| {
-                json!({
-                    "name": c.name,
-                    "type_oid": c.type_oid,
-                    "arrow_type": c.arrow_type,
-                })
+                let mut map = serde_json::Map::new();
+                map.insert("name".to_owned(), Value::String(c.name.clone()));
+                map.insert("type_oid".to_owned(), json!(c.type_oid));
+                map.insert("arrow_type".to_owned(), Value::String(c.arrow_type.clone()));
+                if let Some(attnum) = c.attnum {
+                    map.insert("attnum".to_owned(), json!(attnum));
+                }
+                Value::Object(map)
             })
             .collect(),
     )
@@ -133,6 +134,18 @@ pub(crate) fn source_schema_from_json(value: &Value) -> Result<Vec<SourceColumn>
             .get("arrow_type")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("source_schema[{idx}].arrow_type must be a string"))?;
+        let attnum = match obj.get("attnum") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_i64().ok_or_else(|| {
+                    format!("source_schema[{idx}].attnum must be a positive 16-bit integer")
+                })?;
+                let num = i16::try_from(raw).ok().filter(|&n| n > 0).ok_or_else(|| {
+                    format!("source_schema[{idx}].attnum must be a positive 16-bit integer")
+                })?;
+                Some(num)
+            }
+        };
         let expected_dt = field_type(type_oid)?;
         let parsed_dt = arrow_type_from_name(arrow_type)?;
         if expected_dt != parsed_dt {
@@ -145,6 +158,7 @@ pub(crate) fn source_schema_from_json(value: &Value) -> Result<Vec<SourceColumn>
             name: name.to_owned(),
             type_oid,
             arrow_type: arrow_type.to_owned(),
+            attnum,
         });
     }
     Ok(columns)
@@ -187,11 +201,91 @@ pub(crate) fn validate_matching_schema(
     Ok(())
 }
 
+pub(crate) fn heap_schema_matches(stored: &[SourceColumn], live: &[SourceColumn]) -> bool {
+    stored.len() == live.len()
+        && stored.iter().zip(live.iter()).all(|(s, l)| {
+            s.name == l.name
+                && s.type_oid == l.type_oid
+                && s.arrow_type == l.arrow_type
+                && match (s.attnum, l.attnum) {
+                    (Some(sa), Some(la)) => sa == la,
+                    (None, _) | (_, None) => true,
+                }
+        })
+}
+
 pub(crate) struct InspectedSource {
     pub oid: pg_sys::Oid,
     pub qualified_name: String,
     pub columns: Vec<SourceColumn>,
     pub arrow_schema: SchemaRef,
+}
+
+struct RelationCloseGuard(pg_sys::Relation, pg_sys::LOCKMODE);
+
+impl Drop for RelationCloseGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                pg_sys::relation_close(self.0, self.1);
+            }
+        }
+    }
+}
+
+/// Inspect live non-dropped columns directly from an already-open `PgRelation`'s
+/// relcache `TupleDesc`, bypassing MVCC snapshot visibility on `pg_attribute`.
+pub(crate) fn inspect_live_columns_from_relation(rel: &PgRelation) -> Result<Vec<SourceColumn>> {
+    let tupdesc = rel.tuple_desc();
+    let mut columns = Vec::new();
+    for attr in tupdesc.iter() {
+        if attr.attisdropped || attr.attnum <= 0 {
+            continue;
+        }
+        let name = pgrx::name_data_to_str(&attr.attname).to_owned();
+        let type_oid = attr.atttypid.to_u32();
+        let dt = field_type(type_oid)?;
+        columns.push(SourceColumn {
+            name,
+            type_oid,
+            arrow_type: arrow_type_name(&dt)?.to_owned(),
+            attnum: Some(attr.attnum),
+        });
+    }
+    Ok(columns)
+}
+
+/// Open `relid` under `AccessShareLock` via `try_relation_open` (bypassing MVCC
+/// catalog snapshots) and return its qualified name and live non-dropped columns,
+/// or `Ok(None)` if the relation no longer exists.
+pub(crate) fn inspect_open_source(
+    relid: pg_sys::Oid,
+) -> Result<Option<(String, Vec<SourceColumn>)>> {
+    if relid == pg_sys::InvalidOid {
+        return Ok(None);
+    }
+    let lockmode = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+    let rel_ptr = unsafe { pg_sys::try_relation_open(relid, lockmode) };
+    if rel_ptr.is_null() {
+        return Ok(None);
+    }
+    let _guard = RelationCloseGuard(rel_ptr, lockmode);
+    let rel = unsafe { PgRelation::from_pg(rel_ptr) };
+    let qualified = format!(
+        "{}.{}",
+        identifier(&rel.namespace()),
+        identifier(&rel.name())
+    );
+    let cols = inspect_live_columns_from_relation(&rel)?;
+    Ok(Some((qualified, cols)))
+}
+
+/// Inspect live non-dropped columns of `relid` via the relation's live `TupleDesc`.
+pub(crate) fn inspect_live_columns(relid: pg_sys::Oid) -> Result<Vec<SourceColumn>> {
+    let Some((_, cols)) = inspect_open_source(relid)? else {
+        return Err(format!("relation {} does not exist", relid.to_u32()).into());
+    };
+    Ok(cols)
 }
 
 pub(crate) fn lock_and_inspect_source(source: pg_sys::Oid) -> Result<InspectedSource> {
@@ -217,23 +311,7 @@ pub(crate) fn lock_and_inspect_source(source: pg_sys::Oid) -> Result<InspectedSo
         return Err("prototype conversion requires an ordinary logged heap table without inheritance or partitions".into());
     }
 
-    let columns: Vec<SourceColumn> = Spi::connect(|client| -> Result<_> {
-        let rows = client.select(&format!(
-            "SELECT attname::text, atttypid::bigint FROM pg_catalog.pg_attribute WHERE attrelid={source_oid} AND attnum>0 AND NOT attisdropped ORDER BY attnum"
-        ), None, &[])?;
-        rows.map(|row| {
-            let name = row.get::<String>(1)?.ok_or("missing column name")?;
-            let oid = row.get::<i64>(2)?.ok_or("missing type OID")?;
-            let type_oid = u32::try_from(oid).map_err(|_| "invalid type OID")?;
-            let dt = field_type(type_oid)?;
-            Ok(SourceColumn {
-                name,
-                type_oid,
-                arrow_type: arrow_type_name(&dt)?.to_owned(),
-            })
-        })
-        .collect()
-    })?;
+    let columns = inspect_live_columns(source)?;
     if columns.is_empty() {
         return Err("zero-column tables are unsupported".into());
     }
@@ -268,27 +346,7 @@ pub(crate) fn inspect_schema_template(source: pg_sys::Oid) -> Result<InspectedSo
         );
     }
 
-    let columns: Vec<SourceColumn> = Spi::connect(|client| -> Result<_> {
-        let rows = client.select(
-            &format!(
-                "SELECT attname::text, atttypid::bigint FROM pg_catalog.pg_attribute WHERE attrelid={source_oid} AND attnum>0 AND NOT attisdropped ORDER BY attnum"
-            ),
-            None,
-            &[],
-        )?;
-        rows.map(|row| {
-            let name = row.get::<String>(1)?.ok_or("missing column name")?;
-            let oid = row.get::<i64>(2)?.ok_or("missing type OID")?;
-            let type_oid = u32::try_from(oid).map_err(|_| "invalid type OID")?;
-            let dt = field_type(type_oid)?;
-            Ok(SourceColumn {
-                name,
-                type_oid,
-                arrow_type: arrow_type_name(&dt)?.to_owned(),
-            })
-        })
-        .collect()
-    })?;
+    let columns = inspect_live_columns(source)?;
     if columns.is_empty() {
         return Err("zero-column schema_table is unsupported".into());
     }
@@ -355,13 +413,15 @@ mod tests {
         ];
         let cols: Vec<SourceColumn> = oids
             .iter()
-            .map(|&(oid, name, arrow)| {
+            .enumerate()
+            .map(|(i, &(oid, name, arrow))| {
                 let dt = field_type(oid).unwrap();
                 assert_eq!(arrow_type_name(&dt).unwrap(), arrow);
                 SourceColumn {
                     name: name.to_owned(),
                     type_oid: oid,
                     arrow_type: arrow.to_owned(),
+                    attnum: Some((i + 1) as i16),
                 }
             })
             .collect();
@@ -369,6 +429,29 @@ mod tests {
         let json = source_schema_to_json(&cols);
         let parsed = source_schema_from_json(&json).unwrap();
         assert_eq!(parsed, cols);
+
+        // `attnum: None` omits `"attnum"` in serialized JSON and parses back as `None`.
+        let legacy_cols: Vec<SourceColumn> = cols
+            .iter()
+            .map(|c| SourceColumn {
+                attnum: None,
+                ..c.clone()
+            })
+            .collect();
+        let legacy_json = source_schema_to_json(&legacy_cols);
+        for item in legacy_json.as_array().unwrap() {
+            assert!(item.as_object().unwrap().get("attnum").is_none());
+        }
+        assert_eq!(source_schema_from_json(&legacy_json).unwrap(), legacy_cols);
+
+        // Explicit legacy JSON without `"attnum"` or with `"attnum": null` parses cleanly.
+        let legacy_raw = json!([
+            {"name": "id", "type_oid": 20, "arrow_type": "Int64"},
+            {"name": "label", "type_oid": 25, "arrow_type": "Utf8", "attnum": null}
+        ]);
+        let parsed_legacy = source_schema_from_json(&legacy_raw).unwrap();
+        assert_eq!(parsed_legacy[0].attnum, None);
+        assert_eq!(parsed_legacy[1].attnum, None);
 
         let arrow = source_arrow_schema(&parsed).unwrap();
         assert_eq!(arrow.fields().len(), cols.len());
@@ -385,11 +468,13 @@ mod tests {
                 name: "id".to_owned(),
                 type_oid: 20,
                 arrow_type: "Int64".to_owned(),
+                attnum: Some(1),
             },
             SourceColumn {
                 name: "label".to_owned(),
                 type_oid: 25,
                 arrow_type: "Utf8".to_owned(),
+                attnum: Some(2),
             },
         ];
         assert!(validate_matching_schema(&base, &base).is_ok());
@@ -406,7 +491,7 @@ mod tests {
         // Extra / missing column
         assert!(validate_matching_schema(&base, &base[..1]).is_err());
 
-        // Invalid JSON shapes
+        // Invalid JSON shapes and invalid attnum values
         assert!(source_schema_from_json(&json!({})).is_err());
         assert!(source_schema_from_json(
             &json!([{"name": "x", "type_oid": 20, "arrow_type": "Utf8"}])
@@ -416,5 +501,65 @@ mod tests {
             &json!([{"name": "x", "type_oid": 1700, "arrow_type": "Float64"}])
         )
         .is_err());
+        for bad_attnum in [json!(0), json!(-1), json!("bad"), json!(40000), json!(1.5)] {
+            assert!(source_schema_from_json(&json!([
+                {"name": "x", "type_oid": 20, "arrow_type": "Int64", "attnum": bad_attnum}
+            ]))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn heap_schema_matches_and_append_compatibility() {
+        let stored = vec![
+            SourceColumn {
+                name: "a".to_owned(),
+                type_oid: 23,
+                arrow_type: "Int32".to_owned(),
+                attnum: Some(1),
+            },
+            SourceColumn {
+                name: "b".to_owned(),
+                type_oid: 23,
+                arrow_type: "Int32".to_owned(),
+                attnum: Some(2),
+            },
+        ];
+        assert!(heap_schema_matches(&stored, &stored));
+
+        // DROP COLUMN b + ADD COLUMN b int advances attnum 2 -> 3.
+        let mut readded = stored.clone();
+        readded[1].attnum = Some(3);
+        assert!(!heap_schema_matches(&stored, &readded));
+
+        // Legacy stored schema with attnum: None acts as wildcard.
+        let legacy: Vec<SourceColumn> = stored
+            .iter()
+            .map(|c| SourceColumn {
+                attnum: None,
+                ..c.clone()
+            })
+            .collect();
+        assert!(heap_schema_matches(&legacy, &readded));
+
+        // validate_matching_schema ignores attnum so append_table across dropped-column
+        // staging tables and Parquet tables (attnum: None) remains compatible.
+        let staging = vec![
+            SourceColumn {
+                name: "a".to_owned(),
+                type_oid: 23,
+                arrow_type: "Int32".to_owned(),
+                attnum: Some(2),
+            },
+            SourceColumn {
+                name: "b".to_owned(),
+                type_oid: 23,
+                arrow_type: "Int32".to_owned(),
+                attnum: Some(4),
+            },
+        ];
+        assert!(validate_matching_schema(&stored, &staging).is_ok());
+        assert!(validate_matching_schema(&legacy, &staging).is_ok());
+        assert!(validate_matching_schema(&staging, &legacy).is_ok());
     }
 }

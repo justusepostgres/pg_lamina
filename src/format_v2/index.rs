@@ -51,6 +51,50 @@ pub(crate) fn trigram_bloom_may_contain(bf: &[u8], needle: &[u8]) -> bool {
     true
 }
 
+/// PostgreSQL `float8` total order:
+/// `-Infinity < finite (-0.0 == +0.0) < +Infinity < NaN (all NaNs equal)`.
+#[inline]
+pub(crate) fn pg_f64_cmp(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        // `partial_cmp` treats -0.0 == +0.0 and -Inf < finite < +Inf.
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+    }
+}
+
+#[inline]
+pub(crate) fn pg_f64_min(a: f64, b: f64) -> f64 {
+    if pg_f64_cmp(a, b) == Ordering::Greater {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline]
+pub(crate) fn pg_f64_max(a: f64, b: f64) -> f64 {
+    if pg_f64_cmp(a, b) == Ordering::Less {
+        b
+    } else {
+        a
+    }
+}
+
+/// Canonical bit pattern for `f64` hashing/deduplication:
+/// collapses `-0.0` to `+0.0` and all `NaN` payloads/signs to `f64::NAN`.
+#[inline]
+pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 /// Scalar value representation used in zone maps, primary-key indexes, and predicate pruning.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KeyValue {
@@ -76,7 +120,7 @@ impl KeyValue {
             (Self::I16(a), Self::I16(b)) => a.cmp(b),
             (Self::I32(a), Self::I32(b)) => a.cmp(b),
             (Self::I64(a), Self::I64(b)) => a.cmp(b),
-            (Self::F64(a), Self::F64(b)) => a.total_cmp(b),
+            (Self::F64(a), Self::F64(b)) => pg_f64_cmp(*a, *b),
             (Self::Date32(a), Self::Date32(b)) => a.cmp(b),
             (Self::TsMicro(a), Self::TsMicro(b)) => a.cmp(b),
             (Self::Utf8(a), Self::Utf8(b)) => a.as_bytes().cmp(b.as_bytes()),
@@ -330,10 +374,8 @@ impl ColumnZoneMaps {
                 }
                 if col_type == ColType::F64 {
                     let KeyValue::F64(x) = val else { return true };
-                    if x.is_nan() {
-                        return true;
-                    }
-                    *x >= zm.min_f64() && *x <= zm.max_f64()
+                    pg_f64_cmp(*x, zm.min_f64()) != Ordering::Less
+                        && pg_f64_cmp(*x, zm.max_f64()) != Ordering::Greater
                 } else if let Some(x) = val.to_raw_i64() {
                     x >= zm.min_i64() && x <= zm.max_i64()
                 } else {
@@ -376,24 +418,22 @@ impl ColumnZoneMaps {
                 }
                 if col_type == ColType::F64 {
                     if let Some((KeyValue::F64(l), inc)) = lo {
-                        if !l.is_nan()
-                            && (if inc {
-                                zm.max_f64() < *l
-                            } else {
-                                zm.max_f64() <= *l
-                            })
-                        {
+                        let ord = pg_f64_cmp(zm.max_f64(), *l);
+                        if if inc {
+                            ord == Ordering::Less
+                        } else {
+                            ord != Ordering::Greater
+                        } {
                             return false;
                         }
                     }
                     if let Some((KeyValue::F64(h), inc)) = hi {
-                        if !h.is_nan()
-                            && (if inc {
-                                zm.min_f64() > *h
-                            } else {
-                                zm.min_f64() >= *h
-                            })
-                        {
+                        let ord = pg_f64_cmp(zm.min_f64(), *h);
+                        if if inc {
+                            ord == Ordering::Greater
+                        } else {
+                            ord != Ordering::Less
+                        } {
                             return false;
                         }
                     }

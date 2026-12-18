@@ -2225,6 +2225,10 @@ pub(super) fn run_regexp_host_agg(
         }) if *fc == col && s.is_empty()
     );
 
+    if !fused_nonempty_filter && desc.parts.iter().any(|p| p.meta().columns[col].has_nulls) {
+        return Err("FALLBACK_NULLS".into());
+    }
+
     let thread_buckets: Vec<Vec<HostBucket>> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
@@ -2865,7 +2869,7 @@ pub(super) fn detect_i32_distinct_num(
                 agg_kind_map.push(1);
             }
             AggKind::SumCol { col, add_const: 0 }
-                if matches!(col_types[col], ColType::I16 | ColType::I32 | ColType::I64) =>
+                if matches!(col_types[col], ColType::I16 | ColType::I32) =>
             {
                 if num_slots.len() >= 2 {
                     return None;
@@ -2875,7 +2879,7 @@ pub(super) fn detect_i32_distinct_num(
                 agg_kind_map.push(code);
             }
             AggKind::AvgCol { col, add_const: 0 }
-                if matches!(col_types[col], ColType::I16 | ColType::I32 | ColType::I64) =>
+                if matches!(col_types[col], ColType::I16 | ColType::I32) =>
             {
                 if num_slots.len() >= 2 {
                     return None;
@@ -2999,6 +3003,8 @@ pub(super) fn run_i32_distinct_num(
                                     prev_pair = Some((k, dv));
                                     buckets[hash_k0_k1_bucket(dv, k)].push((k, dv));
                                 }
+                            } else if !need_nums {
+                                nums.entry(k).or_insert_with(InlineNumAcc::default);
                             }
                             if need_nums {
                                 let acc = nums.entry(k).or_insert_with(InlineNumAcc::default);
@@ -3118,6 +3124,11 @@ pub(super) fn run_i32_distinct_num(
             *distinct_map.entry(k).or_insert(0) += dcnt;
         }
     }
+    if !need_nums {
+        for k in merged_nums.keys() {
+            distinct_map.entry(*k).or_insert(0);
+        }
+    }
 
     let mut rows_out = Vec::new();
     let keys_iter: Vec<i32> = if need_nums {
@@ -3193,6 +3204,13 @@ pub(super) fn run_i64_count_topk_radix(
     if k == 0 {
         return Ok(Vec::new());
     }
+    let add_consts: Vec<i64> = group_keys
+        .iter()
+        .filter_map(|gk| match gk {
+            GroupKeyExpr::ColAddConst { add, .. } => Some(*add),
+            _ => None,
+        })
+        .collect();
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -3254,15 +3272,21 @@ pub(super) fn run_i64_count_topk_radix(
                                 g_rows,
                             )?;
                             let mut prev_run: Option<(i64, u32)> = None;
-                            let mut step = |r: usize| {
+                            let mut step = |r: usize| -> Result<(), String> {
                                 if let Some(mut v) = raw.get_i64(r) {
                                     if is_trunc_min {
                                         v -= v.rem_euclid(60_000_000);
                                     }
+                                    if !add_consts.is_empty() {
+                                        crate::exec_v2::group_by::validate_col_add_const(
+                                            v,
+                                            &add_consts,
+                                        )?;
+                                    }
                                     if let Some((pv, ref mut pc)) = prev_run {
                                         if pv == v {
                                             *pc += 1;
-                                            return;
+                                            return Ok(());
                                         }
                                         let b = (((pv as u64).wrapping_mul(0x9E3779B97F4A7C15))
                                             >> 56)
@@ -3273,10 +3297,19 @@ pub(super) fn run_i64_count_topk_radix(
                                 } else {
                                     null_cnt += 1;
                                 }
+                                Ok(())
                             };
                             match &sel {
-                                Selection::All => (0..g_rows).for_each(&mut step),
-                                Selection::Rows(rs) => rs.iter().for_each(|&r| step(r as usize)),
+                                Selection::All => {
+                                    for r in 0..g_rows {
+                                        step(r)?;
+                                    }
+                                }
+                                Selection::Rows(rs) => {
+                                    for &r in rs {
+                                        step(r as usize)?;
+                                    }
+                                }
                                 Selection::None => {}
                             }
                             if let Some((pv, pc)) = prev_run {
@@ -3322,7 +3355,7 @@ pub(super) fn run_i64_count_topk_radix(
     let next_b = AtomicUsize::new(0);
     let merge_workers = workers.min(NUM_BUCKETS);
 
-    let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
+    let bucket_rows: Vec<Result<Vec<Vec<KeyValue>>, String>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
             let slots_ref = &bucket_slots;
             let nb_ref = &next_b;
@@ -3372,18 +3405,21 @@ pub(super) fn run_i64_count_topk_radix(
                             group_keys,
                             col_types,
                             outputs,
-                        ));
+                        )?);
                     }
                 }
-                rows_out
+                Ok(rows_out)
             }
         });
 
-    let mut all_rows: Vec<Vec<KeyValue>> = bucket_rows.into_iter().flatten().collect();
+    let mut all_rows: Vec<Vec<KeyValue>> = Vec::new();
+    for res in bucket_rows {
+        all_rows.extend(res?);
+    }
     if total_null > 0 && passes_having(having, total_null) {
         all_rows.push(crate::exec_v2::group_by::build_i64_output_row(
             None, total_null, col, group_keys, col_types, outputs,
-        ));
+        )?);
     }
     Ok(all_rows)
 }
@@ -3878,4 +3914,136 @@ pub(super) fn run_i32_avg_len_count(
         );
     }
     Ok(rows_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::{
+        exec_v2::try_execute_native,
+        format_v2::{
+            reader::PartReader,
+            writer::{finalize_part_dir, write_i16_column, write_i32_column, write_i64_column},
+            ColType, ColumnMeta, CompressionCodec,
+        },
+        provider_v2::V2TableDesc,
+    };
+
+    #[test]
+    fn test_i32_distinct_num_preserves_all_null_dist_groups_when_need_nums_false() {
+        let dir = std::env::temp_dir().join(format!(
+            "pg_lamina_gbfast_m5_{}_{}",
+            std::process::id(),
+            "distinct_null"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s_vals = vec![1i16, 1, 2, 3, 3];
+        let i_vals = vec![1i32, 1, 2, 3, 3];
+        let d_vals = vec![19723i32, 19723, 19724, 19725, 19725]; // 2024-01-01..03
+        let bi_vals = vec![0i64, 0, 10, 0, 20];
+        let bi_valid = vec![false, false, true, false, true];
+
+        let w0 = write_i16_column(&dir, 0, &s_vals, None, CompressionCodec::Zstd).unwrap();
+        let w1 = write_i32_column(&dir, 1, &i_vals, None, CompressionCodec::Zstd).unwrap();
+        let w2 = write_i32_column(&dir, 2, &d_vals, None, CompressionCodec::Zstd).unwrap();
+        let w3 =
+            write_i64_column(&dir, 3, &bi_vals, Some(&bi_valid), CompressionCodec::Zstd).unwrap();
+
+        let cols = vec![
+            ColumnMeta {
+                name: "s".into(),
+                col_type: ColType::I16,
+                pg_oid: 21,
+                nullable: true,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "i".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: true,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+            ColumnMeta {
+                name: "d".into(),
+                col_type: ColType::Date32,
+                pg_oid: 1082,
+                nullable: true,
+                encoding: w2.encoding,
+                codec: w2.codec,
+                has_nulls: w2.has_nulls,
+                data_bytes: w2.data_bytes,
+            },
+            ColumnMeta {
+                name: "bi".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: true,
+                encoding: w3.encoding,
+                codec: w3.codec,
+                has_nulls: w3.has_nulls,
+                data_bytes: w3.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, s_vals.len() as u64, vec![], cols, None).unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 1,
+            name: "t_dist".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: s_vals.len() as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            let rows_s = try_execute_native(
+                "SELECT s, count(DISTINCT bi) AS c FROM t_dist GROUP BY s ORDER BY s",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rows_s.len(), 3);
+            assert_eq!(rows_s[0]["s"], 1);
+            assert_eq!(rows_s[0]["c"], 0);
+            assert_eq!(rows_s[1]["s"], 2);
+            assert_eq!(rows_s[1]["c"], 1);
+            assert_eq!(rows_s[2]["s"], 3);
+            assert_eq!(rows_s[2]["c"], 1);
+
+            let rows_i = try_execute_native(
+                "SELECT i, count(DISTINCT bi) AS c FROM t_dist GROUP BY i ORDER BY i",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rows_i.len(), 3);
+            assert_eq!(rows_i[0]["i"], 1);
+            assert_eq!(rows_i[0]["c"], 0);
+
+            let rows_d = try_execute_native(
+                "SELECT d, count(DISTINCT bi) AS c FROM t_dist GROUP BY d ORDER BY d",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rows_d.len(), 3);
+            assert_eq!(rows_d[0]["d"], "2024-01-01");
+            assert_eq!(rows_d[0]["c"], 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

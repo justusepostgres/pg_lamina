@@ -5,6 +5,7 @@
 
 use std::{
     fs::{self, File},
+    io::Read,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -23,6 +24,7 @@ use crate::format_v2::{
     col_bf_name, col_bin_name, col_dict_name, col_lmrk_name, col_mm_name, col_mrk_name,
     decompress_block,
     index::{ColumnZoneMaps, PrimaryKeyIndex},
+    raw::FileStamp,
     ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
 };
 
@@ -127,20 +129,35 @@ impl std::fmt::Debug for PartReader {
 }
 
 impl PartReader {
-    pub(crate) fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
+    pub(crate) fn open_stamped(dir: impl AsRef<Path>) -> Result<(Self, FileStamp), String> {
         let dir = dir.as_ref().to_path_buf();
-        let meta_bytes = fs::read(dir.join("part.meta"))
+        let meta_path = dir.join("part.meta");
+        let mut file =
+            File::open(&meta_path).map_err(|e| format!("read {}/part.meta: {e}", dir.display()))?;
+        let file_meta = file
+            .metadata()
+            .map_err(|e| format!("stat {}/part.meta: {e}", dir.display()))?;
+        let stamp = FileStamp::from_meta(&file_meta);
+        let mut meta_bytes = Vec::new();
+        file.read_to_end(&mut meta_bytes)
             .map_err(|e| format!("read {}/part.meta: {e}", dir.display()))?;
         let meta = PartMeta::decode(&meta_bytes)?;
         let cols = (0..meta.columns.len())
             .map(|_| LazyColumnHandles::new())
             .collect();
-        Ok(Self {
-            dir,
-            meta,
-            primary_index: OnceLock::new(),
-            cols,
-        })
+        Ok((
+            Self {
+                dir,
+                meta,
+                primary_index: OnceLock::new(),
+                cols,
+            },
+            stamp,
+        ))
+    }
+
+    pub(crate) fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_stamped(dir).map(|(reader, _)| reader)
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -819,5 +836,124 @@ mod tests {
         let crash_path = fixtures_dir.join("crash_source.parquet");
         assert!(events_path.exists(), "missing {}", events_path.display());
         assert!(crash_path.exists(), "missing {}", crash_path.display());
+    }
+
+    #[test]
+    fn f64_nan_neg_zero_zonemap_and_pk_pruning() {
+        use crate::format_v2::index::{canonical_f64_bits, pg_f64_cmp, ColumnZoneMaps};
+        use std::cmp::Ordering;
+
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_f64_zm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 5 granules of GRANULE_ROWS each (last granule has 3 rows).
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let pos_nan = f64::NAN;
+        assert_eq!(pg_f64_cmp(neg_nan, pos_nan), Ordering::Equal);
+        assert_eq!(pg_f64_cmp(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(pg_f64_cmp(f64::INFINITY, pos_nan), Ordering::Less);
+        assert_eq!(pg_f64_cmp(f64::NEG_INFINITY, -0.0), Ordering::Less);
+        assert_eq!(canonical_f64_bits(-0.0), canonical_f64_bits(0.0));
+        assert_eq!(canonical_f64_bits(neg_nan), canonical_f64_bits(pos_nan));
+
+        let n = GRANULE_ROWS * 4 + 3;
+        let mut vals = vec![0.0f64; n];
+        let mut valid = vec![true; n];
+
+        // G0: all NULL
+        for i in 0..GRANULE_ROWS {
+            valid[i] = false;
+        }
+        // G1: all NaN (-NaN and +NaN)
+        for i in GRANULE_ROWS..GRANULE_ROWS * 2 {
+            vals[i] = if i % 2 == 0 { neg_nan } else { pos_nan };
+        }
+        // G2: [1.0, NaN]
+        for i in GRANULE_ROWS * 2..GRANULE_ROWS * 3 {
+            vals[i] = if i % 2 == 0 { 1.0 } else { pos_nan };
+        }
+        // G3: [-0.0, 0.0]
+        for i in GRANULE_ROWS * 3..GRANULE_ROWS * 4 {
+            vals[i] = if i % 2 == 0 { -0.0 } else { 0.0 };
+        }
+        // G4: [-Inf, 0.0, +Inf]
+        vals[GRANULE_ROWS * 4] = f64::NEG_INFINITY;
+        vals[GRANULE_ROWS * 4 + 1] = 0.0;
+        vals[GRANULE_ROWS * 4 + 2] = f64::INFINITY;
+
+        let w0 = write_f64_column(&dir, 0, &vals, Some(&valid), CompressionCodec::Lz4).unwrap();
+        let pk_idx = PrimaryKeyIndex {
+            key_types: vec![ColType::F64],
+            entries: vec![
+                vec![KeyValue::F64(f64::NEG_INFINITY)],
+                vec![KeyValue::F64(-0.0)],
+                vec![KeyValue::F64(f64::INFINITY)],
+                vec![KeyValue::F64(pos_nan)],
+                vec![KeyValue::Null],
+            ],
+        };
+        let cols = vec![ColumnMeta {
+            name: "f".into(),
+            col_type: ColType::F64,
+            pg_oid: 701,
+            nullable: true,
+            encoding: w0.encoding,
+            codec: w0.codec,
+            has_nulls: w0.has_nulls,
+            data_bytes: w0.data_bytes,
+        }];
+        finalize_part_dir(&dir, n as u64, vec![0], cols, Some(&pk_idx)).unwrap();
+
+        let reader = PartReader::open(&dir).unwrap();
+        let ColumnZoneMaps::Fixed(entries) = reader.zone_maps(0).unwrap() else {
+            panic!("expected fixed zone maps");
+        };
+        assert_eq!(entries[0].null_count as usize, GRANULE_ROWS);
+        assert!(entries[1].min_f64().is_nan());
+        assert!(entries[1].max_f64().is_nan());
+        assert!(entries[1].sum_f64().is_nan());
+        assert_eq!(entries[1].null_count, 0);
+        assert_eq!(entries[2].min_f64(), 1.0);
+        assert!(entries[2].max_f64().is_nan());
+        assert!(entries[2].sum_f64().is_nan());
+        assert_eq!(pg_f64_cmp(entries[3].min_f64(), 0.0), Ordering::Equal);
+        assert_eq!(pg_f64_cmp(entries[3].max_f64(), 0.0), Ordering::Equal);
+        assert_eq!(entries[4].min_f64(), f64::NEG_INFINITY);
+        assert_eq!(entries[4].max_f64(), f64::INFINITY);
+        assert!(entries[4].sum_f64().is_nan());
+
+        let zm = reader.zone_maps(0).unwrap();
+        // G2 ([1.0, NaN]) must match = 1.0 and > 2.0
+        assert!(zm.may_match_eq(ColType::F64, 2, &KeyValue::F64(1.0), GRANULE_ROWS));
+        assert!(zm.may_match_range(
+            ColType::F64,
+            2,
+            Some((&KeyValue::F64(2.0), false)),
+            None,
+            GRANULE_ROWS
+        ));
+        // G3 ([-0.0, 0.0]) must match = 0.0 and = -0.0, and prune < 0.0
+        assert!(zm.may_match_eq(ColType::F64, 3, &KeyValue::F64(0.0), GRANULE_ROWS));
+        assert!(zm.may_match_eq(ColType::F64, 3, &KeyValue::F64(-0.0), GRANULE_ROWS));
+        assert!(!zm.may_match_range(
+            ColType::F64,
+            3,
+            None,
+            Some((&KeyValue::F64(0.0), false)),
+            GRANULE_ROWS
+        ));
+        // G3 must prune = NaN, while G1 and G2 match = NaN
+        assert!(!zm.may_match_eq(ColType::F64, 3, &KeyValue::F64(pos_nan), GRANULE_ROWS));
+        assert!(zm.may_match_eq(ColType::F64, 1, &KeyValue::F64(pos_nan), GRANULE_ROWS));
+        assert!(zm.may_match_eq(ColType::F64, 2, &KeyValue::F64(pos_nan), GRANULE_ROWS));
+
+        // PrimaryKeyIndex range_for_prefix with -0.0 / 0.0 and NaN
+        let idx = reader.primary_index().unwrap().unwrap();
+        assert_eq!(idx.range_for_prefix(&[KeyValue::F64(0.0)]), (0, 2));
+        assert_eq!(idx.range_for_prefix(&[KeyValue::F64(neg_nan)]), (2, 4));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

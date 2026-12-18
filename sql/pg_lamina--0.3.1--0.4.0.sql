@@ -40,3 +40,28 @@ CREATE OR REPLACE FUNCTION lamina.reconcile_all()
 RETURNS bigint AS 'MODULE_PATHNAME', 'reconcile_all_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.reconcile_all() FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION lamina._cleanup_tables_truncate_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_tables_truncate_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._cleanup_tables_truncate_trigger() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS _lamina_tables_truncate_cleanup ON lamina.tables;
+CREATE TRIGGER _lamina_tables_truncate_cleanup
+BEFORE TRUNCATE ON lamina.tables
+FOR EACH STATEMENT EXECUTE FUNCTION lamina._cleanup_tables_truncate_trigger();
+
+CREATE OR REPLACE FUNCTION lamina._ensure_loaded()
+RETURNS event_trigger AS 'MODULE_PATHNAME', '_ensure_loaded_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina._ensure_loaded() FROM PUBLIC;
+
+DROP EVENT TRIGGER IF EXISTS _lamina_ensure_loaded;
+CREATE EVENT TRIGGER _lamina_ensure_loaded
+ON ddl_command_start
+WHEN TAG IN ('DROP EXTENSION', 'DROP SCHEMA', 'DROP TABLE', 'DROP OWNED')
+EXECUTE FUNCTION lamina._ensure_loaded();
+
+DROP FUNCTION IF EXISTS lamina.ingest_csv(text, text, text[], regclass, boolean, text);
+DROP FUNCTION IF EXISTS lamina.ingest_tsv(text, text, text[], regclass, boolean);

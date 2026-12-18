@@ -220,6 +220,7 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
         row.get_one::<i64>()?
             .ok_or_else(|| "failed to insert lamina.tables row".into())
     })?;
+    crate::native_store::prepare_table_dir(table_id)?;
 
     let delta_name = reconcile::create_delta_table(table_id, &inspected.columns)?;
     Spi::connect_mut(|client| -> Result<()> {
@@ -304,8 +305,13 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
     let next_part_id = reconcile::lock_and_get_next_part_id(table_id)?;
     let sort_key_ordinals: Vec<usize> = sort_keys
         .iter()
-        .map(|k| inspected.arrow_schema.index_of(k).unwrap())
-        .collect();
+        .map(|k| {
+            inspected
+                .arrow_schema
+                .index_of(k)
+                .map_err(|e| format!("sort key '{k}' missing in schema: {e}"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let select_sql = build_select_sql(&inspected.qualified_name, &inspected.columns, &sort_keys);
     let (added_rows, parts, new_next_part_id) = stream_query_to_parts(
         &select_sql,

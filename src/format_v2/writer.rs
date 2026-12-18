@@ -15,7 +15,7 @@ use ahash::AHashMap;
 use crate::format_v2::{
     col_bf_name, col_bin_name, col_dict_name, col_lbin_name, col_lmrk_name, col_mm_name,
     col_mrk_name, compress_block,
-    index::{FixedZoneMap, PrimaryKeyIndex, StringZoneMap},
+    index::{pg_f64_max, pg_f64_min, FixedZoneMap, PrimaryKeyIndex, StringZoneMap},
     ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, BLOOM_BYTES_PER_GRANULE,
     FORMAT_VERSION, GRANULE_ROWS, TARGET_BLOCK_BYTES,
 };
@@ -478,19 +478,15 @@ pub(crate) fn write_f64_column(
             for (&v, &ok) in vals.iter().zip(vs.iter()) {
                 if !ok {
                     null_count += 1;
-                } else if !v.is_nan() {
+                } else {
                     sum_v += v;
                     if !has_non_null {
                         min_v = v;
                         max_v = v;
                         has_non_null = true;
                     } else {
-                        if v < min_v {
-                            min_v = v;
-                        }
-                        if v > max_v {
-                            max_v = v;
-                        }
+                        min_v = pg_f64_min(min_v, v);
+                        max_v = pg_f64_max(max_v, v);
                     }
                 }
                 granule_buf.extend_from_slice(&v.to_le_bytes());
@@ -498,20 +494,14 @@ pub(crate) fn write_f64_column(
         } else {
             granule_buf.push(0);
             for &v in vals {
-                if !v.is_nan() {
-                    sum_v += v;
-                    if !has_non_null {
-                        min_v = v;
-                        max_v = v;
-                        has_non_null = true;
-                    } else {
-                        if v < min_v {
-                            min_v = v;
-                        }
-                        if v > max_v {
-                            max_v = v;
-                        }
-                    }
+                sum_v += v;
+                if !has_non_null {
+                    min_v = v;
+                    max_v = v;
+                    has_non_null = true;
+                } else {
+                    min_v = pg_f64_min(min_v, v);
+                    max_v = pg_f64_max(max_v, v);
                 }
                 granule_buf.extend_from_slice(&v.to_le_bytes());
             }
