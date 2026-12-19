@@ -6,11 +6,38 @@
 //! - `col_<n>.bin`: compressed block stream (64 KiB+ uncompressed blocks, LZ4 or Zstd-1).
 //! - `col_<n>.mrk`: per-granule `(block_offset, compressed_len, uncompressed_len, in_block_offset, granule_len)`.
 //! - `col_<n>.mm`: per-granule `(null_count, min, max)` zone maps.
-//! - `col_<n>.dict`: optional Zstd-compressed dictionary for `DictU16`-encoded string columns.
+//! - `col_<n>.dict`: optional lexicographically sorted dictionary for `DictU16` / `DictU32`
+//!   string columns: block-compressed `LDK3` (front-coded, with per-code counts) above
+//!   4,096 entries, else one Zstd frame. Older `LDK2` and unsorted monolithic dictionaries
+//!   remain read-compatible. See [`dict`].
+//! - `col_<n>.lbin` + `col_<n>.lmrk`: optional per-row string length subcolumn (char + byte lengths).
+//! - `col_<n>.tidx`: optional ASCII-alpha token inverted index over an `LDK3` dictionary
+//!   (exact `LIKE '%needle%'` code sets without scanning the dictionary). See [`token_index`].
+//! - `col_<n>.idict`: sorted integer dictionary (`IDK1`) for `IntDictU16` / `IntDictU32`
+//!   integer-family columns. See [`int_dict`].
+//! - `col_<n>.hgrn`: exact granule postings of heavy wide-span dictionary codes. See
+//!   [`code_stats`].
+//! - `col_<n>.dups`: repeated values of a near-unique integer column (`LDP1`). See
+//!   [`dup_index`].
+//! - `col_<n>.lmm`: per-granule length zone maps of a `.lbin` length subcolumn.
+//! - `col_<n>.nemp`: sparse non-empty row bitmask of a mostly empty string column. See
+//!   [`non_empty`].
+//! - `part.bundle`: the small metadata files above (`primary.idx`, `.mrk`, `.mm`, `.lmrk`,
+//!   `.lmm`, `.dups`, `.hgrn`, `.nemp`) packed into one file. See [`bundle`].
 
+pub(crate) mod block_cache;
+pub(crate) mod bundle;
+pub(crate) mod code_stats;
+pub(crate) mod dict;
+pub(crate) mod dup_index;
+#[cfg(test)]
+mod encoding_tests;
 pub(crate) mod index;
+pub(crate) mod int_dict;
+pub(crate) mod non_empty;
 pub(crate) mod raw;
 pub(crate) mod reader;
+pub(crate) mod token_index;
 pub(crate) mod writer;
 
 use std::sync::Arc;
@@ -81,6 +108,17 @@ impl ColType {
         }
     }
 
+    /// Byte width of an integer-family column's native values (`None` for `Bool`, `F64`,
+    /// `Utf8`).
+    pub(crate) fn native_int_width(self) -> Option<usize> {
+        match self {
+            Self::I16 => Some(2),
+            Self::I32 | Self::Date32 => Some(4),
+            Self::I64 | Self::TsMicro => Some(8),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_fixed_width(self) -> bool {
         !matches!(self, Self::Utf8)
     }
@@ -94,8 +132,31 @@ impl ColType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ColEncoding {
-    Plain,
-    DictU16,
+    Plain = 0,
+    /// String column: `u16` LE codes into `col_<n>.dict`.
+    DictU16 = 1,
+    /// String column: `u32` LE codes into `col_<n>.dict` (high-cardinality dictionaries).
+    DictU32 = 2,
+    /// Integer column (`I16`/`I32`/`I64`/`Date32`/`TsMicro`): per-granule frame of reference.
+    /// Each value is stored as `(v - base) / scale` in 0, 1, 2, 4 or 8 bytes; see
+    /// [`raw::decode_for_granule`] for the exact granule layout.
+    FrameOfRef = 3,
+    /// Integer-family column: `u16` LE codes into the sorted `col_<n>.idict` (`IDK1`).
+    IntDictU16 = 4,
+    /// Integer-family column: `u32` LE codes into the sorted `col_<n>.idict` (`IDK1`).
+    IntDictU32 = 5,
+}
+
+impl ColEncoding {
+    /// Code width in bytes of an integer dictionary encoding.
+    #[inline]
+    pub(crate) fn int_dict_width(self) -> Option<usize> {
+        match self {
+            Self::IntDictU16 => Some(2),
+            Self::IntDictU32 => Some(4),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +308,74 @@ pub(crate) fn col_lbin_name(col_idx: usize) -> String {
 #[inline]
 pub(crate) fn col_lmrk_name(col_idx: usize) -> String {
     format!("col_{col_idx}.lmrk")
+}
+
+#[inline]
+pub(crate) fn col_tidx_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.tidx")
+}
+
+#[inline]
+pub(crate) fn col_idict_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.idict")
+}
+
+#[inline]
+pub(crate) fn col_hgrn_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.hgrn")
+}
+
+#[inline]
+pub(crate) fn col_dups_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.dups")
+}
+
+#[inline]
+pub(crate) fn col_nemp_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.nemp")
+}
+
+#[inline]
+pub(crate) fn col_lmm_name(col_idx: usize) -> String {
+    format!("col_{col_idx}.lmm")
+}
+
+/// Append `v` as an unsigned LEB128 varint (1 byte for `0..=127`).
+#[inline]
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Encoded size of `v` as a varint.
+#[inline]
+pub(crate) fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// Read one varint at `*pos`, advancing it. `None` when truncated or longer than 10 bytes.
+#[inline]
+pub(crate) fn get_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        v |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
 }
 
 #[inline]

@@ -14,7 +14,7 @@ fn global_pool() -> &'static ThreadPool {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(32);
+            .min(crate::MAX_QUERY_WORKERS);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("lamina-w{i}"))

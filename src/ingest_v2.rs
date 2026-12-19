@@ -36,7 +36,8 @@ use crate::{
         index::{KeyValue, PrimaryKeyIndex},
         writer::{
             finalize_part_dir, publish_part_dir, write_bool_column, write_f64_column,
-            write_i16_column, write_i32_column, write_i64_column, write_utf8_column, WrittenColumn,
+            write_i16_column, write_i32_column, write_i64_column, write_ts_micro_column,
+            write_utf8_column, WrittenColumn,
         },
         ColType, ColumnMeta, GRANULE_ROWS,
     },
@@ -46,15 +47,20 @@ use crate::{
 pub(crate) const TARGET_PART_ROWS: usize = 8_388_608; // ~8.39M rows per part (12 parts for 100M rows)
 const MAX_PARTS: usize = 16;
 
+/// Ingest parallelism cap. Peak ingest RAM is bounded by the column semaphores in
+/// `ingest_parquet_v2` (1 UTF-8 + up to 8 fixed-width columns in flight) and the key sort's
+/// 2x copy, not by thread count, so more threads mostly add sort / write throughput.
+const MAX_INGEST_WORKERS: usize = 64;
+
 fn effective_workers() -> usize {
     let configured = crate::QUERY_WORKERS.get();
     if configured > 0 {
-        (configured as usize).min(32)
+        (configured as usize).min(MAX_INGEST_WORKERS)
     } else {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(16)
+            .min(MAX_INGEST_WORKERS)
     }
 }
 
@@ -746,14 +752,19 @@ fn write_flat_column_to_parts(
                 }
             }
             FlatColumn::I64(vals, valid) | FlatColumn::TsMicro(vals, valid) => {
+                let write = if matches!(flat, FlatColumn::TsMicro(..)) {
+                    write_ts_micro_column
+                } else {
+                    write_i64_column
+                };
                 if let Some(pm) = perm {
                     let g_vals: Vec<i64> = (st..en).map(|i| vals[pm[i] as usize]).collect();
                     let g_val = valid
                         .as_ref()
                         .map(|v| (st..en).map(|i| v[pm[i] as usize]).collect::<Vec<_>>());
-                    write_i64_column(dir, col_idx, &g_vals, g_val.as_deref(), codec)?
+                    write(dir, col_idx, &g_vals, g_val.as_deref(), codec)?
                 } else {
-                    write_i64_column(
+                    write(
                         dir,
                         col_idx,
                         &vals[st..en],
@@ -1052,10 +1063,49 @@ pub(crate) fn write_flat_columns_as_part(
     })
 }
 
-/// Partition `total_rows` into `1..=MAX_PARTS` granule-aligned part ranges.
+const GIB: u64 = 1 << 30;
+
+/// Most rows a host with `host_ram` bytes of (cgroup-aware) RAM ingests as one globally
+/// sorted part: one sorted run gives every column a single dictionary and exact part-wide
+/// statistics, but ingest memory (dictionaries, sort buffers) grows with the part. `0`
+/// below 16 GiB (or unknown RAM): `TARGET_PART_ROWS` parts keep ingest memory bounded.
+/// 64M rows from 16 GiB, 128M from 20 GiB (a 100M-row ClickBench load stays one part on
+/// 24 / 32 GiB hosts), 256M from 48 GiB.
+fn max_single_part_rows(host_ram: Option<u64>) -> usize {
+    match host_ram {
+        Some(r) if r >= 48 * GIB => 256_000_000,
+        Some(r) if r >= 20 * GIB => 128_000_000,
+        Some(r) if r >= crate::format_v2::writer::LARGE_HOST_RAM_BYTES => 64_000_000,
+        _ => 0,
+    }
+}
+
+/// Fixed-width columns held in RAM at once during the column pass: about one per 4 GiB
+/// of RAM (rounded to nearest; 6 on a 24 GiB host, 8 from ~30 GiB, 1 on a 4 GiB pod),
+/// between 1 and `workers.min(8)`; 2 when RAM is unknown.
+fn fixed_col_permits(host_ram: Option<u64>, workers: usize) -> usize {
+    host_ram
+        .map_or(2, |r| (r.saturating_add(2 * GIB) / (4 * GIB)) as usize)
+        .clamp(1, workers.clamp(1, 8))
+}
+
+/// Partition `total_rows` into granule-aligned part ranges for this host.
 fn compute_part_ranges(total_rows: usize) -> Vec<(usize, usize)> {
+    compute_part_ranges_for(
+        total_rows,
+        crate::format_v2::block_cache::effective_ram_bytes(),
+    )
+}
+
+/// [`compute_part_ranges`] for a host with `host_ram` bytes of usable RAM: one part up to
+/// [`max_single_part_rows`] rows, else `1..=MAX_PARTS` parts of about `TARGET_PART_ROWS`
+/// rows.
+fn compute_part_ranges_for(total_rows: usize, host_ram: Option<u64>) -> Vec<(usize, usize)> {
     if total_rows == 0 {
         return Vec::new();
+    }
+    if total_rows <= max_single_part_rows(host_ram) {
+        return vec![(0, total_rows)];
     }
     let num_parts = (total_rows / TARGET_PART_ROWS).clamp(1, MAX_PARTS);
     if num_parts == 1 {
@@ -1073,7 +1123,6 @@ fn compute_part_ranges(total_rows: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Validate destination table name so ingested tables are always SQL-addressable.
 pub(crate) fn validate_destination_name(destination: &str) -> Result<()> {
     if !schema::valid_name(destination) {
         return Err(format!(
@@ -1202,10 +1251,13 @@ pub(crate) fn ingest_parquet_v2(
 
     // Pass 2: Column-parallel read + gather + Format v2 write across all worker threads.
     // Allow at most 1 Utf8 column in RAM at a time (its parts are written in parallel across
-    // up to 16 threads with zero extra copy) and at most 8 fixed-width columns concurrently
-    // so peak RAM stays well under 12 GiB even on 100M-row wide tables.
+    // up to 16 threads with zero extra copy) and a RAM-scaled number of fixed-width columns
+    // (about one per 4 GiB, at most 8) so peak RAM follows the host's memory.
     let utf8_sem = Semaphore::new(1);
-    let fixed_sem = Semaphore::new(workers.min(8));
+    let fixed_sem = Semaphore::new(fixed_col_permits(
+        crate::format_v2::block_cache::effective_ram_bytes(),
+        workers,
+    ));
     let next_col = AtomicUsize::new(0);
     let written_matrix: Vec<Mutex<Option<Vec<WrittenColumn>>>> =
         (0..num_cols).map(|_| Mutex::new(None)).collect();
@@ -1355,7 +1407,75 @@ pub(crate) fn ingest_parquet_v2(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_destination_name;
+    use super::{
+        compute_part_ranges_for, fixed_col_permits, max_single_part_rows,
+        validate_destination_name, GRANULE_ROWS, TARGET_PART_ROWS,
+    };
+
+    #[test]
+    fn part_ranges_follow_host_ram() {
+        const GIB: u64 = 1 << 30;
+        let rows = 99_997_497;
+        assert_eq!(
+            compute_part_ranges_for(rows, Some(24 * GIB)),
+            vec![(0, rows)]
+        );
+        // 32 GiB `c6a.4xlarge` (~31 GiB `MemTotal`) also keeps one part.
+        assert_eq!(
+            compute_part_ranges_for(rows, Some(31 * GIB)),
+            vec![(0, rows)]
+        );
+        // A 16 GiB pod splits a 100M-row load; 64M rows still fit one part.
+        assert!(compute_part_ranges_for(rows, Some(16 * GIB)).len() > 1);
+        assert_eq!(
+            compute_part_ranges_for(64_000_000, Some(16 * GIB)),
+            vec![(0, 64_000_000)]
+        );
+        assert_eq!(max_single_part_rows(None), 0);
+        assert_eq!(max_single_part_rows(Some(16 * GIB - 1)), 0);
+        assert_eq!(max_single_part_rows(Some(16 * GIB)), 64_000_000);
+        assert_eq!(max_single_part_rows(Some(20 * GIB - 1)), 64_000_000);
+        assert_eq!(max_single_part_rows(Some(20 * GIB)), 128_000_000);
+        assert_eq!(max_single_part_rows(Some(48 * GIB - 1)), 128_000_000);
+        assert_eq!(max_single_part_rows(Some(48 * GIB)), 256_000_000);
+        assert_eq!(max_single_part_rows(Some(384 * GIB)), 256_000_000);
+        assert_eq!(
+            compute_part_ranges_for(200_000_000, Some(384 * GIB)),
+            vec![(0, 200_000_000)]
+        );
+        assert!(compute_part_ranges_for(200_000_000, Some(32 * GIB)).len() > 1);
+        for ram in [Some(2 * GIB), Some(4 * GIB), Some(15 * GIB), None] {
+            let r = compute_part_ranges_for(rows, ram);
+            assert_eq!(r.len(), rows / TARGET_PART_ROWS);
+            assert_eq!(r.first().unwrap().0, 0);
+            assert_eq!(r.last().unwrap().1, rows);
+            assert!(r.windows(2).all(|w| w[0].1 == w[1].0));
+            assert!(r[..r.len() - 1]
+                .iter()
+                .all(|&(s, e)| (e - s).is_multiple_of(GRANULE_ROWS)));
+        }
+        // Beyond the single-part limit even large hosts split.
+        assert!(compute_part_ranges_for(256_000_001, Some(64 * GIB)).len() > 1);
+        assert!(compute_part_ranges_for(0, Some(64 * GIB)).is_empty());
+        assert_eq!(compute_part_ranges_for(1000, None), vec![(0, 1000)]);
+    }
+
+    #[test]
+    fn fixed_col_permits_follow_host_ram() {
+        const GIB: u64 = 1 << 30;
+        // 24 GiB host (~24.7 GiB `MemTotal`), 32 GiB (~31 GiB), 384 GiB, 4 GiB pod.
+        assert_eq!(fixed_col_permits(Some(24_700_000_000 / GIB * GIB), 12), 6);
+        assert_eq!(fixed_col_permits(Some(24 * GIB), 12), 6);
+        assert_eq!(fixed_col_permits(Some(31 * GIB), 16), 8);
+        assert_eq!(fixed_col_permits(Some(384 * GIB), 192), 8);
+        assert_eq!(fixed_col_permits(Some(4 * GIB), 4), 1);
+        assert_eq!(fixed_col_permits(Some(GIB), 4), 1);
+        assert_eq!(fixed_col_permits(None, 12), 2);
+        // Never more than the workers.
+        assert_eq!(fixed_col_permits(Some(384 * GIB), 3), 3);
+        assert_eq!(fixed_col_permits(None, 1), 1);
+        assert_eq!(fixed_col_permits(Some(64 * GIB), 0), 1);
+    }
 
     #[test]
     fn test_ingest_parquet_destination_validation() {

@@ -1060,6 +1060,7 @@ dependencies = [
  "arrow-json",
  "bytes",
  "hashbrown",
+ "libc",
  "lz4_flex",
  "memchr",
  "mimalloc",

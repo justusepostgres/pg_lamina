@@ -1,14 +1,14 @@
-//! Two-level open-addressing native hash aggregation engine for Format v2 (M3-v3).
+//! Two-level open-addressing native hash aggregation engine for Format v2.
 //!
 //! Key performance architectures:
 //! - Unified `PartCursorPool`: filter evaluation and aggregation share the same
 //!   `RawBlockCursor` map so each compressed granule is decompressed AT MOST ONCE.
-//! - Direct-slice UTF-8 `GROUP BY` (`run_utf8_count_only` for `Q12, Q33, Q34, Q36-Q38`):
+//! - Direct-slice UTF-8 `GROUP BY` (`run_utf8_count_only`):
 //!   hashes `&data[s..e]` directly with zero `key_buf` copy + move-largest-bucket merge.
-//! - Two-stage flat `(u32, i64)` dedup (`run_utf8_distinct_i64` for `Q10, Q13`):
+//! - Two-stage flat `(u32, i64)` dedup (`run_utf8_distinct_i64`):
 //!   zero per-group `AHashSet` heap allocations; sorts `(phrase_id, val)` per bucket in L2.
-//! - Null-free `HashMap<u128, InlineNumAcc>` + move-largest merge (`Q30, Q31, Q32`).
-//! - Streaming fixed-key early-stop for unordered `GROUP BY ... LIMIT K` (`Q17`).
+//! - Null-free `HashMap<u128, InlineNumAcc>` + move-largest merge.
+//! - Streaming fixed-key early-stop for unordered `GROUP BY ... LIMIT K`.
 
 use std::{
     cmp::{Ordering, Reverse},
@@ -34,7 +34,9 @@ use serde_json::Value;
 
 use crate::{
     exec_v2::{
-        build_pruned_chunks, eval_conjuncts_on_granule,
+        build_pruned_chunks,
+        codes::{code_of_view, code_width, decode_codes, load_granules, CodeDict, ReadAs},
+        eval_conjuncts_on_granule,
         filter::{decode_col, pred_cost, split_conjuncts, Selection},
         plan::{
             AggItem, AggKind, GroupKeyExpr, GroupOrderSpec, GroupOutputItem, GroupOutputRef,
@@ -46,7 +48,7 @@ use crate::{
         index::{canonical_f64_bits, pg_f64_max, pg_f64_min, KeyValue},
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColType,
+        ColEncoding, ColType,
     },
     provider_v2::V2TableDesc,
 };
@@ -54,7 +56,7 @@ use crate::{
 pub(super) const NUM_BUCKETS: usize = 256;
 
 /// Zero-heap-allocation inline accumulator for `COUNT(*)` + up to 2 integer `SUM`/`AVG`
-/// aggregates (`Q30, Q31, Q32`). 32 bytes inline — 0 heap allocations per group!
+/// aggregates: 32 bytes inline, zero heap allocations per group.
 #[derive(Clone, Copy, Default)]
 pub(super) struct InlineNumAcc {
     pub(super) count: u32,
@@ -92,13 +94,13 @@ enum AggSlot {
     DistinctUtf8(AHashSet<Vec<u8>>),
 }
 
-struct GeneralAcc {
-    count_star: u64,
+pub(super) struct GeneralAcc {
+    pub(super) count_star: u64,
     slots: Vec<AggSlot>,
 }
 
 impl GeneralAcc {
-    fn new_typed(aggs: &[AggItem], col_types: &[ColType]) -> Self {
+    pub(super) fn new_typed(aggs: &[AggItem], col_types: &[ColType]) -> Self {
         let slots = aggs
             .iter()
             .map(|a| match a.kind {
@@ -141,7 +143,27 @@ impl GeneralAcc {
         }
     }
 
-    fn merge_from(&mut self, other: Self) {
+    /// Output value of aggregate `ai`.
+    pub(super) fn output(
+        &self,
+        ai: usize,
+        aggs: &[AggItem],
+        col_types: &[ColType],
+    ) -> Result<KeyValue, String> {
+        agg_slot_to_key_value(&self.slots[ai], &aggs[ai], col_types)
+    }
+
+    /// Distinct values seen by a `COUNT(DISTINCT)` slot `ai`, `None` for other slots.
+    pub(super) fn distinct_len(&self, ai: usize) -> Option<u64> {
+        match &self.slots[ai] {
+            AggSlot::DistinctI64(s) => Some(s.len() as u64),
+            AggSlot::DistinctF64(s) => Some(s.len() as u64),
+            AggSlot::DistinctUtf8(s) => Some(s.len() as u64),
+            _ => None,
+        }
+    }
+
+    pub(super) fn merge_from(&mut self, other: Self) {
         self.count_star += other.count_star;
         for (dst, src) in self.slots.iter_mut().zip(other.slots.into_iter()) {
             match (dst, src) {
@@ -278,7 +300,7 @@ impl<V> ArenaBucket<V> {
 }
 
 /// Zero-hash-table flat sequential scatter bucket for high-cardinality string keys
-/// (`Q05, Q14, Q16, Q18`): Pass 1 appends sequentially with automatic 1-element RLE
+/// Pass 1 appends sequentially with automatic 1-element RLE
 /// collapse (ZERO random hash probes or table resizes!); Pass 2 builds ONE pre-sized
 /// `ArenaBucket` per bucket.
 pub(crate) struct StrScatterBucket {
@@ -480,25 +502,7 @@ impl CompiledRegexpReplace {
     #[inline]
     pub(super) fn apply<'a>(&self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
-            Self::UrlHost => {
-                let rest = if let Some(r) = input.strip_prefix(b"http://") {
-                    r
-                } else if let Some(r) = input.strip_prefix(b"https://") {
-                    r
-                } else {
-                    return input;
-                };
-                let candidate = match rest.strip_prefix(b"www.") {
-                    Some(after) if !after.is_empty() && !after.starts_with(b"/") => after,
-                    _ => rest,
-                };
-                if let Some(slash) = memchr::memchr(b'/', candidate) {
-                    if slash > 0 {
-                        return &candidate[..slash];
-                    }
-                }
-                input
-            }
+            Self::UrlHost => url_host(input),
             Self::General { regex, repl } => match regex.replace(input, repl.as_slice()) {
                 std::borrow::Cow::Borrowed(b) => b,
                 std::borrow::Cow::Owned(v) => {
@@ -507,6 +511,28 @@ impl CompiledRegexpReplace {
                 }
             },
         }
+    }
+}
+
+/// `REGEXP_REPLACE(input, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` without a regex: the
+/// URL host (one leading `www.` stripped), or `input` unchanged when it is not such a URL.
+/// The result borrows from `input`.
+#[inline]
+pub(super) fn url_host(input: &[u8]) -> &[u8] {
+    let rest = if let Some(r) = input.strip_prefix(b"http://") {
+        r
+    } else if let Some(r) = input.strip_prefix(b"https://") {
+        r
+    } else {
+        return input;
+    };
+    let candidate = match rest.strip_prefix(b"www.") {
+        Some(after) if !after.is_empty() && !after.starts_with(b"/") => after,
+        _ => rest,
+    };
+    match memchr::memchr(b'/', candidate) {
+        Some(slash) if slash > 0 => &candidate[..slash],
+        _ => input,
     }
 }
 
@@ -744,7 +770,7 @@ fn decode_key_bytes(
 }
 
 #[inline]
-fn update_general_acc(
+pub(super) fn update_general_acc(
     acc: &mut GeneralAcc,
     aggs: &[AggItem],
     col_types: &[ColType],
@@ -984,7 +1010,7 @@ fn try_build_inline_num_plan(aggs: &[AggItem], col_types: &[ColType]) -> Option<
     Some(InlineNumPlan { num_slots, agg_map })
 }
 
-/// Detect single UTF-8 column (plus optional `ConstI64`, e.g. `Q12, Q33, Q34, Q36, Q37, Q38`).
+/// Detect single UTF-8 column (plus optional `ConstI64` keys).
 fn detect_single_utf8_key(group_keys: &[GroupKeyExpr], col_types: &[ColType]) -> Option<usize> {
     let mut found: Option<usize> = None;
     for gk in group_keys {
@@ -1002,7 +1028,7 @@ fn detect_single_utf8_key(group_keys: &[GroupKeyExpr], col_types: &[ColType]) ->
     found
 }
 
-/// Detect `GROUP BY single_utf8_col` with ONLY `COUNT(DISTINCT single_int_col)` (`Q10, Q13`).
+/// Detect `GROUP BY single_utf8_col` with ONLY `COUNT(DISTINCT single_int_col)`.
 fn detect_utf8_distinct_i64(
     group_keys: &[GroupKeyExpr],
     aggs: &[AggItem],
@@ -1033,6 +1059,110 @@ fn detect_utf8_distinct_i64(
     } else {
         None
     }
+}
+
+/// Output of a specialized `GROUP BY` strategy.
+enum SpecializedResult {
+    /// Candidate group rows; the caller orders, limits and serializes them.
+    Raw(Vec<Vec<KeyValue>>),
+    /// The exact final rows, already ordered and cut to `OFFSET .. OFFSET + LIMIT`.
+    Final(Vec<Vec<KeyValue>>),
+}
+
+/// Specialized top-K strategies, tried in strict cost order; `None` when none applies
+/// (the caller runs the general hash aggregation). Each strategy checks its own
+/// preconditions and declines without reading rows when they do not hold:
+///
+/// 1. [`run_header_count_topk`](super::dict_header::run_header_count_topk): `COUNT(*)`
+///    top-K on one dictionary key, unfiltered or `col <> ''`, from dictionary statistics
+///    alone (zero row reads).
+/// 2. [`run_small_dict_distinct`](super::small_dict_distinct::run_small_dict_distinct) /
+///    [`run_bitset_distinct`](super::bitset_distinct::run_bitset_distinct):
+///    `COUNT(DISTINCT)` per group over small dictionaries, with cache-resident bitsets.
+/// 3. [`run_near_unique_indexed_pair_topk`](super::near_unique::run_near_unique_indexed_pair_topk):
+///    `COUNT(*)` top-K on two integer keys of one part whose first key has a duplicate
+///    index; only granules holding repeated values are read.
+/// 4. [`run_heavy_topk`](super::heavy_topk::run_heavy_topk): one bounded pass that finds
+///    the heavy keys and aggregates only their rows.
+/// 5. [`run_single_part_code_keyed`](super::code_keyed::run_single_part_code_keyed):
+///    `ORDER BY COUNT(*) DESC LIMIT` over one part, hashing dictionary codes instead of
+///    values; yields the final rows.
+#[allow(clippy::too_many_arguments)]
+fn try_specialized_group_by(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    chunks: &[(usize, Vec<usize>)],
+    group_keys: &[GroupKeyExpr],
+    aggs: &[AggItem],
+    col_types: &[ColType],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    order_by: &[GroupOrderSpec],
+    limit: Option<usize>,
+    offset: usize,
+    topk_mode: BucketTopKMode,
+    count_only: bool,
+    pair_int_cols: Option<(usize, usize)>,
+    workers: usize,
+) -> Result<Option<SpecializedResult>, String> {
+    use SpecializedResult::{Final, Raw};
+
+    if let BucketTopKMode::CountDescLimit(k) = topk_mode {
+        if count_only {
+            if let Some(rows) = super::dict_header::run_header_count_topk(
+                desc, filter, group_keys, col_types, outputs, having, k, workers,
+            )? {
+                return Ok(Some(Raw(rows)));
+            }
+        }
+    }
+
+    if having.is_none() {
+        if let Some(plan) =
+            super::small_dict_distinct::detect_small_dict_distinct(group_keys, aggs, col_types)
+        {
+            if let Some(rows) = super::small_dict_distinct::run_small_dict_distinct(
+                desc, filter, chunks, &plan, col_types, outputs, workers,
+            )? {
+                return Ok(Some(Raw(rows)));
+            }
+        }
+    }
+    if let Some(rows) = super::bitset_distinct::run_bitset_distinct(
+        desc, filter, chunks, group_keys, aggs, col_types, outputs, having, order_by, limit,
+        offset, workers,
+    )? {
+        return Ok(Some(Raw(rows)));
+    }
+
+    // A nearly unique key with a duplicate index answers `COUNT(*)` top-K from its few
+    // repeated values; the heavy-key path below would scan on the other key instead.
+    if let (BucketTopKMode::CountDescLimit(k), Some((c0, c1))) = (topk_mode, pair_int_cols) {
+        if let Some(plan) = try_build_inline_num_plan(aggs, col_types) {
+            if let Some(rows) = super::near_unique::run_near_unique_indexed_pair_topk(
+                desc, filter, chunks, c0, c1, &plan, col_types, outputs, having, k, workers,
+            )? {
+                return Ok(Some(Raw(rows)));
+            }
+        }
+    }
+
+    if let Some(rows) = super::heavy_topk::run_heavy_topk(
+        desc, filter, chunks, group_keys, aggs, col_types, outputs, having, order_by, limit,
+        offset, workers,
+    )? {
+        return Ok(Some(Raw(rows)));
+    }
+
+    if let Some(l) = limit {
+        if let Some(rows) = super::code_keyed::run_single_part_code_keyed(
+            desc, filter, chunks, group_keys, aggs, col_types, outputs, having, order_by, l,
+            offset, workers,
+        )? {
+            return Ok(Some(Final(rows)));
+        }
+    }
+    Ok(None)
 }
 
 /// Main entrypoint for native two-level `GROUP BY` execution.
@@ -1111,7 +1241,7 @@ pub(crate) fn exec_group_by(
 
     let count_only = aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar));
     let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, limit, offset);
-    let chunks = build_pruned_chunks(&desc.parts, filter)?;
+    let chunks = build_pruned_chunks(&desc.parts, filter, workers)?;
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
     // Check specialized fast paths in priority order:
@@ -1175,7 +1305,38 @@ pub(crate) fn exec_group_by(
         None
     };
 
-    let mut final_rows: Vec<Vec<KeyValue>> = if let Some((col, is_trunc_min)) = single_int_col {
+    let specialized_rows = match try_specialized_group_by(
+        desc,
+        filter,
+        &chunks,
+        group_keys,
+        aggs,
+        &col_types,
+        outputs,
+        having,
+        order_by,
+        limit,
+        offset,
+        topk_mode,
+        count_only,
+        pair_int_cols,
+        workers,
+    )? {
+        Some(SpecializedResult::Final(rows)) => {
+            return serialize_output_rows(&rows, group_keys, aggs, outputs, &col_types);
+        }
+        Some(SpecializedResult::Raw(rows)) => Some(rows),
+        None => None,
+    };
+    let single_str_key = if count_only {
+        detect_single_utf8_key(group_keys, &col_types)
+    } else {
+        None
+    };
+
+    let mut final_rows: Vec<Vec<KeyValue>> = if let Some(rows) = specialized_rows {
+        rows
+    } else if let Some((col, is_trunc_min)) = single_int_col {
         if count_only {
             if let BucketTopKMode::CountDescLimit(k) = topk_mode {
                 if k <= 1024 {
@@ -1388,7 +1549,7 @@ pub(crate) fn exec_group_by(
             )?
         }
     } else if count_only {
-        if let Some(str_col) = detect_single_utf8_key(group_keys, &col_types) {
+        if let Some(str_col) = single_str_key {
             if let BucketTopKMode::CountDescLimit(k) = topk_mode {
                 if k <= 1024 {
                     super::group_by_fast::run_utf8_count_topk_radix(
@@ -1579,7 +1740,7 @@ pub(crate) fn exec_group_by(
     serialize_output_rows(&sliced, group_keys, aggs, outputs, &col_types)
 }
 
-/// FAST PATH: Direct-slice UTF-8 `GROUP BY` + `COUNT(*)` (`Q12, Q33, Q34, Q36, Q37, Q38`).
+/// Direct-slice UTF-8 `GROUP BY` + `COUNT(*)`.
 /// Hashes `&data[s..e]` directly with ZERO `key_buf` copy, uses compact `u32` counts,
 /// unified `PartCursorPool` (no double decompression), and move-largest-bucket merge!
 #[allow(clippy::too_many_arguments)]
@@ -1828,9 +1989,8 @@ fn run_utf8_count_only(
     Ok(all)
 }
 
-/// FAST PATH (Q10, Q13): Two-stage flat `(u32, i64)` dedup for
-/// `GROUP BY single_utf8_col` + `COUNT(DISTINCT single_int_col)` — ZERO per-group `AHashSet`s!
-/// Drops `Q13` from `5.59 s` -> `~0.3 s`!
+/// Two-stage flat `(u32, i64)` dedup for `GROUP BY single_utf8_col` +
+/// `COUNT(DISTINCT single_int_col)`, with zero per-group `AHashSet`s.
 #[allow(clippy::too_many_arguments)]
 fn run_utf8_distinct_i64(
     desc: &V2TableDesc,
@@ -1890,7 +2050,7 @@ fn run_utf8_distinct_i64(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
-    const Q13_BUCKETS: usize = 64;
+    const DISTINCT_BUCKETS: usize = 64;
     let thread_buckets: Vec<(Vec<ThreadDistinctScatter>, Vec<i64>, bool)> =
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
@@ -1898,7 +2058,7 @@ fn run_utf8_distinct_i64(
             let next_ref = &next_chunk;
             let hs = hasher_state.clone();
             {
-                let mut buckets: Vec<ThreadDistinctScatter> = (0..Q13_BUCKETS)
+                let mut buckets: Vec<ThreadDistinctScatter> = (0..DISTINCT_BUCKETS)
                     .map(|_| ThreadDistinctScatter::new())
                     .collect();
                 let mut null_vals: Vec<i64> = Vec::new();
@@ -1966,7 +2126,7 @@ fn run_utf8_distinct_i64(
                                 {
                                     if let Some(ec) = dict.empty_code() {
                                         for (r, c2) in codes_bytes.chunks_exact(2).enumerate() {
-                                            if u16::from_le_bytes([c2[0], c2[1]]) != ec {
+                                            if u16::from_le_bytes([c2[0], c2[1]]) != ec as u16 {
                                                 nonempty_rows.push(r as u16);
                                             }
                                         }
@@ -2088,7 +2248,7 @@ fn run_utf8_distinct_i64(
 
     let mut null_all: Vec<i64> = Vec::new();
     let mut has_null_key = false;
-    let mut per_bucket: Vec<Vec<ThreadDistinctScatter>> = (0..Q13_BUCKETS)
+    let mut per_bucket: Vec<Vec<ThreadDistinctScatter>> = (0..DISTINCT_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
         .collect();
     for (tb, mut nv, t_null) in thread_buckets {
@@ -2105,7 +2265,7 @@ fn run_utf8_distinct_i64(
         .map(|v| Mutex::new(Some(v)))
         .collect();
     let next_b = AtomicUsize::new(0);
-    let merge_workers = workers.min(Q13_BUCKETS);
+    let merge_workers = workers.min(DISTINCT_BUCKETS);
 
     let bucket_rows: Vec<Vec<Vec<KeyValue>>> =
         crate::exec_v2::pool::run_parallel(merge_workers, |_| {
@@ -2115,7 +2275,7 @@ fn run_utf8_distinct_i64(
                 let mut rows_out = Vec::new();
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if b >= Q13_BUCKETS {
+                    if b >= DISTINCT_BUCKETS {
                         break;
                     }
                     let tdss = slots_ref[b].lock().unwrap().take().unwrap_or_default();
@@ -2270,7 +2430,68 @@ fn run_utf8_distinct_i64(
     Ok(all)
 }
 
-/// FAST PATH (Q17): Exact streaming fixed-key counting for unordered `GROUP BY ... LIMIT K`
+/// Whether a non-`Col` key expression reads column `col`.
+fn derived_key_reads(col: usize, group_keys: &[GroupKeyExpr]) -> bool {
+    group_keys.iter().any(|gk| match gk {
+        GroupKeyExpr::Col(_) | GroupKeyExpr::ConstI64(_) => false,
+        GroupKeyExpr::ColAddConst { col: c, .. }
+        | GroupKeyExpr::ExtractMinute(c)
+        | GroupKeyExpr::DateTruncMinute(c)
+        | GroupKeyExpr::RegexpReplace { col: c, .. } => *c == col,
+        GroupKeyExpr::CaseWhenZero {
+            cond_cols,
+            then_col,
+            ..
+        } => *then_col == col || cond_cols.contains(&col),
+    })
+}
+
+/// Granules of `part` that may hold one of `seed_keys`: the intersection of the
+/// `codes_to_granule_mask` of every code-keyed column of `code_keys` that is non-NULL in
+/// every seed key. `None` when no such column has granule statistics.
+fn seed_code_mask(
+    part: &PartReader,
+    code_keys: &[(usize, CodeDict, usize)],
+    seed_keys: &[Vec<u8>],
+    group_keys: &[GroupKeyExpr],
+    key_types: &[ColType],
+) -> Result<Option<Vec<bool>>, String> {
+    let decoded: Vec<Vec<KeyValue>> = seed_keys
+        .iter()
+        .map(|k| decode_key_bytes(k, group_keys, key_types))
+        .collect::<Result<_, _>>()?;
+    let mut out: Option<Vec<bool>> = None;
+    for &(c, _, width) in code_keys {
+        let Some(ki) = group_keys
+            .iter()
+            .position(|gk| matches!(gk, GroupKeyExpr::Col(k) if *k == c))
+        else {
+            continue;
+        };
+        let codes: Option<Vec<u32>> = decoded
+            .iter()
+            .map(|kvs| match kvs[ki] {
+                KeyValue::I64(x) => Some(code_of_view(x, width)),
+                _ => None,
+            })
+            .collect();
+        let Some(mut codes) = codes else {
+            continue;
+        };
+        codes.sort_unstable();
+        codes.dedup();
+        let Some(mask) = part.codes_to_granule_mask(c, &codes)? else {
+            continue;
+        };
+        out = Some(match out {
+            None => mask,
+            Some(acc) => acc.iter().zip(&mask).map(|(&a, &b)| a && b).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// Unordered LIMIT fast path: exact streaming fixed-key counting for unordered `GROUP BY ... LIMIT K`
 /// with `HAVING IS NULL`. Collects the first `K` distinct keys, then counts ONLY those `K`
 /// keys across all remaining granules in a tiny L1-resident table!
 #[allow(clippy::too_many_arguments)]
@@ -2288,6 +2509,76 @@ fn run_arena_count_unordered_limit(
     workers: usize,
     hasher_state: &RandomState,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
+    // One part: dictionary-encoded keys (integer or string) are grouped by their codes (a
+    // code view whose `i64` is injective in the code, so key bytes stay unique), and only
+    // the output keys are resolved to values: no dictionary expansion in the scan.
+    let code_keys: Vec<(usize, CodeDict, usize)> = match desc.parts.as_slice() {
+        [part] => {
+            let mut v = Vec::new();
+            for gk in group_keys {
+                if let GroupKeyExpr::Col(c) = *gk {
+                    // A column that a derived key also reads (e.g. `ts` with
+                    // `extract(minute FROM ts)`) must stay as values: the derived key
+                    // would otherwise be computed from dictionary codes.
+                    if derived_key_reads(c, group_keys) {
+                        continue;
+                    }
+                    let enc = part.meta().columns[c].encoding;
+                    let dict = if let Some(d) = part.int_dict(c)? {
+                        Some(CodeDict::Int(d.clone()))
+                    } else if matches!(enc, ColEncoding::DictU16 | ColEncoding::DictU32) {
+                        part.dict(c)?.map(|d| CodeDict::Str(d.clone()))
+                    } else {
+                        None
+                    };
+                    if let (Some(w), Some(d)) = (code_width(enc), dict) {
+                        v.push((c, d, w));
+                    }
+                }
+            }
+            v
+        }
+        _ => Vec::new(),
+    };
+    let reads: Vec<(usize, ReadAs)> = needed_cols
+        .iter()
+        .map(|&c| {
+            let how = if code_keys.iter().any(|&(k, ..)| k == c) {
+                ReadAs::Codes
+            } else {
+                ReadAs::Values
+            };
+            (c, how)
+        })
+        .collect();
+    // Key encoding types: a code-keyed column is encoded as its integer code view.
+    let mut key_types = col_types.to_vec();
+    for &(c, ..) in &code_keys {
+        key_types[c] = ColType::I64;
+    }
+    let key_types = key_types.as_slice();
+    // Dictionary code of key `ki` of an encoded key, `None` when NULL.
+    let key_code = |kvs: &[KeyValue], ki: usize, width: usize| match kvs[ki] {
+        KeyValue::I64(x) => Some(code_of_view(x, width)),
+        _ => None,
+    };
+    // Key values of an encoded key, with code views resolved through their dictionaries.
+    let resolve = |key: &[u8]| -> Result<Vec<KeyValue>, String> {
+        let mut kvs = decode_key_bytes(key, group_keys, key_types)?;
+        for (ki, gk) in group_keys.iter().enumerate() {
+            let GroupKeyExpr::Col(c) = *gk else {
+                continue;
+            };
+            let Some((_, dict, width)) = code_keys.iter().find(|&&(k, ..)| k == c) else {
+                continue;
+            };
+            if let Some(code) = key_code(&kvs, ki, *width) {
+                kvs[ki] = dict.key_value(code, col_types[c])?;
+            }
+        }
+        Ok(kvs)
+    };
+
     // Phase 1: Collect up to `k` distinct keys from the leading granules (usually 1 granule = < 1 ms!).
     let mut seed_keys: Vec<Vec<u8>> = Vec::with_capacity(k);
     let mut seed_set: AHashSet<Vec<u8>> = AHashSet::with_capacity(k);
@@ -2312,12 +2603,18 @@ fn run_arena_count_unordered_limit(
             if sel.is_empty() {
                 continue;
             }
-            let decoded =
-                seed_pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+            let decoded = load_granules(
+                part,
+                &mut seed_pool.cursors,
+                &reads,
+                g,
+                g_rows,
+                num_schema_cols,
+            )?;
             let mut try_add = |r: usize| -> Result<bool, String> {
                 encode_key_row(
                     group_keys,
-                    col_types,
+                    key_types,
                     &decoded,
                     regexes,
                     r,
@@ -2357,6 +2654,11 @@ fn run_arena_count_unordered_limit(
         return Ok(Vec::new());
     }
 
+    let seed_vals: Vec<Vec<KeyValue>> = seed_keys
+        .iter()
+        .map(|k| resolve(k))
+        .collect::<Result<_, _>>()?;
+
     // Extract per-int-column exact target value sets from the `<= k` seed keys so we can
     // prune granules via `.mm` zone maps before Phase 2!
     let mut int_pruners: Vec<(usize, Vec<i64>)> = Vec::new();
@@ -2368,8 +2670,7 @@ fn run_arena_count_unordered_limit(
             ) {
                 let mut vals: Vec<i64> = Vec::with_capacity(seed_keys.len());
                 let mut ok = true;
-                for sk in &seed_keys {
-                    let decoded_k = decode_key_bytes(sk, group_keys, col_types)?;
+                for decoded_k in &seed_vals {
                     match decoded_k.get(ki) {
                         Some(&KeyValue::I16(x)) => vals.push(x as i64),
                         Some(&KeyValue::I32(x)) | Some(&KeyValue::Date32(x)) => vals.push(x as i64),
@@ -2389,7 +2690,7 @@ fn run_arena_count_unordered_limit(
         }
     }
 
-    let pruned_chunks: Vec<(usize, Vec<usize>)> = if int_pruners.is_empty() {
+    let mut pruned_chunks: Vec<(usize, Vec<usize>)> = if int_pruners.is_empty() {
         chunks.to_vec()
     } else {
         let mut kept = Vec::with_capacity(chunks.len());
@@ -2424,6 +2725,17 @@ fn run_arena_count_unordered_limit(
         kept
     };
 
+    // Dictionary pruning: only granules that hold one of the seed codes of every
+    // code-keyed column can hold a seed key (the mask is a superset of those granules).
+    if let [part] = desc.parts.as_slice() {
+        if let Some(mask) = seed_code_mask(part, &code_keys, &seed_keys, group_keys, key_types)? {
+            pruned_chunks = super::heavy_topk::mask_chunks(&pruned_chunks, &mask);
+        }
+    }
+
+    #[cfg(test)]
+    unordered_limit_tests::PHASE2_GRANULES
+        .with(|n| n.set(pruned_chunks.iter().map(|(_, g)| g.len()).sum()));
     // Build an immutable L1-resident lookup table of the `<= k` fixed keys.
     let mut fixed_map: HashMap<Vec<u8>, usize, RandomState> =
         HashMap::with_capacity_and_hasher(seed_keys.len(), hasher_state.clone());
@@ -2433,13 +2745,27 @@ fn run_arena_count_unordered_limit(
 
     // Phase 2: All 16 threads count exact occurrences of ONLY those `<= k` keys (0 allocations!).
     // Late-materialize heavy string columns: pre-filter each granule against the first integer
-    // pruner (e.g., the <= 10 target UserIDs in Q17), skipping 99.5%+ of granules without ever
+    // pruner (e.g. the <= 10 target keys of a small LIMIT), skipping 99.5%+ of granules without ever
     // decoding `SearchPhrase` or calling `encode_key_row`!
     let lead_int_pruner: Option<(usize, &[i64])> = if needed_cols.len() > 1 {
         int_pruners.first().map(|(c, v)| (*c, v.as_slice()))
     } else {
         None
     };
+    // The lead pruner's seed codes when its column is grouped by codes.
+    let lead_codes: Option<Vec<u32>> = lead_int_pruner.and_then(|(pcol, _)| {
+        let ki = group_keys
+            .iter()
+            .position(|gk| matches!(gk, GroupKeyExpr::Col(c) if *c == pcol))?;
+        let &(_, _, width) = code_keys.iter().find(|&&(k, ..)| k == pcol)?;
+        let mut codes: Vec<u32> = seed_keys
+            .iter()
+            .filter_map(|k| key_code(&decode_key_bytes(k, group_keys, key_types).ok()?, ki, width))
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        Some(codes)
+    });
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(pruned_chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -2496,7 +2822,21 @@ fn run_arena_count_unordered_limit(
                         if sel.is_empty() {
                             continue;
                         }
-                        if let Some((pcol, pvals)) = lead_int_pruner {
+                        if let (Some((pcol, _)), Some(pcodes)) = (lead_int_pruner, &lead_codes) {
+                            let gc = decode_codes(part, &mut pool.cursors, pcol, g, g_rows)?;
+                            let in_sel = match &sel {
+                                Selection::Rows(rs) => Some(rs.as_slice()),
+                                _ => None,
+                            };
+                            matched_rows.clear();
+                            gc.filter(in_sel, &mut matched_rows, |c| {
+                                pcodes.binary_search(&c).is_ok()
+                            });
+                            if matched_rows.is_empty() {
+                                continue;
+                            }
+                            sel = Selection::Rows(matched_rows.clone());
+                        } else if let Some((pcol, pvals)) = lead_int_pruner {
                             let iraw = crate::exec_v2::filter::decode_col(
                                 part,
                                 &mut pool.cursors,
@@ -2541,12 +2881,18 @@ fn run_arena_count_unordered_limit(
                             }
                             sel = Selection::Rows(matched_rows.clone());
                         }
-                        let decoded =
-                            pool.load_and_decode(part, needed_cols, g, g_rows, num_schema_cols)?;
+                        let decoded = load_granules(
+                            part,
+                            &mut pool.cursors,
+                            &reads,
+                            g,
+                            g_rows,
+                            num_schema_cols,
+                        )?;
                         let mut step = |r: usize| -> Result<(), String> {
                             encode_key_row(
                                 group_keys,
-                                col_types,
+                                key_types,
                                 &decoded,
                                 regexes,
                                 r,
@@ -2598,8 +2944,7 @@ fn run_arena_count_unordered_limit(
     }
 
     let mut rows = Vec::with_capacity(num_fixed);
-    for (i, key) in seed_keys.iter().enumerate() {
-        let kvs = decode_key_bytes(key, group_keys, col_types)?;
+    for (i, kvs) in seed_vals.iter().enumerate() {
         rows.push(
             outputs
                 .iter()
@@ -2613,7 +2958,11 @@ fn run_arena_count_unordered_limit(
     Ok(rows)
 }
 
-fn cmp_output_rows(a: &[KeyValue], b: &[KeyValue], order_by: &[GroupOrderSpec]) -> Ordering {
+pub(super) fn cmp_output_rows(
+    a: &[KeyValue],
+    b: &[KeyValue],
+    order_by: &[GroupOrderSpec],
+) -> Ordering {
     for spec in order_by {
         let ka = &a[spec.output_idx];
         let kb = &b[spec.output_idx];
@@ -2686,7 +3035,7 @@ pub(super) fn i64_to_typed_kv(v: Option<i64>, col_type: ColType, add: i64) -> Ke
     }
 }
 
-/// Fast Path 1A: Single fixed-width integer key + `COUNT(*)` only (`Q07, Q15, Q35, Q42`).
+/// Fast Path 1A: Single fixed-width integer key + `COUNT(*)` only.
 #[allow(clippy::too_many_arguments)]
 fn run_i64_count_only(
     desc: &V2TableDesc,
@@ -2708,7 +3057,7 @@ fn run_i64_count_only(
             _ => None,
         })
         .collect();
-    // Ultra-fast direct-array path for I16 keys (e.g. Q07 `GROUP BY AdvEngineID`):
+    // Ultra-fast direct-array path for I16 keys (e.g. `GROUP BY` a small-domain `i16` column):
     // 0 HashMaps, 0 hashing, and fuses `col <> val` directly in a tight 2-byte slice loop!
     if col_types[col] == ColType::I16 && !is_trunc_min {
         let fused_neq: Option<i16> = match filter {
@@ -3197,7 +3546,7 @@ pub(super) fn build_i64_output_row(
         .collect()
 }
 
-/// Fast Path 1B: Single fixed-width integer key + general aggs (`Q08, Q09, Q27`).
+/// Fast Path 1B: Single fixed-width integer key + general aggs.
 #[allow(clippy::too_many_arguments)]
 fn run_i64_general(
     desc: &V2TableDesc,
@@ -3442,7 +3791,7 @@ fn run_i64_general(
     Ok(all)
 }
 
-/// Fast Path 2A: Two fixed-width integer keys packed into `u128` + `COUNT(*)` only (`Q40, Q41`).
+/// Fast Path 2A: Two fixed-width integer keys packed into `u128` + `COUNT(*)` only.
 #[allow(clippy::too_many_arguments)]
 fn run_u128_count_only(
     desc: &V2TableDesc,
@@ -3645,7 +3994,7 @@ fn run_u128_count_only(
 }
 
 /// Fast Path 2B (ZERO-HEAP-ALLOCATION + NULL-FREE `u128`): Two fixed-width integer keys
-/// + `InlineNumAcc` (32 bytes inline!) for `Q30, Q31, Q32`.
+/// + `InlineNumAcc` (32 bytes inline!).
 /// Uses compact `u128` key (16 bytes instead of 24 bytes!) when both key columns have no nulls!
 #[allow(clippy::too_many_arguments)]
 fn run_u128_inline_num(
@@ -3911,7 +4260,7 @@ fn run_u128_inline_num(
     Ok(bucket_rows.into_iter().flatten().collect())
 }
 
-/// Ultra-compact null-free `HashMap<u128, InlineNumAcc>` path (`Q30, Q31, Q32`):
+/// Ultra-compact null-free `HashMap<u128, InlineNumAcc>` path:
 /// 16-byte key + 32-byte inline value = 48 bytes/entry, move-largest merge, top-K extraction!
 #[allow(clippy::too_many_arguments)]
 fn run_u128_inline_num_not_null(
@@ -4386,7 +4735,7 @@ fn run_u128_general(
 }
 
 /// Arena-backed 256-bucket `COUNT(*)`-only hash aggregation for composite keys
-/// (`Q14, Q16, Q18, Q39`), using compact `u32` counts + unified `PartCursorPool` + move-largest merge.
+///, using compact `u32` counts + unified `PartCursorPool` + move-largest merge.
 #[allow(clippy::too_many_arguments)]
 fn run_arena_count_only(
     desc: &V2TableDesc,
@@ -4642,7 +4991,7 @@ fn run_arena_count_only(
 }
 
 /// Arena-backed 256-bucket general hash aggregation for string & composite keys
-/// (`Q11, Q21, Q22, Q28`), with unified `PartCursorPool` + move-largest merge.
+///, with unified `PartCursorPool` + move-largest merge.
 #[allow(clippy::too_many_arguments)]
 fn run_arena_general(
     desc: &V2TableDesc,
@@ -5211,5 +5560,353 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unordered_limit_tests {
+    use std::{
+        cell::Cell,
+        collections::{HashMap, HashSet},
+    };
+
+    use crate::{
+        exec_v2::test_util::{Col, Rng, TestTable},
+        format_v2::ColEncoding,
+    };
+
+    thread_local! {
+        /// Granules left for the counting pass of the last unordered LIMIT run on this thread.
+        pub(super) static PHASE2_GRANULES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `GROUP BY int_dict_key, str_key LIMIT k` (no `ORDER BY`): any `k` groups, each with
+    /// its exact count, keys resolved from codes back to values.
+    #[test]
+    fn code_keys_resolve_to_exact_groups() {
+        let mut rng = Rng(9);
+        // Over 65,536 distinct `u` values, each repeated: a `u32`-code integer dictionary.
+        let n = 280_000usize;
+        let u: Vec<i64> = (0..n)
+            .map(|_| rng.below(70_000) as i64 * 1_000_003 - 9_000_000_000)
+            .collect();
+        let r: Vec<i32> = (0..n).map(|_| rng.below(500) as i32 - 250).collect();
+        let p: Vec<String> = (0..n)
+            .map(|_| match rng.below(4) {
+                0 => String::new(),
+                _ => format!("p{}", rng.below(30)),
+            })
+            .collect();
+        let t = TestTable::new(
+            &["u", "r", "p"],
+            vec![vec![
+                Col::I64(u.clone()),
+                Col::I32(r.clone()),
+                Col::Str(p.clone()),
+            ]],
+        );
+        assert_eq!(t.encoding(0, 0), ColEncoding::IntDictU32);
+        assert_eq!(t.encoding(0, 1), ColEncoding::IntDictU16);
+        let mut by_up: HashMap<(i64, String), u64> = HashMap::new();
+        let mut by_rp: HashMap<(i64, String), u64> = HashMap::new();
+        let mut by_rp_ne: HashMap<(i64, String), u64> = HashMap::new();
+        for i in 0..n {
+            *by_up.entry((u[i], p[i].clone())).or_default() += 1;
+            *by_rp.entry((r[i] as i64, p[i].clone())).or_default() += 1;
+            if !p[i].is_empty() {
+                *by_rp_ne.entry((r[i] as i64, p[i].clone())).or_default() += 1;
+            }
+        }
+        let check = |sql: &str, col: &str, want: &HashMap<(i64, String), u64>, k: usize| {
+            for workers in [1, 4] {
+                let got = t.run(sql, workers);
+                assert_eq!(got.len(), k.min(want.len()), "{sql}");
+                let mut seen = HashSet::new();
+                for row in &got {
+                    let key = (
+                        row[col].as_i64().unwrap(),
+                        row["p"].as_str().unwrap().to_string(),
+                    );
+                    assert_eq!(want.get(&key).copied(), row["c"].as_u64(), "{key:?}");
+                    assert!(seen.insert(key));
+                }
+            }
+        };
+        check(
+            "SELECT u, p, COUNT(*) AS c FROM t GROUP BY u, p LIMIT 10",
+            "u",
+            &by_up,
+            10,
+        );
+        check(
+            "SELECT r, p, COUNT(*) AS c FROM t GROUP BY r, p LIMIT 25",
+            "r",
+            &by_rp,
+            25,
+        );
+        check(
+            "SELECT p, r, COUNT(*) AS c FROM t WHERE p <> '' GROUP BY p, r LIMIT 7",
+            "r",
+            &by_rp_ne,
+            7,
+        );
+    }
+
+    /// `GROUP BY ts, extract(minute FROM ts) LIMIT k` and `GROUP BY h, CASE WHEN h = 0 ..`
+    /// on integer-dictionary columns: the derived keys must see values, not codes.
+    #[test]
+    fn arena_unordered_limit_derived_keys_on_int_dict_cols() {
+        use std::collections::HashMap;
+
+        use ahash::RandomState;
+
+        use crate::{
+            exec_v2::test_util::{kv_i64, Col, Rng, TestTable},
+            format_v2::index::KeyValue,
+        };
+
+        let mut rng = Rng(77);
+        let n = 30_000usize;
+        let (mut ts, mut h, mut url) = (vec![], vec![], vec![]);
+        for _ in 0..n {
+            let u = rng.below(300) as i64;
+            ts.push(1_600_000_000_000_000 + u * 7_777_777_777);
+            let v = rng.below(40) as i64;
+            h.push((v - 3).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64));
+            url.push(format!("http://site/{}", rng.below(5)));
+        }
+        let t = TestTable::new(
+            &["ts", "h", "url"],
+            vec![vec![
+                Col::Ts(ts.clone()),
+                Col::I64(h.clone()),
+                Col::Str(url.clone()),
+            ]],
+        );
+        assert!(
+            t.desc.parts[0].int_dict(0).unwrap().is_some(),
+            "ts is IntDict"
+        );
+        assert!(
+            t.desc.parts[0].int_dict(1).unwrap().is_some(),
+            "h is IntDict"
+        );
+        let minute = |x: i64| x.div_euclid(60_000_000).rem_euclid(60);
+        let num = kv_i64;
+        let mut by_ts: HashMap<i64, i64> = HashMap::new();
+        let mut by_case: HashMap<(i64, String), i64> = HashMap::new();
+        for i in 0..n {
+            *by_ts.entry(ts[i]).or_default() += 1;
+            let s = if h[i] == 0 {
+                url[i].clone()
+            } else {
+                "x".into()
+            };
+            *by_case.entry((h[i], s)).or_default() += 1;
+        }
+        let direct = |sql: &str| {
+            let q = t.group_by(sql);
+            let mut needed: Vec<usize> = (0..3).collect();
+            needed.retain(|&c| sql.contains(["ts", "h", "url"][c]));
+            super::run_arena_count_unordered_limit(
+                &t.desc,
+                None,
+                &q.chunks,
+                &q.group_keys,
+                &(0..q.group_keys.len()).map(|_| None).collect::<Vec<_>>(),
+                &needed,
+                3,
+                &t.col_types(),
+                &q.outputs,
+                10,
+                4,
+                &RandomState::with_seeds(1, 2, 3, 4),
+            )
+            .unwrap()
+        };
+
+        let sql = "SELECT ts, extract(minute FROM ts) AS m, COUNT(*) AS c FROM t \
+                   GROUP BY ts, m LIMIT 10";
+        let rows = direct(sql);
+        assert_eq!(rows.len(), 10);
+        for r in &rows {
+            let (x, m, c) = (num(&r[0]), num(&r[1]), num(&r[2]));
+            assert_eq!(m, minute(x), "minute of {x}");
+            assert_eq!(Some(&c), by_ts.get(&x), "count of {x}");
+        }
+        for r in t.run(sql, 4) {
+            let m = r["m"].as_f64().unwrap() as i64;
+            // Timestamps may render as text; then only the minute range is checked.
+            if let Some(x) = r["ts"].as_i64() {
+                assert_eq!(m, minute(x));
+            }
+            assert!((0..60).contains(&m));
+        }
+
+        let sql = "SELECT h, CASE WHEN h = 0 THEN url ELSE 'x' END AS s, COUNT(*) AS c \
+                   FROM t GROUP BY h, s LIMIT 10";
+        let rows = direct(sql);
+        assert_eq!(rows.len(), 10);
+        for r in &rows {
+            let KeyValue::Utf8(s) = &r[1] else {
+                panic!("case key: {:?}", r[1]);
+            };
+            let key = (num(&r[0]), s.clone());
+            assert_eq!(by_case.get(&key), Some(&num(&r[2])), "{key:?}");
+        }
+        let got = t.run(sql, 4);
+        assert_eq!(got.len(), 10);
+        for r in got {
+            let key = (
+                r["h"].as_i64().unwrap(),
+                r["s"].as_str().unwrap().to_string(),
+            );
+            assert_eq!(by_case.get(&key).copied(), r["c"].as_i64(), "{key:?}");
+        }
+    }
+
+    /// Unordered `GROUP BY ... LIMIT k` keyed by string and integer dictionary codes
+    /// (`u16` and `u32` codes, NULL keys): exact counts, and granules without a seed code
+    /// are pruned before the counting pass.
+    #[test]
+    fn arena_unordered_limit_dict_code_keys_and_granule_pruning() {
+        use std::collections::HashMap;
+
+        use ahash::RandomState;
+
+        use crate::{
+            exec_v2::test_util::{kv_i64, Col, TestTable},
+            format_v2::{index::KeyValue, ColEncoding, GRANULE_ROWS},
+        };
+
+        let g = GRANULE_ROWS;
+        let n = 20 * g;
+        let (mut s, mut s2, mut d, mut w) = (vec![], vec![], vec![], vec![]);
+        for r in 0..n {
+            let early = r < 2 * g;
+            s.push(if early && r % 11 == 0 {
+                None
+            } else if early {
+                Some(format!("a{}", r % 5))
+            } else {
+                Some(format!("b{}", r % 7))
+            });
+            // Over 4,096 distinct values: a blocked dictionary with granule spans.
+            s2.push(if early {
+                format!("x{}", r % 3)
+            } else {
+                format!("y{:06}", r % 5_000)
+            });
+            // The early `d` values come back in granules 4 and 5 (with other `s2`).
+            d.push(if early || (4 * g..6 * g).contains(&r) {
+                (r % 4) as i64 * 1_000_003
+            } else {
+                10_000_000 + (r % 9) as i64 * 77
+            });
+            // 65,536 distinct values (over the `u16` code range), 2 or 3 rows each.
+            w.push(format!("w{:012}", r * 2 / 5));
+        }
+        let t = TestTable::new(
+            &["s", "s2", "d", "w"],
+            vec![vec![
+                Col::StrN(s.clone()),
+                Col::Str(s2.clone()),
+                Col::I64(d.clone()),
+                Col::Str(w.clone()),
+            ]],
+        );
+        assert_eq!(t.encoding(0, 0), ColEncoding::DictU16);
+        assert_eq!(t.encoding(0, 1), ColEncoding::DictU16);
+        assert_eq!(t.encoding(0, 2), ColEncoding::IntDictU16);
+        assert_eq!(t.encoding(0, 3), ColEncoding::DictU32);
+
+        let text = |v: &KeyValue| match v {
+            KeyValue::Utf8(x) => Some(x.clone()),
+            KeyValue::Null => None,
+            o => panic!("not a string: {o:?}"),
+        };
+        let int = kv_i64;
+        // Runs `sql` with `needed` columns; returns the rows and the granules counted.
+        let direct = |sql: &str, needed: &[usize], k: usize| {
+            let q = t.group_by(sql);
+            let rows = super::run_arena_count_unordered_limit(
+                &t.desc,
+                None,
+                &q.chunks,
+                &q.group_keys,
+                &(0..q.group_keys.len()).map(|_| None).collect::<Vec<_>>(),
+                needed,
+                4,
+                &t.col_types(),
+                &q.outputs,
+                k,
+                4,
+                &RandomState::with_seeds(1, 2, 3, 4),
+            )
+            .unwrap();
+            (rows, PHASE2_GRANULES.with(Cell::get))
+        };
+
+        // NULL string keys: `s` is not used for pruning, `d` keeps granules 0, 1, 4, 5.
+        let mut want: HashMap<(Option<String>, i64), i64> = HashMap::new();
+        for r in 0..n {
+            *want.entry((s[r].clone(), d[r])).or_default() += 1;
+        }
+        let (rows, kept) = direct(
+            "SELECT s, d, COUNT(*) AS c FROM t GROUP BY s, d LIMIT 10",
+            &[0, 2],
+            10,
+        );
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().any(|r| r[0] == KeyValue::Null), "a NULL key");
+        for r in &rows {
+            let key = (text(&r[0]), int(&r[1]));
+            assert_eq!(want.get(&key), Some(&int(&r[2])), "{key:?}");
+        }
+        assert_eq!(kept, 4, "granules 0, 1, 4, 5");
+
+        // Two code-keyed columns: the masks intersect to granules 0 and 1.
+        let mut want: HashMap<(String, i64), i64> = HashMap::new();
+        for r in 0..n {
+            *want.entry((s2[r].clone(), d[r])).or_default() += 1;
+        }
+        let (rows, kept) = direct(
+            "SELECT s2, d, COUNT(*) AS c FROM t GROUP BY s2, d LIMIT 7",
+            &[1, 2],
+            7,
+        );
+        assert_eq!(rows.len(), 7);
+        for r in &rows {
+            let key = (text(&r[0]).unwrap(), int(&r[1]));
+            assert_eq!(want.get(&key), Some(&int(&r[2])), "{key:?}");
+        }
+        assert_eq!(kept, 2);
+
+        // `u32` string codes: the first keys live in granule 0 only.
+        let (rows, kept) = direct("SELECT w, COUNT(*) AS c FROM t GROUP BY w LIMIT 5", &[3], 5);
+        assert_eq!(rows.len(), 5);
+        for r in &rows {
+            let v = text(&r[0]).unwrap();
+            let x = v[1..].parse::<usize>().unwrap();
+            assert!(x < g * 2 / 5, "{v}");
+            let want = (0..n).filter(|r| r * 2 / 5 == x).count() as i64;
+            assert_eq!(int(&r[1]), want, "{v}");
+        }
+        assert_eq!(kept, 1);
+
+        // Every `s` group (the NULL group included) through the full executor.
+        let mut want: HashMap<Option<String>, u64> = HashMap::new();
+        for v in &s {
+            *want.entry(v.clone()).or_default() += 1;
+        }
+        let sql = "SELECT s, COUNT(*) AS c FROM t GROUP BY s LIMIT 20";
+        for workers in [1, 4] {
+            let got = t.run(sql, workers);
+            assert_eq!(got.len(), want.len(), "{sql}");
+            for r in got {
+                let key = r["s"].as_str().map(str::to_string);
+                assert_eq!(want.get(&key).copied(), r["c"].as_u64(), "{key:?}");
+            }
+        }
     }
 }

@@ -110,41 +110,264 @@ fn referenced_names(sql: &str) -> Result<Vec<String>> {
     Ok(names.into_iter().collect())
 }
 
-fn lookup_v2_table(
-    target_name: &str,
-) -> Result<Option<(i64, String, u64, Vec<String>, Option<String>, Vec<String>)>> {
+/// Clause keywords that may follow the table reference of a simple single-table query.
+const TAIL_CLAUSES: &[&str] = &[
+    "where", "group", "having", "order", "limit", "offset", "fetch",
+];
+
+/// Words that make a query too complex for [`fast_single_table_name`] wherever they appear.
+const COMPLEX_WORDS: &[&str] = &[
+    "with",
+    "join",
+    "union",
+    "intersect",
+    "except",
+    "into",
+    "lateral",
+    "only",
+    "values",
+    "table",
+    "rows",
+    "window",
+    "tablesample",
+    "natural",
+    "cross",
+    "on",
+    "using",
+];
+
+#[derive(Debug, PartialEq)]
+enum Tok<'a> {
+    Word(&'a str),
+    Punct(u8),
+    /// A string literal, number, positional parameter or operator.
+    Other,
+}
+
+/// Tokens of `sql`, or `None` on anything the scanner does not model exactly: comments,
+/// quoted identifiers, prefixed string literals, unterminated literals, non-ASCII text
+/// outside string literals, and a positional parameter or number run into a following
+/// identifier character (PostgreSQL and the parser split those differently).
+fn scan_tokens(sql: &str) -> Option<Vec<Tok<'_>>> {
+    let b = sql.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0c => i += 1,
+            b'\'' => {
+                // A prefix (`E'..'`, `U&'..'`, `B'..'`) changes the escaping rules.
+                if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'&') {
+                    return None;
+                }
+                i += 1;
+                loop {
+                    match b.get(i)? {
+                        b'\'' if b.get(i + 1) == Some(&b'\'') => i += 2,
+                        b'\'' => break,
+                        _ => i += 1,
+                    }
+                }
+                i += 1;
+                toks.push(Tok::Other);
+            }
+            b'$' => {
+                if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                    while b.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                    // `$1x$ .. $1x$` is a dollar-quoted string to PostgreSQL.
+                    if b.get(i)
+                        .is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_' || *x == b'$')
+                    {
+                        return None;
+                    }
+                } else {
+                    // Dollar-quoted string: `$tag$ .. $tag$`.
+                    let tag_end = i + 1 + b[i + 1..].iter().position(|&x| x == b'$')?;
+                    let tag = &b[i..=tag_end];
+                    if !tag[1..tag.len() - 1]
+                        .iter()
+                        .all(|x| x.is_ascii_alphanumeric() || *x == b'_')
+                    {
+                        return None;
+                    }
+                    let body = tag_end + 1;
+                    let close = b[body..].windows(tag.len()).position(|w| w == tag)?;
+                    i = body + close + tag.len();
+                }
+                toks.push(Tok::Other);
+            }
+            b'"' => return None,
+            b'-' if b.get(i + 1) == Some(&b'-') => return None,
+            b'/' if b.get(i + 1) == Some(&b'*') => return None,
+            _ if c.is_ascii_alphabetic() || c == b'_' => {
+                let st = i;
+                while b
+                    .get(i)
+                    .is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || *x == b'$')
+                {
+                    i += 1;
+                }
+                toks.push(Tok::Word(&sql[st..i]));
+            }
+            _ if c.is_ascii_digit() => {
+                let digits = |i: &mut usize| {
+                    while b.get(*i).is_some_and(u8::is_ascii_digit) {
+                        *i += 1;
+                    }
+                };
+                digits(&mut i);
+                if b.get(i) == Some(&b'.') {
+                    i += 1;
+                    digits(&mut i);
+                }
+                if matches!(b.get(i), Some(b'e' | b'E')) {
+                    let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+                    if b.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+                        i += 1 + sign;
+                        digits(&mut i);
+                    }
+                }
+                // `1union` is two tokens to PostgreSQL but not to the parser.
+                if b.get(i)
+                    .is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_' || *x == b'.')
+                {
+                    return None;
+                }
+                toks.push(Tok::Other);
+            }
+            b'(' | b')' | b',' | b';' | b'.' => {
+                toks.push(Tok::Punct(c));
+                i += 1;
+            }
+            _ if c.is_ascii() => {
+                toks.push(Tok::Other);
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(toks)
+}
+
+/// The table of a simple single-statement `SELECT .. FROM <table> [[AS] alias] ..` query,
+/// lowercased, without building an AST. `None` (the caller then parses the query) on any
+/// construct it does not model: CTEs, subqueries, joins, set operations, comments,
+/// quoted or schema-qualified names, table functions or several statements.
+fn fast_single_table_name(sql: &str) -> Option<String> {
+    let toks = scan_tokens(sql)?;
+    let word = |t: Option<&Tok<'_>>| match t {
+        Some(Tok::Word(w)) => Some(w.to_ascii_lowercase()),
+        _ => None,
+    };
+    if word(toks.first())? != "select" {
+        return None;
+    }
+    // Statement end: a trailing `;` only.
+    let end = match toks.iter().position(|t| *t == Tok::Punct(b';')) {
+        Some(p) if p + 1 == toks.len() => p,
+        Some(_) => return None,
+        None => toks.len(),
+    };
+    let toks = &toks[..end];
+    let mut depth = 0usize;
+    let mut from = None;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Punct(b'(') => depth += 1,
+            Tok::Punct(b')') => depth = depth.checked_sub(1)?,
+            Tok::Word(w) => {
+                let w = w.to_ascii_lowercase();
+                if (i > 0 && w == "select") || COMPLEX_WORDS.contains(&w.as_str()) {
+                    return None;
+                }
+                if w == "from" && depth == 0 {
+                    // `IS [NOT] DISTINCT FROM` is an operator, not a FROM clause.
+                    if from.is_some()
+                        || i > 0 && word(toks.get(i - 1)).as_deref() == Some("distinct")
+                    {
+                        return None;
+                    }
+                    from = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let from = from?;
+    let is_name =
+        |w: &str| !TAIL_CLAUSES.contains(&w) && !matches!(w, "as" | "from" | "select") && w != "by";
+    let table = word(toks.get(from + 1)).filter(|w| is_name(w))?;
+    let mut next = from + 2;
+    // Optional alias, with or without `AS`.
+    match word(toks.get(next)) {
+        Some(w) if w == "as" => {
+            word(toks.get(next + 1)).filter(|w| is_name(w))?;
+            next += 2;
+        }
+        Some(w) if is_name(&w) => next += 1,
+        _ => {}
+    }
+    match toks.get(next) {
+        None => Some(table),
+        Some(Tok::Word(w)) if TAIL_CLAUSES.contains(&w.to_ascii_lowercase().as_str()) => {
+            Some(table)
+        }
+        _ => None,
+    }
+}
+
+/// Catalog row of a Format v2 table: `(id, name, part paths)`.
+fn lookup_v2_table(target_name: &str) -> Result<Option<(i64, String, Vec<String>)>> {
     Spi::connect(|client| {
-        let rows = client.select(
-            "SELECT t.id, t.name, t.row_count, t.sort_keys, t.source_schema::text,
+        let mut rows = client.select(
+            "SELECT t.id, t.name,
                     ARRAY(SELECT p.rel_path FROM lamina.parts p WHERE p.table_id = t.id ORDER BY p.part_id)
              FROM lamina.tables t
              WHERE t.name = $1 AND t.format_version = 2",
             None,
             &[target_name.into()],
         )?;
-        for row in rows {
+        if let Some(row) = rows.next() {
             let id = row.get::<i64>(1)?.ok_or("missing v2 table id")?;
             let name = row.get::<String>(2)?.ok_or("missing v2 table name")?;
-            let row_count = row.get::<i64>(3)?.unwrap_or(0).max(0) as u64;
-            let sort_keys = row.get::<Vec<String>>(4)?.unwrap_or_default();
-            let source_schema = row.get::<String>(5)?;
-            let rel_paths = row.get::<Vec<String>>(6)?.unwrap_or_default();
-            return Ok(Some((
-                id,
-                name,
-                row_count,
-                sort_keys,
-                source_schema,
-                rel_paths,
-            )));
+            let rel_paths = row.get::<Vec<String>>(3)?.unwrap_or_default();
+            return Ok(Some((id, name, rel_paths)));
         }
         Ok(None)
     })
 }
 
+/// Metadata the in-process fallback needs: `(row_count, sort_keys, source_schema)`.
+fn lookup_v2_table_fallback_meta(table_id: i64) -> Result<(u64, Vec<String>, Option<String>)> {
+    Spi::connect(|client| {
+        let mut rows = client.select(
+            "SELECT t.row_count, t.sort_keys, t.source_schema::text
+             FROM lamina.tables t
+             WHERE t.id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        let row = rows.next().ok_or("v2 table vanished from the catalog")?;
+        let row_count = row.get::<i64>(1)?.unwrap_or(0).max(0) as u64;
+        let sort_keys = row.get::<Vec<String>>(2)?.unwrap_or_default();
+        let source_schema = row.get::<String>(3)?;
+        Ok((row_count, sort_keys, source_schema))
+    })
+}
+
 pub(crate) fn query(sql: &str) -> Result<Output> {
     let started = Instant::now();
-    let names = referenced_names(sql)?;
+    let names = match fast_single_table_name(sql) {
+        Some(name) => vec![name],
+        None => referenced_names(sql)?,
+    };
     if names.len() != 1 {
         return Err(format!(
             "native v2 engine requires a single table reference, found {}",
@@ -152,9 +375,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         )
         .into());
     }
-    let Some((table_id, table_name, row_count, sort_key_names, source_schema_str, rel_paths)) =
-        lookup_v2_table(&names[0])?
-    else {
+    let Some((table_id, table_name, rel_paths)) = lookup_v2_table(&names[0])? else {
         return Err(format!("lamina v2 table '{}' not found", names[0]).into());
     };
     let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -182,13 +403,14 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
     }
 
     // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or empty table).
+    let (row_count, sort_key_names, source_schema_str) = lookup_v2_table_fallback_meta(table_id)?;
     let mut parts = Vec::with_capacity(rel_paths.len());
     for rel in &rel_paths {
         let dir = crate::native_store::resolve_part_dir(rel)?;
         parts.push(Arc::new(PartReader::open(&dir)?));
     }
     let (schema, sort_keys) = if let Some(first) = parts.first() {
-        (first.meta().arrow_schema(), first.meta().sort_keys.clone())
+        (first.arrow_schema(), first.meta().sort_keys.clone())
     } else {
         let raw_json = source_schema_str.ok_or("missing source_schema on empty v2 table")?;
         let val: Value = serde_json::from_str(&raw_json)?;
@@ -212,6 +434,8 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
     let Some(rows) = exec_v2::try_execute_native(sql, &desc, workers)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
     else {
+        // The fast table scan does not validate the SQL: report a parse error first.
+        referenced_names(sql)?;
         return Err("query shape is not yet supported by the native v2 executor".into());
     };
     Ok(Output {
@@ -220,4 +444,150 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         catalog_ms,
         exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fast_single_table_name, referenced_names};
+
+    /// The fast scan agrees with the parser on `sql`.
+    fn agrees(sql: &str, table: &str) {
+        assert_eq!(fast_single_table_name(sql).as_deref(), Some(table), "{sql}");
+        assert_eq!(
+            referenced_names(sql).unwrap(),
+            vec![table.to_string()],
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn simple_queries_match_the_parser() {
+        for sql in [
+            "SELECT COUNT(*) FROM events",
+            "select count(*) from Events;",
+            "SELECT COUNT(*) FROM events ;  ",
+            "SELECT a, b FROM events WHERE a <> 0 GROUP BY a, b ORDER BY a DESC LIMIT 10",
+            "SELECT a FROM events h WHERE h.a = 1",
+            "SELECT h.a FROM events AS h ORDER BY h.a",
+            "SELECT a FROM events LIMIT 10 OFFSET 5",
+            "SELECT a FROM events HAVING COUNT(*) > 1",
+            "SELECT extract(minute FROM ts) AS m FROM events GROUP BY m",
+            "SELECT substring(u FROM 1 FOR 3) FROM events",
+            "SELECT a FROM events WHERE s = 'x FROM y JOIN z UNION SELECT 1'",
+            "SELECT a FROM events WHERE s = 'it''s; -- not a comment /* nor this */'",
+            "SELECT a FROM events WHERE s = $$ FROM other, \"q\" $$",
+            "SELECT a FROM events WHERE s = $tag$ ) ( ; $tag$",
+            "SELECT a::text, COUNT(DISTINCT b) FROM events WHERE c IN (1, 2, 3)",
+            "SELECT a FROM events WHERE x LIKE '%google%' AND y >= DATE '2013-07-01'",
+            "SELECT a, 1.5e3 FROM events WHERE b = -1",
+        ] {
+            let table = fast_single_table_name(sql).unwrap_or_else(|| panic!("{sql}"));
+            agrees(sql, &table);
+            assert_eq!(table, "events", "{sql}");
+        }
+    }
+
+    #[test]
+    fn complex_queries_fall_back_to_the_parser() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "WITH c AS (SELECT a FROM events) SELECT a FROM c",
+                &["c", "events"],
+            ),
+            (
+                "SELECT a FROM events h JOIN other o ON h.a = o.a",
+                &["events", "other"],
+            ),
+            ("SELECT a FROM events, other", &["events", "other"]),
+            ("SELECT a FROM (SELECT a FROM events) s", &["events"]),
+            (
+                "SELECT a FROM events WHERE a IN (SELECT a FROM other)",
+                &["events"],
+            ),
+            ("SELECT (SELECT 1) FROM events", &["events"]),
+            ("SELECT a FROM \"Events\"", &["events"]),
+            ("SELECT a FROM public.events", &["events"]),
+            (
+                "SELECT a FROM events UNION SELECT a FROM other",
+                &["events", "other"],
+            ),
+            (
+                "SELECT a FROM events INTERSECT SELECT a FROM other",
+                &["events", "other"],
+            ),
+            (
+                "SELECT a FROM events EXCEPT SELECT a FROM other",
+                &["events", "other"],
+            ),
+            ("SELECT a FROM events -- trailing comment", &["events"]),
+            ("SELECT a /* c */ FROM events", &["events"]),
+            (
+                "SELECT a FROM generate_series(1, 3) g",
+                &["generate_series"],
+            ),
+            ("SELECT 1", &[]),
+            (
+                "SELECT a FROM events WHERE s = E'x\\' FROM other'",
+                &["events"],
+            ),
+        ];
+        for &(sql, tables) in cases {
+            assert_eq!(fast_single_table_name(sql), None, "{sql}");
+            let want: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
+            assert_eq!(referenced_names(sql).unwrap(), want, "{sql}");
+        }
+        // Several statements: the parser rejects them, the fast scan declines.
+        for sql in [
+            "SELECT a FROM events; SELECT b FROM other",
+            "SELECT a FROM events; DROP TABLE events",
+        ] {
+            assert_eq!(fast_single_table_name(sql), None, "{sql}");
+            assert!(referenced_names(sql).is_err(), "{sql}");
+        }
+        // Shapes the parser may reject or read differently: the fast scan declines.
+        for sql in [
+            "SELECT a FROM ONLY events",
+            "SELECT a FROM events FETCH FIRST 3 ROWS ONLY",
+            "SELECT a FROM events AS h(x)",
+            "SELECT a FROM events TABLESAMPLE SYSTEM (10)",
+            "SELECT a FROM events WINDOW w AS (PARTITION BY a)",
+            "SELECT a INTO copy FROM events",
+            "SELECT a FROM events WHERE s = 'unterminated",
+            "SELECT a FROM events WHERE s = $x$ unterminated",
+            "SELECT a FROM events WHERE (a = 1",
+            "SELECT a FROM events WHERE s = 'caf\u{e9}' AND t = caf\u{e9}",
+            "SELECT a FROM events FROM other",
+            "SELECT a FROM",
+            "SELECT a FROM WHERE",
+            "INSERT INTO events SELECT a FROM other",
+            "SELECT 1 IS DISTINCT FROM NULL",
+            "SELECT true IS NOT DISTINCT FROM false",
+            "SELECT 1 IS NOT DISTINCT FROM NULL WHERE true",
+            "SELECT a FROM events WHERE b IS DISTINCT FROM 1",
+            "SELECT $1x$ FROM decoy WHERE ( $1x$ FROM events WHERE b = $1x$ ) $1x$",
+            "SELECT a FROM events WHERE b = $1_",
+            "SELECT 1union SELECT 2 FROM events",
+            "SELECT 1_000 FROM events",
+            "SELECT 1.5x FROM events",
+            "SELECT 1e3e FROM events",
+        ] {
+            assert_eq!(fast_single_table_name(sql), None, "{sql}");
+        }
+    }
+
+    /// Numbers and positional parameters the scan still accepts.
+    #[test]
+    fn numbers_and_parameters_scan() {
+        for sql in [
+            "SELECT a FROM events WHERE b = $1",
+            "SELECT a FROM events WHERE b = $12 AND c = $3",
+            "SELECT 1.5, 2., 3e10, 4E+2, 5e-3 FROM events",
+        ] {
+            assert_eq!(
+                fast_single_table_name(sql).as_deref(),
+                Some("events"),
+                "{sql}"
+            );
+        }
+    }
 }

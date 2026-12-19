@@ -4,11 +4,26 @@
 //! `8,192`-row granules without DataFusion, Tokio, or Arrow batch overhead,
 //! falling back seamlessly to DataFusion for unsupported SQL.
 
+mod bitset_distinct;
+mod code_keyed;
+pub(crate) mod codes;
+mod dict_fast;
+mod dict_header;
 pub(crate) mod filter;
+pub(crate) mod flat_map;
 pub(crate) mod group_by;
 mod group_by_fast;
+mod heavy_host;
+mod heavy_topk;
+#[cfg(test)]
+mod ldk3_tests;
+mod near_unique;
 pub(crate) mod plan;
 pub(crate) mod pool;
+mod scan;
+mod small_dict_distinct;
+#[cfg(test)]
+mod test_util;
 
 use std::{
     cmp::Ordering,
@@ -19,13 +34,13 @@ use std::{
     },
 };
 
-use ahash::{AHashSet, RandomState};
+use ahash::RandomState;
 use arrow::{
     array::{
         Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array,
         Int64Array, StringArray, TimestampMicrosecondArray,
     },
-    datatypes::{DataType, Field, Schema, TimeUnit},
+    datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
 use serde_json::Value;
@@ -36,9 +51,7 @@ use crate::{
             decode_col, eval_pred_on_granule, pred_cost, prune_granules_native, split_conjuncts,
             Selection,
         },
-        plan::{
-            try_lower_sql, AggItem, AggKind, NativePlan, NativePlanKind, NativePred, OrderKeySpec,
-        },
+        plan::{try_lower_sql, AggItem, AggKind, NativePlanKind, NativePred, OrderKeySpec},
     },
     format_v2::{
         index::{canonical_f64_bits, pg_f64_cmp, pg_f64_max, pg_f64_min, ColumnZoneMaps, KeyValue},
@@ -50,6 +63,9 @@ use crate::{
 };
 
 const MAX_RESULT_ROWS: usize = 10_000;
+/// Most output rows of one granule resolved by integer-dictionary point lookups (more
+/// expand the granule once).
+const POINT_LOOKUP_MAX_ROWS: usize = 64;
 const GRANULE_CHUNK: usize = 16;
 const DISTINCT_BUCKETS: usize = 256;
 
@@ -61,10 +77,25 @@ pub(crate) fn try_execute_native(
     desc: &V2TableDesc,
     workers: usize,
 ) -> Result<Option<Vec<Value>>, String> {
-    let Some(plan) = try_lower_sql(sql, &desc.name, &desc.schema) else {
+    let Some(mut plan) = try_lower_sql(sql, &desc.name, &desc.schema) else {
         return Ok(None);
     };
-    let workers = workers.max(1).min(32);
+    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    // A bounded ordered scan visits few granules: `LIKE` then resolves only their rows'
+    // dictionary entries instead of prebuilding masks over every dictionary, unless a
+    // token index answers without reading the dictionary.
+    let bounded_ordered_scan = matches!(
+        &plan.kind,
+        NativePlanKind::ScanSelect { order_by, limit: Some(l), offset, .. }
+            if !order_by.is_empty() && l.saturating_add(*offset) <= 1024
+    );
+    if let Some(f) = plan.filter.as_mut() {
+        if bounded_ordered_scan {
+            filter::attach_token_like_masks(f, &desc.parts, workers)?;
+        } else {
+            filter::attach_dict_like_masks(f, &desc.parts, workers)?;
+        }
+    }
     let rows = match &plan.kind {
         NativePlanKind::UngroupedAgg { aggs } => {
             exec_ungrouped_agg(desc, plan.filter.as_ref(), aggs, workers)?
@@ -149,24 +180,39 @@ fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     Ok(rows)
 }
 
+/// Radix bucket of a `COUNT(DISTINCT)` value (independent of the flat sets' slot hash).
 #[inline]
 fn hash_u64_bucket(v: i64) -> usize {
-    ((v as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 56) as usize
+    flat_map::radix_256(v as u64)
 }
 
 /// Build list of `(part_idx, granule_chunk)` work units after PK + zone-map pruning.
+///
+/// Chunks hold up to `GRANULE_CHUNK` granules, shrinking when few granules survive pruning so
+/// every worker still gets ~4 work units (selective queries don't starve threads).
 fn build_pruned_chunks(
     parts: &[Arc<PartReader>],
     filter: Option<&NativePred>,
+    workers: usize,
 ) -> Result<Vec<(usize, Vec<usize>)>, String> {
-    let mut chunks = Vec::new();
-    for (p_idx, part) in parts.iter().enumerate() {
-        let granules = prune_granules_native(part, filter)?;
-        for ch in granules.chunks(GRANULE_CHUNK) {
+    let pruned: Vec<Vec<usize>> = parts
+        .iter()
+        .map(|part| prune_granules_native(part, filter))
+        .collect::<Result<_, _>>()?;
+    let total: usize = pruned.iter().map(Vec::len).sum();
+    let chunk_size = adaptive_chunk_size(total, workers);
+    let mut chunks = Vec::with_capacity(total.div_ceil(chunk_size) + parts.len());
+    for (p_idx, granules) in pruned.iter().enumerate() {
+        for ch in granules.chunks(chunk_size) {
             chunks.push((p_idx, ch.to_vec()));
         }
     }
     Ok(chunks)
+}
+
+#[inline]
+fn adaptive_chunk_size(total_granules: usize, workers: usize) -> usize {
+    (total_granules / (workers.max(1) * 4)).clamp(1, GRANULE_CHUNK)
 }
 
 /// Evaluate ordered conjuncts on a single granule.
@@ -177,7 +223,18 @@ fn eval_conjuncts_on_granule(
     rows: usize,
     ordered_preds: &[&NativePred],
 ) -> Result<Selection, String> {
-    let mut sel = Selection::All;
+    eval_conjuncts_from(part, cursors, g, rows, ordered_preds, Selection::All)
+}
+
+/// Evaluate ordered conjuncts on the rows `sel` of a single granule.
+fn eval_conjuncts_from(
+    part: &PartReader,
+    cursors: &mut BTreeMap<usize, RawBlockCursor>,
+    g: usize,
+    rows: usize,
+    ordered_preds: &[&NativePred],
+    mut sel: Selection,
+) -> Result<Selection, String> {
     for p in ordered_preds {
         sel = eval_pred_on_granule(part, cursors, g, rows, p, sel)?;
         if sel.is_empty() {
@@ -298,7 +355,7 @@ fn exec_ungrouped_agg(
         .collect::<Result<Vec<_>, _>>()?;
 
     // 0-data-read metadata fast path when unfiltered and only COUNT(*)/COUNT(col)/MIN/MAX/SUM/AVG
-    // on fixed-width columns (answers Q00, Q02, Q03, Q06 in < 1 ms from `.mm` zone maps!).
+    // on fixed-width columns (answered in < 1 ms from `.mm` zone maps).
     if filter.is_none()
         && aggs.iter().all(|a| match a.kind {
             AggKind::CountStar | AggKind::CountNull => true,
@@ -362,6 +419,44 @@ fn exec_ungrouped_agg(
         return build_agg_result_json(aggs, &col_types, total_rows, &col_states, &BTreeMap::new());
     }
 
+    // `COUNT(*)` under predicates on one dictionary column: summed from `LDK3` per-code
+    // row counts (no row scan).
+    if let Some(f) = filter {
+        if !aggs.is_empty() && aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar)) {
+            if let Some(n) = dict_fast::count_star_from_code_counts(desc, f, workers)? {
+                return build_agg_result_json(
+                    aggs,
+                    &col_types,
+                    n,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                );
+            }
+        }
+    }
+
+    // Unfiltered `COUNT(DISTINCT col)` on sorted string or integer dictionaries: answered
+    // from the dictionaries alone (no row scan).
+    if let ([agg], None) = (aggs, filter) {
+        if let AggKind::CountDistinct(c) = agg.kind {
+            let from_dicts = if col_types[c] == ColType::Utf8 {
+                dict_fast::count_distinct_dict(desc, c, workers)?
+            } else {
+                dict_header::count_distinct_int_dict(desc, c, workers)?
+            };
+            if let Some(n) = from_dicts {
+                let total_rows: u64 = desc.parts.iter().map(|p| p.meta().row_count).sum();
+                return build_agg_result_json(
+                    aggs,
+                    &col_types,
+                    total_rows,
+                    &BTreeMap::new(),
+                    &BTreeMap::from([(c, n)]),
+                );
+            }
+        }
+    }
+
     // Collect unique columns needed for standard aggs vs COUNT(DISTINCT).
     let mut agg_cols: BTreeSet<usize> = BTreeSet::new();
     let mut distinct_cols: BTreeSet<usize> = BTreeSet::new();
@@ -385,7 +480,7 @@ fn exec_ungrouped_agg(
     let agg_col_list: Vec<usize> = agg_cols.into_iter().collect();
     let distinct_col_list: Vec<usize> = distinct_cols.into_iter().collect();
 
-    let chunks = build_pruned_chunks(&desc.parts, filter)?;
+    let chunks = build_pruned_chunks(&desc.parts, filter, workers)?;
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
     struct ThreadAgg {
@@ -605,32 +700,13 @@ fn exec_ungrouped_agg(
                 let nb_ref = &next_b;
                 {
                     let mut sum = 0u64;
-                    let mut all: Vec<u64> = Vec::new();
                     loop {
                         let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
                         if b >= DISTINCT_BUCKETS {
                             break;
                         }
                         let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                        let total: usize = vecs.iter().map(|v| v.len()).sum();
-                        if total == 0 {
-                            continue;
-                        }
-                        all.clear();
-                        all.reserve(total);
-                        for v in vecs {
-                            all.extend_from_slice(&v);
-                        }
-                        all.sort_unstable();
-                        let mut prev = all[0];
-                        let mut uniq = 1u64;
-                        for &x in &all[1..] {
-                            if x != prev {
-                                uniq += 1;
-                                prev = x;
-                            }
-                        }
-                        sum += uniq;
+                        flat_map::for_each_marking_first(&vecs, |_, first| sum += u64::from(first));
                     }
                     sum
                 }
@@ -660,32 +736,13 @@ fn exec_ungrouped_agg(
                 let nb_ref = &next_b;
                 {
                     let mut sum = 0u64;
-                    let mut all: Vec<i64> = Vec::new();
                     loop {
                         let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
                         if b >= DISTINCT_BUCKETS {
                             break;
                         }
                         let vecs = slots_ref[b].lock().unwrap().take().unwrap_or_default();
-                        let total: usize = vecs.iter().map(|v| v.len()).sum();
-                        if total == 0 {
-                            continue;
-                        }
-                        all.clear();
-                        all.reserve(total);
-                        for v in vecs {
-                            all.extend_from_slice(&v);
-                        }
-                        all.sort_unstable();
-                        let mut prev = all[0];
-                        let mut uniq = 1u64;
-                        for &x in &all[1..] {
-                            if x != prev {
-                                uniq += 1;
-                                prev = x;
-                            }
-                        }
-                        sum += uniq;
+                        flat_map::for_each_marking_first(&vecs, |_, first| sum += u64::from(first));
                     }
                     sum
                 }
@@ -720,7 +777,9 @@ fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut
                 Selection::None => {}
             }
         }
-        RawGranule::Utf8Plain { .. } | RawGranule::Utf8Dict { .. } => {
+        RawGranule::Utf8Plain { .. }
+        | RawGranule::Utf8Dict { .. }
+        | RawGranule::Utf8Dict32 { .. } => {
             let mut step = |r: usize| {
                 if let Some(b) = raw.get_str_bytes(r) {
                     st.count += 1;
@@ -1118,6 +1177,35 @@ struct TopKCandidate {
     row_in_granule: u16,
 }
 
+/// Order of two values of one `ORDER BY` key (`Less`: `a` comes first).
+fn cmp_order_key(a: &KeyValue, b: &KeyValue, spec: &OrderKeySpec) -> Ordering {
+    match (a, b) {
+        (KeyValue::Null, KeyValue::Null) => Ordering::Equal,
+        (KeyValue::Null, _) => {
+            if spec.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (_, KeyValue::Null) => {
+            if spec.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        _ => {
+            let base = a.cmp_asc_nulls_last(b);
+            if spec.descending {
+                base.reverse()
+            } else {
+                base
+            }
+        }
+    }
+}
+
 impl TopKCandidate {
     fn cmp_order(&self, other: &Self) -> Ordering {
         for ((a, b), spec) in self
@@ -1126,31 +1214,7 @@ impl TopKCandidate {
             .zip(other.keys.iter())
             .zip(self.specs.iter())
         {
-            let ord = match (a, b) {
-                (KeyValue::Null, KeyValue::Null) => Ordering::Equal,
-                (KeyValue::Null, _) => {
-                    if spec.nulls_first {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (_, KeyValue::Null) => {
-                    if spec.nulls_first {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                _ => {
-                    let base = a.cmp_asc_nulls_last(b);
-                    if spec.descending {
-                        base.reverse()
-                    } else {
-                        base
-                    }
-                }
-            };
+            let ord = cmp_order_key(a, b, spec);
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -1192,7 +1256,9 @@ fn extract_key_value(raw: &RawGranule<'_>, row: usize) -> KeyValue {
         RawGranule::I64 { .. } => KeyValue::I64(raw.get_i64(row).unwrap()),
         RawGranule::TsMicro { .. } => KeyValue::TsMicro(raw.get_i64(row).unwrap()),
         RawGranule::F64 { .. } => KeyValue::F64(raw.get_f64(row).unwrap()),
-        RawGranule::Utf8Plain { .. } | RawGranule::Utf8Dict { .. } => {
+        RawGranule::Utf8Plain { .. }
+        | RawGranule::Utf8Dict { .. }
+        | RawGranule::Utf8Dict32 { .. } => {
             let b = raw.get_str_bytes(row).unwrap();
             // SAFETY: UTF-8 validated at ingest time.
             let s = unsafe { std::str::from_utf8_unchecked(b) };
@@ -1201,7 +1267,7 @@ fn extract_key_value(raw: &RawGranule<'_>, row: usize) -> KeyValue {
     }
 }
 
-fn filter_excludes_empty_str(filter: Option<&NativePred>, col: usize) -> bool {
+pub(super) fn filter_excludes_empty_str(filter: Option<&NativePred>, col: usize) -> bool {
     let Some(f) = filter else {
         return false;
     };
@@ -1323,7 +1389,12 @@ fn row_strictly_worse_than_cutoff(
         return spec0.nulls_first;
     }
     match (raw0, worst_key0) {
-        (RawGranule::Utf8Plain { .. } | RawGranule::Utf8Dict { .. }, KeyValue::Utf8(w)) => {
+        (
+            RawGranule::Utf8Plain { .. }
+            | RawGranule::Utf8Dict { .. }
+            | RawGranule::Utf8Dict32 { .. },
+            KeyValue::Utf8(w),
+        ) => {
             let b = raw0.get_str_bytes(row).unwrap();
             let wb = w.as_bytes();
             if spec0.descending {
@@ -1388,8 +1459,20 @@ fn exec_scan_select(
     if limit == Some(0) {
         return Ok(Vec::new());
     }
+    // `SELECT col WHERE col = const`: counted from dictionary statistics, no row reads.
+    if let Some(rows) =
+        dict_header::scan_eq_from_code_counts(desc, filter, projections, order_by, limit, offset)?
+    {
+        return Ok(rows);
+    }
+    // `SELECT col [WHERE col <> ''] ORDER BY col LIMIT n`: walked from sorted dictionaries.
+    if let Some(rows) =
+        dict_header::scan_order_by_dict(desc, filter, projections, order_by, limit, offset)?
+    {
+        return Ok(rows);
+    }
 
-    let raw_chunks = build_pruned_chunks(&desc.parts, filter)?;
+    let raw_chunks = build_pruned_chunks(&desc.parts, filter, workers)?;
     let use_zm_topk = limit.is_some() && !order_by.is_empty() && cap_k <= 1024;
     let exclude_empty_order0 = order_by
         .first()
@@ -1493,249 +1576,340 @@ fn exec_scan_select(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let global_cutoff: Mutex<Option<KeyValue>> = Mutex::new(None);
+    // With a cutoff on a fixed-width first order key, rows that cannot beat it are dropped
+    // before an expensive (string) predicate runs.
+    let cutoff_first_type = order0_type.is_some_and(|ct| ct.is_fixed_width() && ct != ColType::F64);
 
-    let thread_winners: Vec<Vec<TopKCandidate>> =
-        crate::exec_v2::pool::run_parallel(thread_count, |_| {
-            let parts = &desc.parts;
-            let chunks_ref = &chunks;
-            let next_ref = &next_chunk;
-            let specs_ref = specs_arc.clone();
-            let err_ref = &first_err;
-            let cutoff_ref = &global_cutoff;
+    // Scan chunks taken from `next_chunk` until none remain or `max_chunks` were taken;
+    // returns the kept candidates.
+    let scan = |max_chunks: usize| -> Vec<TopKCandidate> {
+        let parts = &desc.parts;
+        let chunks_ref = &chunks;
+        let next_ref = &next_chunk;
+        let specs_ref = specs_arc.clone();
+        let err_ref = &first_err;
+        let cutoff_ref = &global_cutoff;
 
-            {
-                let mut heap: BinaryHeap<TopKCandidate> =
-                    BinaryHeap::with_capacity(cap_k.min(1024));
-                let mut plain_rows: Vec<TopKCandidate> = Vec::new();
-                let mut cur_part_idx: Option<usize> = None;
-                let mut cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
-                let mut ordered_preds: Vec<&NativePred> = Vec::new();
-                let mut local_cutoff: Option<KeyValue> = None;
+        let mut heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(cap_k.min(1024));
+        let mut plain_rows: Vec<TopKCandidate> = Vec::new();
+        let mut cur_part_idx: Option<usize> = None;
+        let mut cursors: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
+        // The first order key's cursor, so its granule stays decoded while predicates run.
+        let mut cursors0: BTreeMap<usize, RawBlockCursor> = BTreeMap::new();
+        let mut ordered_preds: Vec<&NativePred> = Vec::new();
+        let mut expensive_preds = false;
+        let mut local_cutoff: Option<KeyValue> = None;
+        let mut taken = 0usize;
 
-                loop {
-                    if err_ref.lock().unwrap().is_some() {
-                        break;
+        loop {
+            if taken >= max_chunks || err_ref.lock().unwrap().is_some() {
+                break;
+            }
+            if specs_ref.is_empty() && plain_rows.len() >= cap_k {
+                break;
+            }
+            let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
+            if idx >= chunks_ref.len() {
+                break;
+            }
+            taken += 1;
+            let (p_idx, ref granules) = chunks_ref[idx];
+            let part = &parts[p_idx];
+
+            // Refresh local_cutoff from global_cutoff once per chunk.
+            if use_zm_topk {
+                if let Ok(g) = cutoff_ref.try_lock() {
+                    if let Some(ref gk) = *g {
+                        let should_update = match &local_cutoff {
+                            None => true,
+                            Some(lk) => cutoff_is_tighter(gk, lk, &specs_ref[0]),
+                        };
+                        if should_update {
+                            local_cutoff = Some(gk.clone());
+                        }
                     }
-                    if specs_ref.is_empty() && plain_rows.len() >= cap_k {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
-                    if idx >= chunks_ref.len() {
-                        break;
-                    }
-                    let (p_idx, ref granules) = chunks_ref[idx];
-                    let part = &parts[p_idx];
+                }
+            }
 
-                    // Refresh local_cutoff from global_cutoff once per chunk.
+            if cur_part_idx != Some(p_idx) {
+                cursors.clear();
+                cursors0.clear();
+                cur_part_idx = Some(p_idx);
+                ordered_preds.clear();
+                if let Some(f) = filter {
+                    split_conjuncts(f, &mut ordered_preds);
+                    ordered_preds.sort_by_key(|p| pred_cost(p, part));
+                }
+                // Anything past fixed-width tests (dictionary code tests, masked or raw
+                // `LIKE`) costs more than the cutoff check on the decoded first order key.
+                expensive_preds = ordered_preds.iter().any(|p| pred_cost(p, part) >= 2);
+            }
+
+            let res = (|| -> Result<(), String> {
+                for &g in granules {
                     if use_zm_topk {
-                        if let Ok(g) = cutoff_ref.try_lock() {
-                            if let Some(ref gk) = *g {
-                                let should_update = match &local_cutoff {
-                                    None => true,
-                                    Some(lk) => cutoff_is_tighter(gk, lk, &specs_ref[0]),
-                                };
-                                if should_update {
-                                    local_cutoff = Some(gk.clone());
-                                }
-                            }
-                        }
-                    }
-
-                    if cur_part_idx != Some(p_idx) {
-                        cursors.clear();
-                        cur_part_idx = Some(p_idx);
-                        ordered_preds.clear();
-                        if let Some(f) = filter {
-                            split_conjuncts(f, &mut ordered_preds);
-                            ordered_preds.sort_by_key(|p| pred_cost(p, part));
-                        }
-                    }
-
-                    let res = (|| -> Result<(), String> {
-                        for &g in granules {
-                            if use_zm_topk {
-                                if let (Some(ref cut), Some(ct)) = (&local_cutoff, order0_type) {
-                                    if can_prune_topk_granule(
-                                        part,
-                                        g,
-                                        &specs_ref[0],
-                                        ct,
-                                        cut,
-                                        exclude_empty_order0,
-                                    ) {
-                                        continue;
-                                    }
-                                }
-                            }
-                            let g_rows = part.meta().granule_row_count(g);
-                            let sel = if ordered_preds.is_empty() {
-                                Selection::All
-                            } else {
-                                eval_conjuncts_on_granule(
-                                    part,
-                                    &mut cursors,
-                                    g,
-                                    g_rows,
-                                    &ordered_preds,
-                                )?
-                            };
-                            if sel.is_empty() {
+                        if let (Some(ref cut), Some(ct)) = (&local_cutoff, order0_type) {
+                            if can_prune_topk_granule(
+                                part,
+                                g,
+                                &specs_ref[0],
+                                ct,
+                                cut,
+                                exclude_empty_order0,
+                            ) {
                                 continue;
                             }
-                            if specs_ref.is_empty() {
-                                match sel {
-                                    Selection::All => {
-                                        for r in 0..g_rows {
-                                            plain_rows.push(TopKCandidate {
-                                                keys: Vec::new(),
-                                                specs: specs_ref.clone(),
-                                                part_idx: p_idx,
-                                                granule_idx: g,
-                                                row_in_granule: r as u16,
-                                            });
-                                            if plain_rows.len() >= cap_k {
-                                                return Ok(());
-                                            }
-                                        }
+                        }
+                    }
+                    let g_rows = part.meta().granule_row_count(g);
+                    if specs_ref.is_empty() {
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
+                                part,
+                                &mut cursors,
+                                g,
+                                g_rows,
+                                &ordered_preds,
+                            )?
+                        };
+                        match sel {
+                            Selection::All => {
+                                for r in 0..g_rows {
+                                    plain_rows.push(TopKCandidate {
+                                        keys: Vec::new(),
+                                        specs: specs_ref.clone(),
+                                        part_idx: p_idx,
+                                        granule_idx: g,
+                                        row_in_granule: r as u16,
+                                    });
+                                    if plain_rows.len() >= cap_k {
+                                        return Ok(());
                                     }
-                                    Selection::Rows(rs) => {
-                                        for r in rs {
-                                            plain_rows.push(TopKCandidate {
-                                                keys: Vec::new(),
-                                                specs: specs_ref.clone(),
-                                                part_idx: p_idx,
-                                                granule_idx: g,
-                                                row_in_granule: r,
-                                            });
-                                            if plain_rows.len() >= cap_k {
-                                                return Ok(());
-                                            }
-                                        }
-                                    }
-                                    Selection::None => {}
                                 }
-                            } else {
-                                // Late materialization with zero-allocation pre-filtering on order_by[0]!
-                                let spec0 = &specs_ref[0];
-                                let raw0 = decode_col(part, &mut cursors, spec0.col, g, g_rows)?;
-                                let mut surviving_rows: Vec<u16> = Vec::new();
-                                let mut check_row = |r: u16| {
-                                    if heap.len() == cap_k {
-                                        if let Some(worst) = heap.peek() {
-                                            if row_strictly_worse_than_cutoff(
-                                                &raw0,
-                                                r as usize,
-                                                spec0,
-                                                &worst.keys[0],
-                                            ) {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    if let Some(ref cut) = local_cutoff {
-                                        if row_strictly_worse_than_cutoff(
-                                            &raw0, r as usize, spec0, cut,
-                                        ) {
-                                            return;
-                                        }
-                                    }
-                                    surviving_rows.push(r);
-                                };
-                                match &sel {
-                                    Selection::All => {
-                                        for r in 0..g_rows as u16 {
-                                            check_row(r);
-                                        }
-                                    }
-                                    Selection::Rows(rs) => {
-                                        for &r in rs {
-                                            check_row(r);
-                                        }
-                                    }
-                                    Selection::None => {}
-                                }
-                                if surviving_rows.is_empty() {
-                                    continue;
-                                }
-                                let mut key_cols_buf: Vec<Vec<KeyValue>> =
-                                    Vec::with_capacity(specs_ref.len());
-                                let mut vals0 = Vec::with_capacity(surviving_rows.len());
-                                for &r in &surviving_rows {
-                                    vals0.push(extract_key_value(&raw0, r as usize));
-                                }
-                                key_cols_buf.push(vals0);
-                                for spec in specs_ref.iter().skip(1) {
-                                    let raw = decode_col(part, &mut cursors, spec.col, g, g_rows)?;
-                                    let mut vals = Vec::with_capacity(surviving_rows.len());
-                                    for &r in &surviving_rows {
-                                        vals.push(extract_key_value(&raw, r as usize));
-                                    }
-                                    key_cols_buf.push(vals);
-                                }
-                                for (i, &r) in surviving_rows.iter().enumerate() {
-                                    let keys: Vec<KeyValue> =
-                                        key_cols_buf.iter().map(|col| col[i].clone()).collect();
-                                    let cand = TopKCandidate {
-                                        keys,
+                            }
+                            Selection::Rows(rs) => {
+                                for r in rs {
+                                    plain_rows.push(TopKCandidate {
+                                        keys: Vec::new(),
                                         specs: specs_ref.clone(),
                                         part_idx: p_idx,
                                         granule_idx: g,
                                         row_in_granule: r,
-                                    };
-                                    if heap.len() < cap_k {
-                                        heap.push(cand);
-                                    } else if let Some(worst) = heap.peek() {
-                                        if cand.cmp_order(worst) == Ordering::Less {
-                                            heap.pop();
-                                            heap.push(cand);
-                                        }
+                                    });
+                                    if plain_rows.len() >= cap_k {
+                                        return Ok(());
                                     }
                                 }
-                                // Publish tightened local/global cutoff once heap is full.
-                                if use_zm_topk && heap.len() == cap_k {
-                                    if let Some(worst) = heap.peek() {
-                                        let w0 = &worst.keys[0];
-                                        if !matches!(w0, KeyValue::Null) {
-                                            let tighter_local = match &local_cutoff {
-                                                None => true,
-                                                Some(lk) => cutoff_is_tighter(w0, lk, spec0),
-                                            };
-                                            if tighter_local {
-                                                local_cutoff = Some(w0.clone());
-                                                if let Ok(mut g_cut) = cutoff_ref.try_lock() {
-                                                    let tighter_global = match &*g_cut {
-                                                        None => true,
-                                                        Some(gk) => {
-                                                            cutoff_is_tighter(w0, gk, spec0)
-                                                        }
-                                                    };
-                                                    if tighter_global {
-                                                        *g_cut = Some(w0.clone());
-                                                    }
-                                                }
-                                            }
+                            }
+                            Selection::None => {}
+                        }
+                        continue;
+                    }
+                    // Late materialization with zero-allocation pre-filtering on order_by[0].
+                    let spec0 = &specs_ref[0];
+                    // A row of `raw0` that cannot enter the heap (worse than its worst entry
+                    // when full, or than the shared cutoff).
+                    let worse = |raw0: &RawGranule<'_>, r: usize| {
+                        heap.len() == cap_k
+                            && heap.peek().is_some_and(|worst| {
+                                row_strictly_worse_than_cutoff(raw0, r, spec0, &worst.keys[0])
+                            })
+                            || local_cutoff.as_ref().is_some_and(|cut| {
+                                row_strictly_worse_than_cutoff(raw0, r, spec0, cut)
+                            })
+                    };
+                    let cutoff_first = cutoff_first_type
+                        && expensive_preds
+                        && (local_cutoff.is_some() || heap.len() == cap_k);
+                    let (raw0, sel) = if cutoff_first {
+                        #[cfg(test)]
+                        tests::CUTOFF_FIRST.with(|n| n.set(n.get() + 1));
+                        let raw0 = decode_col(part, &mut cursors0, spec0.col, g, g_rows)?;
+                        let keep: Vec<u16> = (0..g_rows)
+                            .filter(|&r| !worse(&raw0, r))
+                            .map(|r| r as u16)
+                            .collect();
+                        if keep.is_empty() {
+                            continue;
+                        }
+                        let sel = eval_conjuncts_from(
+                            part,
+                            &mut cursors,
+                            g,
+                            g_rows,
+                            &ordered_preds,
+                            Selection::Rows(keep),
+                        )?;
+                        (raw0, sel)
+                    } else {
+                        let sel = if ordered_preds.is_empty() {
+                            Selection::All
+                        } else {
+                            eval_conjuncts_on_granule(
+                                part,
+                                &mut cursors,
+                                g,
+                                g_rows,
+                                &ordered_preds,
+                            )?
+                        };
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        (decode_col(part, &mut cursors0, spec0.col, g, g_rows)?, sel)
+                    };
+                    let mut surviving_rows: Vec<u16> = match &sel {
+                        Selection::All => (0..g_rows)
+                            .filter(|&r| !worse(&raw0, r))
+                            .map(|r| r as u16)
+                            .collect(),
+                        Selection::Rows(rs) => rs
+                            .iter()
+                            .copied()
+                            .filter(|&r| !worse(&raw0, r as usize))
+                            .collect(),
+                        Selection::None => Vec::new(),
+                    };
+                    if surviving_rows.is_empty() {
+                        continue;
+                    }
+                    let mut vals0: Vec<KeyValue> = surviving_rows
+                        .iter()
+                        .map(|&r| extract_key_value(&raw0, r as usize))
+                        .collect();
+                    // At most `cap_k` rows of this granule can be in the answer: rows whose
+                    // first key is worse than the granule's `cap_k`-th best first key have
+                    // `cap_k` better rows here, so the other keys are decoded only for the
+                    // rest (ties with the `cap_k`-th kept, for the other keys to order).
+                    if specs_ref.len() > 1 && surviving_rows.len() > cap_k {
+                        let mut idx: Vec<u32> = (0..vals0.len() as u32).collect();
+                        idx.select_nth_unstable_by(cap_k - 1, |&a, &b| {
+                            cmp_order_key(&vals0[a as usize], &vals0[b as usize], spec0)
+                        });
+                        let kth = vals0[idx[cap_k - 1] as usize].clone();
+                        let mut n = 0;
+                        for i in 0..vals0.len() {
+                            if cmp_order_key(&vals0[i], &kth, spec0) != Ordering::Greater {
+                                surviving_rows.swap(n, i);
+                                vals0.swap(n, i);
+                                n += 1;
+                            }
+                        }
+                        surviving_rows.truncate(n);
+                        vals0.truncate(n);
+                        #[cfg(test)]
+                        tests::SPEC0_CUT.with(|c| c.set(c.get() + 1));
+                    }
+                    let mut key_cols_buf: Vec<Vec<KeyValue>> = Vec::with_capacity(specs_ref.len());
+                    key_cols_buf.push(vals0);
+                    for spec in specs_ref.iter().skip(1) {
+                        let raw = decode_col(part, &mut cursors, spec.col, g, g_rows)?;
+                        let mut vals = Vec::with_capacity(surviving_rows.len());
+                        for &r in &surviving_rows {
+                            vals.push(extract_key_value(&raw, r as usize));
+                        }
+                        key_cols_buf.push(vals);
+                    }
+                    for (i, &r) in surviving_rows.iter().enumerate() {
+                        let keys: Vec<KeyValue> =
+                            key_cols_buf.iter().map(|col| col[i].clone()).collect();
+                        let cand = TopKCandidate {
+                            keys,
+                            specs: specs_ref.clone(),
+                            part_idx: p_idx,
+                            granule_idx: g,
+                            row_in_granule: r,
+                        };
+                        if heap.len() < cap_k {
+                            heap.push(cand);
+                        } else if let Some(worst) = heap.peek() {
+                            if cand.cmp_order(worst) == Ordering::Less {
+                                heap.pop();
+                                heap.push(cand);
+                            }
+                        }
+                    }
+                    // Publish tightened local/global cutoff once heap is full.
+                    if use_zm_topk && heap.len() == cap_k {
+                        if let Some(worst) = heap.peek() {
+                            let w0 = &worst.keys[0];
+                            if !matches!(w0, KeyValue::Null) {
+                                let tighter_local = match &local_cutoff {
+                                    None => true,
+                                    Some(lk) => cutoff_is_tighter(w0, lk, spec0),
+                                };
+                                if tighter_local {
+                                    local_cutoff = Some(w0.clone());
+                                    if let Ok(mut g_cut) = cutoff_ref.try_lock() {
+                                        let tighter_global = match &*g_cut {
+                                            None => true,
+                                            Some(gk) => cutoff_is_tighter(w0, gk, spec0),
+                                        };
+                                        if tighter_global {
+                                            *g_cut = Some(w0.clone());
                                         }
                                     }
                                 }
                             }
                         }
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
-                        let mut eg = err_ref.lock().unwrap();
-                        if eg.is_none() {
-                            *eg = Some(e);
-                        }
-                        break;
                     }
                 }
-                if specs_ref.is_empty() {
-                    plain_rows
-                } else {
-                    heap.into_vec()
+                Ok(())
+            })();
+            if let Err(e) = res {
+                let mut eg = err_ref.lock().unwrap();
+                if eg.is_none() {
+                    *eg = Some(e);
                 }
+                break;
             }
-        });
+        }
+        if specs_ref.is_empty() {
+            plain_rows
+        } else {
+            heap.into_vec()
+        }
+    };
+
+    // Seed: the best zone-map chunk on this thread sets the shared cutoff before the
+    // parallel scan, which is skipped when the cutoff already prunes every other granule.
+    let mut thread_winners: Vec<Vec<TopKCandidate>> = Vec::new();
+    let mut rest_needed = true;
+    if use_zm_topk && chunks.len() > 1 && thread_count > 1 {
+        #[cfg(test)]
+        tests::SEEDED.with(|n| n.set(n.get() + 1));
+        thread_winners.push(scan(1));
+        let cut = global_cutoff.lock().unwrap().clone();
+        if let (Some(cut), Some(ct)) = (cut, order0_type) {
+            rest_needed = chunks[next_chunk.load(AtomOrd::Relaxed).min(chunks.len())..]
+                .iter()
+                .any(|(p, gs)| {
+                    gs.iter().any(|&g| {
+                        !can_prune_topk_granule(
+                            &desc.parts[*p],
+                            g,
+                            &order_by[0],
+                            ct,
+                            &cut,
+                            exclude_empty_order0,
+                        )
+                    })
+                });
+        }
+    }
+    // A seed error is final: do not wake the pool for the rest.
+    if rest_needed
+        && first_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    {
+        thread_winners.extend(crate::exec_v2::pool::run_parallel(thread_count, |_| {
+            scan(usize::MAX)
+        }));
+    }
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
@@ -1764,14 +1938,21 @@ fn exec_scan_select(
     }
 
     // Late-materialize ONLY the final winning rows across projected columns!
-    materialize_winners(&desc.parts, &desc.schema, projections, &sliced)
+    materialize_winners(&desc.parts, &desc.schema, projections, &sliced, workers)
 }
+
+/// Projected columns from which [`materialize_winners`] builds columns in parallel.
+const PAR_MATERIALIZE_MIN_COLS: usize = 8;
+
+/// One materialized output column.
+type OutColumn = Result<(Field, ArrayRef), String>;
 
 fn materialize_winners(
     parts: &[Arc<PartReader>],
     schema: &Schema,
     projections: &[(usize, String)],
     winners: &[TopKCandidate],
+    workers: usize,
 ) -> Result<Vec<Value>, String> {
     // Group needed granules per part so each (part, granule) is decompressed once.
     let mut part_granules: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
@@ -1782,129 +1963,203 @@ fn materialize_winners(
             .insert(w.granule_idx);
     }
 
-    let num_out = winners.len();
-    let mut fields = Vec::with_capacity(projections.len());
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(projections.len());
-
-    // Build each projected column by extracting only the winning rows.
-    for &(col_idx, ref out_name) in projections {
-        let dt = schema.field(col_idx).data_type().clone();
-        let ct = ColType::from_arrow(&dt)?;
-        fields.push(Field::new(out_name, dt, true));
-
-        // Cache `(part_idx, granule_idx) -> Vec<KeyValue>` only for the granules that contain winners.
-        let mut fetched: BTreeMap<(usize, usize), Vec<KeyValue>> = BTreeMap::new();
-        for (&p_idx, g_set) in &part_granules {
-            let part = &parts[p_idx];
-            let mut cursors = BTreeMap::new();
-            for &g in g_set {
-                let g_rows = part.meta().granule_row_count(g);
-                let raw = decode_col(part, &mut cursors, col_idx, g, g_rows)?;
-                // Extract only the rows in this granule that appear in `winners`.
-                let mut vals = vec![KeyValue::Null; g_rows];
-                for w in winners {
-                    if w.part_idx == p_idx && w.granule_idx == g {
-                        let r = w.row_in_granule as usize;
-                        vals[r] = extract_key_value(&raw, r);
-                    }
+    // Build each projected column by extracting only the winning rows; wide projections
+    // build their columns on several threads (columns are independent), keeping the
+    // projection order.
+    let build = |i: usize| {
+        let (col_idx, ref out_name) = projections[i];
+        materialize_column(parts, schema, &part_granules, winners, col_idx, out_name)
+    };
+    let threads = workers.min(projections.len());
+    let columns: Vec<(Field, ArrayRef)> = if projections.len() >= PAR_MATERIALIZE_MIN_COLS
+        && threads > 1
+    {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, OutColumn)> = crate::exec_v2::pool::run_parallel(threads, |_| {
+            let mut local = Vec::new();
+            loop {
+                let i = next.fetch_add(1, AtomOrd::Relaxed);
+                if i >= projections.len() {
+                    break;
                 }
-                fetched.insert((p_idx, g), vals);
+                local.push((i, build(i)));
             }
-        }
-
-        let arr: ArrayRef = match ct {
-            ColType::Bool => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::Bool(b) => v.push(Some(*b)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(BooleanArray::from(v))
-            }
-            ColType::I16 => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::I16(x) => v.push(Some(*x)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(Int16Array::from(v))
-            }
-            ColType::I32 => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::I32(x) => v.push(Some(*x)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(Int32Array::from(v))
-            }
-            ColType::Date32 => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::Date32(x) => v.push(Some(*x)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(Date32Array::from(v))
-            }
-            ColType::I64 => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::I64(x) => v.push(Some(*x)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(Int64Array::from(v))
-            }
-            ColType::TsMicro => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::TsMicro(x) => v.push(Some(*x)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(TimestampMicrosecondArray::from(v))
-            }
-            ColType::F64 => {
-                let mut v = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::F64(x) => v.push(Some(*x)),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(Float64Array::from(v))
-            }
-            ColType::Utf8 => {
-                let mut v: Vec<Option<String>> = Vec::with_capacity(num_out);
-                for w in winners {
-                    match &fetched[&(w.part_idx, w.granule_idx)][w.row_in_granule as usize] {
-                        KeyValue::Utf8(s) => v.push(Some(s.clone())),
-                        _ => v.push(None),
-                    }
-                }
-                Arc::new(StringArray::from(v))
-            }
-        };
-        arrays.push(arr);
-    }
+            local
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        done.sort_unstable_by_key(|d| d.0);
+        done.into_iter()
+            .map(|(_, r)| r)
+            .collect::<Result<_, String>>()?
+    } else {
+        (0..projections.len())
+            .map(build)
+            .collect::<Result<_, String>>()?
+    };
+    let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = columns.into_iter().unzip();
 
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
         .map_err(|e| format!("build scan batch: {e}"))?;
     serialize_batch_to_json(&batch)
 }
 
+/// One projected column of [`materialize_winners`]: the winning rows' values of
+/// `col_idx`, in `winners` order.
+fn materialize_column(
+    parts: &[Arc<PartReader>],
+    schema: &Schema,
+    part_granules: &BTreeMap<usize, BTreeSet<usize>>,
+    winners: &[TopKCandidate],
+    col_idx: usize,
+    out_name: &str,
+) -> Result<(Field, ArrayRef), String> {
+    let num_out = winners.len();
+    let dt = schema.field(col_idx).data_type().clone();
+    let ct = ColType::from_arrow(&dt)?;
+    let field = Field::new(out_name, dt, true);
+
+    // `(part, granule, row) -> value` of the winning rows only.
+    let mut fetched: BTreeMap<(usize, usize, u16), KeyValue> = BTreeMap::new();
+    for (&p_idx, g_set) in part_granules {
+        let part = &parts[p_idx];
+        let int_dict = if codes::is_int_dict(part, col_idx) {
+            part.int_dict(col_idx)?
+        } else {
+            None
+        };
+        let mut cursors = BTreeMap::new();
+        for &g in g_set {
+            let g_rows = part.meta().granule_row_count(g);
+            let rows: Vec<u16> = winners
+                .iter()
+                .filter(|w| w.part_idx == p_idx && w.granule_idx == g)
+                .map(|w| w.row_in_granule)
+                .collect();
+            match int_dict {
+                // A few rows of an integer dictionary: look up only their codes (one
+                // dictionary block each) instead of expanding the whole granule.
+                Some(dict) if rows.len() <= POINT_LOOKUP_MAX_ROWS => {
+                    let granule = codes::decode_codes(part, &mut cursors, col_idx, g, g_rows)?;
+                    for r in rows {
+                        let v = match granule.get(r as usize) {
+                            Some(c) => Some(dict.value_unpinned(c)?),
+                            None => None,
+                        };
+                        fetched.insert((p_idx, g, r), group_by::i64_to_typed_kv(v, ct, 0));
+                    }
+                }
+                _ => {
+                    let raw = decode_col(part, &mut cursors, col_idx, g, g_rows)?;
+                    for r in rows {
+                        fetched.insert((p_idx, g, r), extract_key_value(&raw, r as usize));
+                    }
+                }
+            }
+        }
+    }
+    let value_of = |w: &TopKCandidate| &fetched[&(w.part_idx, w.granule_idx, w.row_in_granule)];
+
+    let arr: ArrayRef = match ct {
+        ColType::Bool => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::Bool(b) => v.push(Some(*b)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(BooleanArray::from(v))
+        }
+        ColType::I16 => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::I16(x) => v.push(Some(*x)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(Int16Array::from(v))
+        }
+        ColType::I32 => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::I32(x) => v.push(Some(*x)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(Int32Array::from(v))
+        }
+        ColType::Date32 => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::Date32(x) => v.push(Some(*x)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(Date32Array::from(v))
+        }
+        ColType::I64 => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::I64(x) => v.push(Some(*x)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(Int64Array::from(v))
+        }
+        ColType::TsMicro => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::TsMicro(x) => v.push(Some(*x)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(TimestampMicrosecondArray::from(v))
+        }
+        ColType::F64 => {
+            let mut v = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::F64(x) => v.push(Some(*x)),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(Float64Array::from(v))
+        }
+        ColType::Utf8 => {
+            let mut v: Vec<Option<String>> = Vec::with_capacity(num_out);
+            for w in winners {
+                match value_of(w) {
+                    KeyValue::Utf8(s) => v.push(Some(s.clone())),
+                    _ => v.push(None),
+                }
+            }
+            Arc::new(StringArray::from(v))
+        }
+    };
+    Ok((field, arr))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// Granules whose first order key cut rows before the other keys were decoded.
+        pub(super) static SPEC0_CUT: Cell<usize> = const { Cell::new(0) };
+        /// Granules filtered by the cutoff before their predicates ran.
+        pub(super) static CUTOFF_FIRST: Cell<usize> = const { Cell::new(0) };
+        /// Top-K scans seeded on the calling thread.
+        pub(super) static SEEDED: Cell<usize> = const { Cell::new(0) };
+    }
     use crate::format_v2::{
         writer::{
             finalize_part_dir, write_f64_column, write_i16_column, write_i32_column,
@@ -1996,13 +2251,13 @@ mod tests {
             parts: vec![part],
         };
 
-        // Q0: COUNT(*)
+        // COUNT(*)
         let r0 = try_execute_native("SELECT COUNT(*) AS c FROM hits", &desc, 4)
             .unwrap()
             .unwrap();
         assert_eq!(r0, vec![serde_json::json!({"c": n})]);
 
-        // Q1: COUNT(*) WHERE AdvEngineID <> 0
+        // COUNT(*) WHERE AdvEngineID <> 0
         let expected_q1 = adv.iter().filter(|&&x| x != 0).count();
         let r1 = try_execute_native(
             "SELECT COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0",
@@ -2013,13 +2268,13 @@ mod tests {
         .unwrap();
         assert_eq!(r1, vec![serde_json::json!({"c": expected_q1})]);
 
-        // Q4: COUNT(DISTINCT UserID)
+        // COUNT(DISTINCT UserID)
         let r4 = try_execute_native("SELECT COUNT(DISTINCT UserID) AS d FROM hits", &desc, 4)
             .unwrap()
             .unwrap();
         assert_eq!(r4, vec![serde_json::json!({"d": 1000})]);
 
-        // Q6: MIN(EventDate), MAX(EventDate)
+        // MIN(EventDate), MAX(EventDate)
         let r6 = try_execute_native(
             "SELECT MIN(EventDate) AS lo, MAX(EventDate) AS hi FROM hits",
             &desc,
@@ -2032,7 +2287,7 @@ mod tests {
             vec![serde_json::json!({"lo": "2013-07-01", "hi": "2013-07-31"})]
         );
 
-        // Q20: SIMD LIKE '%google%'
+        // SIMD LIKE '%google%'
         let expected_q20 = urls
             .iter()
             .filter(|u| u.as_deref().unwrap().contains("google"))
@@ -2046,7 +2301,7 @@ mod tests {
         .unwrap();
         assert_eq!(r20, vec![serde_json::json!({"c": expected_q20})]);
 
-        // Q23 shape: SELECT * WHERE URL LIKE '%google%' ORDER BY UserID DESC LIMIT 3
+        // SELECT * WHERE URL LIKE '%google%' ORDER BY UserID DESC LIMIT 3
         let r23 = try_execute_native(
             "SELECT userid, url FROM hits WHERE URL LIKE '%google%' ORDER BY userid DESC LIMIT 3",
             &desc,
@@ -2058,7 +2313,7 @@ mod tests {
         assert!(r23[0]["userid"].as_i64().unwrap() >= r23[1]["userid"].as_i64().unwrap());
         assert!(r23[0]["url"].as_str().unwrap().contains("google"));
 
-        // Q29 shape: SUM(col), SUM(col + 5)
+        // SUM(col), SUM(col + 5)
         let expected_sum: i64 = adv.iter().map(|&x| x as i64).sum();
         let r29 = try_execute_native(
             "SELECT SUM(AdvEngineID) AS s0, SUM(AdvEngineID + 5) AS s5 FROM hits",
@@ -2072,7 +2327,7 @@ mod tests {
             vec![serde_json::json!({"s0": expected_sum, "s5": expected_sum + 5 * n as i64})]
         );
 
-        // Native GROUP BY (Q07 shape: single int key + COUNT(*))
+        // Native GROUP BY (single int key + COUNT(*))
         let r_gb = try_execute_native(
             "SELECT AdvEngineID, COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY c DESC",
             &desc,
@@ -2084,7 +2339,7 @@ mod tests {
         let gb_sum: i64 = r_gb.iter().map(|r| r["c"].as_i64().unwrap()).sum();
         assert_eq!(gb_sum as usize, expected_q1);
 
-        // Native GROUP BY (Q28 shape: REGEXP_REPLACE URL host + AVG(octet_length) + HAVING)
+        // Native GROUP BY (REGEXP_REPLACE URL host + AVG(octet_length) + HAVING)
         let r_rx = try_execute_native(
             "SELECT REGEXP_REPLACE(URL, '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY k HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 5",
             &desc,
@@ -2097,7 +2352,7 @@ mod tests {
         assert_eq!(r_rx[1]["k"], "google.com");
         assert_eq!(r_rx[1]["c"].as_i64().unwrap() as usize, expected_q20);
 
-        // Native GROUP BY (Q08/Q09 shape: int key + COUNT(DISTINCT UserID) + inline num aggs)
+        // Native GROUP BY (int key + COUNT(DISTINCT UserID) + inline num aggs)
         let r_dist = try_execute_native(
             "SELECT AdvEngineID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY AdvEngineID ORDER BY u DESC LIMIT 3",
             &desc,
@@ -2119,7 +2374,7 @@ mod tests {
         assert_eq!(r_q08[0]["s"], 0);
         assert_eq!(r_q08[0]["u"], 200);
 
-        // Native GROUP BY (Q15 shape: two-pass radix i64 COUNT(*) Top-K)
+        // Native GROUP BY (two-pass radix i64 COUNT(*) Top-K)
         let r_q15 = try_execute_native(
             "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 5",
             &desc,
@@ -2130,7 +2385,7 @@ mod tests {
         assert_eq!(r_q15.len(), 5);
         assert_eq!(r_q15[0]["c"], (n / 1000 + 1) as i64);
 
-        // Native GROUP BY (Q27/Q28 shape: AVG(length(URL)))
+        // Native GROUP BY (AVG(length(URL)))
         let r_q27 = try_execute_native(
             "SELECT AdvEngineID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY AdvEngineID HAVING COUNT(*) > 100 ORDER BY l DESC LIMIT 3",
             &desc,
@@ -2141,7 +2396,7 @@ mod tests {
         assert_eq!(r_q27.len(), 3);
         assert!(r_q27[0]["l"].as_f64().unwrap() > 10.0);
 
-        // Zone-map Top-K early-stop (Q24/Q25/Q26 shapes: ASC + DESC + string ORDER BY LIMIT)
+        // Zone-map Top-K early-stop (ASC + DESC + string ORDER BY LIMIT)
         let r_zm_asc = try_execute_native(
             "SELECT UserID, URL FROM hits WHERE URL <> '' ORDER BY UserID ASC LIMIT 5",
             &desc,
@@ -2173,7 +2428,7 @@ mod tests {
         assert_eq!(r_zm_str.len(), 3);
         assert!(r_zm_str[0]["url"].as_str().unwrap() <= r_zm_str[1]["url"].as_str().unwrap());
 
-        // Native GROUP BY (Q13 shape: two-stage flat (u32, i64) COUNT(DISTINCT) on UTF-8)
+        // Native GROUP BY (two-stage flat (u32, i64) COUNT(DISTINCT) on UTF-8)
         let r_q13 = try_execute_native(
             "SELECT url, COUNT(DISTINCT userid) AS u FROM hits WHERE url <> '' GROUP BY url ORDER BY u DESC LIMIT 5",
             &desc,
@@ -2184,7 +2439,7 @@ mod tests {
         assert_eq!(r_q13.len(), 5);
         assert_eq!(r_q13[0]["u"], 1);
 
-        // Native GROUP BY (Q34 shape: ConstI64 + direct-slice UTF-8 COUNT(*))
+        // Native GROUP BY (ConstI64 + direct-slice UTF-8 COUNT(*))
         let r_q34 = try_execute_native(
             "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC LIMIT 5",
             &desc,
@@ -2195,7 +2450,7 @@ mod tests {
         assert_eq!(r_q34.len(), 5);
         assert_eq!(r_q34[0]["c"], 1);
 
-        // Native GROUP BY (Q17 shape: unordered GROUP BY ... LIMIT K streaming early-stop)
+        // Native GROUP BY (unordered GROUP BY ... LIMIT K streaming early-stop)
         let r_q17 = try_execute_native(
             "SELECT userid, url, COUNT(*) AS c FROM hits GROUP BY userid, url LIMIT 5",
             &desc,
@@ -3026,5 +3281,330 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SELECT *` top-K over integer-dictionary columns resolves the winners' values by
+    /// point lookups (few rows per granule) or by expanding the granule (many), both exact.
+    #[test]
+    fn scan_select_int_dict_projection_matches_brute_force() {
+        use crate::{
+            exec_v2::test_util::{Col, TestTable},
+            format_v2::ColEncoding,
+        };
+        let n = 300_000usize;
+        let ts: Vec<i64> = (0..n as i64)
+            .map(|i| 1_600_000_000_000_000 + i * 1_000)
+            .collect();
+        let u: Vec<Option<i64>> = (0..n)
+            .map(|i| (i % 11 != 3).then(|| ((i * 48_271) % 70_001) as i64 * 977 - 5_000_000))
+            .collect();
+        let v: Vec<i32> = (0..n).map(|i| ((i * 31) % 4_001) as i32 - 2_000).collect();
+        let t = TestTable::new(
+            &["ts", "u", "v"],
+            vec![vec![Col::Ts(ts), Col::I64N(u.clone()), Col::I32(v.clone())]],
+        );
+        assert_eq!(t.encoding(0, 1), ColEncoding::IntDictU32);
+        assert_eq!(t.encoding(0, 2), ColEncoding::IntDictU16);
+        for (filter, limit, offset) in [
+            ("v > 1900", 10usize, 0usize),
+            ("v > 1900", 7, 3),
+            ("v >= -2000", 100, 5),
+            ("u IS NULL", 20, 0),
+            ("v = 0", 300, 0),
+        ] {
+            let keep = |i: usize| match filter {
+                "v > 1900" => v[i] > 1900,
+                "v >= -2000" => true,
+                "u IS NULL" => u[i].is_none(),
+                _ => v[i] == 0,
+            };
+            let want: Vec<usize> = (0..n)
+                .rev()
+                .filter(|&i| keep(i))
+                .skip(offset)
+                .take(limit)
+                .collect();
+            for workers in [1, 4] {
+                let sql = format!(
+                    "SELECT * FROM t WHERE {filter} ORDER BY ts DESC LIMIT {limit} OFFSET {offset}"
+                );
+                let got = t.run(&sql, workers);
+                assert_eq!(got.len(), want.len(), "{sql}");
+                for (r, &i) in got.iter().zip(&want) {
+                    assert_eq!(r["u"].as_i64(), u[i], "{sql} row {i}");
+                    assert_eq!(r["v"].as_i64(), Some(v[i] as i64), "{sql} row {i}");
+                }
+            }
+        }
+    }
+
+    /// `k` (many ties), `s` (unique strings, plain-encoded), `x`; two parts.
+    fn topk_table() -> (
+        crate::exec_v2::test_util::TestTable,
+        Vec<(i64, String, i32)>,
+    ) {
+        use crate::exec_v2::test_util::{Col, Rng, TestTable};
+        let mut rng = Rng(91);
+        let mut rows = Vec::new();
+        let mut parts = Vec::new();
+        for p in 0..2 {
+            let (mut ks, mut ss, mut xs) = (vec![], vec![], vec![]);
+            for i in 0..60_000usize {
+                let k = rng.below(400) as i64 * 1_000 - 7_000;
+                let s = format!("r{p}-{i}-{:x}", rng.below(1 << 40));
+                let x = rng.below(1_000) as i32;
+                rows.push((k, s.clone(), x));
+                ks.push(k);
+                ss.push(s);
+                xs.push(x);
+            }
+            parts.push(vec![Col::I64(ks), Col::Str(ss), Col::I32(xs)]);
+        }
+        (TestTable::new(&["k", "s", "x"], parts), rows)
+    }
+
+    fn ks_rows(got: &[Value]) -> Vec<(i64, String)> {
+        got.iter()
+            .map(|r| {
+                (
+                    r["k"].as_i64().unwrap(),
+                    r["s"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Ties on the first order key are broken by the second exactly, while the second
+    /// key is decoded only for each granule's best first-key rows.
+    #[test]
+    fn scan_topk_spec0_cut_with_ties_matches_brute_force() {
+        let (t, rows) = topk_table();
+        for (desc, limit, offset) in [(false, 10usize, 0usize), (true, 7, 3), (false, 50, 120)] {
+            let dir = if desc { " DESC" } else { "" };
+            let sql =
+                format!("SELECT k, s FROM t ORDER BY k{dir}, s LIMIT {limit} OFFSET {offset}");
+            let mut want: Vec<(i64, String)> = rows.iter().map(|r| (r.0, r.1.clone())).collect();
+            want.sort_by(|a, b| {
+                let o = a.0.cmp(&b.0);
+                (if desc { o.reverse() } else { o }).then(a.1.cmp(&b.1))
+            });
+            let want: Vec<(i64, String)> = want.into_iter().skip(offset).take(limit).collect();
+            let before = SPEC0_CUT.with(Cell::get);
+            assert_eq!(ks_rows(&t.run(&sql, 1)), want, "{sql}");
+            assert!(SPEC0_CUT.with(Cell::get) > before, "{sql}");
+            let seeded = SEEDED.with(Cell::get);
+            assert_eq!(ks_rows(&t.run(&sql, 4)), want, "{sql}");
+            assert!(SEEDED.with(Cell::get) > seeded, "{sql}");
+        }
+    }
+
+    /// Once a cutoff exists, rows that cannot beat it are dropped before an expensive
+    /// `LIKE` runs; the answer is unchanged.
+    #[test]
+    fn scan_topk_cutoff_before_like_matches_brute_force() {
+        let (t, rows) = topk_table();
+        assert_eq!(
+            t.encoding(0, 1),
+            crate::format_v2::ColEncoding::Plain,
+            "unique strings stay plain"
+        );
+        for (pat, desc, limit) in [("7a", false, 5usize), ("-1", true, 12), ("zz", false, 3)] {
+            let dir = if desc { " DESC" } else { "" };
+            let sql = format!(
+                "SELECT k, s FROM t WHERE s LIKE '%{pat}%' AND x > 100 ORDER BY k{dir}, s LIMIT {limit}"
+            );
+            let mut want: Vec<(i64, String)> = rows
+                .iter()
+                .filter(|r| r.1.contains(pat) && r.2 > 100)
+                .map(|r| (r.0, r.1.clone()))
+                .collect();
+            want.sort_by(|a, b| {
+                let o = a.0.cmp(&b.0);
+                (if desc { o.reverse() } else { o }).then(a.1.cmp(&b.1))
+            });
+            want.truncate(limit);
+            let before = CUTOFF_FIRST.with(Cell::get);
+            assert_eq!(ks_rows(&t.run(&sql, 1)), want, "{sql}");
+            if want.len() == limit {
+                assert!(CUTOFF_FIRST.with(Cell::get) > before, "{sql}");
+            }
+            assert_eq!(ks_rows(&t.run(&sql, 4)), want, "{sql}");
+        }
+    }
+
+    /// A masked dictionary `LIKE` (cost 2) still waits for the cutoff: once the heap is
+    /// full, granules whose first order key cannot beat it skip the `LIKE` entirely.
+    #[test]
+    fn scan_topk_cutoff_before_masked_like_matches_brute_force() {
+        use crate::exec_v2::test_util::{Col, Rng, TestTable};
+        let mut rng = Rng(7);
+        let mut rows = Vec::new();
+        let mut parts = Vec::new();
+        for _ in 0..2 {
+            let (mut ts, mut us) = (vec![], vec![]);
+            for i in 0..80_000usize {
+                let t = rng.below(1 << 30) as i64;
+                let u = match i % 5 {
+                    0 => format!("http://www.google.com/{}", i / 5 % 1000),
+                    1 => format!("http://maps.test/{}", i / 5 % 2000),
+                    _ => format!("http://site{}.test/", i % 6000),
+                };
+                rows.push((t, u.clone()));
+                ts.push(t);
+                us.push(u);
+            }
+            parts.push(vec![Col::I64(ts), Col::Str(us)]);
+        }
+        let t = TestTable::new(&["t", "u"], parts);
+        assert!(filter::is_dict_encoding(t.encoding(0, 1)));
+        // A blocked dictionary with a token index: `%google%` gets an exact mask.
+        assert!(t.desc.parts[0].token_index(1).unwrap().is_some());
+        for (desc, limit) in [(false, 5usize), (true, 9)] {
+            let dir = if desc { " DESC" } else { "" };
+            let sql = format!(
+                "SELECT t, u FROM t WHERE u LIKE '%google%' ORDER BY t{dir}, u LIMIT {limit}"
+            );
+            let mut want: Vec<(i64, String)> = rows
+                .iter()
+                .filter(|r| r.1.contains("google"))
+                .cloned()
+                .collect();
+            want.sort_by(|a, b| {
+                let o = a.0.cmp(&b.0);
+                (if desc { o.reverse() } else { o }).then(a.1.cmp(&b.1))
+            });
+            want.truncate(limit);
+            for workers in [1, 4] {
+                let before = CUTOFF_FIRST.with(Cell::get);
+                let got: Vec<(i64, String)> = t
+                    .run(&sql, workers)
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["t"].as_i64().unwrap(),
+                            r["u"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(got, want, "{sql}");
+                if workers == 1 {
+                    assert!(CUTOFF_FIRST.with(Cell::get) > before, "{sql}");
+                }
+            }
+        }
+    }
+
+    /// Wide projections materialize their columns in parallel, in projection order, with
+    /// the same values as the sequential build.
+    #[test]
+    fn parallel_materialize_winners_matches_sequential() {
+        use crate::exec_v2::test_util::{Col, Rng, TestTable};
+        let mut rng = Rng(5);
+        let n = 50_000usize;
+        let mut parts = Vec::new();
+        for p in 0..2usize {
+            let k: Vec<i64> = (0..n)
+                .map(|i| ((i * 7919 + p * 13) % (2 * n)) as i64)
+                .collect();
+            let mut cols = vec![Col::I64(k)];
+            cols.push(Col::I16((0..n).map(|i| (i % 300) as i16 - 150).collect()));
+            cols.push(Col::I32((0..n).map(|i| (i % 7) as i32).collect()));
+            cols.push(Col::I32(
+                (0..n).map(|_| rng.below(1 << 31) as i32).collect(),
+            ));
+            cols.push(Col::I64(
+                (0..n).map(|i| (i % 50) as i64 * 1_000_003).collect(),
+            ));
+            cols.push(Col::I64(
+                (0..n).map(|i| 1_700_000_000 + i as i64 * 3).collect(),
+            ));
+            cols.push(Col::I64(
+                (0..n).map(|_| rng.below(1 << 50) as i64).collect(),
+            ));
+            cols.push(Col::I32N(
+                (0..n).map(|i| (i % 3 != 0).then_some(i as i32)).collect(),
+            ));
+            cols.push(Col::I64N(
+                (0..n)
+                    .map(|i| (i % 5 != 1).then_some((i % 40) as i64 - 20))
+                    .collect(),
+            ));
+            cols.push(Col::Ts((0..n).map(|i| 1_000_000 * i as i64).collect()));
+            cols.push(Col::Str((0..n).map(|i| format!("cat{}", i % 20)).collect()));
+            cols.push(Col::Str(
+                (0..n)
+                    .map(|i| format!("uniq-{p}-{i}-{}", rng.below(1 << 40)))
+                    .collect(),
+            ));
+            cols.push(Col::StrN(
+                (0..n)
+                    .map(|i| (i % 4 != 2).then(|| format!("v{}", i % 9)))
+                    .collect(),
+            ));
+            cols.push(Col::Str(
+                (0..n)
+                    .map(|i| {
+                        if i % 2 == 0 {
+                            String::new()
+                        } else {
+                            "x".into()
+                        }
+                    })
+                    .collect(),
+            ));
+            cols.push(Col::I16((0..n).map(|_| rng.below(30_000) as i16).collect()));
+            cols.push(Col::I32((0..n).map(|i| i as i32 * 2).collect()));
+            cols.push(Col::StrN(
+                (0..n)
+                    .map(|i| (i % 7 != 0).then(|| format!("w{}", rng.below(1000) + i as u64 % 3)))
+                    .collect(),
+            ));
+            parts.push(cols);
+        }
+        let names: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let t = TestTable::new(&name_refs, parts);
+        let proj = names[1..].join(", ");
+        for sql in [
+            format!("SELECT c0, {proj} FROM t ORDER BY c0 LIMIT 25"),
+            format!("SELECT {proj}, c0 FROM t WHERE c2 = 3 ORDER BY c0 DESC LIMIT 40 OFFSET 3"),
+        ] {
+            let seq = t.run(&sql, 1);
+            let par = t.run(&sql, 6);
+            assert!(!seq.is_empty());
+            assert_eq!(seq, par, "{sql}");
+            // Every projected column is present (NULLs are omitted per row).
+            let keys: BTreeSet<&String> = par
+                .iter()
+                .flat_map(|r| r.as_object().unwrap().keys())
+                .collect();
+            assert_eq!(keys.len(), 17, "{keys:?}");
+        }
+        // Direct call: identical rows for every worker count.
+        let winners: Vec<TopKCandidate> = (0..30u16)
+            .map(|r| TopKCandidate {
+                keys: Vec::new(),
+                specs: Arc::new(Vec::new()),
+                part_idx: (r % 2) as usize,
+                granule_idx: (r as usize * 3) % 6,
+                row_in_granule: r * 211,
+            })
+            .collect();
+        let projections: Vec<(usize, String)> =
+            (0..17).rev().map(|c| (c, format!("o{c}"))).collect();
+        let seq =
+            materialize_winners(&t.desc.parts, &t.desc.schema, &projections, &winners, 1).unwrap();
+        for workers in [2, 5, 32] {
+            let par = materialize_winners(
+                &t.desc.parts,
+                &t.desc.schema,
+                &projections,
+                &winners,
+                workers,
+            )
+            .unwrap();
+            assert_eq!(seq, par, "workers={workers}");
+        }
+        assert_eq!(seq.len(), winners.len());
     }
 }

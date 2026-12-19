@@ -8,7 +8,7 @@ use std::{
     io::Read,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use arrow::{
@@ -17,104 +17,135 @@ use arrow::{
         StringArray, TimestampMicrosecondArray,
     },
     buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer},
+    datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
 
 use crate::format_v2::{
-    col_bf_name, col_bin_name, col_dict_name, col_lmrk_name, col_mm_name, col_mrk_name,
+    bundle::{MemberKind, PartBundle},
+    code_stats::{self, CodeStatsView, HeavyGranules},
+    col_bf_name, col_bin_name, col_dict_name, col_idict_name, col_lbin_name, col_tidx_name,
     decompress_block,
-    index::{ColumnZoneMaps, PrimaryKeyIndex},
-    raw::FileStamp,
+    dup_index::DupIndex,
+    index::{ColumnZoneMaps, LenZoneMap, PrimaryKeyIndex},
+    int_dict::IntDictionary,
+    non_empty::{NempSource, NonEmptyIndex},
+    raw::{decode_for_granule, open_cached_bin_file, FileStamp},
+    token_index::TokenIndex,
     ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
 };
 
-#[derive(Debug)]
-pub(crate) struct StringDictionary {
-    offsets: Vec<u32>,
-    bytes: Vec<u8>,
-    empty_code: Option<u16>,
+pub(crate) use crate::format_v2::dict::StringDictionary;
+
+/// An open column data file plus the identity of the inode it refers to (block-cache key).
+struct ColumnFile {
+    file: Arc<File>,
+    stamp: FileStamp,
 }
 
-impl StringDictionary {
-    fn load(path: &Path) -> Result<Self, String> {
-        let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if raw.len() < 4 {
-            return Err(format!("truncated dict {}", path.display()));
-        }
-        let uncompressed_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-        let decompressed = decompress_block(CompressionCodec::Zstd, &raw[4..], uncompressed_len)?;
-        if decompressed.len() < 4 {
-            return Err("corrupt dict header".into());
-        }
-        let count = u32::from_le_bytes(decompressed[0..4].try_into().unwrap()) as usize;
-        let off_end = 4 + (count + 1) * 4;
-        if decompressed.len() < off_end {
-            return Err("corrupt dict offsets".into());
-        }
-        let mut offsets = Vec::with_capacity(count + 1);
-        for chunk in decompressed[4..off_end].chunks_exact(4) {
-            offsets.push(u32::from_le_bytes(chunk.try_into().unwrap()));
-        }
-        let mut empty_code = None;
-        for i in 0..count {
-            if offsets[i] == offsets[i + 1] {
-                empty_code = Some(i as u16);
-                break;
-            }
-        }
-        let bytes = decompressed[off_end..].to_vec();
+impl ColumnFile {
+    fn open(path: PathBuf) -> Result<Self, String> {
+        let file = open_cached_bin_file(path.clone())?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
         Ok(Self {
-            offsets,
-            bytes,
-            empty_code,
+            stamp: FileStamp::from_meta(&meta),
+            file,
         })
     }
-
-    #[inline]
-    pub(crate) fn empty_code(&self) -> Option<u16> {
-        self.empty_code
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    #[inline]
-    pub(crate) fn get_bytes(&self, code: u16) -> &[u8] {
-        let idx = code as usize;
-        let start = self.offsets[idx] as usize;
-        let end = self.offsets[idx + 1] as usize;
-        &self.bytes[start..end]
-    }
 }
 
+/// Lazy slots of the per-column metadata kinds; each has its own first-load lock.
+#[derive(Clone, Copy)]
+enum Slot {
+    Bin,
+    Lbin,
+    Marks,
+    LenMarks,
+    ZoneMaps,
+    Dict,
+    Bloom,
+    Tidx,
+    IntDict,
+    Heavy,
+    Dups,
+    LenZm,
+    NonEmpty,
+}
+const SLOT_KINDS: usize = 13;
+
 struct LazyColumnHandles {
+    bin_file: OnceLock<ColumnFile>,
+    lbin_file: OnceLock<ColumnFile>,
     marks: OnceLock<Vec<MarkEntry>>,
     len_marks: OnceLock<Option<Vec<MarkEntry>>>,
     zone_maps: OnceLock<ColumnZoneMaps>,
     dict: OnceLock<Option<Arc<StringDictionary>>>,
     bloom: OnceLock<Option<Vec<u8>>>,
+    /// Opened lazily, only when a `LIKE` asks for it.
+    tidx: OnceLock<Option<TokenIndex>>,
+    int_dict: OnceLock<Option<Arc<IntDictionary>>>,
+    heavy: OnceLock<Option<HeavyGranules>>,
+    dups: OnceLock<Option<Arc<DupIndex>>>,
+    len_zm: OnceLock<Option<Vec<LenZoneMap>>>,
+    non_empty: OnceLock<Option<Arc<NonEmptyIndex>>>,
+    /// Serializes first loads per slot so concurrent scan threads never read or decompress
+    /// the same metadata file more than once (no thundering herd on a cold part).
+    init_locks: [Mutex<()>; SLOT_KINDS],
 }
 
 impl LazyColumnHandles {
     fn new() -> Self {
         Self {
+            bin_file: OnceLock::new(),
+            lbin_file: OnceLock::new(),
             marks: OnceLock::new(),
             len_marks: OnceLock::new(),
             zone_maps: OnceLock::new(),
             dict: OnceLock::new(),
             bloom: OnceLock::new(),
+            tidx: OnceLock::new(),
+            int_dict: OnceLock::new(),
+            heavy: OnceLock::new(),
+            dups: OnceLock::new(),
+            len_zm: OnceLock::new(),
+            non_empty: OnceLock::new(),
+            init_locks: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 }
 
+/// Return `slot`'s value, running the fallible `init` at most once across threads: a
+/// racing thread waits on `lock` and then reuses the winner's value. A failed `init`
+/// leaves the slot empty so a later call retries.
+fn init_once<'a, T>(
+    slot: &'a OnceLock<T>,
+    lock: &Mutex<()>,
+    init: impl FnOnce() -> Result<T, String>,
+) -> Result<&'a T, String> {
+    if let Some(v) = slot.get() {
+        return Ok(v);
+    }
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(v) = slot.get() {
+        return Ok(v);
+    }
+    let v = init()?;
+    Ok(slot.get_or_init(|| v))
+}
+
 /// Thread-safe handle to an immutable Format v2 part directory.
 /// Lazily loads per-column `.mrk`, `.mm`, `.dict`, and `.bin` file descriptors on first access.
+/// Small metadata members come from `part.bundle` when the part has one, else from their
+/// individual legacy files.
 pub(crate) struct PartReader {
     dir: PathBuf,
     meta: PartMeta,
+    bundle: Option<PartBundle>,
+    arrow_schema: SchemaRef,
     primary_index: OnceLock<Option<PrimaryKeyIndex>>,
+    primary_index_lock: Mutex<()>,
     cols: Vec<LazyColumnHandles>,
 }
 
@@ -142,6 +173,8 @@ impl PartReader {
         file.read_to_end(&mut meta_bytes)
             .map_err(|e| format!("read {}/part.meta: {e}", dir.display()))?;
         let meta = PartMeta::decode(&meta_bytes)?;
+        let bundle = PartBundle::open(&dir)?;
+        let arrow_schema = meta.arrow_schema();
         let cols = (0..meta.columns.len())
             .map(|_| LazyColumnHandles::new())
             .collect();
@@ -149,7 +182,10 @@ impl PartReader {
             Self {
                 dir,
                 meta,
+                bundle,
+                arrow_schema,
                 primary_index: OnceLock::new(),
+                primary_index_lock: Mutex::new(()),
                 cols,
             },
             stamp,
@@ -168,118 +204,313 @@ impl PartReader {
         &self.meta
     }
 
-    pub(crate) fn primary_index(&self) -> Result<Option<&PrimaryKeyIndex>, String> {
-        if let Some(existing) = self.primary_index.get() {
-            return Ok(existing.as_ref());
-        }
-        let idx_path = self.dir.join("primary.idx");
-        let loaded = if idx_path.exists() {
-            let bytes =
-                fs::read(&idx_path).map_err(|e| format!("read {}: {e}", idx_path.display()))?;
-            Some(PrimaryKeyIndex::decode(&bytes)?)
-        } else {
-            None
+    /// Arrow schema of the part, built once at open time.
+    pub(crate) fn arrow_schema(&self) -> SchemaRef {
+        self.arrow_schema.clone()
+    }
+
+    fn column_file(
+        &self,
+        col_idx: usize,
+        kind: Slot,
+        name: String,
+    ) -> Result<(Arc<File>, FileStamp), String> {
+        let h = &self.cols[col_idx];
+        let slot = match kind {
+            Slot::Lbin => &h.lbin_file,
+            _ => &h.bin_file,
         };
-        let _ = self.primary_index.set(loaded);
-        Ok(self.primary_index.get().and_then(|o| o.as_ref()))
+        let cf = init_once(slot, &h.init_locks[kind as usize], || {
+            ColumnFile::open(self.dir().join(name))
+        })?;
+        Ok((cf.file.clone(), cf.stamp))
+    }
+
+    /// Shared handle + inode stamp for `col_<n>.bin`, opened once per part.
+    pub(crate) fn bin_file(&self, col_idx: usize) -> Result<(Arc<File>, FileStamp), String> {
+        self.column_file(col_idx, Slot::Bin, col_bin_name(col_idx))
+    }
+
+    /// Shared handle + inode stamp for `col_<n>.lbin`, opened once per part.
+    pub(crate) fn lbin_file(&self, col_idx: usize) -> Result<(Arc<File>, FileStamp), String> {
+        self.column_file(col_idx, Slot::Lbin, col_lbin_name(col_idx))
+    }
+
+    /// Bytes of metadata member `kind` of column `col`: from `part.bundle` when the part
+    /// has one, else from the legacy standalone file. `None` when absent.
+    fn read_member(&self, kind: MemberKind, col: usize) -> Result<Option<Vec<u8>>, String> {
+        if let Some(b) = &self.bundle {
+            return b.read(kind, col);
+        }
+        let path = self.dir.join(kind.file_name(col));
+        match fs::read(&path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    /// `true` when the part's metadata is packed in `part.bundle`.
+    #[cfg(test)]
+    pub(crate) fn is_bundled(&self) -> bool {
+        self.bundle.is_some()
+    }
+
+    pub(crate) fn primary_index(&self) -> Result<Option<&PrimaryKeyIndex>, String> {
+        init_once(&self.primary_index, &self.primary_index_lock, || match self
+            .read_member(MemberKind::PrimaryIdx, 0)?
+        {
+            Some(bytes) => PrimaryKeyIndex::decode(&bytes).map(Some),
+            None => Ok(None),
+        })
+        .map(Option::as_ref)
     }
 
     pub(crate) fn zone_maps(&self, col_idx: usize) -> Result<&ColumnZoneMaps, String> {
-        let handle = &self.cols[col_idx];
-        if let Some(zm) = handle.zone_maps.get() {
-            return Ok(zm);
+        let h = &self.cols[col_idx];
+        init_once(&h.zone_maps, &h.init_locks[Slot::ZoneMaps as usize], || {
+            let bytes = self
+                .read_member(MemberKind::ZoneMaps, col_idx)?
+                .ok_or_else(|| format!("missing zone maps of col_{col_idx}"))?;
+            ColumnZoneMaps::decode(self.meta.columns[col_idx].col_type, &bytes)
+        })
+    }
+
+    fn parse_marks(bytes: &[u8], what: &str) -> Result<Vec<MarkEntry>, String> {
+        let (entries, rest) = bytes.as_chunks::<MARK_ENTRY_BYTES>();
+        if !rest.is_empty() {
+            return Err(format!("corrupt marks file {what}"));
         }
-        let path = self.dir.join(col_mm_name(col_idx));
-        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let zm = ColumnZoneMaps::decode(self.meta.columns[col_idx].col_type, &bytes)?;
-        let _ = handle.zone_maps.set(zm);
-        Ok(handle.zone_maps.get().unwrap())
+        Ok(entries.iter().map(|e| MarkEntry::read_from(e)).collect())
     }
 
     pub(crate) fn marks(&self, col_idx: usize) -> Result<&[MarkEntry], String> {
-        let handle = &self.cols[col_idx];
-        if let Some(m) = handle.marks.get() {
-            return Ok(m);
-        }
-        let path = self.dir.join(col_mrk_name(col_idx));
-        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if bytes.len() % MARK_ENTRY_BYTES != 0 {
-            return Err(format!("corrupt .mrk file {}", path.display()));
-        }
-        let entries: Vec<MarkEntry> = bytes
-            .chunks_exact(MARK_ENTRY_BYTES)
-            .map(MarkEntry::read_from)
-            .collect();
-        let _ = handle.marks.set(entries);
-        Ok(handle.marks.get().unwrap())
+        let h = &self.cols[col_idx];
+        init_once(&h.marks, &h.init_locks[Slot::Marks as usize], || {
+            let bytes = self
+                .read_member(MemberKind::Marks, col_idx)?
+                .ok_or_else(|| format!("missing marks of col_{col_idx}"))?;
+            Self::parse_marks(&bytes, &format!("col_{col_idx}.mrk"))
+        })
+        .map(Vec::as_slice)
     }
 
     pub(crate) fn len_marks(&self, col_idx: usize) -> Result<Option<&[MarkEntry]>, String> {
-        let handle = &self.cols[col_idx];
-        if let Some(m) = handle.len_marks.get() {
-            return Ok(m.as_deref());
-        }
-        let path = self.dir.join(col_lmrk_name(col_idx));
-        let loaded = if path.exists() {
-            let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            if bytes.len() % MARK_ENTRY_BYTES != 0 {
-                return Err(format!("corrupt .lmrk file {}", path.display()));
+        let h = &self.cols[col_idx];
+        init_once(
+            &h.len_marks,
+            &h.init_locks[Slot::LenMarks as usize],
+            || match self.read_member(MemberKind::LenMarks, col_idx)? {
+                Some(bytes) => Self::parse_marks(&bytes, &format!("col_{col_idx}.lmrk")).map(Some),
+                None => Ok(None),
+            },
+        )
+        .map(Option::as_deref)
+    }
+
+    /// Per-granule length zone maps (`.lmm`) of a string column with a length subcolumn.
+    /// `None` for columns (or parts written before `.lmm`) without them.
+    pub(crate) fn len_zone_maps(&self, col_idx: usize) -> Result<Option<&[LenZoneMap]>, String> {
+        let h = &self.cols[col_idx];
+        init_once(
+            &h.len_zm,
+            &h.init_locks[Slot::LenZm as usize],
+            || match self.read_member(MemberKind::LenZoneMaps, col_idx)? {
+                Some(bytes) => {
+                    LenZoneMap::decode_all(&bytes, self.meta.granule_count as usize).map(Some)
+                }
+                None => Ok(None),
+            },
+        )
+        .map(Option::as_deref)
+    }
+
+    /// Duplicate index (`.dups`) of a near-unique integer column, `None` when the column
+    /// has none.
+    pub(crate) fn dup_index(&self, col_idx: usize) -> Result<Option<Arc<DupIndex>>, String> {
+        let h = &self.cols[col_idx];
+        init_once(&h.dups, &h.init_locks[Slot::Dups as usize], || {
+            match self.read_member(MemberKind::Dups, col_idx)? {
+                Some(bytes) => DupIndex::decode(&bytes).map(|d| Some(Arc::new(d))),
+                None => Ok(None),
             }
-            let entries: Vec<MarkEntry> = bytes
-                .chunks_exact(MARK_ENTRY_BYTES)
-                .map(MarkEntry::read_from)
-                .collect();
-            Some(entries)
-        } else {
-            None
-        };
-        let _ = handle.len_marks.set(loaded);
-        Ok(handle.len_marks.get().and_then(|o| o.as_deref()))
+        })
+        .cloned()
+    }
+
+    /// Sparse non-empty bitmask (`.nemp`) of a mostly empty string column, `None` when the
+    /// column has none. Opening reads only the header; blocks load lazily.
+    pub(crate) fn non_empty_index(
+        &self,
+        col_idx: usize,
+    ) -> Result<Option<Arc<NonEmptyIndex>>, String> {
+        let h = &self.cols[col_idx];
+        init_once(&h.non_empty, &h.init_locks[Slot::NonEmpty as usize], || {
+            let src = match &self.bundle {
+                Some(b) => b.source(MemberKind::NonEmpty, col_idx),
+                None => {
+                    NempSource::open_file(&self.dir.join(MemberKind::NonEmpty.file_name(col_idx)))?
+                }
+            };
+            let Some(src) = src else {
+                return Ok(None);
+            };
+            NonEmptyIndex::open(
+                src,
+                self.meta.row_count as usize,
+                self.meta.granule_rows as usize,
+            )
+            .map(|n| Some(Arc::new(n)))
+            .map_err(|e| format!("{e} (col_{col_idx})"))
+        })
+        .cloned()
+    }
+
+    /// Exact granule postings of heavy wide-span dictionary codes (`.hgrn`), when written.
+    pub(crate) fn heavy_granules(&self, col_idx: usize) -> Result<Option<&HeavyGranules>, String> {
+        let h = &self.cols[col_idx];
+        init_once(&h.heavy, &h.init_locks[Slot::Heavy as usize], || match self
+            .read_member(MemberKind::HeavyGranules, col_idx)?
+        {
+            Some(bytes) => {
+                let hg = HeavyGranules::decode(&bytes)?;
+                Ok(Some(hg))
+            }
+            None => Ok(None),
+        })
+        .map(Option::as_ref)
+    }
+
+    /// The column's integer dictionary (`None` unless `IntDictU16` / `IntDictU32`).
+    pub(crate) fn int_dict(&self, col_idx: usize) -> Result<Option<&Arc<IntDictionary>>, String> {
+        let h = &self.cols[col_idx];
+        init_once(&h.int_dict, &h.init_locks[Slot::IntDict as usize], || {
+            if self.meta.columns[col_idx]
+                .encoding
+                .int_dict_width()
+                .is_none()
+            {
+                return Ok(None);
+            }
+            IntDictionary::load(&self.dir.join(col_idict_name(col_idx))).map(|d| Some(Arc::new(d)))
+        })
+        .map(Option::as_ref)
+    }
+
+    /// Run `f` on the column's per-code statistics view (string `LDK4` or integer `IDK1`
+    /// dictionary), `None` for columns without one.
+    fn with_code_stats<R>(
+        &self,
+        col_idx: usize,
+        f: impl FnOnce(&dyn CodeStatsView) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        if let Some(d) = self.int_dict(col_idx)? {
+            return f(d.as_ref()).map(Some);
+        }
+        match self.dict(col_idx)? {
+            Some(d) => f(d.as_ref()).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The column's most frequent dictionary codes as `(code, count)`, count descending
+    /// (empty for columns without per-code statistics).
+    pub(crate) fn top_codes(&self, col_idx: usize) -> Result<Vec<(u32, u32)>, String> {
+        Ok(self
+            .with_code_stats(col_idx, |v| Ok(v.top_codes().to_vec()))?
+            .unwrap_or_default())
+    }
+
+    /// Largest per-code row count of dictionary block `block_idx`, when known.
+    pub(crate) fn block_max_count(
+        &self,
+        col_idx: usize,
+        block_idx: usize,
+    ) -> Result<Option<u32>, String> {
+        Ok(self
+            .with_code_stats(col_idx, |v| Ok(v.block_max_count(block_idx)))?
+            .flatten())
+    }
+
+    /// `[first_granule, last_granule]` of dictionary code `code`: `Ok(None)` when the code
+    /// holds no rows or the column has no granule spans.
+    #[cfg(test)]
+    pub(crate) fn code_granule_range(
+        &self,
+        col_idx: usize,
+        code: u32,
+    ) -> Result<Option<(u32, u32)>, String> {
+        Ok(self
+            .with_code_stats(col_idx, |v| v.code_granule_range(code))?
+            .flatten())
+    }
+
+    /// Granules that may hold any of `codes` (exact `.hgrn` postings for heavy wide-span
+    /// codes, else each code's granule span; never a false negative). `None` when the
+    /// column has no granule spans (callers scan every granule).
+    pub(crate) fn codes_to_granule_mask(
+        &self,
+        col_idx: usize,
+        codes: &[u32],
+    ) -> Result<Option<Vec<bool>>, String> {
+        let heavy = self.heavy_granules(col_idx)?;
+        let n = self.meta.granule_count as usize;
+        Ok(self
+            .with_code_stats(col_idx, |v| {
+                code_stats::codes_to_granule_mask(v, heavy, codes, n)
+            })?
+            .flatten())
     }
 
     pub(crate) fn bloom_filters(&self, col_idx: usize) -> Result<Option<&[u8]>, String> {
-        let handle = &self.cols[col_idx];
-        if let Some(b) = handle.bloom.get() {
-            return Ok(b.as_deref());
-        }
-        let path = self.dir.join(col_bf_name(col_idx));
-        let loaded = if path.exists() {
+        let h = &self.cols[col_idx];
+        init_once(&h.bloom, &h.init_locks[Slot::Bloom as usize], || {
+            let path = self.dir.join(col_bf_name(col_idx));
+            if !path.exists() {
+                return Ok(None);
+            }
             let raw = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
             if raw.len() < 4 {
                 return Err(format!("truncated .bf file {}", path.display()));
             }
             let uncomp_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-            Some(decompress_block(
-                CompressionCodec::Zstd,
-                &raw[4..],
-                uncomp_len,
-            )?)
-        } else {
-            None
-        };
-        let _ = handle.bloom.set(loaded);
-        Ok(handle.bloom.get().and_then(|o| o.as_deref()))
+            decompress_block(CompressionCodec::Zstd, &raw[4..], uncomp_len).map(Some)
+        })
+        .map(Option::as_deref)
     }
 
+    /// The column's string dictionary (`None` for non-dictionary columns). Legacy
+    /// dictionaries are decompressed once; `LDK2` dictionaries load only their header here.
     pub(crate) fn dict(&self, col_idx: usize) -> Result<Option<&Arc<StringDictionary>>, String> {
-        let handle = &self.cols[col_idx];
-        if let Some(d) = handle.dict.get() {
-            return Ok(d.as_ref());
-        }
-        let loaded = if self.meta.columns[col_idx].encoding == ColEncoding::DictU16 {
-            Some(Arc::new(StringDictionary::load(
-                &self.dir.join(col_dict_name(col_idx)),
-            )?))
-        } else {
-            None
-        };
-        let _ = handle.dict.set(loaded);
-        Ok(handle.dict.get().and_then(|o| o.as_ref()))
+        let h = &self.cols[col_idx];
+        init_once(&h.dict, &h.init_locks[Slot::Dict as usize], || {
+            if !matches!(
+                self.meta.columns[col_idx].encoding,
+                ColEncoding::DictU16 | ColEncoding::DictU32
+            ) {
+                return Ok(None);
+            }
+            StringDictionary::load(&self.dir.join(col_dict_name(col_idx)))
+                .map(|d| Some(Arc::new(d)))
+        })
+        .map(Option::as_ref)
     }
 
-    fn open_bin_file(&self, col_idx: usize) -> Result<File, String> {
-        let path = self.dir.join(col_bin_name(col_idx));
-        File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))
+    /// The column's token index (`col_<n>.tidx`), when one was written for its current
+    /// dictionary. Opened on first use (only `LIKE` lookups touch it).
+    pub(crate) fn token_index(&self, col_idx: usize) -> Result<Option<&TokenIndex>, String> {
+        let Some(dict) = self.dict(col_idx)? else {
+            return Ok(None);
+        };
+        let ndv = dict.len();
+        let h = &self.cols[col_idx];
+        init_once(&h.tidx, &h.init_locks[Slot::Tidx as usize], || {
+            Ok(
+                TokenIndex::open(&self.dir.join(col_tidx_name(col_idx)))?
+                    .filter(|t| t.ndv() == ndv),
+            )
+        })
+        .map(Option::as_ref)
     }
 
     /// Read a batch of granules `granules` (must be sorted & non-empty) for `projection` column
@@ -327,7 +558,7 @@ impl PartReader {
     ) -> Result<ArrayRef, String> {
         let col_meta = &self.meta.columns[col_idx];
         let marks = self.marks(col_idx)?;
-        let file = self.open_bin_file(col_idx)?;
+        let (file, _) = self.bin_file(col_idx)?;
 
         struct BlockCache<'a> {
             file: &'a File,
@@ -338,9 +569,42 @@ impl PartReader {
             cached_off: Option<u64>,
             raw: Vec<u8>,
             comp: Vec<u8>,
+            /// `Some(col_type)` for `FrameOfRef` columns: granules are expanded to plain layout.
+            for_type: Option<ColType>,
+            /// `(dictionary, code width, native width)` for `IntDictU16` / `IntDictU32`
+            /// columns: codes are expanded to plain values.
+            int_dict: Option<(&'a IntDictionary, usize, usize)>,
+            for_buf: Vec<u8>,
+            /// Dictionary blocks loaded by this read.
+            held: crate::format_v2::int_dict::HeldBlocks,
         }
         impl<'a> BlockCache<'a> {
             fn read_granule(&mut self, g: usize) -> Result<(&[u8], usize), String> {
+                let (slice, rows) = self.read_raw_granule(g)?;
+                if let Some((dict, width, native)) = self.int_dict {
+                    dict.expand_granule(
+                        &self.raw[slice],
+                        rows,
+                        width,
+                        native,
+                        &mut self.for_buf,
+                        &mut self.held,
+                    )?;
+                    return Ok((&self.for_buf, rows));
+                }
+                match self.for_type {
+                    None => Ok((&self.raw[slice], rows)),
+                    Some(ct) => {
+                        decode_for_granule(ct, &self.raw[slice], &mut self.for_buf)?;
+                        Ok((&self.for_buf, rows))
+                    }
+                }
+            }
+
+            fn read_raw_granule(
+                &mut self,
+                g: usize,
+            ) -> Result<(std::ops::Range<usize>, usize), String> {
                 let m = self.marks[g];
                 if self.cached_off != Some(m.block_offset) {
                     self.comp.resize(m.compressed_len as usize, 0);
@@ -355,8 +619,14 @@ impl PartReader {
                 }
                 let start = m.offset_in_block as usize;
                 let end = start + m.granule_len as usize;
+                if end > self.raw.len() {
+                    return Err(format!(
+                        "col_{} granule {g} out of block bounds",
+                        self.col_idx
+                    ));
+                }
                 let rows = self.meta.granule_row_count(g);
-                Ok((&self.raw[start..end], rows))
+                Ok((start..end, rows))
             }
         }
 
@@ -369,6 +639,22 @@ impl PartReader {
             cached_off: None,
             raw: Vec::new(),
             comp: Vec::new(),
+            for_type: (col_meta.encoding == ColEncoding::FrameOfRef).then_some(col_meta.col_type),
+            int_dict: match col_meta.encoding.int_dict_width() {
+                Some(width) => Some((
+                    self.int_dict(col_idx)?
+                        .ok_or_else(|| format!("missing .idict for col_{col_idx}"))?
+                        .as_ref(),
+                    width,
+                    col_meta
+                        .col_type
+                        .native_int_width()
+                        .ok_or("integer dictionary on a non-integer column")?,
+                )),
+                None => None,
+            },
+            for_buf: Vec::new(),
+            held: Vec::new(),
         };
 
         let mut null_builder = NullBitmapBuilder::new(total_rows);
@@ -463,17 +749,37 @@ impl PartReader {
                 let mut bytes = Vec::<u8>::with_capacity(total_rows * 16);
                 let mut row_cursor = 0usize;
 
-                if col_meta.encoding == ColEncoding::DictU16 {
+                if matches!(
+                    col_meta.encoding,
+                    ColEncoding::DictU16 | ColEncoding::DictU32
+                ) {
                     let dict = self
                         .dict(col_idx)?
                         .ok_or_else(|| format!("missing .dict for col_{col_idx}"))?;
+                    let width = if col_meta.encoding == ColEncoding::DictU16 {
+                        2
+                    } else {
+                        4
+                    };
                     for &g in granules {
                         let (slice, rows) = cache.read_granule(g)?;
                         let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
-                        for (i, chunk) in payload[..rows * 2].chunks_exact(2).enumerate() {
+                        let codes = payload
+                            .get(..rows * width)
+                            .ok_or("truncated dictionary code granule")?;
+                        for (i, chunk) in codes.chunks_exact(width).enumerate() {
                             if null_builder.is_valid(row_cursor + i) {
-                                let code = u16::from_le_bytes(chunk.try_into().unwrap());
-                                bytes.extend_from_slice(dict.get_bytes(code));
+                                let code = if width == 2 {
+                                    u16::from_le_bytes([chunk[0], chunk[1]]) as u32
+                                } else {
+                                    u32::from_le_bytes(chunk.try_into().unwrap())
+                                };
+                                if code as usize >= dict.len() {
+                                    return Err(format!(
+                                        "dictionary code {code} out of range in col_{col_idx}"
+                                    ));
+                                }
+                                bytes.extend_from_slice(dict.try_get_bytes(code)?);
                             }
                             offsets.push(bytes.len() as i32);
                         }
@@ -488,8 +794,9 @@ impl PartReader {
                         if is_varint {
                             let mut pos = 0usize;
                             let mut acc = base;
+                            const TRUNC: &str = "truncated utf8 varint lengths";
                             for _ in 0..rows {
-                                let b0 = payload[pos];
+                                let b0 = *payload.get(pos).ok_or(TRUNC)?;
                                 pos += 1;
                                 let len = if b0 < 0x80 {
                                     b0 as u32
@@ -497,13 +804,16 @@ impl PartReader {
                                     let mut v = (b0 & 0x7F) as u32;
                                     let mut shift = 7u32;
                                     loop {
-                                        let bx = payload[pos];
+                                        let bx = *payload.get(pos).ok_or(TRUNC)?;
                                         pos += 1;
                                         v |= ((bx & 0x7F) as u32) << shift;
                                         if bx < 0x80 {
                                             break;
                                         }
                                         shift += 7;
+                                        if shift >= 32 {
+                                            return Err("overlong utf8 varint length".into());
+                                        }
                                     }
                                     v
                                 };

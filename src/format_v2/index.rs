@@ -194,6 +194,58 @@ impl FixedZoneMap {
     }
 }
 
+/// Bytes of one [`LenZoneMap`] entry.
+pub(crate) const LEN_ZM_ENTRY_BYTES: usize = 24;
+
+/// Per-granule length summary of a string column with a `.lbin` length subcolumn
+/// (`col_<n>.lmm`, 24 bytes/granule): answers `SUM` / `AVG` of `length` / `octet_length`
+/// and `col <> ''` counts for whole granules without reading any per-row data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct LenZoneMap {
+    /// Sum of `octet_length` over non-NULL rows.
+    pub(crate) sum_byte_len: u64,
+    /// Sum of `length` (UTF-8 characters) over non-NULL rows.
+    pub(crate) sum_char_len: u64,
+    /// Non-NULL rows with a non-empty value.
+    pub(crate) non_empty_count: u32,
+    pub(crate) null_count: u32,
+}
+
+impl LenZoneMap {
+    pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.sum_byte_len.to_le_bytes());
+        buf.extend_from_slice(&self.sum_char_len.to_le_bytes());
+        buf.extend_from_slice(&self.non_empty_count.to_le_bytes());
+        buf.extend_from_slice(&self.null_count.to_le_bytes());
+    }
+
+    pub(crate) fn read_from(b: &[u8; LEN_ZM_ENTRY_BYTES]) -> Self {
+        Self {
+            sum_byte_len: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            sum_char_len: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            non_empty_count: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            null_count: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+        }
+    }
+
+    /// Decode a whole `.lmm` file, checking it holds exactly `granules` entries whose
+    /// counts fit a granule.
+    pub(crate) fn decode_all(bytes: &[u8], granules: usize) -> Result<Vec<Self>, String> {
+        let (entries, rest) = bytes.as_chunks::<LEN_ZM_ENTRY_BYTES>();
+        if !rest.is_empty() || entries.len() != granules {
+            return Err("corrupt .lmm file length".into());
+        }
+        let out: Vec<Self> = entries.iter().map(Self::read_from).collect();
+        let max = crate::format_v2::GRANULE_ROWS as u64;
+        if out.iter().any(|z| {
+            z.non_empty_count as u64 + z.null_count as u64 > max || z.sum_char_len > z.sum_byte_len
+        }) {
+            return Err("corrupt .lmm entry".into());
+        }
+        Ok(out)
+    }
+}
+
 /// Per-granule sound prefix zone map for UTF-8 string columns (40 bytes/granule).
 /// `min_prefix` is a truncated lower bound; `max_prefix` is incremented if truncated
 /// (or flagged `max_unbounded` when `max_len == u16::MAX` and all 16 bytes are 0xFF).

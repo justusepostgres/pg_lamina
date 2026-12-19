@@ -9,6 +9,7 @@ mod ingest_v2;
 mod native_store;
 mod provider_v2;
 mod reconcile;
+mod simd;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -96,20 +97,29 @@ static STORAGE_FORMAT: GucSetting<StorageFormat> =
 
 static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
+static BLOCK_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// Decompressed block cache budget for the native engine (`lamina.block_cache_mb`).
+pub(crate) fn block_cache_budget_bytes() -> u64 {
+    format_v2::block_cache::resolve_budget_bytes(BLOCK_CACHE_MB.get())
+}
 
 pub(crate) fn reconcile_interval_ms() -> i32 {
     RECONCILE_INTERVAL_MS.get()
 }
 
+/// Upper bound on per-query worker threads (also the native engine pool size cap).
+pub(crate) const MAX_QUERY_WORKERS: usize = 256;
+
 pub(crate) fn effective_query_workers() -> usize {
     let configured = QUERY_WORKERS.get();
     if configured > 0 {
-        (configured as usize).min(256)
+        (configured as usize).min(MAX_QUERY_WORKERS)
     } else {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(32)
+            .min(MAX_QUERY_WORKERS)
     }
 }
 
@@ -140,6 +150,24 @@ pub extern "C-unwind" fn _PG_init() {
         256,
         GucContext::Userset,
         GucFlags::default(),
+    );
+    // PostgreSQL forbids defining PGC_POSTMASTER GUCs after startup, so fall back to
+    // Sighup when the library is loaded dynamically without shared_preload_libraries.
+    let block_cache_ctx = if unsafe { pg_sys::process_shared_preload_libraries_in_progress } {
+        GucContext::Postmaster
+    } else {
+        GucContext::Sighup
+    };
+    GucRegistry::define_int_guc(
+        c"lamina.block_cache_mb",
+        c"Decompressed columnar block cache size in MiB (0 = auto, -1 = disabled)",
+        c"In-memory cache of decompressed Format v2 blocks held by the native engine worker. \
+          Auto sizes to 35% of effective RAM (256 MiB to 128 GiB), 20% between 3 and 6 GiB, disabled below 3 GiB.",
+        &BLOCK_CACHE_MB,
+        -1,
+        262_144,
+        block_cache_ctx,
+        GucFlags::UNIT_MB,
     );
     GucRegistry::define_int_guc(
         c"lamina.reconcile_interval_ms",
