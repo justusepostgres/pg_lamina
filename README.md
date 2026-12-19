@@ -292,6 +292,12 @@ All settings are standard PostgreSQL session/transaction GUCs under the `lamina.
 | --- | --- | --- |
 | `lamina.reconcile_interval_ms` | `1000` | Background auto-reconcile polling interval in milliseconds (`0`–`3600000`, `SIGHUP`). Requires `shared_preload_libraries = 'pg_lamina'`. Set `0` to disable background reconciliation and reconcile manually via `lamina.reconcile_table(...)` or `lamina.reconcile_all()`. |
 
+### Native Engine Memory
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `lamina.block_cache_mb` | `0` (auto) | In-RAM cache of decompressed Format v2 column blocks held by the native engine worker (`-1` disables, `0` auto-sizes to 35% of effective RAM (host RAM, or the cgroup / container memory limit when lower) clamped to 256 MiB to 128 GiB; 20% between 3 and 6 GiB, and off under 3 GiB). Entries are keyed by file `(dev, ino, size, mtime)` plus block offset, so a rewritten part file misses instead of serving old bytes. Dictionary and token-index blocks are admitted on first read; column `.bin` / `.lbin` blocks use 2Q-style scan resistance (admitted on second read). The budget covers cached block payloads only: the scan-resistance ghost lists (up to ~32 MiB), resident part metadata, and blocks pinned by point lookups sit outside it. Requires `shared_preload_libraries = 'pg_lamina'`; changes take effect after a PostgreSQL restart. Never caches query results, and is empty after every restart. |
+
 ### Conversion: Storage & Encodings
 
 | Setting | Default | Description |

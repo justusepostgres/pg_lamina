@@ -15,8 +15,10 @@ use std::{
 use memchr::memmem;
 
 use crate::format_v2::{
-    col_bin_name, col_lbin_name,
+    block_cache::{self, BlockKey, CacheLookup},
+    int_dict::IntDictionary,
     reader::{PartReader, StringDictionary},
+    writer::FOR_FLAG_DELTA_VARINT,
     ColEncoding, ColType, CompressionCodec, MarkEntry,
 };
 
@@ -28,7 +30,52 @@ thread_local! {
 
 const MAX_OPEN_BIN_FILES: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Decompress one block into `out`, reusing its capacity. On return `out.len()` is exactly
+/// `uncomp_len`.
+pub(crate) fn decompress_into(
+    codec: CompressionCodec,
+    comp: &[u8],
+    uncomp_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    match codec {
+        CompressionCodec::Zstd => {
+            out.clear();
+            out.reserve(uncomp_len);
+            TLS_ZSTD_DEC.with(|cell| -> Result<(), String> {
+                let mut opt = cell.borrow_mut();
+                let dec = match opt.as_mut() {
+                    Some(d) => d,
+                    None => {
+                        let d = zstd::bulk::Decompressor::new()
+                            .map_err(|e| format!("create zstd decompressor: {e}"))?;
+                        opt.insert(d)
+                    }
+                };
+                dec.decompress_to_buffer(comp, out)
+                    .map_err(|e| format!("zstd decompress failed: {e}"))?;
+                Ok(())
+            })?;
+        }
+        CompressionCodec::Lz4 => {
+            // No `clear()`: the decoder overwrites every byte it reports, so a reused buffer
+            // only zero-fills its growth (fresh pages), not the whole block.
+            out.resize(uncomp_len, 0);
+            let n = lz4_flex::block::decompress_into(comp, out)
+                .map_err(|e| format!("lz4 decompress failed: {e}"))?;
+            out.truncate(n);
+        }
+    }
+    if out.len() != uncomp_len {
+        return Err(format!(
+            "decompressed block is {} bytes, expected {uncomp_len}",
+            out.len()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileStamp {
     dev: u64,
     ino: u64,
@@ -47,6 +94,27 @@ impl FileStamp {
             mtime_nsec: meta.mtime_nsec(),
         }
     }
+
+    #[inline]
+    pub(crate) fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    #[inline]
+    pub(crate) fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(dev: u64, ino: u64, size: u64, mtime: i64, mtime_nsec: i64) -> Self {
+        Self {
+            dev,
+            ino,
+            size,
+            mtime,
+            mtime_nsec,
+        }
+    }
 }
 
 struct CachedBinFile {
@@ -54,7 +122,7 @@ struct CachedBinFile {
     stamp: FileStamp,
 }
 
-fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
+pub(crate) fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinFile>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(MAX_OPEN_BIN_FILES)));
 
@@ -146,50 +214,133 @@ fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
     ))
 }
 
-/// Reusable per-thread decompression scratch buffers for a single column scan.
-/// Uses thread-local `ZSTD_DCtx` and shares a bounded 256-FD `Arc<File>` cache
-/// (lock-free `pread`) so `open()`/`close()` and `ZSTD_DCtx` mallocs are eliminated!
+/// Per-thread cursor over one column's compressed block stream.
+///
+/// The active decompressed block is either `cached` (an `Arc` shared with the global
+/// [`block_cache`]: a hit, or a block just admitted) or, when `cached` is `None`, the
+/// private `scratch` buffer, which keeps its capacity across blocks and parts. First-time
+/// reads (cache bypass), disabled caching and oversized blocks all decode into `scratch`
+/// with no allocation once it has grown to the largest block size. Uses a thread-local `ZSTD_DCtx` and the
+/// part's cached `Arc<File>` (lock-free `pread`).
 pub(crate) struct RawBlockCursor {
     file: Arc<File>,
+    stamp: FileStamp,
     codec: CompressionCodec,
     cached_off: Option<u64>,
     cached_utf8_key: Option<(u64, usize)>,
-    raw: Vec<u8>,
+    cached: Option<Arc<Vec<u8>>>,
+    scratch: Vec<u8>,
     comp: Vec<u8>,
     utf8_offsets: Vec<u32>,
     utf8_data_rel: usize,
+    /// `Some(col_type)` for `FrameOfRef` columns: each loaded granule is expanded to plain
+    /// layout, so every consumer sees plain fixed-width granules. The expanded granule is
+    /// either shared through the block cache (`for_cached`, so hot scans skip both the raw
+    /// block and the unpack) or held privately in `decoded`.
+    for_type: Option<ColType>,
+    /// `Some` for `IntDictU16` / `IntDictU32` columns opened with [`Self::open`]: each loaded
+    /// granule's codes are expanded to plain native values (cached like `FrameOfRef`).
+    int_dict: Option<IntDictExpand>,
+    decoded: Vec<u8>,
+    for_cached: Option<Arc<Vec<u8>>>,
+    /// `(block_offset, offset_in_block)` of the granule currently expanded.
+    decoded_key: Option<(u64, u32)>,
 }
 
+/// What [`RawBlockCursor`] needs to expand integer-dictionary granules.
+struct IntDictExpand {
+    dict: Arc<IntDictionary>,
+    width: usize,
+    native: usize,
+    row_count: usize,
+    granule_rows: usize,
+    /// Dictionary blocks this cursor has loaded.
+    held: crate::format_v2::int_dict::HeldBlocks,
+}
+
+impl IntDictExpand {
+    fn rows_of(&self, g: usize) -> usize {
+        self.row_count
+            .saturating_sub(g * self.granule_rows)
+            .min(self.granule_rows)
+    }
+}
+
+/// Block-cache key tag for expanded frame-of-reference granules (`tag | granule index`).
+/// Real block offsets are file offsets, far below 2^63, so tagged keys never collide.
+const FOR_GRANULE_KEY_TAG: u64 = 1 << 63;
+/// Upper bound of an expanded granule: flags + null bitmap + 8-byte values.
+const FOR_EXPANDED_MAX_BYTES: usize =
+    1 + crate::format_v2::GRANULE_ROWS.div_ceil(8) + crate::format_v2::GRANULE_ROWS * 8;
+
 impl RawBlockCursor {
-    pub(crate) fn open(part: &PartReader, col_idx: usize) -> Result<Self, String> {
-        let path = part.dir().join(col_bin_name(col_idx));
-        let file = open_cached_bin_file(path)?;
-        let codec = part.meta().columns[col_idx].codec;
-        Ok(Self {
+    fn with_file(file: Arc<File>, stamp: FileStamp, codec: CompressionCodec) -> Self {
+        Self {
             file,
+            stamp,
             codec,
             cached_off: None,
             cached_utf8_key: None,
-            raw: Vec::new(),
+            cached: None,
+            scratch: Vec::new(),
             comp: Vec::new(),
             utf8_offsets: Vec::new(),
             utf8_data_rel: 0,
-        })
+            for_type: None,
+            int_dict: None,
+            decoded: Vec::new(),
+            for_cached: None,
+            decoded_key: None,
+        }
+    }
+
+    pub(crate) fn open(part: &PartReader, col_idx: usize) -> Result<Self, String> {
+        let (file, stamp) = part.bin_file(col_idx)?;
+        let cm = &part.meta().columns[col_idx];
+        let mut cur = Self::with_file(file, stamp, cm.codec);
+        if cm.encoding == ColEncoding::FrameOfRef {
+            cur.for_type = Some(cm.col_type);
+        }
+        if let Some(width) = cm.encoding.int_dict_width() {
+            let dict = part
+                .int_dict(col_idx)?
+                .ok_or_else(|| format!("missing .idict for col_{col_idx}"))?
+                .clone();
+            cur.int_dict = Some(IntDictExpand {
+                dict,
+                width,
+                native: cm
+                    .col_type
+                    .native_int_width()
+                    .ok_or("integer dictionary on a non-integer column")?,
+                row_count: part.meta().row_count as usize,
+                granule_rows: part.meta().granule_rows as usize,
+                held: Vec::new(),
+            });
+        }
+        Ok(cur)
+    }
+
+    /// Like [`Self::open`], but `IntDictU16` / `IntDictU32` granules stay compact codes
+    /// (`flags | optional null bitmap | LE codes`, see
+    /// [`crate::format_v2::int_dict::decode_int_dict_codes`]).
+    pub(crate) fn open_codes(part: &PartReader, col_idx: usize) -> Result<Self, String> {
+        let (file, stamp) = part.bin_file(col_idx)?;
+        Ok(Self::with_file(
+            file,
+            stamp,
+            part.meta().columns[col_idx].codec,
+        ))
+    }
+
+    #[inline]
+    fn expands(&self) -> bool {
+        self.for_type.is_some() || self.int_dict.is_some()
     }
 
     pub(crate) fn open_len(part: &PartReader, col_idx: usize) -> Result<Self, String> {
-        let path = part.dir().join(col_lbin_name(col_idx));
-        let file = open_cached_bin_file(path)?;
-        Ok(Self {
-            file,
-            codec: CompressionCodec::Zstd,
-            cached_off: None,
-            cached_utf8_key: None,
-            raw: Vec::new(),
-            comp: Vec::new(),
-            utf8_offsets: Vec::new(),
-            utf8_data_rel: 0,
-        })
+        let (file, stamp) = part.lbin_file(col_idx)?;
+        Ok(Self::with_file(file, stamp, CompressionCodec::Zstd))
     }
 
     pub(crate) fn load_granule(
@@ -197,51 +348,135 @@ impl RawBlockCursor {
         marks: &[MarkEntry],
         g: usize,
     ) -> Result<(usize, usize), String> {
-        let m = marks[g];
-        if self.cached_off != Some(m.block_offset) {
-            self.comp.resize(m.compressed_len as usize, 0);
-            self.file
-                .read_exact_at(&mut self.comp, m.block_offset)
-                .map_err(|e| format!("pread at {}: {e}", m.block_offset))?;
-            let uncomp_len = m.uncompressed_len as usize;
-            match self.codec {
-                CompressionCodec::Zstd => {
-                    self.raw.clear();
-                    self.raw.reserve(uncomp_len);
-                    let comp = &self.comp;
-                    let raw = &mut self.raw;
-                    TLS_ZSTD_DEC.with(|cell| -> Result<(), String> {
-                        let mut opt = cell.borrow_mut();
-                        let dec = match opt.as_mut() {
-                            Some(d) => d,
-                            None => {
-                                let d = zstd::bulk::Decompressor::new()
-                                    .map_err(|e| format!("create zstd decompressor: {e}"))?;
-                                opt.insert(d)
-                            }
-                        };
-                        dec.decompress_to_buffer(comp, raw)
-                            .map_err(|e| format!("zstd decompress failed: {e}"))?;
-                        Ok(())
-                    })?;
-                }
-                CompressionCodec::Lz4 => {
-                    self.raw.resize(uncomp_len, 0);
-                    lz4_flex::block::decompress_into(&self.comp, &mut self.raw)
-                        .map_err(|e| format!("lz4 decompress failed: {e}"))?;
-                }
-            }
-            self.cached_off = Some(m.block_offset);
-            self.cached_utf8_key = None;
+        let m = *marks.get(g).ok_or("granule index out of range")?;
+        if !self.expands() {
+            self.ensure_block(&m)?;
+            let start = m.offset_in_block as usize;
+            let end = start
+                .checked_add(m.granule_len as usize)
+                .filter(|&e| e <= self.block().len())
+                .ok_or("granule mark out of block bounds")?;
+            return Ok((start, end));
         }
+        let key = (m.block_offset, m.offset_in_block);
+        if self.decoded_key != Some(key) {
+            self.decoded_key = None;
+            self.for_cached = None;
+            self.expand_granule(&m, g)?;
+            self.decoded_key = Some(key);
+        }
+        Ok((0, self.block().len()))
+    }
+
+    fn ensure_block(&mut self, m: &MarkEntry) -> Result<(), String> {
+        if self.cached_off != Some(m.block_offset) {
+            // Invalidate first: a failed load may leave the private buffer cleared.
+            self.cached_off = None;
+            self.cached_utf8_key = None;
+            self.load_block(m)?;
+            self.cached_off = Some(m.block_offset);
+        }
+        Ok(())
+    }
+
+    /// Expand frame-of-reference / integer-dictionary granule `g` into plain layout: a
+    /// block-cache hit shares the already-expanded bytes; a ghost hit expands into a fresh
+    /// buffer and admits it; otherwise the granule is expanded into the private `decoded`
+    /// buffer.
+    fn expand_granule(&mut self, m: &MarkEntry, g: usize) -> Result<(), String> {
+        let ckey = BlockKey::new(self.stamp, FOR_GRANULE_KEY_TAG | g as u64);
+        let (cache, lookup) = match block_cache::global() {
+            Some(c) => (
+                Some(c),
+                c.get_or_admit_derived(ckey, FOR_EXPANDED_MAX_BYTES),
+            ),
+            None => (None, CacheLookup::MissBypass),
+        };
+        if let CacheLookup::Hit(hit) = lookup {
+            self.for_cached = Some(hit);
+            return Ok(());
+        }
+        self.ensure_block(m)?;
         let start = m.offset_in_block as usize;
         let end = start + m.granule_len as usize;
-        Ok((start, end))
+        let raw: &[u8] = match &self.cached {
+            Some(b) => b,
+            None => &self.scratch,
+        };
+        let slice = raw
+            .get(start..end)
+            .ok_or("encoded granule out of block bounds")?;
+        let mut decode = |out: &mut Vec<u8>| match (&mut self.int_dict, self.for_type) {
+            (Some(e), _) => {
+                let rows = e.rows_of(g);
+                e.dict
+                    .expand_granule(slice, rows, e.width, e.native, out, &mut e.held)
+            }
+            (None, Some(ct)) => decode_for_granule(ct, slice, out),
+            (None, None) => Err("granule has no expansion".into()),
+        };
+        match (cache, lookup) {
+            (Some(c), CacheLookup::MissAdmit) => {
+                let mut fresh = Vec::new();
+                decode(&mut fresh)?;
+                self.for_cached = Some(c.insert(ckey, Arc::new(fresh)));
+            }
+            _ => decode(&mut self.decoded)?,
+        }
+        Ok(())
+    }
+
+    /// Make the block at `m.block_offset` the active block. A cache hit shares the cached
+    /// buffer; a ghost hit (second recent read) decodes into a fresh buffer and admits it;
+    /// anything else decodes into the reusable `scratch` buffer.
+    fn load_block(&mut self, m: &MarkEntry) -> Result<(), String> {
+        let uncomp_len = m.uncompressed_len as usize;
+        let key = BlockKey::new(self.stamp, m.block_offset);
+        let (cache, lookup) = match block_cache::global() {
+            Some(c) => (Some(c), c.get_or_admit(key, uncomp_len)),
+            None => (None, CacheLookup::MissBypass),
+        };
+        // Drop the previous shared block first so a failed load never leaves it active.
+        self.cached = None;
+        if let CacheLookup::Hit(hit) = lookup {
+            self.cached = Some(hit);
+            return Ok(());
+        }
+
+        self.comp.resize(m.compressed_len as usize, 0);
+        self.file
+            .read_exact_at(&mut self.comp, m.block_offset)
+            .map_err(|e| format!("pread at {}: {e}", m.block_offset))?;
+        match (cache, lookup) {
+            (Some(c), CacheLookup::MissAdmit) => {
+                let mut fresh = Vec::with_capacity(uncomp_len);
+                decompress_into(self.codec, &self.comp, uncomp_len, &mut fresh)?;
+                self.cached = Some(c.insert(key, Arc::new(fresh)));
+            }
+            _ => decompress_into(self.codec, &self.comp, uncomp_len, &mut self.scratch)?,
+        }
+        Ok(())
+    }
+
+    /// The active decompressed block (for `FrameOfRef` / integer-dictionary columns: the
+    /// expanded granule).
+    #[inline]
+    fn block(&self) -> &[u8] {
+        if self.expands() {
+            return match &self.for_cached {
+                Some(b) => b,
+                None => &self.decoded,
+            };
+        }
+        match &self.cached {
+            Some(b) => b,
+            None => &self.scratch,
+        }
     }
 
     #[inline]
     pub(crate) fn slice(&self, start: usize, end: usize) -> &[u8] {
-        &self.raw[start..end]
+        &self.block()[start..end]
     }
 
     /// Fast-path scan for `Utf8Plain` non-empty rows (`col <> ''`) without decoding
@@ -254,7 +489,7 @@ impl RawBlockCursor {
         rows: usize,
         out: &mut Vec<u16>,
     ) -> bool {
-        let slice = &self.raw[start..end];
+        let slice = &self.block()[start..end];
         if slice.is_empty() {
             return false;
         }
@@ -295,7 +530,12 @@ impl RawBlockCursor {
         {
             return Ok(());
         }
-        let slice = &self.raw[start..end];
+        // Field-level borrow (not `self.block()`): `self.utf8_offsets` is written below.
+        let block: &[u8] = match &self.cached {
+            Some(b) => b,
+            None => &self.scratch,
+        };
+        let slice = &block[start..end];
         if slice.is_empty() {
             return Err("empty utf8 plain granule".into());
         }
@@ -307,41 +547,21 @@ impl RawBlockCursor {
             return Err("truncated utf8 plain granule".into());
         }
         let payload = &slice[payload_off..];
-        self.utf8_offsets.clear();
-        self.utf8_offsets.reserve(rows + 1);
         if is_varint {
-            let mut pos = 0usize;
-            let mut acc = 0u32;
-            self.utf8_offsets.push(0);
-            for _ in 0..rows {
-                let b0 = payload[pos];
-                pos += 1;
-                let len = if b0 < 0x80 {
-                    b0 as u32
-                } else {
-                    let mut v = (b0 & 0x7F) as u32;
-                    let mut shift = 7u32;
-                    loop {
-                        let bx = payload[pos];
-                        pos += 1;
-                        v |= ((bx & 0x7F) as u32) << shift;
-                        if bx < 0x80 {
-                            break;
-                        }
-                        shift += 7;
-                    }
-                    v
-                };
-                acc += len;
-                self.utf8_offsets.push(acc);
-            }
-            self.utf8_data_rel = payload_off + pos;
+            self.utf8_offsets.resize(rows + 1, 0);
+            let consumed = decode_varint_lengths(payload, &mut self.utf8_offsets)?;
+            self.utf8_data_rel = payload_off + consumed;
         } else {
             let off_len = (rows + 1) * 4;
-            for chunk in payload[..off_len].chunks_exact(4) {
-                self.utf8_offsets
-                    .push(u32::from_le_bytes(chunk.try_into().unwrap()));
-            }
+            let raw_offsets = payload
+                .get(..off_len)
+                .ok_or("truncated utf8 plain granule offsets")?;
+            self.utf8_offsets.clear();
+            self.utf8_offsets.extend(
+                raw_offsets
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+            );
             self.utf8_data_rel = payload_off + off_len;
         }
         self.cached_utf8_key = cache_key;
@@ -364,8 +584,182 @@ impl RawBlockCursor {
         g: usize,
     ) -> Result<&[u8], String> {
         let (start, end) = self.load_granule(marks, g)?;
-        Ok(&self.raw[start..end])
+        Ok(&self.block()[start..end])
     }
+}
+
+/// Decode varint string lengths from `payload` into prefix-sum offsets `offsets[1..]`
+/// (`offsets[0]` is set to 0). Returns the number of payload bytes consumed.
+///
+/// Fast path: most ClickBench strings are < 128 bytes, so 8 consecutive single-byte varints
+/// are detected with one `u64` mask test and accumulated without per-byte branching.
+fn decode_varint_lengths(payload: &[u8], offsets: &mut [u32]) -> Result<usize, String> {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const TRUNCATED: &str = "truncated utf8 varint lengths";
+    let Some((first, _)) = offsets.split_first_mut() else {
+        return Ok(0);
+    };
+    *first = 0;
+    let rows = offsets.len() - 1;
+    let mut pos = 0usize;
+    let mut acc = 0u32;
+    let mut r = 0usize;
+    while r < rows {
+        if r + 8 <= rows {
+            if let Some(word) = payload.get(pos..pos + 8) {
+                let word: [u8; 8] = word.try_into().unwrap();
+                if u64::from_le_bytes(word) & HIGH_BITS == 0 {
+                    for (dst, &len) in offsets[r + 1..r + 9].iter_mut().zip(&word) {
+                        acc += len as u32;
+                        *dst = acc;
+                    }
+                    pos += 8;
+                    r += 8;
+                    continue;
+                }
+            }
+        }
+        let b0 = *payload.get(pos).ok_or(TRUNCATED)?;
+        pos += 1;
+        let len = if b0 < 0x80 {
+            b0 as u32
+        } else {
+            let mut v = (b0 & 0x7F) as u32;
+            let mut shift = 7u32;
+            loop {
+                let bx = *payload.get(pos).ok_or(TRUNCATED)?;
+                pos += 1;
+                v |= ((bx & 0x7F) as u32) << shift;
+                if bx < 0x80 {
+                    break;
+                }
+                shift += 7;
+                if shift >= 32 {
+                    return Err("overlong utf8 varint length".into());
+                }
+            }
+            v
+        };
+        acc += len;
+        r += 1;
+        offsets[r] = acc;
+    }
+    Ok(pos)
+}
+
+/// Expand one `FrameOfRef` granule into the plain fixed-width layout
+/// `[flags, optional null bitmap, native LE values]` (reusing `out`'s capacity).
+///
+/// Encoded layout: `flags u8 (bit 0 = has_nulls, bit 1 = delta varint) | rows u32 |
+/// width u8 (0/1/2/4/8) | scale u64 | base i64 | optional null bitmap | payload`, where
+/// `value = base + offset * scale` (wrapping, so the full `i64` range round-trips). The
+/// payload is `rows * width` little-endian offset bytes, or with bit 1
+/// ([`FOR_FLAG_DELTA_VARINT`]) `rows` ZigZag varints of adjacent offset differences
+/// (mod 2^64, starting from 0; null rows repeat the previous offset). Null slots decode to
+/// `base`. A width-0 granule is constant and carries no payload.
+pub(crate) fn decode_for_granule(
+    col_type: ColType,
+    slice: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    const TRUNCATED: &str = "truncated frame-of-reference granule";
+    let native = match col_type {
+        ColType::I16 => 2,
+        ColType::I32 | ColType::Date32 => 4,
+        ColType::I64 | ColType::TsMicro => 8,
+        other => return Err(format!("frame-of-reference unsupported for {other:?}")),
+    };
+    let header = slice
+        .get(..1 + crate::format_v2::writer::FOR_HEADER_BYTES)
+        .ok_or(TRUNCATED)?;
+    let flags = header[0];
+    let rows = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+    let width = header[5] as usize;
+    let scale = u64::from_le_bytes(header[6..14].try_into().unwrap());
+    let base = i64::from_le_bytes(header[14..22].try_into().unwrap());
+    if !matches!(width, 0 | 1 | 2 | 4 | 8) {
+        return Err(format!("invalid frame-of-reference width {width}"));
+    }
+    if rows > crate::format_v2::GRANULE_ROWS {
+        return Err(format!("frame-of-reference granule has {rows} rows"));
+    }
+    let mut pos = header.len();
+    let bitmap = if flags & 1 != 0 {
+        let bm_end = pos.checked_add(rows.div_ceil(8)).ok_or(TRUNCATED)?;
+        let bm = slice.get(pos..bm_end).ok_or(TRUNCATED)?;
+        pos += bm.len();
+        Some(bm)
+    } else {
+        None
+    };
+    let delta_varint = flags & FOR_FLAG_DELTA_VARINT != 0 && width > 0;
+    let deltas = if delta_varint {
+        // Each row is at least one varint byte.
+        let d = slice.get(pos..).ok_or(TRUNCATED)?;
+        if rows > d.len() {
+            return Err(TRUNCATED.into());
+        }
+        d
+    } else {
+        let end = rows
+            .checked_mul(width)
+            .and_then(|n| n.checked_add(pos))
+            .ok_or(TRUNCATED)?;
+        slice.get(pos..end).ok_or(TRUNCATED)?
+    };
+
+    out.clear();
+    out.push(flags & 1);
+    if let Some(bm) = bitmap {
+        out.extend_from_slice(bm);
+    }
+    let values_at = out.len();
+    let values_len = rows.checked_mul(native).ok_or(TRUNCATED)?;
+    out.resize(values_at + values_len, 0);
+    let dst = &mut out[values_at..];
+    // Little-endian truncation of the i64 equals the narrower native type's bytes.
+    let put = |dst: &mut [u8], v: i64| dst.copy_from_slice(&v.to_le_bytes()[..native]);
+    let value = |d: u64| base.wrapping_add(d.wrapping_mul(scale) as i64);
+    if delta_varint {
+        let mut at = 0usize;
+        let mut prev = 0u64;
+        for (r, chunk) in dst.chunks_exact_mut(native).enumerate() {
+            let z = crate::format_v2::get_varint(deltas, &mut at).ok_or(TRUNCATED)?;
+            prev = prev.wrapping_add(((z >> 1) as i64 ^ -((z & 1) as i64)) as u64);
+            let is_null = bitmap.is_some_and(|bm| !bit_is_set(bm, r));
+            put(chunk, if is_null { base } else { value(prev) });
+        }
+        return Ok(());
+    }
+    match width {
+        0 => {
+            let pattern = base.to_le_bytes();
+            for chunk in dst.chunks_exact_mut(native) {
+                chunk.copy_from_slice(&pattern[..native]);
+            }
+        }
+        1 => {
+            for (chunk, &d) in dst.chunks_exact_mut(native).zip(deltas) {
+                put(chunk, value(d as u64));
+            }
+        }
+        2 => {
+            for (chunk, d) in dst.chunks_exact_mut(native).zip(deltas.as_chunks::<2>().0) {
+                put(chunk, value(u16::from_le_bytes(*d) as u64));
+            }
+        }
+        4 => {
+            for (chunk, d) in dst.chunks_exact_mut(native).zip(deltas.as_chunks::<4>().0) {
+                put(chunk, value(u32::from_le_bytes(*d) as u64));
+            }
+        }
+        _ => {
+            for (chunk, d) in dst.chunks_exact_mut(native).zip(deltas.as_chunks::<8>().0) {
+                put(chunk, value(u64::from_le_bytes(*d)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decoded single-granule column view (8,192 rows max, L1/L2 cache resident).
@@ -411,12 +805,62 @@ pub(crate) enum RawGranule<'a> {
         offsets: &'a [u32],
         data: &'a [u8],
     },
+    /// `DictU16` string column: `u16` LE codes.
     Utf8Dict {
         rows: usize,
         valid: Option<&'a [u8]>,
         codes_bytes: &'a [u8],
         dict: Arc<StringDictionary>,
     },
+    /// `DictU32` string column: `u32` LE codes.
+    Utf8Dict32 {
+        rows: usize,
+        valid: Option<&'a [u8]>,
+        codes_bytes: &'a [u8],
+        dict: Arc<StringDictionary>,
+    },
+}
+
+/// [`RawGranule::filter_dict_codes`] over one code width. The common full-granule,
+/// NULL-free case writes every row index and advances the output only on a match, so the
+/// loop has no data-dependent branch.
+#[inline(always)]
+pub(crate) fn filter_codes<const W: usize>(
+    codes: &[[u8; W]],
+    decode: impl Fn([u8; W]) -> u32,
+    valid: Option<&[u8]>,
+    in_sel: Option<&[u16]>,
+    out_rows: &mut Vec<u16>,
+    mut keep: impl FnMut(u32) -> bool,
+) {
+    match (in_sel, valid) {
+        (None, None) => {
+            let start = out_rows.len();
+            out_rows.resize(start + codes.len(), 0);
+            let out = &mut out_rows[start..];
+            // Matches so far: `n <= r`, so `out[n]` is in bounds.
+            let mut n = 0;
+            for (r, &c) in codes.iter().enumerate() {
+                out[n] = r as u16;
+                n += usize::from(keep(decode(c)));
+            }
+            out_rows.truncate(start + n);
+        }
+        _ => {
+            let mut visit = |r: usize| {
+                if valid.is_some_and(|bm| !bit_is_set(bm, r)) {
+                    return;
+                }
+                if keep(decode(codes[r])) {
+                    out_rows.push(r as u16);
+                }
+            };
+            match in_sel {
+                Some(sel) => sel.iter().for_each(|&r| visit(r as usize)),
+                None => (0..codes.len()).for_each(visit),
+            }
+        }
+    }
 }
 
 #[inline]
@@ -434,6 +878,7 @@ impl<'a> RawGranule<'a> {
         utf8_offsets: &'a [u32],
         utf8_data_rel: usize,
     ) -> Result<Self, String> {
+        const TRUNCATED: &str = "truncated raw granule payload";
         if slice.is_empty() {
             return Err("empty raw granule".into());
         }
@@ -483,23 +928,26 @@ impl<'a> RawGranule<'a> {
                 valid,
                 bytes: &payload[..rows * 8],
             },
-            ColType::Utf8 => {
-                if encoding == ColEncoding::DictU16 {
-                    Self::Utf8Dict {
-                        rows,
-                        valid,
-                        codes_bytes: &payload[..rows * 2],
-                        dict: dict.ok_or("missing dictionary for DictU16 column")?,
-                    }
-                } else {
-                    Self::Utf8Plain {
-                        rows,
-                        valid,
-                        offsets: utf8_offsets,
-                        data: &slice[utf8_data_rel..],
-                    }
-                }
-            }
+            ColType::Utf8 => match encoding {
+                ColEncoding::DictU16 => Self::Utf8Dict {
+                    rows,
+                    valid,
+                    codes_bytes: payload.get(..rows * 2).ok_or(TRUNCATED)?,
+                    dict: dict.ok_or("missing dictionary for DictU16 column")?,
+                },
+                ColEncoding::DictU32 => Self::Utf8Dict32 {
+                    rows,
+                    valid,
+                    codes_bytes: payload.get(..rows * 4).ok_or(TRUNCATED)?,
+                    dict: dict.ok_or("missing dictionary for DictU32 column")?,
+                },
+                _ => Self::Utf8Plain {
+                    rows,
+                    valid,
+                    offsets: utf8_offsets,
+                    data: &slice[utf8_data_rel..],
+                },
+            },
         })
     }
 
@@ -514,7 +962,8 @@ impl<'a> RawGranule<'a> {
             | Self::Date32 { valid, .. }
             | Self::TsMicro { valid, .. }
             | Self::Utf8Plain { valid, .. }
-            | Self::Utf8Dict { valid, .. } => valid,
+            | Self::Utf8Dict { valid, .. }
+            | Self::Utf8Dict32 { valid, .. } => valid,
         };
         match valid {
             None => true,
@@ -570,15 +1019,79 @@ impl<'a> RawGranule<'a> {
                 let e = offsets[row + 1] as usize;
                 Some(&data[s..e])
             }
-            Self::Utf8Dict {
-                codes_bytes, dict, ..
-            } => {
-                let o = row * 2;
-                let code = u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]);
+            Self::Utf8Dict { dict, .. } | Self::Utf8Dict32 { dict, .. } => {
+                let code = self.dict_code(row)?;
+                // The empty string never needs a dictionary read (or a block pin).
+                if dict.empty_code() == Some(code) {
+                    return Some(b"");
+                }
                 Some(dict.get_bytes(code))
             }
             _ => None,
         }
+    }
+
+    /// The dictionary of a `Utf8Dict` / `Utf8Dict32` granule.
+    #[inline]
+    pub(crate) fn dict(&self) -> Option<&Arc<StringDictionary>> {
+        match self {
+            Self::Utf8Dict { dict, .. } | Self::Utf8Dict32 { dict, .. } => Some(dict),
+            _ => None,
+        }
+    }
+
+    /// Raw dictionary code of `row` (ignores validity; null rows hold code 0).
+    #[inline]
+    pub(crate) fn dict_code(&self, row: usize) -> Option<u32> {
+        match self {
+            Self::Utf8Dict { codes_bytes, .. } => {
+                let o = row * 2;
+                Some(u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]) as u32)
+            }
+            Self::Utf8Dict32 { codes_bytes, .. } => {
+                let o = row * 4;
+                Some(u32::from_le_bytes(
+                    codes_bytes[o..o + 4].try_into().unwrap(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// For dictionary granules, append every valid row (restricted to `in_sel`) whose code
+    /// satisfies `keep` to `out_rows` and return `true`; return `false` for other granules.
+    /// `keep` sees each row's code, so a predicate evaluated once per dictionary entry (or
+    /// reduced to a code range on a sorted dictionary) costs O(1) per row.
+    pub(crate) fn filter_dict_codes(
+        &self,
+        in_sel: Option<&[u16]>,
+        out_rows: &mut Vec<u16>,
+        keep: impl FnMut(u32) -> bool,
+    ) -> bool {
+        match self {
+            Self::Utf8Dict {
+                valid, codes_bytes, ..
+            } => filter_codes(
+                codes_bytes.as_chunks::<2>().0,
+                |b| u16::from_le_bytes(b) as u32,
+                *valid,
+                in_sel,
+                out_rows,
+                keep,
+            ),
+            Self::Utf8Dict32 {
+                valid, codes_bytes, ..
+            } => filter_codes(
+                codes_bytes.as_chunks::<4>().0,
+                u32::from_le_bytes,
+                *valid,
+                in_sel,
+                out_rows,
+                keep,
+            ),
+            _ => return false,
+        }
+        true
     }
 
     /// SIMD substring search (`LIKE '%needle%'` / `NOT LIKE '%needle%'`) over the ENTIRE
@@ -731,58 +1244,47 @@ impl<'a> RawGranule<'a> {
                     out_rows.truncate(write_i);
                 }
             }
-            Self::Utf8Dict {
-                rows,
-                valid,
-                codes_bytes,
-                dict,
-            } => {
-                // Evaluate predicate ONCE per dictionary entry, then O(1) lookup per row!
-                let dict_len = dict.len();
-                let mut dict_ok = vec![false; dict_len];
-                for code in 0..dict_len {
-                    let m = finder.find(dict.get_bytes(code as u16)).is_some();
-                    dict_ok[code] = m != negated;
+            Self::Utf8Dict { dict, .. } | Self::Utf8Dict32 { dict, .. } => {
+                // Fallback when no per-query dictionary mask was precomputed: one whole-block
+                // SIMD scan per dictionary block of this granule's dictionary.
+                let mut mask: DictMask = vec![0u64; dict.len().div_ceil(64)];
+                for b in 0..dict.num_blocks() {
+                    let blk = dict
+                        .load_block(b)
+                        .unwrap_or_else(|e| panic!("string dictionary read failed: {e}"));
+                    let base = blk.first_code() as usize;
+                    blk.for_each_containing(finder, |i| {
+                        mask[(base + i) >> 6] |= 1u64 << ((base + i) & 63);
+                    });
                 }
-                match in_sel {
-                    Some(sel) => {
-                        for &r in sel {
-                            let ru = r as usize;
-                            if valid.is_some_and(|bm| !bit_is_set(bm, ru)) {
-                                continue;
-                            }
-                            let o = ru * 2;
-                            let code =
-                                u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]) as usize;
-                            if dict_ok[code] {
-                                out_rows.push(r);
-                            }
-                        }
-                    }
-                    None => {
-                        for r in 0..*rows {
-                            if valid.is_some_and(|bm| !bit_is_set(bm, r)) {
-                                continue;
-                            }
-                            let o = r * 2;
-                            let code =
-                                u16::from_le_bytes([codes_bytes[o], codes_bytes[o + 1]]) as usize;
-                            if dict_ok[code] {
-                                out_rows.push(r as u16);
-                            }
-                        }
-                    }
-                }
+                self.filter_dict_codes(in_sel, out_rows, |c| bit_is_set_u64(&mask, c) != negated);
             }
             _ => {}
         }
     }
 }
 
+/// Bitset over dictionary codes: bit `code` is set when entry `code` matches.
+pub(crate) type DictMask = Vec<u64>;
+
+#[inline]
+pub(crate) fn bit_is_set_u64(mask: &[u64], idx: u32) -> bool {
+    let i = idx as usize;
+    (mask[i >> 6] >> (i & 63)) & 1 != 0
+}
+
 /// Decoded zero-copy view of a string length subcolumn granule (`col_<n>.lbin`).
+///
+/// Granule layout: `flags | optional null bitmap | lengths`. Flags: bit 0 = has nulls,
+/// bit 1 = all ASCII (char length == byte length), bit 2 = `u32` lengths (else `u16`),
+/// bit 3 = byte lengths present. Lengths are one array of char lengths, followed by an
+/// array of byte lengths when bit 3 is set and bit 1 is not. Legacy granules (no bit 3)
+/// only carry char lengths, so byte lengths are known only when they are all ASCII.
 pub(crate) struct RawLenGranule<'a> {
     pub(crate) all_ascii: bool,
     is_u32: bool,
+    has_byte_lens: bool,
+    rows: usize,
     valid: Option<&'a [u8]>,
     payload: &'a [u8],
 }
@@ -796,6 +1298,7 @@ impl<'a> RawLenGranule<'a> {
         let has_nulls = (flags & 1) != 0;
         let all_ascii = (flags & 2) != 0;
         let is_u32 = (flags & 4) != 0;
+        let has_byte_lens = (flags & crate::format_v2::writer::LBIN_HAS_BYTE_LENS) != 0;
         let mut pos = 1usize;
         let valid = if has_nulls {
             let bm_len = rows.div_ceil(8);
@@ -809,33 +1312,72 @@ impl<'a> RawLenGranule<'a> {
             None
         };
         let elem_bytes = if is_u32 { 4 } else { 2 };
-        let need = rows * elem_bytes;
+        let arrays = if has_byte_lens && !all_ascii { 2 } else { 1 };
+        let need = rows * elem_bytes * arrays;
         if slice.len() < pos + need {
             return Err("truncated len subcolumn payload".into());
         }
         Ok(Self {
             all_ascii,
             is_u32,
+            has_byte_lens,
+            rows,
             valid,
             payload: &slice[pos..pos + need],
         })
     }
 
+    /// `true` when [`Self::get_byte_len`] is available for this granule.
     #[inline]
-    pub(crate) fn get_char_len(&self, row: usize) -> Option<u32> {
+    pub(crate) fn has_byte_lens(&self) -> bool {
+        self.all_ascii || self.has_byte_lens
+    }
+
+    #[inline]
+    fn len_at(&self, array: usize, row: usize) -> Option<u32> {
         if let Some(bm) = self.valid {
             if !bit_is_set(bm, row) {
                 return None;
             }
         }
+        let idx = array * self.rows + row;
         if self.is_u32 {
-            let o = row * 4;
+            let o = idx * 4;
             Some(u32::from_le_bytes(
                 self.payload[o..o + 4].try_into().unwrap(),
             ))
         } else {
-            let o = row * 2;
+            let o = idx * 2;
             Some(u16::from_le_bytes([self.payload[o], self.payload[o + 1]]) as u32)
+        }
+    }
+
+    /// Character length (`length`) of `row`, `None` for NULL.
+    #[inline]
+    pub(crate) fn get_char_len(&self, row: usize) -> Option<u32> {
+        self.len_at(0, row)
+    }
+
+    /// Byte length (`octet_length`) of `row`, `None` for NULL or when the granule has no
+    /// byte lengths (see [`Self::has_byte_lens`]).
+    #[inline]
+    pub(crate) fn get_byte_len(&self, row: usize) -> Option<u32> {
+        if self.all_ascii {
+            self.len_at(0, row)
+        } else if self.has_byte_lens {
+            self.len_at(1, row)
+        } else {
+            None
+        }
+    }
+
+    /// Char length when `char_len`, else byte length.
+    #[inline]
+    pub(crate) fn get_len(&self, row: usize, char_len: bool) -> Option<u32> {
+        if char_len {
+            self.get_char_len(row)
+        } else {
+            self.get_byte_len(row)
         }
     }
 }
@@ -1048,5 +1590,171 @@ mod tests {
         fs::remove_dir_all(&part_dir).unwrap();
         let got3 = write_and_query_i32_part(&part_dir, &[777, 888, 999, 1000, 1001]);
         assert_eq!(got3, vec![777, 888, 999, 1000, 1001]);
+    }
+
+    fn decode_varint_lengths_naive(lens: &[u32]) -> (Vec<u8>, Vec<u32>) {
+        let mut payload = Vec::new();
+        let mut offsets = vec![0u32];
+        for &len in lens {
+            let mut v = len;
+            while v >= 0x80 {
+                payload.push((v as u8 & 0x7F) | 0x80);
+                v >>= 7;
+            }
+            payload.push(v as u8);
+            offsets.push(offsets.last().unwrap() + len);
+        }
+        (payload, offsets)
+    }
+
+    #[test]
+    fn decode_varint_lengths_matches_naive_across_fast_and_slow_paths() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200 {
+            let rows = (next() % 70) as usize;
+            let lens: Vec<u32> = (0..rows)
+                .map(|_| match (next() % 10, case % 3) {
+                    (0, _) => (next() % 100_000) as u32,
+                    (1, 0) => 0x80 + (next() % 300) as u32,
+                    _ => (next() % 128) as u32,
+                })
+                .collect();
+            let (mut payload, want) = decode_varint_lengths_naive(&lens);
+            let consumed_want = payload.len();
+            payload.extend_from_slice(b"trailing string bytes");
+            let mut got = vec![u32::MAX; rows + 1];
+            let consumed = decode_varint_lengths(&payload, &mut got).unwrap();
+            assert_eq!(got, want);
+            assert_eq!(consumed, consumed_want);
+        }
+    }
+
+    fn for_header(flags: u8, rows: u32, width: u8) -> Vec<u8> {
+        let mut g = vec![flags];
+        g.extend_from_slice(&rows.to_le_bytes());
+        g.push(width);
+        g.extend_from_slice(&1u64.to_le_bytes());
+        g.extend_from_slice(&0i64.to_le_bytes());
+        g
+    }
+
+    #[test]
+    fn decode_for_granule_rejects_oversized_headers() {
+        let mut out = Vec::new();
+        // `rows` beyond one granule (would size `out` from an untrusted header).
+        let mut g = for_header(0, u32::MAX, 8);
+        g.extend_from_slice(&[0; 64]);
+        assert!(decode_for_granule(ColType::I64, &g, &mut out).is_err());
+        let g = for_header(1, (crate::format_v2::GRANULE_ROWS + 1) as u32, 0);
+        assert!(decode_for_granule(ColType::I64, &g, &mut out).is_err());
+        // Delta-varint payload shorter than one byte per row.
+        let mut g = for_header(FOR_FLAG_DELTA_VARINT, 100, 8);
+        g.extend_from_slice(&[0; 10]);
+        assert!(decode_for_granule(ColType::I64, &g, &mut out).is_err());
+        // A well-formed constant granule still decodes.
+        let g = for_header(0, 4, 0);
+        decode_for_granule(ColType::I64, &g, &mut out).unwrap();
+        assert_eq!(out.len(), 1 + 4 * 8);
+    }
+
+    #[test]
+    fn decode_varint_lengths_rejects_overlong_varint() {
+        // Six continuation bytes: the shift would pass 32 bits.
+        let payload = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let mut got = vec![0u32; 2];
+        assert!(decode_varint_lengths(&payload, &mut got).is_err());
+        // Five bytes (max for u32) is fine.
+        let payload = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        assert!(decode_varint_lengths(&payload, &mut got).is_ok());
+    }
+
+    #[test]
+    fn decode_varint_lengths_rejects_truncated_payload() {
+        let (payload, _) = decode_varint_lengths_naive(&[1, 2, 300, 4]);
+        let mut got = vec![0u32; 5];
+        assert!(decode_varint_lengths(&payload[..payload.len() - 2], &mut got).is_err());
+        assert!(decode_varint_lengths(&[], &mut got).is_err());
+        assert_eq!(decode_varint_lengths(&[], &mut []).unwrap(), 0);
+    }
+
+    #[test]
+    fn block_cache_serves_hits_and_never_stale_blocks_after_replacement() {
+        block_cache::init_global(64 * 1024 * 1024);
+        let cache = block_cache::global().expect("global block cache");
+        let tr = TestRoot::new("block_cache_e2e");
+        let part_dir = tr.root.join("1/0");
+        let first: Vec<i32> = (0..9_000).collect();
+
+        assert_eq!(write_and_query_i32_part(&part_dir, &first), first);
+        let part = PartReader::open(&part_dir).unwrap();
+        let marks = part.marks(0).unwrap().to_vec();
+        // The query above was the first (bypassed) read; the next read admits the block.
+        let inserts_before = cache.stats().inserts;
+        let mut cursor = RawBlockCursor::open(&part, 0).unwrap();
+        let (s, e) = cursor.load_granule(&marks, 0).unwrap();
+        assert_eq!(&cursor.slice(s, e)[1..5], &0i32.to_le_bytes());
+        assert!(cache.stats().inserts > inserts_before);
+        let hits_before = cache.stats().hits;
+        let mut cursor = RawBlockCursor::open(&part, 0).unwrap();
+        let (s, e) = cursor.load_granule(&marks, 0).unwrap();
+        assert_eq!(&cursor.slice(s, e)[1..5], &0i32.to_le_bytes());
+        assert!(cache.stats().hits > hits_before);
+
+        // Same path, same size, different bytes: must never be served from the cache.
+        fs::remove_dir_all(&part_dir).unwrap();
+        let second: Vec<i32> = first.iter().map(|v| v + 1_000_000).collect();
+        assert_eq!(write_and_query_i32_part(&part_dir, &second), second);
+        assert_eq!(write_and_query_i32_part(&part_dir, &second), second);
+    }
+
+    #[test]
+    fn frame_of_ref_hot_hits_share_expanded_granules() {
+        block_cache::init_global(64 * 1024 * 1024);
+        let cache = block_cache::global().expect("global block cache");
+        let tr = TestRoot::new("for_expanded_cache");
+        let part_dir = tr.root.join("1/0");
+        // Two granules: varying deltas, then a short constant granule (stays under the
+        // 10,000-row native output limit of the helper's `SELECT`).
+        let values: Vec<i32> = (0..9_500)
+            .map(|i| if i >= 8_192 { 7 } else { 1_000 + i * 3 })
+            .collect();
+        assert_eq!(write_and_query_i32_part(&part_dir, &values), values);
+        let part = PartReader::open(&part_dir).unwrap();
+        assert_eq!(part.meta().columns[0].encoding, ColEncoding::FrameOfRef);
+        let marks = part.marks(0).unwrap().to_vec();
+        let check = |cursor: &mut RawBlockCursor, g: usize| {
+            let (s, e) = cursor.load_granule(&marks, g).unwrap();
+            let plain = cursor.slice(s, e);
+            let rows = part.meta().granule_row_count(g);
+            assert_eq!(plain[0], 0, "no nulls");
+            let got: Vec<i32> = plain[1..1 + rows * 4]
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got, values[g * 8_192..g * 8_192 + rows]);
+        };
+        // Second sighting admits the expanded granules...
+        let mut cursor = RawBlockCursor::open(&part, 0).unwrap();
+        for g in 0..marks.len() {
+            check(&mut cursor, g);
+        }
+        // ...and later scans hit them without touching (or decompressing) the raw block.
+        let hits_before = cache.stats().hits;
+        let mut cursor = RawBlockCursor::open(&part, 0).unwrap();
+        for g in 0..marks.len() {
+            check(&mut cursor, g);
+            assert!(cursor.for_cached.is_some(), "granule {g} served expanded");
+        }
+        assert!(
+            cursor.cached_off.is_none(),
+            "raw block never loaded on hot hits"
+        );
+        assert!(cache.stats().hits >= hits_before + marks.len() as u64);
     }
 }

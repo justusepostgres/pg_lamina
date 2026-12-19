@@ -6,9 +6,10 @@
 //! `pg_lamina` is not in `shared_preload_libraries`.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         io::AsRawFd,
@@ -16,8 +17,11 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomOrd},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use pgrx::{bgworkers::*, pg_sys, prelude::*};
@@ -26,13 +30,213 @@ use serde_json::Value;
 
 use crate::{
     exec_v2,
-    format_v2::{raw::FileStamp, reader::PartReader},
+    format_v2::{block_cache, raw::FileStamp, reader::PartReader},
     native_store,
     provider_v2::V2TableDesc,
 };
 
 const MAX_CACHED_PARTS: usize = 256;
 const MAX_DIRECT_SOCKET_BYTES: usize = 96;
+/// Largest request frame the worker accepts.
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Largest response frame a backend accepts.
+const MAX_RESPONSE_BYTES: usize = 512 << 20;
+/// Read timeout of an idle client connection: how often its worker thread checks for
+/// shutdown between requests.
+const CLIENT_IDLE_POLL: Duration = Duration::from_millis(250);
+/// A client connection with no request for this long is closed by the worker (the
+/// backend reconnects transparently on its next query).
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Read timeout of a backend waiting for a response: how often it checks for query
+/// cancellation.
+const BACKEND_READ_POLL: Duration = Duration::from_millis(250);
+/// Most client connections the worker serves at once; further connections are closed
+/// and their backends execute in-process.
+const MAX_IPC_CLIENTS: usize = 64;
+
+/// Set when the worker's main loop exits, so client connection threads stop.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Client connection threads currently running.
+static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This backend's connection to the worker, kept across queries. It is taken out for
+    /// the duration of a request, so a request that does not complete never leaves a
+    /// half-read connection behind.
+    static BG_STREAM: RefCell<Option<(PathBuf, UnixStream)>> = const { RefCell::new(None) };
+}
+
+/// Fill `buf`, retrying reads that time out until `stop()` holds. `Ok(false)` on a clean
+/// end of stream before the first byte when `eof_ok`.
+fn read_full(
+    r: &mut impl Read,
+    buf: &mut [u8],
+    eof_ok: bool,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 && eof_ok => return Ok(false),
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) =>
+            {
+                if stop() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Read one `len: u32 LE` + payload frame of at most `max` bytes. `Ok(None)` when the
+/// peer closed the connection cleanly between frames.
+fn read_frame(
+    r: &mut impl Read,
+    max: usize,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    if !read_full(r, &mut len, true, stop)? {
+        return Ok(None);
+    }
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max {
+        return Err(io::Error::new(ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut buf = vec![0u8; len];
+    read_full(r, &mut buf, false, stop)?;
+    Ok(Some(buf))
+}
+
+fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame too large"))?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+/// A failed [`round_trip`].
+#[derive(Debug)]
+struct RoundTripError {
+    /// The underlying failure (for `Debug` output and tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    err: io::Error,
+    /// Whether any byte of the response arrived before the failure.
+    started: bool,
+}
+
+/// One request / response exchange on `stream`; reads retry on timeouts until `stop()`.
+fn round_trip(
+    stream: &mut UnixStream,
+    payload: &[u8],
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, RoundTripError> {
+    let before = |err| RoundTripError {
+        err,
+        started: false,
+    };
+    let after = |err| RoundTripError { err, started: true };
+    write_frame(stream, payload).map_err(before)?;
+    // The first length byte on its own: it marks whether the response has started.
+    let mut len = [0u8; 4];
+    match read_full(stream, &mut len[..1], true, stop) {
+        Ok(true) => {}
+        Ok(false) => return Err(before(ErrorKind::UnexpectedEof.into())),
+        Err(e) => return Err(before(e)),
+    }
+    read_full(stream, &mut len[1..], false, stop).map_err(after)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_RESPONSE_BYTES {
+        return Err(after(io::Error::new(
+            ErrorKind::InvalidData,
+            "response frame too large",
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    read_full(stream, &mut buf, false, stop).map_err(after)?;
+    Ok(buf)
+}
+
+/// Why [`call_worker`] returned no response.
+#[derive(Debug, PartialEq, Eq)]
+enum CallError {
+    /// The worker cannot be reached or did not answer: execute in-process.
+    Unreachable,
+    /// The query was cancelled (or the backend told to exit) while waiting.
+    Cancelled,
+}
+
+fn connect_worker(sock: &Path) -> Result<UnixStream, CallError> {
+    let s = UnixStream::connect(sock).map_err(|_| CallError::Unreachable)?;
+    let _ = s.set_read_timeout(Some(BACKEND_READ_POLL));
+    Ok(s)
+}
+
+/// Send `payload` to the worker at `sock` over this thread's persistent connection and
+/// return the response. Waiting stops with [`CallError::Cancelled`] once `cancel()`
+/// holds. A reused connection that fails before any response byte arrives (the worker
+/// restarted, or closed it as idle) reconnects and retries once: requests are read-only
+/// queries, so re-sending one the worker never answered cannot duplicate any effect. A
+/// failure after the response started is never retried.
+fn call_worker(
+    sock: &Path,
+    payload: &[u8],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, CallError> {
+    BG_STREAM.with(|slot| {
+        let cached = slot
+            .borrow_mut()
+            .take()
+            .and_then(|(path, s)| (path == sock).then_some(s));
+        let reused = cached.is_some();
+        let mut stream = match cached {
+            Some(s) => s,
+            None => connect_worker(sock)?,
+        };
+        let failed = |_| {
+            if cancel() {
+                CallError::Cancelled
+            } else {
+                CallError::Unreachable
+            }
+        };
+        let resp = match round_trip(&mut stream, payload, cancel) {
+            Ok(resp) => resp,
+            Err(_) if cancel() => return Err(CallError::Cancelled),
+            Err(e) if reused && !e.started => {
+                stream = connect_worker(sock)?;
+                round_trip(&mut stream, payload, cancel).map_err(failed)?
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        *slot.borrow_mut() = Some((sock.to_path_buf(), stream));
+        Ok(resp)
+    })
+}
+
+/// Whether PostgreSQL asked this backend to cancel its query or to exit.
+fn backend_interrupt_pending() -> bool {
+    #[cfg(not(test))]
+    {
+        // SAFETY: plain reads of `sig_atomic_t` flags that signal handlers set; volatile
+        // so every poll sees the current value.
+        unsafe {
+            std::ptr::read_volatile(&raw const pg_sys::QueryCancelPending) != 0
+                || std::ptr::read_volatile(&raw const pg_sys::ProcDiePending) != 0
+        }
+    }
+    #[cfg(test)]
+    false
+}
 
 #[derive(Serialize, Deserialize)]
 struct WorkerRequest {
@@ -206,9 +410,6 @@ pub(crate) fn try_dispatch_native_paths(
     let Ok(sock) = socket_path() else {
         return Ok(None);
     };
-    let Ok(mut stream) = UnixStream::connect(&sock) else {
-        return Ok(None);
-    };
     let req = WorkerRequest {
         sql: sql.to_string(),
         table_name: table_name.to_string(),
@@ -218,19 +419,17 @@ pub(crate) fn try_dispatch_native_paths(
     let Ok(payload) = serde_json::to_vec(&req) else {
         return Ok(None);
     };
-    let len_bytes = (payload.len() as u32).to_le_bytes();
-    if stream.write_all(&len_bytes).is_err() || stream.write_all(&payload).is_err() {
-        return Ok(None);
-    }
-    let mut resp_len_buf = [0u8; 4];
-    if stream.read_exact(&mut resp_len_buf).is_err() {
-        return Ok(None);
-    }
-    let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
-    let mut resp_buf = vec![0u8; resp_len];
-    if stream.read_exact(&mut resp_buf).is_err() {
-        return Ok(None);
-    }
+    let resp_buf = match call_worker(&sock, &payload, &backend_interrupt_pending) {
+        Ok(buf) => buf,
+        Err(CallError::Unreachable) => return Ok(None),
+        Err(CallError::Cancelled) => {
+            // Raise PostgreSQL's own cancel / terminate error; never fall back to running
+            // the cancelled query in-process.
+            #[cfg(not(test))]
+            pgrx::check_for_interrupts();
+            return Err("canceling statement due to user request".into());
+        }
+    };
     let Ok(resp) = serde_json::from_slice::<WorkerResponse>(&resp_buf) else {
         return Ok(None);
     };
@@ -281,7 +480,7 @@ fn get_or_open_part(
         let disk_meta = match fs::metadata(&meta_path) {
             Ok(m) => m,
             Err(e) => {
-                let mut g = cache.lock().unwrap();
+                let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
                 g.remove(&path);
                 return Err(format!("read {}: {e}", meta_path.display()));
             }
@@ -289,7 +488,7 @@ fn get_or_open_part(
         let disk_stamp = FileStamp::from_meta(&disk_meta);
 
         {
-            let mut g = cache.lock().unwrap();
+            let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = g.get(&path) {
                 if entry.stamp == disk_stamp {
                     return Ok(entry.reader.clone());
@@ -309,7 +508,7 @@ fn get_or_open_part(
             }
         }
 
-        let mut g = cache.lock().unwrap();
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = g.get(&path) {
             if existing.stamp == opened_stamp {
                 return Ok(existing.reader.clone());
@@ -317,7 +516,7 @@ fn get_or_open_part(
             drop(g);
             if let Ok(fresh_meta) = fs::metadata(&meta_path) {
                 let fresh_stamp = FileStamp::from_meta(&fresh_meta);
-                let mut g = cache.lock().unwrap();
+                let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cur) = g.get(&path) {
                     if cur.stamp == fresh_stamp {
                         return Ok(cur.reader.clone());
@@ -357,26 +556,94 @@ fn get_or_open_part(
     PartReader::open_stamped(&path).map(|(r, _)| Arc::new(r))
 }
 
-fn handle_client(mut stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>>) {
-    let mut len_buf = [0u8; 4];
-    if stream.read_exact(&mut len_buf).is_err() {
-        return;
+/// Serve framed requests on one connection until the client closes it, an I/O error,
+/// worker shutdown, or `idle_timeout` without a request.
+fn serve_connection(
+    mut stream: UnixStream,
+    idle_timeout: Duration,
+    mut handle: impl FnMut(&[u8]) -> Vec<u8>,
+) {
+    let _ = stream.set_read_timeout(Some(CLIENT_IDLE_POLL.min(idle_timeout)));
+    let last = std::cell::Cell::new(Instant::now());
+    let stop = || SHUTTING_DOWN.load(AtomOrd::Relaxed) || last.get().elapsed() >= idle_timeout;
+    while let Ok(Some(req)) = read_frame(&mut stream, MAX_REQUEST_BYTES, &stop) {
+        if write_frame(&mut stream, &handle(&req)).is_err() {
+            return;
+        }
+        last.set(Instant::now());
     }
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 16 * 1024 * 1024 {
-        return;
+}
+
+/// A running client connection thread, counted in [`ACTIVE_CLIENTS`] until dropped.
+struct ClientSlot;
+
+impl ClientSlot {
+    /// A slot, or `None` when `max` connections are already being served.
+    fn acquire(max: usize) -> Option<Self> {
+        if ACTIVE_CLIENTS.fetch_add(1, AtomOrd::AcqRel) >= max {
+            ACTIVE_CLIENTS.fetch_sub(1, AtomOrd::AcqRel);
+            return None;
+        }
+        Some(Self)
     }
-    let mut buf = vec![0u8; len];
-    if stream.read_exact(&mut buf).is_err() {
-        return;
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        ACTIVE_CLIENTS.fetch_sub(1, AtomOrd::AcqRel);
     }
-    let resp = match serde_json::from_slice::<WorkerRequest>(&buf) {
+}
+
+/// Serve `stream` on its own named thread. Past [`MAX_IPC_CLIENTS`] connections, or when
+/// no thread can be spawned, the connection is closed (its backend executes in-process);
+/// the worker's main loop never panics here.
+fn spawn_client(stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>>) {
+    let Some(slot) = ClientSlot::acquire(MAX_IPC_CLIENTS) else {
+        return;
+    };
+    // On a spawn error the closure, with its slot and stream, is dropped: the count is
+    // released and the connection closed.
+    let _ = std::thread::Builder::new()
+        .name("lamina-ipc".into())
+        .spawn(move || {
+            let _slot = slot;
+            handle_client(stream, part_cache);
+        });
+}
+
+/// `f()`, with a panic turned into an error response instead of killing the thread.
+fn catch_panic(f: impl FnOnce() -> WorkerResponse) -> WorkerResponse {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into());
+        WorkerResponse::Err(format!("native engine panicked: {msg}"))
+    })
+}
+
+fn handle_client(stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>>) {
+    serve_connection(stream, CLIENT_IDLE_TIMEOUT, |req| {
+        let resp = catch_panic(|| execute_request(req, &part_cache));
+        serde_json::to_vec(&resp).unwrap_or_else(|e| {
+            serde_json::to_vec(&WorkerResponse::Err(format!("encode worker response: {e}")))
+                .unwrap_or_default()
+        })
+    });
+}
+
+fn execute_request(
+    buf: &[u8],
+    part_cache: &Arc<Mutex<HashMap<PathBuf, CachedPart>>>,
+) -> WorkerResponse {
+    match serde_json::from_slice::<WorkerRequest>(buf) {
         Err(e) => WorkerResponse::Err(format!("decode worker request: {e}")),
         Ok(req) => {
             let parts_res: Result<Vec<Arc<PartReader>>, String> = req
                 .part_dirs
                 .into_iter()
-                .map(|p| get_or_open_part(&part_cache, PathBuf::from(p)))
+                .map(|p| get_or_open_part(part_cache, PathBuf::from(p)))
                 .collect();
             match parts_res {
                 Err(e) => WorkerResponse::Err(e),
@@ -385,7 +652,7 @@ fn handle_client(mut stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, 
                         let desc = V2TableDesc {
                             table_id: 0,
                             name: req.table_name,
-                            schema: first.meta().arrow_schema(),
+                            schema: first.arrow_schema(),
                             sort_keys: first.meta().sort_keys.clone(),
                             row_count: parts.iter().map(|p| p.meta().row_count).sum(),
                             parts,
@@ -401,15 +668,16 @@ fn handle_client(mut stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, 
                 }
             }
         }
-    };
-
-    if let Ok(encoded) = serde_json::to_vec(&resp) {
-        let _ = stream.write_all(&(encoded.len() as u32).to_le_bytes());
-        let _ = stream.write_all(&encoded);
     }
 }
 
 static ACTIVE_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// `true` in the background worker process while it serves queries (a long-lived process
+/// that amortizes retained scratch memory over many queries).
+pub(crate) fn is_serving() -> bool {
+    ACTIVE_SOCKET_PATH.lock().is_ok_and(|g| g.is_some())
+}
 
 unsafe extern "C-unwind" fn cleanup_socket_on_proc_exit(
     _code: std::ffi::c_int,
@@ -468,12 +736,44 @@ unsafe fn service_bgworker_interrupts() {
     pg_sys::CHECK_FOR_INTERRUPTS!();
 }
 
+/// Raise the soft `RLIMIT_NOFILE` toward the hard limit, capped at 65,536. Cached
+/// `PartReader`s keep one fd per touched column file (`col_<n>.bin` / `.lbin`) per part,
+/// which can exceed the common 1024 soft default on wide tables with many parts. The cap
+/// keeps `RLIM_INFINITY` / 1B systemd hard limits from making fd-sized tables huge.
+fn raise_open_file_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    const MAX_NOFILE: libc::rlim_t = 65_536;
+    // SAFETY: `lim` is a valid, writable `rlimit` for the duration of both calls.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let target = lim.rlim_max.min(MAX_NOFILE);
+        if lim.rlim_cur < target {
+            lim.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                pgrx::warning!("pg_lamina: could not raise RLIMIT_NOFILE");
+            }
+        }
+    }
+}
+
 #[pg_guard]
 #[no_mangle]
 pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     BackgroundWorker::connect_worker_to_spi(None, None);
     exec_v2::pool::warm_up();
+    raise_open_file_limit();
+    let cache_budget = crate::block_cache_budget_bytes();
+    block_cache::init_global(usize::try_from(cache_budget).unwrap_or(usize::MAX));
+    pgrx::log!(
+        "pg_lamina native engine: block cache {} MiB",
+        cache_budget / (1024 * 1024)
+    );
 
     let (sock_path, fallback_uid) =
         match native_store::pg_data_dir().and_then(|pgdata| socket_path_with_pgdata(&pgdata)) {
@@ -547,8 +847,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let cache_clone = part_cache.clone();
-                    std::thread::spawn(move || handle_client(stream, cache_clone));
+                    spawn_client(stream, part_cache.clone());
                 }
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -585,6 +884,19 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
         }
     }
 
+    SHUTTING_DOWN.store(true, AtomOrd::Relaxed);
+    if let Some(cache) = block_cache::global() {
+        let s = cache.stats();
+        pgrx::log!(
+            "pg_lamina native engine: block cache hits={} misses={} inserts={} evictions={} entries={} bytes={}",
+            s.hits,
+            s.misses,
+            s.inserts,
+            s.evictions,
+            s.entries,
+            s.bytes
+        );
+    }
     drop(wes);
     drop(_sock_guard);
     drop(listener);
@@ -784,6 +1096,284 @@ mod tests {
             .collect()
     }
 
+    /// Echo server on `sock`: each connection is served until the client closes it, or
+    /// closed by the server after `per_conn` requests (a worker restart, as seen by the
+    /// client). Returns the accepted connection counter.
+    fn spawn_echo_server(sock: &Path, per_conn: usize) -> Arc<AtomicU64> {
+        let listener = UnixListener::bind(sock).unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let acc = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                acc.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let served = std::cell::Cell::new(0usize);
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(CLIENT_IDLE_POLL));
+                    while served.get() < per_conn {
+                        match read_frame(&mut stream, MAX_REQUEST_BYTES, &|| false) {
+                            Ok(Some(req)) => {
+                                let mut resp = b"echo:".to_vec();
+                                resp.extend_from_slice(&req);
+                                if write_frame(&mut stream, &resp).is_err() {
+                                    return;
+                                }
+                                served.set(served.get() + 1);
+                            }
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+        accepted
+    }
+
+    #[test]
+    fn frames_round_trip_and_clean_eof() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut n = 0;
+            serve_connection(b, CLIENT_IDLE_TIMEOUT, |req| {
+                n += 1;
+                let mut out = req.to_vec();
+                out.reverse();
+                out
+            });
+            n
+        });
+        for msg in [&b"abc"[..], b"", &[7u8; 100_000][..]] {
+            let resp = round_trip(&mut a, msg, &|| false).unwrap();
+            let mut want = msg.to_vec();
+            want.reverse();
+            assert_eq!(resp, want);
+        }
+        // Closing the client ends the server loop cleanly.
+        drop(a);
+        assert_eq!(server.join().unwrap(), 3);
+
+        // Truncated header / payload are errors, not clean EOFs.
+        let mut short: &[u8] = &[1, 0];
+        assert!(read_frame(&mut short, 16, &|| false).is_err());
+        let mut short: &[u8] = &[4, 0, 0, 0, 1];
+        assert!(read_frame(&mut short, 16, &|| false).is_err());
+        let mut empty: &[u8] = &[];
+        assert_eq!(read_frame(&mut empty, 16, &|| false).unwrap(), None);
+        let mut big: &[u8] = &[17, 0, 0, 0];
+        assert!(read_frame(&mut big, 16, &|| false).is_err());
+    }
+
+    #[test]
+    fn idle_connection_stops_on_shutdown_flag() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut b = b;
+            b.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            read_frame(&mut b, 16, &|| s2.load(AtomOrd::Relaxed)).is_err()
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        stop.store(true, AtomOrd::Relaxed);
+        assert!(t.join().unwrap());
+        drop(a);
+    }
+
+    #[test]
+    fn persistent_client_reuses_and_reconnects() {
+        // Socket paths are limited to ~100 bytes: use the short temp directory.
+        let dir = std::env::temp_dir().join(format!(
+            "lam_ipc_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("e.sock");
+        let accepted = spawn_echo_server(&sock, 2);
+        // A fresh thread has its own (empty) connection slot.
+        let sock2 = sock.clone();
+        std::thread::spawn(move || {
+            assert_eq!(
+                call_worker(&sock2, b"1", &|| false).ok().as_deref(),
+                Some(&b"echo:1"[..])
+            );
+            assert_eq!(
+                call_worker(&sock2, b"2", &|| false).ok().as_deref(),
+                Some(&b"echo:2"[..])
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "one connection reused");
+            // The server closed the connection after two requests: the stale stream
+            // fails and the call reconnects transparently.
+            assert_eq!(
+                call_worker(&sock2, b"3", &|| false).ok().as_deref(),
+                Some(&b"echo:3"[..])
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                call_worker(&sock2, b"4", &|| false).ok().as_deref(),
+                Some(&b"echo:4"[..])
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            // No worker at all: `None`, no panic.
+            assert_eq!(
+                call_worker(&sock2.with_extension("missing"), b"x", &|| false),
+                Err(CallError::Unreachable)
+            );
+        })
+        .join()
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ipc_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lam_ipc_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn idle_client_connection_is_closed_after_timeout() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let t = Instant::now();
+            serve_connection(b, Duration::from_millis(150), |req| req.to_vec());
+            t.elapsed()
+        });
+        // A request resets the idle clock; then silence closes the connection.
+        assert_eq!(round_trip(&mut a, b"hi", &|| false).unwrap(), b"hi");
+        let took = server.join().unwrap();
+        assert!(took >= Duration::from_millis(150), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let mut buf = [0u8; 1];
+        assert_eq!(a.read(&mut buf).unwrap(), 0, "server closed the stream");
+    }
+
+    #[test]
+    fn panics_become_error_responses() {
+        let resp = catch_panic(|| panic!("boom {}", 7));
+        assert!(matches!(&resp, WorkerResponse::Err(m) if m == "native engine panicked: boom 7"));
+        let resp = catch_panic(|| std::panic::panic_any(5u8));
+        assert!(matches!(&resp, WorkerResponse::Err(m) if m.contains("unknown panic")));
+        assert!(matches!(
+            catch_panic(|| WorkerResponse::Fallback),
+            WorkerResponse::Fallback
+        ));
+        // A poisoned part cache is still usable.
+        let cache: Mutex<HashMap<PathBuf, CachedPart>> = Mutex::new(HashMap::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = cache.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(cache.is_poisoned());
+        assert!(get_or_open_part(&cache, PathBuf::from("/nonexistent/lamina/part")).is_err());
+    }
+
+    #[test]
+    fn client_slots_are_capped_and_released() {
+        let base = ACTIVE_CLIENTS.load(AtomOrd::SeqCst);
+        let a = ClientSlot::acquire(base + 2).unwrap();
+        let b = ClientSlot::acquire(base + 2).unwrap();
+        assert!(ClientSlot::acquire(base + 2).is_none());
+        assert_eq!(ACTIVE_CLIENTS.load(AtomOrd::SeqCst), base + 2);
+        drop(a);
+        let c = ClientSlot::acquire(base + 2).unwrap();
+        drop((b, c));
+        assert_eq!(ACTIVE_CLIENTS.load(AtomOrd::SeqCst), base);
+    }
+
+    /// A worker that accepts connections and never answers: the wait ends on cancel,
+    /// without a retry on a second connection.
+    #[test]
+    fn cancel_stops_waiting_without_retry() {
+        let dir = ipc_dir();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let acc = accepted.clone();
+        std::thread::spawn(move || {
+            let mut keep = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                acc.fetch_add(1, Ordering::SeqCst);
+                keep.push(stream);
+            }
+        });
+        let sock2 = sock.clone();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let cancel = move || t.elapsed() >= Duration::from_millis(300);
+            assert_eq!(
+                call_worker(&sock2, b"q", &cancel),
+                Err(CallError::Cancelled)
+            );
+            assert!(t.elapsed() < Duration::from_secs(5));
+            // The cancelled connection is not kept for reuse.
+            BG_STREAM.with(|s| assert!(s.borrow().is_none()));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A reused connection that fails after the response started is not retried, and an
+    /// oversized response frame is rejected before allocating it.
+    #[test]
+    fn partial_response_is_not_retried_and_size_is_capped() {
+        let dir = ipc_dir();
+        let sock = dir.join("p.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let acc = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                acc.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    // First request: a normal answer. Second: half a header, then close.
+                    let req = read_frame(&mut stream, 64, &|| false).unwrap().unwrap();
+                    write_frame(&mut stream, &req).unwrap();
+                    let _ = read_frame(&mut stream, 64, &|| false);
+                    let _ = stream.write_all(&[9, 0]);
+                });
+            }
+        });
+        let sock2 = sock.clone();
+        std::thread::spawn(move || {
+            assert_eq!(call_worker(&sock2, b"a", &|| false), Ok(b"a".to_vec()));
+            assert_eq!(
+                call_worker(&sock2, b"b", &|| false),
+                Err(CallError::Unreachable)
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "no retry after a partial response"
+        );
+
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            let _ = read_frame(&mut b, 64, &|| false);
+            b.write_all(&u32::MAX.to_le_bytes()).unwrap();
+            b
+        });
+        let err = round_trip(&mut a, b"x", &|| false).unwrap_err();
+        assert!(err.started);
+        assert_eq!(err.err.kind(), ErrorKind::InvalidData);
+        drop(t.join().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn socket_path_uses_direct_when_under_96_bytes() {
         let pgdata = PathBuf::from("/tmp/pgd");
@@ -929,7 +1519,10 @@ mod tests {
         // 5. Missing part.meta evicts entry and returns Err.
         fs::remove_file(part_dir.join("part.meta")).unwrap();
         assert!(get_or_open_part(&cache, part_dir.clone()).is_err());
-        assert!(!cache.lock().unwrap().contains_key(&part_dir));
+        assert!(!cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&part_dir));
 
         // 6. Concurrent readers observe fresh data without panics.
         fs::remove_dir_all(&part_dir).unwrap();

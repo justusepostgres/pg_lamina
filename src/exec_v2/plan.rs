@@ -49,6 +49,26 @@ pub(crate) enum LikePattern {
     Exact(Vec<u8>),
 }
 
+impl LikePattern {
+    /// The literal bytes of the pattern (without `%` wildcards).
+    pub(crate) fn needle(&self) -> &[u8] {
+        match self {
+            Self::Contains(n) | Self::Prefix(n) | Self::Suffix(n) | Self::Exact(n) => n,
+        }
+    }
+
+    /// A reusable matcher for this pattern (SIMD `memmem` for `%needle%`).
+    pub(crate) fn matcher(&self) -> impl Fn(&[u8]) -> bool + '_ {
+        let finder = memchr::memmem::Finder::new(self.needle());
+        move |s: &[u8]| match self {
+            Self::Contains(_) => finder.find(s).is_some(),
+            Self::Prefix(p) => s.starts_with(p),
+            Self::Suffix(x) => s.ends_with(x),
+            Self::Exact(e) => s == e.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum NativePred {
     And(Box<NativePred>, Box<NativePred>),
@@ -78,6 +98,10 @@ pub(crate) enum NativePred {
         col: usize,
         pattern: LikePattern,
         negated: bool,
+        /// Query-local per-part dictionary match masks (attached by
+        /// [`crate::exec_v2::filter::attach_dict_like_masks`] before execution). Masks hold
+        /// the *un-negated* pattern matches, so `negated()` can share them.
+        dict_masks: Option<std::sync::Arc<crate::exec_v2::filter::DictLikeMasks>>,
     },
 }
 
@@ -116,10 +140,12 @@ impl NativePred {
                 col,
                 pattern,
                 negated,
+                dict_masks,
             } => Self::Like {
                 col,
                 pattern,
                 negated: !negated,
+                dict_masks,
             },
         }
     }
@@ -751,6 +777,7 @@ fn lower_pred(expr: &SqlExpr, schema: &Schema, col_types: &[ColType]) -> Option<
                 col,
                 pattern: parsed,
                 negated: *negated,
+                dict_masks: None,
             })
         }
         _ => None,
