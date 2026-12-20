@@ -520,6 +520,8 @@ fn exec_ungrouped_agg(
             AggKind::CountCol(c)
             | AggKind::SumCol { col: c, .. }
             | AggKind::AvgCol { col: c, .. }
+            | AggKind::SumOctetLength(c)
+            | AggKind::SumCharLength(c)
             | AggKind::AvgOctetLength(c)
             | AggKind::AvgCharLength(c)
             | AggKind::MinCol(c)
@@ -1189,6 +1191,32 @@ fn build_agg_result_json(
                     Some((total as f64) / (st.count as f64))
                 };
                 arrays.push(Arc::new(Float64Array::from(vec![val])));
+            }
+            AggKind::SumOctetLength(col) => {
+                let st = &cols[&col];
+                fields.push(Field::new(&a.output_name, DataType::Int64, true));
+                let val = if st.count == 0 {
+                    None
+                } else {
+                    Some(
+                        i64::try_from(st.sum_i128)
+                            .map_err(|_| "bigint out of range".to_string())?,
+                    )
+                };
+                arrays.push(Arc::new(Int64Array::from(vec![val])));
+            }
+            AggKind::SumCharLength(col) => {
+                let st = &cols[&col];
+                fields.push(Field::new(&a.output_name, DataType::Int64, true));
+                let val = if st.count == 0 {
+                    None
+                } else {
+                    Some(
+                        i64::try_from(st.sum_char_len)
+                            .map_err(|_| "bigint out of range".to_string())?,
+                    )
+                };
+                arrays.push(Arc::new(Int64Array::from(vec![val])));
             }
             AggKind::AvgOctetLength(col) => {
                 let st = &cols[&col];

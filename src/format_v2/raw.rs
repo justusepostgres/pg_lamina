@@ -618,7 +618,7 @@ impl RawBlockCursor {
 /// Decode varint string lengths from `payload` into prefix-sum offsets `offsets[1..]`
 /// (`offsets[0]` is set to 0). Returns the number of payload bytes consumed.
 ///
-/// Fast path: most ClickBench strings are < 128 bytes, so 8 consecutive single-byte varints
+/// Fast path: most short strings are < 128 bytes, so 8 consecutive single-byte varints
 /// are detected with one `u64` mask test and accumulated without per-byte branching.
 fn decode_varint_lengths(payload: &[u8], offsets: &mut [u32]) -> Result<usize, String> {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;

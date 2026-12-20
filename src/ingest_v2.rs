@@ -470,7 +470,7 @@ fn parallel_sort_by<T: Send + Sync + Clone>(
     result
 }
 
-/// Flat UTF-8 column buffer with `u64` offsets (supports > 4 GiB string columns like ClickBench `URL`).
+/// Flat UTF-8 column buffer with `u64` offsets (supports > 4 GiB string columns).
 pub(crate) struct FlatUtf8 {
     offsets: Vec<u64>,
     data: Vec<u8>,
@@ -1382,8 +1382,7 @@ const GIB: u64 = 1 << 30;
 /// sorted part: one sorted run gives every column a single dictionary and exact part-wide
 /// statistics, but ingest memory (dictionaries, sort buffers) grows with the part. `0`
 /// below 16 GiB (or unknown RAM): `TARGET_PART_ROWS` parts keep ingest memory bounded.
-/// 64M rows from 16 GiB, 128M from 20 GiB (a 100M-row ClickBench load stays one part on
-/// 24 / 32 GiB hosts), 256M from 48 GiB.
+/// 64M rows from 16 GiB, 128M from 20 GiB, 256M from 48 GiB.
 fn max_single_part_rows(host_ram: Option<u64>) -> usize {
     match host_ram {
         Some(r) if r >= 48 * GIB => 256_000_000,

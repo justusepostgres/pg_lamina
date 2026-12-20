@@ -1,9 +1,9 @@
 use lamina_core::agg::{
-    collapse_empty_runs16, flush_empty_run16, pg_f64_max, pg_f64_min, push_empty_run16,
-    step_empty_run16, utf8_char_len, ColAggExactBits, ColAggState, EmptyRun16,
+    collapse_rle_runs, flush_rle_run, pg_f64_max, pg_f64_min, push_rle_run, step_rle_run,
+    utf8_char_len, ColAggExactBits, ColAggState, RleRun,
 };
 use lamina_core::codec::{
-    decode_utf8_varint_offsets_u32_into, extract_url_host_bytes, is_ascii_bytes,
+    decode_utf8_varint_offsets_u32_into, extract_delimited_field_bytes, is_ascii_bytes,
     scan_nonempty_varint, slice_before_ascii_byte, split_at_ascii_byte, strip_ascii_prefix,
 };
 use lamina_core::index::pg_f64_cmp;
@@ -277,7 +277,7 @@ fn scan_nonempty_varint_equivalence_and_rejection() {
 }
 
 #[test]
-fn empty_run16_rle_collapse_and_u32_max_overflow_guard() {
+fn rle_run_collapse_and_u32_max_overflow_guard() {
     let keys = vec![
         (10i64, 1i32),
         (10, 1),
@@ -288,37 +288,37 @@ fn empty_run16_rle_collapse_and_u32_max_overflow_guard() {
         (20, -2),
     ];
 
-    // Collapse via verified collapse_empty_runs16 preserving existing prefix
-    let mut collapsed = vec![EmptyRun16 {
+    // Collapse via verified collapse_rle_runs preserving existing prefix
+    let mut collapsed = vec![RleRun {
         k0: 99,
         k1: 99,
         cnt: 5,
     }];
-    collapse_empty_runs16(&keys, &mut collapsed);
+    collapse_rle_runs(&keys, &mut collapsed);
     assert_eq!(
         collapsed,
         vec![
-            EmptyRun16 {
+            RleRun {
                 k0: 99,
                 k1: 99,
                 cnt: 5
             },
-            EmptyRun16 {
+            RleRun {
                 k0: 10,
                 k1: 1,
                 cnt: 3
             },
-            EmptyRun16 {
+            RleRun {
                 k0: 20,
                 k1: -2,
                 cnt: 1
             },
-            EmptyRun16 {
+            RleRun {
                 k0: 10,
                 k1: 1,
                 cnt: 1
             },
-            EmptyRun16 {
+            RleRun {
                 k0: 20,
                 k1: -2,
                 cnt: 2
@@ -326,38 +326,57 @@ fn empty_run16_rle_collapse_and_u32_max_overflow_guard() {
         ]
     );
 
-    // Check push_empty_run16 + flush_empty_run16 matches naive counts
+    // Check push_rle_run + flush_rle_run matches naive counts
     let mut pushed = Vec::new();
-    let mut prev = None;
+    let mut prev: Option<RleRun<i64, i32>> = None;
     for &(k0, k1) in &keys {
-        push_empty_run16(&mut prev, k0, k1, |r| pushed.push(r));
+        push_rle_run(&mut prev, k0, k1, |r| pushed.push(r));
     }
-    if let Some(last) = flush_empty_run16(&mut prev) {
+    if let Some(last) = flush_rle_run(&mut prev) {
         pushed.push(last);
     }
     assert!(prev.is_none());
     assert_eq!(pushed, collapsed[1..]);
 
+    // Single-key RleRun<u32, ()> also works generically
+    let mut single_runs: Vec<RleRun<u32>> = Vec::new();
+    collapse_rle_runs(&[(5u32, ()), (5, ()), (7, ())], &mut single_runs);
+    assert_eq!(
+        single_runs,
+        vec![
+            RleRun {
+                k0: 5,
+                k1: (),
+                cnt: 2
+            },
+            RleRun {
+                k0: 7,
+                k1: (),
+                cnt: 1
+            },
+        ]
+    );
+
     // u32::MAX - 1 -> u32::MAX increments without flushing;
     // u32::MAX + 1 MUST flush the u32::MAX run and start a fresh cnt = 1 run (no wraparound!).
-    let mut sat = Some(EmptyRun16 {
-        k0: 42,
-        k1: 7,
+    let mut sat = Some(RleRun {
+        k0: 42i64,
+        k1: 7i32,
         cnt: u32::MAX - 1,
     });
-    assert_eq!(step_empty_run16(&mut sat, 42, 7), None);
+    assert_eq!(step_rle_run(&mut sat, 42, 7), None);
     assert_eq!(
         sat,
-        Some(EmptyRun16 {
+        Some(RleRun {
             k0: 42,
             k1: 7,
             cnt: u32::MAX
         })
     );
-    let flushed = step_empty_run16(&mut sat, 42, 7);
+    let flushed = step_rle_run(&mut sat, 42, 7);
     assert_eq!(
         flushed,
-        Some(EmptyRun16 {
+        Some(RleRun {
             k0: 42,
             k1: 7,
             cnt: u32::MAX
@@ -365,7 +384,7 @@ fn empty_run16_rle_collapse_and_u32_max_overflow_guard() {
     );
     assert_eq!(
         sat,
-        Some(EmptyRun16 {
+        Some(RleRun {
             k0: 42,
             k1: 7,
             cnt: 1
@@ -374,7 +393,7 @@ fn empty_run16_rle_collapse_and_u32_max_overflow_guard() {
 }
 
 #[test]
-fn utf8_char_len_and_ascii_delimiter_url_host_preservation() {
+fn utf8_char_len_and_ascii_delimiter_field_preservation() {
     let samples = [
         "",
         "hello world",
@@ -394,26 +413,58 @@ fn utf8_char_len_and_ascii_delimiter_url_host_preservation() {
     assert!(is_ascii_bytes(b"https://www."));
     assert!(!is_ascii_bytes("https://例".as_bytes()));
 
+    // General delimited-field extractor: ^https?://(?:www\.)?([^/]+)/.*$
+    let url_prefixes: &[(&[u8], bool)] = &[
+        (b"http", false),
+        (b"s", true),
+        (b"://", false),
+        (b"www.", true),
+    ];
     let url_utf8 = "https://www.例え.jp/パス/🚀?q=1";
-    let host = extract_url_host_bytes(url_utf8.as_bytes());
+    let host = extract_delimited_field_bytes(url_utf8.as_bytes(), url_prefixes, b'/').unwrap();
     assert_eq!(std::str::from_utf8(host).unwrap(), "例え.jp");
 
     let url_emoji = "http://🚀.test/a/b";
     assert_eq!(
-        std::str::from_utf8(extract_url_host_bytes(url_emoji.as_bytes())).unwrap(),
+        std::str::from_utf8(
+            extract_delimited_field_bytes(url_emoji.as_bytes(), url_prefixes, b'/').unwrap()
+        )
+        .unwrap(),
         "🚀.test"
     );
 
-    let url_empty_host = "https:///path/to/res";
+    // Optional prefix consumed before empty capture => returns None (delegate to regex backtracking)
     assert_eq!(
-        std::str::from_utf8(extract_url_host_bytes(url_empty_host.as_bytes())).unwrap(),
+        extract_delimited_field_bytes(b"http://www./path", url_prefixes, b'/'),
+        None
+    );
+
+    // No optional prefix consumed + empty capture => returns Some(input) unchanged
+    let url_empty_host = "http:///path/to/res";
+    assert_eq!(
+        std::str::from_utf8(
+            extract_delimited_field_bytes(url_empty_host.as_bytes(), url_prefixes, b'/').unwrap()
+        )
+        .unwrap(),
         url_empty_host
     );
 
-    let url_no_slash = "https://example.org";
+    // Non-URL delimited pattern: ^user:(?:admin_)?([^:]+):.*$
+    let user_prefixes: &[(&[u8], bool)] = &[(b"user:", false), (b"admin_", true)];
     assert_eq!(
-        std::str::from_utf8(extract_url_host_bytes(url_no_slash.as_bytes())).unwrap(),
-        url_no_slash
+        std::str::from_utf8(
+            extract_delimited_field_bytes("user:admin_例え:42".as_bytes(), user_prefixes, b':')
+                .unwrap()
+        )
+        .unwrap(),
+        "例え"
+    );
+    assert_eq!(
+        std::str::from_utf8(
+            extract_delimited_field_bytes("other:abc:42".as_bytes(), user_prefixes, b':').unwrap()
+        )
+        .unwrap(),
+        "other:abc:42"
     );
 
     // strip_ascii_prefix rejects non-ASCII prefixes

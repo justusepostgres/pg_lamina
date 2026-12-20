@@ -101,8 +101,8 @@ fn validate_no_nul_bytes(arr: &ArrayRef) -> std::result::Result<(), AsyncError> 
 }
 
 /// Convert an input Arrow column into the target `pg_lamina` Arrow `DataType`.
-/// Handles Parquet/ClickBench physical representations such as `Binary` strings,
-/// `UInt16` days-since-epoch -> `Date32`, and `Int64` epoch seconds -> `Timestamp`.
+/// Handles common Parquet physical representations such as `Binary` strings,
+/// `UInt16` days-since-epoch -> `Date32`, and `Int64` Unix epoch timestamps.
 pub(crate) fn coerce_column(
     col: &ArrayRef,
     target_dt: &DataType,
@@ -237,16 +237,22 @@ fn coerce_column_inner(
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .ok_or("expected Int64Array")?;
-            // ClickBench Parquet encodes EventTime as Unix epoch seconds (i64 ~ 1.37e9).
-            // Values with |v| < 1e11 are seconds; larger magnitudes are already microseconds.
+            // Normalize raw integer Unix epoch timestamps to microseconds:
+            //   |v| < 1e11 => seconds      (* 1_000_000)
+            //   |v| < 1e14 => milliseconds (* 1_000)
+            //   otherwise  => microseconds (unchanged)
             let mut vals = Vec::with_capacity(arr.len());
             for i in 0..arr.len() {
                 if arr.is_null(i) {
                     vals.push(None);
                 } else {
                     let v = arr.value(i);
-                    let scaled = if v.unsigned_abs() < 100_000_000_000 {
+                    let abs = v.unsigned_abs();
+                    let scaled = if abs < 100_000_000_000 {
                         v.checked_mul(1_000_000)
+                            .ok_or("timestamp conversion overflow")?
+                    } else if abs < 100_000_000_000_000 {
+                        v.checked_mul(1_000)
                             .ok_or("timestamp conversion overflow")?
                     } else {
                         v

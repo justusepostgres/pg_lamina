@@ -912,8 +912,8 @@ pub(crate) fn pred_cost(pred: &NativePred, part: &PartReader) -> u8 {
             if cm.col_type.is_fixed_width() {
                 0
             } else if is_dict(*col) {
-                // `<> x` on a string keeps most rows (e.g. `<> ''`), so it runs after the
-                // more selective dictionary tests.
+                // Inequality typically keeps more rows than equality/range comparisons on a
+                // dictionary column, so it runs after more selective dictionary tests.
                 if *op == CmpOp::Neq {
                     3
                 } else {
@@ -946,23 +946,26 @@ pub(crate) fn pred_cost(pred: &NativePred, part: &PartReader) -> u8 {
             negated,
             ..
         } => {
-            // A prebuilt dictionary mask makes `LIKE` an O(1) code test; a positive substring
-            // match is usually far more selective than `<> ''`, while `NOT LIKE` keeps most
-            // rows and goes last. Without a mask the pattern resolves entries per granule,
-            // so it runs after the other conjuncts narrow the rows; a `NOT LIKE` with a
-            // token-index candidate superset resolves only the candidates' entries, so it
-            // runs before a `NOT LIKE` that resolves every row's entry.
+            // A prebuilt dictionary mask makes `LIKE` an O(1) code test; use its precomputed
+            // coarse sparsity summary (`coarse(part).is_some()` => <25% codes match) to rank
+            // selective masks ahead of broader dictionary predicates.
             let exact = is_dict(*col) && dict_masks.as_ref().is_some_and(|m| m.has_exact());
+            let sparse = exact
+                && dict_masks
+                    .as_ref()
+                    .is_some_and(|m| m.coarse(part).is_some());
             let superset = is_dict(*col)
                 && dict_masks
                     .as_ref()
                     .is_some_and(|m| m.candidates(part).is_some());
-            match (exact, superset, *negated) {
-                (true, _, false) => 2,
-                (true, _, true) => 4,
-                (false, _, false) => 6,
-                (false, true, true) => 7,
-                (false, false, true) => 8,
+            match (exact, sparse, superset, *negated) {
+                (true, true, _, false) => 2,
+                (true, false, _, false) => 3,
+                (true, false, _, true) => 2,
+                (true, true, _, true) => 4,
+                (false, _, _, false) => 6,
+                (false, _, true, true) => 7,
+                (false, _, false, true) => 8,
             }
         }
         _ => 9,

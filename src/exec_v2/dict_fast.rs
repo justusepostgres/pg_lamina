@@ -277,13 +277,25 @@ fn tally_granule(raw: &RawGranule<'_>, sel: &Selection, counts: &mut [u32]) -> R
     }
 }
 
-/// `true` when `filter` is exactly `col <> ''`: counting every row and zeroing the empty
-/// string's code (and NULLs) afterwards gives the same histogram without a filter pass.
-fn is_nonempty_only(filter: Option<&NativePred>, col: usize) -> bool {
-    matches!(
-        filter,
-        Some(NativePred::Cmp { col: c, op: CmpOp::Neq, val: KeyValue::Utf8(s) }) if *c == col && s.is_empty()
-    )
+/// Single-column string exclusion filter (`col IS NOT NULL` or `col <> 'lit'`): counting
+/// every row and zeroing the excluded literal's code (and NULLs) afterwards gives the same
+/// histogram without a per-row filter pass.
+fn single_col_str_exclusion<'a>(
+    filter: Option<&'a NativePred>,
+    col: usize,
+) -> Option<Option<&'a [u8]>> {
+    match filter {
+        Some(NativePred::IsNull {
+            col: c,
+            negated: true,
+        }) if *c == col => Some(None),
+        Some(NativePred::Cmp {
+            col: c,
+            op: CmpOp::Neq,
+            val: KeyValue::Utf8(s),
+        }) if *c == col => Some(Some(s.as_bytes())),
+        _ => None,
+    }
 }
 
 /// Pass 1: count dictionary codes of `col` over the filtered rows. Work is handed out as
@@ -323,8 +335,9 @@ fn count_codes_impl(
     workers: usize,
     materialize: bool,
 ) -> Result<CodeCounts, String> {
-    let nonempty_only = is_nonempty_only(filter, col);
-    let filter = if nonempty_only { None } else { filter };
+    let str_excl = single_col_str_exclusion(filter, col);
+    let nonempty_only = matches!(str_excl, Some(Some(b"")));
+    let filter = if str_excl.is_some() { None } else { filter };
     let shared: Vec<Mutex<Vec<u32>>> = desc.parts.iter().map(|_| Mutex::default()).collect();
 
     // Parts whose answer is the dictionary's stored per-code counts (`LDK3`): no row scan.
@@ -453,17 +466,20 @@ fn count_codes_impl(
         .into_iter()
         .map(|m| m.into_inner().unwrap())
         .collect();
-    if nonempty_only {
-        for (hist, dict) in per_part.iter_mut().zip(dicts) {
-            if let Some(slot) = dict.empty_code().and_then(|ec| hist.get_mut(ec as usize)) {
-                *slot = 0;
-            }
+    let mut zeroed: Vec<Option<u32>> = Vec::with_capacity(dicts.len());
+    for dict in dicts {
+        let z = match str_excl {
+            Some(Some(b"")) => dict.empty_code(),
+            Some(Some(lit)) => dict.try_binary_search(lit)?.ok(),
+            _ => None,
+        };
+        zeroed.push(z);
+    }
+    for (hist, &z) in per_part.iter_mut().zip(&zeroed) {
+        if let Some(slot) = z.and_then(|ec| hist.get_mut(ec as usize)) {
+            *slot = 0;
         }
     }
-    let zeroed = dicts
-        .iter()
-        .map(|d| d.empty_code().filter(|_| nonempty_only))
-        .collect();
     Ok(CodeCounts {
         per_part,
         materialized: materialize,
@@ -992,8 +1008,25 @@ mod tests {
             op: CmpOp::Neq,
             val: KeyValue::Utf8(String::new()),
         };
-        assert!(is_nonempty_only(Some(&nonempty), 1));
-        assert!(!is_nonempty_only(Some(&nonempty), 0));
+        assert_eq!(
+            single_col_str_exclusion(Some(&nonempty), 1),
+            Some(Some(&b""[..]))
+        );
+        assert_eq!(single_col_str_exclusion(Some(&nonempty), 0), None);
+        let neq_hot = NativePred::Cmp {
+            col: 1,
+            op: CmpOp::Neq,
+            val: KeyValue::Utf8("hot".into()),
+        };
+        assert_eq!(
+            single_col_str_exclusion(Some(&neq_hot), 1),
+            Some(Some(&b"hot"[..]))
+        );
+        let not_null = NativePred::IsNull {
+            col: 1,
+            negated: true,
+        };
+        assert_eq!(single_col_str_exclusion(Some(&not_null), 1), Some(None));
         for workers in [1, 2, 4, 16] {
             let all = count_codes(&t.desc, None, &chunks, 1, &dicts, workers).unwrap();
             let fused = count_codes(&t.desc, Some(&nonempty), &chunks, 1, &dicts, workers).unwrap();

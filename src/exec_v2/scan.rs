@@ -298,9 +298,28 @@ pub(super) fn kth_largest(mut values: Vec<u64>, k: usize) -> u64 {
 pub(super) fn having_min_count(having: Option<HavingPred>) -> u64 {
     match having {
         None => 1,
-        Some(HavingPred::CountStarGt(n)) => n.saturating_add(1).max(1),
-        Some(HavingPred::CountStarGtEq(n)) => n.max(1),
+        Some(HavingPred::CountStarCmp {
+            op: crate::exec_v2::plan::CmpOp::Gt,
+            val,
+        }) => val.saturating_add(1).max(1),
+        Some(HavingPred::CountStarCmp {
+            op: crate::exec_v2::plan::CmpOp::GtEq | crate::exec_v2::plan::CmpOp::Eq,
+            val,
+        }) => val.max(1),
+        Some(HavingPred::CountStarCmp { .. }) => 1,
     }
+}
+
+/// `true` when `having` is `None` or a pure lower-bound `COUNT(*) > N` / `>= N` predicate
+/// (so top-K pruning using `having_min_count` is exact).
+pub(super) fn having_is_lower_bound_only(having: Option<HavingPred>) -> bool {
+    matches!(
+        having,
+        None | Some(HavingPred::CountStarCmp {
+            op: crate::exec_v2::plan::CmpOp::Gt | crate::exec_v2::plan::CmpOp::GtEq,
+            ..
+        })
+    )
 }
 
 /// Fixed-width zone maps of `col` in `part` (`None` for string columns).

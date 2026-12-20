@@ -469,9 +469,8 @@ fn delta_varint_bytes(plan: &ForPlan, vals: &[i64], valid: Option<&[bool]>) -> u
 
 /// Delta-varint must shrink the fixed-width payload to at most this percentage: varint
 /// bytes compress worse under Zstd than fixed-width offsets, so only a large raw win
-/// (sorted timestamps, near-monotonic counters) survives compression. Measured on
-/// ClickBench parts: 65% captures the full timestamp win (-50%) without regressing any
-/// other column; 35% loses most of it.
+/// (sorted timestamps, near-monotonic counters) survives compression. 65% captures
+/// near-monotonic timestamp savings without regressing wider random-delta columns.
 const DELTA_VARINT_MAX_PERCENT: usize = 65;
 
 /// Switch `plan` to delta-varint when that is a clear win (see
@@ -751,7 +750,7 @@ fn write_int_column_impl<T: Copy + Sync>(
     }
 
     // Frame of reference only when it saves >= 10% of the raw payload; random 64-bit hashes
-    // (UserID, WatchID) stay plain and keep their zero-cost decode.
+    // stay plain and keep their zero-cost decode.
     let plain_bytes = std::mem::size_of_val(values) + plans.len();
     let use_for = !values.is_empty() && for_bytes * 10 <= plain_bytes * 9;
 
@@ -759,9 +758,9 @@ fn write_int_column_impl<T: Copy + Sync>(
         // FoR deltas are byte-aligned and low-entropy: Zstd-1 shrinks them far below LZ4.
         CompressionCodec::Zstd
     } else if codec == CompressionCodec::Zstd && values.len() >= 1024 {
-        // Auto-select LZ4 for high-entropy integer columns (e.g. random 64-bit hashes like
-        // UserID / WatchID / ClientIP) where LZ4 is within 5% of Zstd-1 size while decoding
-        // 4-5x faster; compressible columns (URLHash, RefererHash) take the smaller Zstd-1.
+        // Auto-select LZ4 for high-entropy integer columns (e.g. random 64-bit IDs/hashes)
+        // where LZ4 is within 5% of Zstd-1 size while decoding 4-5x faster; compressible
+        // integer columns take the smaller Zstd-1.
         let sample_n = values.len().min(GRANULE_ROWS);
         let mut sample_buf = Vec::with_capacity(sample_n * native_width);
         for v in &values[..sample_n] {

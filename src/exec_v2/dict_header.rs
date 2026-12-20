@@ -481,20 +481,49 @@ fn single_dict_key_col(group_keys: &[GroupKeyExpr], col_types: &[ColType]) -> Op
     col
 }
 
-/// `true` when `filter` is exactly `col <> ''`.
-fn is_nonempty_filter(filter: &NativePred, col: usize) -> bool {
-    matches!(
-        filter,
-        NativePred::Cmp { col: c, op: CmpOp::Neq, val: KeyValue::Utf8(s) } if *c == col && s.is_empty()
-    )
+/// Single-column exclusion filter answerable directly from sorted-dictionary statistics
+/// without scanning `.bin` row codes.
+enum DictExclusionFilter<'a> {
+    /// Unfiltered (includes NULLs).
+    All,
+    /// `col IS NOT NULL` (excludes NULLs only).
+    NotNull,
+    /// `col <> 'lit'` (excludes NULLs and the code for `lit`, if present).
+    NeqUtf8(&'a [u8]),
+    /// `col <> n` (excludes NULLs and the code for `n`, if present).
+    NeqInt(i64),
+}
+
+fn classify_dict_exclusion(
+    filter: Option<&NativePred>,
+    col: usize,
+) -> Option<DictExclusionFilter<'_>> {
+    match filter {
+        None => Some(DictExclusionFilter::All),
+        Some(NativePred::IsNull {
+            col: c,
+            negated: true,
+        }) if *c == col => Some(DictExclusionFilter::NotNull),
+        Some(NativePred::Cmp {
+            col: c,
+            op: CmpOp::Neq,
+            val: KeyValue::Utf8(s),
+        }) if *c == col => Some(DictExclusionFilter::NeqUtf8(s.as_bytes())),
+        Some(NativePred::Cmp {
+            col: c,
+            op: CmpOp::Neq,
+            val,
+        }) if *c == col => val.to_raw_i64().map(DictExclusionFilter::NeqInt),
+        Some(_) => None,
+    }
 }
 
 /// `GROUP BY col [, consts / col + const] ... ORDER BY COUNT(*) DESC LIMIT k` (`COUNT(*)`
 /// the only aggregate) when every part stores `col` as a sorted dictionary with per-code
-/// statistics and the query is unfiltered (or exactly `str_col <> ''`). Returns the exact
-/// top-`k` groups (count descending, then value ascending) plus the NULL group when it
-/// passes `HAVING`; the caller applies the final order and limit. `None` when not
-/// applicable.
+/// statistics and the query is unfiltered or uses a single-column exclusion filter
+/// (`col IS NOT NULL` or `col <> const`). Returns the exact top-`k` groups (count
+/// descending, then value ascending) plus the NULL group when it passes `HAVING`; the
+/// caller applies the final order and limit. `None` when not applicable.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_header_count_topk(
     desc: &V2TableDesc,
@@ -507,6 +536,12 @@ pub(super) fn run_header_count_topk(
     workers: usize,
 ) -> Result<Option<Vec<Vec<KeyValue>>>, String> {
     let Some(col) = single_dict_key_col(group_keys, col_types) else {
+        return Ok(None);
+    };
+    if !crate::exec_v2::scan::having_is_lower_bound_only(having) {
+        return Ok(None);
+    }
+    let Some(excl) = classify_dict_exclusion(filter, col) else {
         return Ok(None);
     };
     let min_count = having_min_count(having);
@@ -526,10 +561,11 @@ pub(super) fn run_header_count_topk(
     };
     let total_rows: u64 = desc.parts.iter().map(|p| p.meta().row_count).sum();
     let (mut rows, nulls) = if ct == ColType::Utf8 {
-        let nonempty = match filter {
-            None => false,
-            Some(f) if is_nonempty_filter(f, col) => true,
-            Some(_) => return Ok(None),
+        let (exclude_nulls, excluded_lit) = match excl {
+            DictExclusionFilter::All => (false, None),
+            DictExclusionFilter::NotNull => (true, None),
+            DictExclusionFilter::NeqUtf8(lit) => (true, Some(lit)),
+            DictExclusionFilter::NeqInt(_) => return Ok(None),
         };
         let mut dicts: Vec<Arc<StringDictionary>> = Vec::with_capacity(desc.parts.len());
         let mut non_null = 0u64;
@@ -543,10 +579,15 @@ pub(super) fn run_header_count_topk(
             }
         }
         let refs: Vec<&StringDictionary> = dicts.iter().map(|d| &**d).collect();
-        let zeroed: Vec<Option<u32>> = refs
-            .iter()
-            .map(|d| if nonempty { d.empty_code() } else { None })
-            .collect();
+        let mut zeroed: Vec<Option<u32>> = Vec::with_capacity(refs.len());
+        for d in &refs {
+            let z = match excluded_lit {
+                None => None,
+                Some(b"") => d.empty_code(),
+                Some(lit) => d.try_binary_search(lit)?.ok(),
+            };
+            zeroed.push(z);
+        }
         let Some(top) = header_topk(&refs, &zeroed, k, min_count, workers)? else {
             return Ok(None);
         };
@@ -555,22 +596,25 @@ pub(super) fn run_header_count_topk(
             let s = String::from_utf8(bytes).map_err(|_| "invalid UTF-8 in dictionary")?;
             rows.push(row(KeyValue::Utf8(s), None, cnt)?);
         }
-        // NULL never passes `col <> ''`.
-        let nulls = if nonempty {
+        let nulls = if exclude_nulls {
             0
         } else {
             total_rows - non_null.min(total_rows)
         };
         (rows, nulls)
     } else {
-        if filter.is_some()
-            || !matches!(
-                ct,
-                ColType::I16 | ColType::I32 | ColType::I64 | ColType::Date32 | ColType::TsMicro
-            )
-        {
+        if !matches!(
+            ct,
+            ColType::I16 | ColType::I32 | ColType::I64 | ColType::Date32 | ColType::TsMicro
+        ) {
             return Ok(None);
         }
+        let (exclude_nulls, excluded_val) = match excl {
+            DictExclusionFilter::All => (false, None),
+            DictExclusionFilter::NotNull => (true, None),
+            DictExclusionFilter::NeqInt(v) => (true, Some(v)),
+            DictExclusionFilter::NeqUtf8(_) => return Ok(None),
+        };
         let mut dicts: Vec<Arc<IntDictionary>> = Vec::with_capacity(desc.parts.len());
         for part in &desc.parts {
             match part.int_dict(col)? {
@@ -596,7 +640,14 @@ pub(super) fn run_header_count_topk(
         }
         let non_null: u64 = dicts.iter().map(|d| d.total_code_rows()).sum();
         let refs: Vec<&IntDictionary> = dicts.iter().map(|d| &**d).collect();
-        let zeroed = vec![None; refs.len()];
+        let mut zeroed: Vec<Option<u32>> = Vec::with_capacity(refs.len());
+        for d in &refs {
+            let z = match excluded_val {
+                None => None,
+                Some(v) => d.code_of(&v)?,
+            };
+            zeroed.push(z);
+        }
         let Some(top) = header_topk(&refs, &zeroed, k, min_count, workers)? else {
             return Ok(None);
         };
@@ -604,7 +655,12 @@ pub(super) fn run_header_count_topk(
         for (v, cnt) in top {
             rows.push(row(i64_to_typed_kv(Some(v), ct, 0), Some(v), cnt)?);
         }
-        (rows, total_rows - non_null.min(total_rows))
+        let nulls = if exclude_nulls {
+            0
+        } else {
+            total_rows - non_null.min(total_rows)
+        };
+        (rows, nulls)
     };
     if nulls > 0 && passes_having(having, nulls) {
         rows.push(row(KeyValue::Null, None, nulls)?);
@@ -853,10 +909,11 @@ pub(super) fn scan_order_by_dict(
     {
         return Ok(None);
     }
-    let nonempty = match filter {
-        None => false,
-        Some(f) if is_nonempty_filter(f, col) => true,
-        Some(_) => return Ok(None),
+    let (exclude_nulls, excluded_lit) = match classify_dict_exclusion(filter, col) {
+        Some(DictExclusionFilter::All) => (false, None),
+        Some(DictExclusionFilter::NotNull) => (true, None),
+        Some(DictExclusionFilter::NeqUtf8(lit)) => (true, Some(lit)),
+        _ => return Ok(None),
     };
     if !matches!(
         ColType::from_arrow(desc.schema.field(col).data_type()),
@@ -881,8 +938,7 @@ pub(super) fn scan_order_by_dict(
         nulls += rows.saturating_sub(non_null);
         dicts.push(&**d);
     }
-    // NULL never passes `col <> ''`.
-    if nonempty {
+    if exclude_nulls {
         nulls = 0;
     }
     let mut runs: Vec<(Option<Vec<u8>>, u64)> = Vec::new();
@@ -892,16 +948,15 @@ pub(super) fn scan_order_by_dict(
         runs.push((None, nulls));
         have += nulls;
     }
-    let mut walks: Vec<DictWalk<'_>> = dicts
-        .iter()
-        .map(|d| {
-            DictWalk::new(
-                d,
-                spec.descending,
-                if nonempty { d.empty_code() } else { None },
-            )
-        })
-        .collect();
+    let mut walks: Vec<DictWalk<'_>> = Vec::with_capacity(dicts.len());
+    for d in &dicts {
+        let skip = match excluded_lit {
+            None => None,
+            Some(b"") => d.empty_code(),
+            Some(lit) => d.try_binary_search(lit)?.ok(),
+        };
+        walks.push(DictWalk::new(d, spec.descending, skip));
+    }
     let mut heap = BinaryHeap::with_capacity(walks.len());
     for (part, w) in walks.iter_mut().enumerate() {
         if have >= want {

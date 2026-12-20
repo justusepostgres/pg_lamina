@@ -1,10 +1,13 @@
 //! Pure-Rust aggregation state, zone-map fast-path accumulators, UTF-8 char counting,
-//! and RLE empty-string run collapsing (`EmptyRun16`).
+//! and generic RLE run collapsing (`RleRun`).
 
 #[cfg_attr(not(verus_keep_ghost), allow(unused_imports))]
 use std::cmp::Ordering;
 
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::cmp::PartialEqSpec;
 
 #[cfg(verus_keep_ghost)]
 use vstd::utf8::{
@@ -1364,19 +1367,23 @@ pub fn utf8_char_len(b: &[u8]) -> (res: usize)
 }
 
 // =========================================================================
-// R4.2b: EmptyRun16 RLE Run Collapsing
+// R4.2b: Generic RLE Run Collapsing
 // =========================================================================
 
-/// Compact 16-byte RLE run for 2-key `(i64, i32)` empty-string radix (`Q18`).
+/// Compact run-length encoded `(k0, k1, cnt)` run with `u32` saturating flush.
+///
+/// Works for any `Copy + PartialEq` key pair `(K0, K1)` (including single-key runs
+/// with `K1 = ()`) while preserving packed `#[repr(C)]` layout (e.g.
+/// `RleRun<i64, i32>` is 16 bytes with no padding).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EmptyRun16 {
-    pub k0: i64,
-    pub k1: i32,
+pub struct RleRun<K0, K1 = ()> {
+    pub k0: K0,
+    pub k1: K1,
     pub cnt: u32,
 }
 
-pub open spec fn spec_count_key(keys: Seq<(i64, i32)>, k0: i64, k1: i32) -> nat
+pub open spec fn spec_count_key<K0, K1>(keys: Seq<(K0, K1)>, k0: K0, k1: K1) -> nat
     decreases keys.len(),
 {
     if keys.len() == 0 {
@@ -1388,7 +1395,7 @@ pub open spec fn spec_count_key(keys: Seq<(i64, i32)>, k0: i64, k1: i32) -> nat
     }
 }
 
-pub open spec fn spec_sum_runs_key(runs: Seq<EmptyRun16>, k0: i64, k1: i32) -> nat
+pub open spec fn spec_sum_runs_key<K0, K1>(runs: Seq<RleRun<K0, K1>>, k0: K0, k1: K1) -> nat
     decreases runs.len(),
 {
     if runs.len() == 0 {
@@ -1400,72 +1407,91 @@ pub open spec fn spec_sum_runs_key(runs: Seq<EmptyRun16>, k0: i64, k1: i32) -> n
     }
 }
 
-pub open spec fn spec_opt_run_key_count(opt: Option<EmptyRun16>, k0: i64, k1: i32) -> nat {
+pub open spec fn spec_opt_run_key_count<K0, K1>(
+    opt: Option<RleRun<K0, K1>>,
+    k0: K0,
+    k1: K1,
+) -> nat {
     match opt {
         None => 0nat,
         Some(p) => if p.k0 == k0 && p.k1 == k1 { p.cnt as nat } else { 0nat },
     }
 }
 
-pub open spec fn spec_state_key_count(
-    runs: Seq<EmptyRun16>,
-    prev: Option<EmptyRun16>,
-    k0: i64,
-    k1: i32,
+pub open spec fn spec_state_key_count<K0, K1>(
+    runs: Seq<RleRun<K0, K1>>,
+    prev: Option<RleRun<K0, K1>>,
+    k0: K0,
+    k1: K1,
 ) -> nat {
     spec_sum_runs_key(runs, k0, k1) + spec_opt_run_key_count(prev, k0, k1)
 }
 
 #[inline]
-pub fn step_empty_run16(
-    prev_e: &mut Option<EmptyRun16>,
-    v0: i64,
-    v1: i32,
-) -> (flushed: Option<EmptyRun16>)
+pub fn step_rle_run<K0: Copy + PartialEq, K1: Copy + PartialEq>(
+    prev: &mut Option<RleRun<K0, K1>>,
+    v0: K0,
+    v1: K1,
+) -> (flushed: Option<RleRun<K0, K1>>)
+    requires
+        K0::obeys_eq_spec(),
+        K1::obeys_eq_spec(),
+        forall|a: K0, b: K0| #[trigger] a.eq_spec(&b) <==> a == b,
+        forall|a: K1, b: K1| #[trigger] a.eq_spec(&b) <==> a == b,
     ensures
-        *final(prev_e) matches Some(p) && p.cnt >= 1,
-        flushed matches Some(r) ==> *old(prev_e) == Some(r),
-        forall|k0: i64, k1: i32|
+        *final(prev) matches Some(p) && p.cnt >= 1,
+        flushed matches Some(r) ==> *old(prev) == Some(r),
+        forall|k0: K0, k1: K1|
             #[trigger] spec_opt_run_key_count(flushed, k0, k1)
-                + spec_opt_run_key_count(*final(prev_e), k0, k1)
-            == spec_opt_run_key_count(*old(prev_e), k0, k1)
+                + spec_opt_run_key_count(*final(prev), k0, k1)
+            == spec_opt_run_key_count(*old(prev), k0, k1)
                 + (if v0 == k0 && v1 == k1 { 1nat } else { 0nat }),
 {
-    match *prev_e {
+    match *prev {
         Some(mut pr) => {
             if pr.k0 == v0 && pr.k1 == v1 && pr.cnt < u32::MAX {
                 pr.cnt = pr.cnt + 1;
-                *prev_e = Some(pr);
+                *prev = Some(pr);
                 None
             } else {
-                *prev_e = Some(EmptyRun16 { k0: v0, k1: v1, cnt: 1 });
+                *prev = Some(RleRun { k0: v0, k1: v1, cnt: 1 });
                 Some(pr)
             }
         }
         None => {
-            *prev_e = Some(EmptyRun16 { k0: v0, k1: v1, cnt: 1 });
+            *prev = Some(RleRun { k0: v0, k1: v1, cnt: 1 });
             None
         }
     }
 }
 
 #[inline]
-pub fn flush_empty_run16(prev_e: &mut Option<EmptyRun16>) -> (flushed: Option<EmptyRun16>)
+pub fn flush_rle_run<K0: Copy, K1: Copy>(
+    prev: &mut Option<RleRun<K0, K1>>,
+) -> (flushed: Option<RleRun<K0, K1>>)
     ensures
-        *final(prev_e) is None,
-        flushed == *old(prev_e),
+        *final(prev) is None,
+        flushed == *old(prev),
 {
-    let cur = *prev_e;
-    *prev_e = None;
+    let cur = *prev;
+    *prev = None;
     cur
 }
 
-pub fn collapse_empty_runs16(keys: &[(i64, i32)], out: &mut Vec<EmptyRun16>)
+pub fn collapse_rle_runs<K0: Copy + PartialEq, K1: Copy + PartialEq>(
+    keys: &[(K0, K1)],
+    out: &mut Vec<RleRun<K0, K1>>,
+)
+    requires
+        K0::obeys_eq_spec(),
+        K1::obeys_eq_spec(),
+        forall|a: K0, b: K0| #[trigger] a.eq_spec(&b) <==> a == b,
+        forall|a: K1, b: K1| #[trigger] a.eq_spec(&b) <==> a == b,
     ensures
         final(out)@.len() >= old(out)@.len(),
         final(out)@.subrange(0, old(out)@.len() as int) =~= old(out)@,
         forall|i: int| old(out)@.len() <= i < final(out)@.len() ==> #[trigger] final(out)@[i].cnt >= 1,
-        forall|k0: i64, k1: i32|
+        forall|k0: K0, k1: K1|
             #[trigger] spec_sum_runs_key(
                 final(out)@.subrange(old(out)@.len() as int, final(out)@.len() as int),
                 k0,
@@ -1473,17 +1499,21 @@ pub fn collapse_empty_runs16(keys: &[(i64, i32)], out: &mut Vec<EmptyRun16>)
             ) == spec_count_key(keys@, k0, k1),
 {
     let ghost orig_len = out@.len();
-    let mut prev: Option<EmptyRun16> = None;
+    let mut prev: Option<RleRun<K0, K1>> = None;
     let mut i: usize = 0;
     let n = keys.len();
     while i < n
         invariant
             0 <= i <= n == keys@.len(),
+            K0::obeys_eq_spec(),
+            K1::obeys_eq_spec(),
+            forall|a: K0, b: K0| #[trigger] a.eq_spec(&b) <==> a == b,
+            forall|a: K1, b: K1| #[trigger] a.eq_spec(&b) <==> a == b,
             out@.len() >= orig_len,
             out@.subrange(0, orig_len as int) =~= old(out)@,
             forall|j: int| orig_len <= j < out@.len() ==> #[trigger] out@[j].cnt >= 1,
             prev matches Some(p) ==> p.cnt >= 1,
-            forall|k0: i64, k1: i32|
+            forall|k0: K0, k1: K1|
                 #[trigger] spec_state_key_count(
                     out@.subrange(orig_len as int, out@.len() as int),
                     prev,
@@ -1497,7 +1527,7 @@ pub fn collapse_empty_runs16(keys: &[(i64, i32)], out: &mut Vec<EmptyRun16>)
         let ghost next_keys = keys@.subrange(0, (i + 1) as int);
         let ghost old_runs = out@.subrange(orig_len as int, out@.len() as int);
         let ghost old_prev = prev;
-        let flushed = step_empty_run16(&mut prev, v0, v1);
+        let flushed = step_rle_run(&mut prev, v0, v1);
         if let Some(r) = flushed {
             out.push(r);
             proof {
@@ -1510,7 +1540,7 @@ pub fn collapse_empty_runs16(keys: &[(i64, i32)], out: &mut Vec<EmptyRun16>)
             let new_runs = out@.subrange(orig_len as int, out@.len() as int);
             assert(next_keys.drop_last() =~= prev_keys);
             assert(next_keys.last() == (v0, v1));
-            assert forall|k0: i64, k1: i32|
+            assert forall|k0: K0, k1: K1|
                 #[trigger] spec_state_key_count(new_runs, prev, k0, k1)
                     == spec_count_key(next_keys, k0, k1) by {
                 let _ = spec_opt_run_key_count(flushed, k0, k1);
@@ -1521,13 +1551,13 @@ pub fn collapse_empty_runs16(keys: &[(i64, i32)], out: &mut Vec<EmptyRun16>)
     }
     let ghost old_runs = out@.subrange(orig_len as int, out@.len() as int);
     let ghost old_prev = prev;
-    if let Some(last) = flush_empty_run16(&mut prev) {
+    if let Some(last) = flush_rle_run(&mut prev) {
         out.push(last);
         proof {
             let new_runs = out@.subrange(orig_len as int, out@.len() as int);
             assert(new_runs.drop_last() =~= old_runs);
             assert(new_runs.last() == last);
-            assert forall|k0: i64, k1: i32|
+            assert forall|k0: K0, k1: K1|
                 #[trigger] spec_sum_runs_key(new_runs, k0, k1) == spec_count_key(keys@, k0, k1) by {
                 let _ = spec_state_key_count(old_runs, old_prev, k0, k1);
                 assert(keys@.subrange(0, n as int) =~= keys@);
@@ -1536,7 +1566,7 @@ pub fn collapse_empty_runs16(keys: &[(i64, i32)], out: &mut Vec<EmptyRun16>)
     } else {
         proof {
             assert(keys@.subrange(0, n as int) =~= keys@);
-            assert forall|k0: i64, k1: i32|
+            assert forall|k0: K0, k1: K1|
                 #[trigger] spec_sum_runs_key(old_runs, k0, k1) == spec_count_key(keys@, k0, k1) by {
                 let _ = spec_state_key_count(old_runs, old_prev, k0, k1);
             };
@@ -1744,13 +1774,13 @@ pub fn accumulate_fixed_zone_maps(
 }
 
 #[inline]
-pub fn push_empty_run16(
-    prev_e: &mut Option<EmptyRun16>,
-    v0: i64,
-    v1: i32,
-    mut emit: impl FnMut(EmptyRun16),
+pub fn push_rle_run<K0: Copy + PartialEq, K1: Copy + PartialEq>(
+    prev: &mut Option<RleRun<K0, K1>>,
+    v0: K0,
+    v1: K1,
+    mut emit: impl FnMut(RleRun<K0, K1>),
 ) {
-    if let Some(flushed) = step_empty_run16(prev_e, v0, v1) {
+    if let Some(flushed) = step_rle_run(prev, v0, v1) {
         emit(flushed);
     }
 }
@@ -1787,24 +1817,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_run16_rle_collapsing() {
+    fn rle_run_collapsing() {
+        assert_eq!(std::mem::size_of::<RleRun<i64, i32>>(), 16);
         let mut runs = Vec::new();
-        let mut prev = None;
-        push_empty_run16(&mut prev, 1, 2, |r| runs.push(r));
-        push_empty_run16(&mut prev, 1, 2, |r| runs.push(r));
-        push_empty_run16(&mut prev, 1, 3, |r| runs.push(r));
+        let mut prev: Option<RleRun<i64, i32>> = None;
+        push_rle_run(&mut prev, 1, 2, |r| runs.push(r));
+        push_rle_run(&mut prev, 1, 2, |r| runs.push(r));
+        push_rle_run(&mut prev, 1, 3, |r| runs.push(r));
         if let Some(last) = prev {
             runs.push(last);
         }
         assert_eq!(
             runs,
             vec![
-                EmptyRun16 {
+                RleRun {
                     k0: 1,
                     k1: 2,
                     cnt: 2
                 },
-                EmptyRun16 {
+                RleRun {
                     k0: 1,
                     k1: 3,
                     cnt: 1

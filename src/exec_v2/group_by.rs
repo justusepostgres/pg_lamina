@@ -39,8 +39,8 @@ use crate::{
         eval_conjuncts_on_granule,
         filter::{decode_col, pred_cost, split_conjuncts, Selection},
         plan::{
-            AggItem, AggKind, GroupKeyExpr, GroupOrderSpec, GroupOutputItem, GroupOutputRef,
-            HavingPred, NativePred,
+            AggItem, AggKind, CmpOp, GroupKeyExpr, GroupOrderSpec, GroupOutputItem, GroupOutputRef,
+            HavingPred, NativePred, TimeUnit,
         },
         serialize_batch_to_json, MAX_RESULT_ROWS,
     },
@@ -135,7 +135,10 @@ impl GeneralAcc {
                         AggSlot::SumI128 { sum: 0, count: 0 }
                     }
                 }
-                AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => AggSlot::AvgLen {
+                AggKind::SumOctetLength(_)
+                | AggKind::SumCharLength(_)
+                | AggKind::AvgOctetLength(_)
+                | AggKind::AvgCharLength(_) => AggSlot::AvgLen {
                     sum_bytes: 0,
                     count: 0,
                 },
@@ -590,18 +593,167 @@ fn detect_bucket_topk_mode(
 }
 
 pub(super) enum CompiledRegexpReplace {
-    UrlHost,
-    General { regex: BytesRegex, repl: Vec<u8> },
+    /// General fast path for anchored ASCII prefix + single delimited capture patterns
+    /// of the form `^(?:\(\?s\))?<steps>([^<delim>]+)<delim>.*$` with replacement `\1`.
+    /// Delegates to `lamina_core::codec::extract_delimited_field_bytes` and falls back
+    /// to `fallback` when optional-prefix backtracking is required.
+    Delimited {
+        prefixes: Vec<(Vec<u8>, bool)>,
+        delim: u8,
+        fallback: BytesRegex,
+        repl: Vec<u8>,
+    },
+    General {
+        regex: BytesRegex,
+        repl: Vec<u8>,
+    },
+}
+
+/// Parse an anchored delimited-capture regex of the form
+/// `^(?:\(\?s\))?<ascii literal/optional steps>([^<delim>]+)<delim>.*$` with replacement `\1`.
+/// Returns `(prefixes, delim)` where each prefix step is `(ascii_bytes, optional)`.
+fn parse_delimited_capture_pattern(
+    pattern: &str,
+    replacement: &str,
+) -> Option<(Vec<(Vec<u8>, bool)>, u8)> {
+    if replacement != r"\1" {
+        return None;
+    }
+    let body = pattern.strip_prefix("(?s)").unwrap_or(pattern);
+    let body = body.strip_prefix('^')?.strip_suffix(".*$")?;
+    let bytes = body.as_bytes();
+    if bytes.is_empty() || !bytes.is_ascii() {
+        return None;
+    }
+    // Find the single capture group `([^<delim>]+)<delim>` at the end of `body`.
+    let (prefix_part, delim) = {
+        let len = bytes.len();
+        // Trailing delimiter (either `<c>` or `\<c>`).
+        let (before_delim, delim) = if len >= 2 && bytes[len - 2] == b'\\' {
+            (&bytes[..len - 2], bytes[len - 1])
+        } else {
+            (&bytes[..len - 1], bytes[len - 1])
+        };
+        if delim >= 0x80 {
+            return None;
+        }
+        // Match `([^<delim>]+)` or `([^\<delim>]+)` immediately preceding the delimiter.
+        let before_close = before_delim.strip_suffix(b"]+)")?;
+        let (before_cls_delim, cls_delim) =
+            if before_close.len() >= 2 && before_close[before_close.len() - 2] == b'\\' {
+                (
+                    &before_close[..before_close.len() - 2],
+                    before_close[before_close.len() - 1],
+                )
+            } else if !before_close.is_empty() {
+                (
+                    &before_close[..before_close.len() - 1],
+                    before_close[before_close.len() - 1],
+                )
+            } else {
+                return None;
+            };
+        if cls_delim != delim {
+            return None;
+        }
+        let prefix_part = before_cls_delim.strip_suffix(b"([^")?;
+        (prefix_part, delim)
+    };
+
+    // Parse `prefix_part` into a sequence of `(ascii_bytes, optional)` steps.
+    let mut steps: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < prefix_part.len() {
+        match prefix_part[i] {
+            b'(' => {
+                // Only non-capturing optional literal groups `(?:<lit>)?`
+                if !prefix_part[i..].starts_with(b"(?:") {
+                    return None;
+                }
+                if !cur.is_empty() {
+                    steps.push((std::mem::take(&mut cur), false));
+                }
+                i += 3;
+                let mut grp = Vec::new();
+                while i < prefix_part.len() && prefix_part[i] != b')' {
+                    match prefix_part[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i >= prefix_part.len() {
+                                return None;
+                            }
+                            let c = prefix_part[i];
+                            // Reject character-class escapes like \d, \w, \s, \b
+                            if c.is_ascii_alphabetic() {
+                                return None;
+                            }
+                            grp.push(c);
+                            i += 1;
+                        }
+                        b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b'(' | b'|' | b'^' | b'$'
+                        | b'{' | b'}' => return None,
+                        c => {
+                            grp.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+                if i + 1 >= prefix_part.len()
+                    || prefix_part[i] != b')'
+                    || prefix_part[i + 1] != b'?'
+                    || grp.is_empty()
+                {
+                    return None;
+                }
+                steps.push((grp, true));
+                i += 2;
+            }
+            b'\\' => {
+                i += 1;
+                if i >= prefix_part.len() {
+                    return None;
+                }
+                let c = prefix_part[i];
+                if c.is_ascii_alphabetic() {
+                    return None;
+                }
+                i += 1;
+                if i < prefix_part.len() && prefix_part[i] == b'?' {
+                    if !cur.is_empty() {
+                        steps.push((std::mem::take(&mut cur), false));
+                    }
+                    steps.push((vec![c], true));
+                    i += 1;
+                } else {
+                    cur.push(c);
+                }
+            }
+            b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b')' | b'|' | b'^' | b'$' | b'{' | b'}' => {
+                return None;
+            }
+            c => {
+                i += 1;
+                if i < prefix_part.len() && prefix_part[i] == b'?' {
+                    if !cur.is_empty() {
+                        steps.push((std::mem::take(&mut cur), false));
+                    }
+                    steps.push((vec![c], true));
+                    i += 1;
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        steps.push((cur, false));
+    }
+    Some((steps, delim))
 }
 
 impl CompiledRegexpReplace {
     pub(super) fn compile(pattern: &str, replacement: &str) -> Result<Self, String> {
-        if (pattern == r"(?s)^https?://(?:www\.)?([^/]+)/.*$"
-            || pattern == r"^https?://(?:www\.)?([^/]+)/.*$")
-            && replacement == r"\1"
-        {
-            return Ok(Self::UrlHost);
-        }
         let regex = BytesRegexBuilder::new(pattern)
             .dot_matches_new_line(true)
             .build()
@@ -631,47 +783,119 @@ impl CompiledRegexpReplace {
                 _ => rust_repl.push(c),
             }
         }
-        Ok(Self::General {
-            regex,
-            repl: rust_repl.into_bytes(),
-        })
+        let repl = rust_repl.into_bytes();
+        if let Some((prefixes, delim)) = parse_delimited_capture_pattern(pattern, replacement) {
+            return Ok(Self::Delimited {
+                prefixes,
+                delim,
+                fallback: regex,
+                repl,
+            });
+        }
+        Ok(Self::General { regex, repl })
+    }
+
+    #[inline]
+    pub(super) fn apply_borrowed<'a>(&self, input: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Delimited {
+                prefixes, delim, ..
+            } => {
+                // Fast stack-allocated slice list for common small prefix counts.
+                let mut stack: [(&[u8], bool); 8] = [(&[], false); 8];
+                if prefixes.len() <= stack.len() {
+                    for (slot, (lit, opt)) in stack.iter_mut().zip(prefixes.iter()) {
+                        *slot = (lit.as_slice(), *opt);
+                    }
+                    lamina_core::codec::extract_delimited_field_bytes(
+                        input,
+                        &stack[..prefixes.len()],
+                        *delim,
+                    )
+                } else {
+                    let heap: Vec<(&[u8], bool)> =
+                        prefixes.iter().map(|(l, o)| (l.as_slice(), *o)).collect();
+                    lamina_core::codec::extract_delimited_field_bytes(input, &heap, *delim)
+                }
+            }
+            Self::General { .. } => None,
+        }
     }
 
     #[inline]
     pub(super) fn apply<'a>(&self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
-        match self {
-            Self::UrlHost => url_host(input),
-            Self::General { regex, repl } => match regex.replace(input, repl.as_slice()) {
-                std::borrow::Cow::Borrowed(b) => b,
-                std::borrow::Cow::Owned(v) => {
-                    *scratch = v;
-                    scratch.as_slice()
-                }
-            },
+        if let Some(borrowed) = self.apply_borrowed(input) {
+            return borrowed;
+        }
+        let (regex, repl) = match self {
+            Self::Delimited { fallback, repl, .. } => (fallback, repl),
+            Self::General { regex, repl } => (regex, repl),
+        };
+        match regex.replace(input, repl.as_slice()) {
+            std::borrow::Cow::Borrowed(b) => b,
+            std::borrow::Cow::Owned(v) => {
+                *scratch = v;
+                scratch.as_slice()
+            }
         }
     }
 }
 
-/// `REGEXP_REPLACE(input, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` without a regex: the
-/// URL host (one leading `www.` stripped), or `input` unchanged when it is not such a URL.
-/// The result borrows from `input`.
 #[inline]
-pub(super) fn url_host(input: &[u8]) -> &[u8] {
-    let rest = if let Some(r) = input.strip_prefix(b"http://") {
-        r
-    } else if let Some(r) = input.strip_prefix(b"https://") {
-        r
-    } else {
-        return input;
-    };
-    let candidate = match rest.strip_prefix(b"www.") {
-        Some(after) if !after.is_empty() && !after.starts_with(b"/") => after,
-        _ => rest,
-    };
-    match memchr::memchr(b'/', candidate) {
-        Some(slash) if slash > 0 => &candidate[..slash],
-        _ => input,
+fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m as u32, d as u32)
+}
+
+#[inline]
+pub(super) fn eval_extract_i64(raw: i64, ct: ColType, unit: TimeUnit) -> i64 {
+    match ct {
+        ColType::Date32 => {
+            let (y, m, d) = civil_from_days(raw);
+            match unit {
+                TimeUnit::Year => y as i64,
+                TimeUnit::Month => m as i64,
+                TimeUnit::Day => d as i64,
+                _ => 0,
+            }
+        }
+        ColType::TsMicro => match unit {
+            TimeUnit::Second => raw.div_euclid(1_000_000).rem_euclid(60),
+            TimeUnit::Minute => raw.div_euclid(60_000_000).rem_euclid(60),
+            TimeUnit::Hour => raw.div_euclid(3_600_000_000).rem_euclid(24),
+            TimeUnit::Day | TimeUnit::Month | TimeUnit::Year => {
+                let (y, m, d) = civil_from_days(raw.div_euclid(86_400_000_000));
+                match unit {
+                    TimeUnit::Year => y as i64,
+                    TimeUnit::Month => m as i64,
+                    TimeUnit::Day => d as i64,
+                    _ => unreachable!(),
+                }
+            }
+        },
+        _ => 0,
     }
+}
+
+#[inline]
+pub(super) fn eval_date_trunc_ts(ts: i64, unit: TimeUnit) -> i64 {
+    let span = match unit {
+        TimeUnit::Second => 1_000_000,
+        TimeUnit::Minute => 60_000_000,
+        TimeUnit::Hour => 3_600_000_000,
+        TimeUnit::Day => 86_400_000_000,
+        TimeUnit::Month | TimeUnit::Year => 86_400_000_000,
+    };
+    ts - ts.rem_euclid(span)
 }
 
 fn encode_key_row(
@@ -750,25 +974,23 @@ fn encode_key_row_typed(
                     out.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            GroupKeyExpr::ExtractMinute(c) => {
+            GroupKeyExpr::Extract { col: c, unit } => {
                 let raw = decoded[*c].as_ref().unwrap();
                 if !raw.is_valid(row) {
                     out.push(0);
                 } else {
                     out.push(1);
-                    let ts = raw.get_i64(row).unwrap();
-                    let min = ts.div_euclid(60_000_000).rem_euclid(60);
-                    out.extend_from_slice(&min.to_le_bytes());
+                    let v = eval_extract_i64(raw.get_i64(row).unwrap(), col_types[*c], *unit);
+                    out.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            GroupKeyExpr::DateTruncMinute(c) => {
+            GroupKeyExpr::DateTrunc { col: c, unit } => {
                 let raw = decoded[*c].as_ref().unwrap();
                 if !raw.is_valid(row) {
                     out.push(0);
                 } else {
                     out.push(1);
-                    let ts = raw.get_i64(row).unwrap();
-                    let trunc = ts - ts.rem_euclid(60_000_000);
+                    let trunc = eval_date_trunc_ts(raw.get_i64(row).unwrap(), *unit);
                     out.extend_from_slice(&trunc.to_le_bytes());
                 }
             }
@@ -904,7 +1126,7 @@ fn decode_key_bytes(
                     vals.push(col_add_const_kv(Some(v), *add)?);
                 }
             }
-            GroupKeyExpr::ExtractMinute(_) => {
+            GroupKeyExpr::Extract { .. } => {
                 let present = bytes[pos];
                 pos += 1;
                 if present == 0 {
@@ -915,7 +1137,7 @@ fn decode_key_bytes(
                     vals.push(KeyValue::I32(v as i32));
                 }
             }
-            GroupKeyExpr::DateTruncMinute(_) => {
+            GroupKeyExpr::DateTrunc { .. } => {
                 let present = bytes[pos];
                 pos += 1;
                 if present == 0 {
@@ -994,13 +1216,19 @@ pub(super) fn update_general_acc(
                     *count += 1;
                 }
             }
-            (AggSlot::AvgLen { sum_bytes, count }, AggKind::AvgOctetLength(col)) => {
+            (
+                AggSlot::AvgLen { sum_bytes, count },
+                AggKind::AvgOctetLength(col) | AggKind::SumOctetLength(col),
+            ) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
                     *sum_bytes += b.len() as u64;
                     *count += 1;
                 }
             }
-            (AggSlot::AvgLen { sum_bytes, count }, AggKind::AvgCharLength(col)) => {
+            (
+                AggSlot::AvgLen { sum_bytes, count },
+                AggKind::AvgCharLength(col) | AggKind::SumCharLength(col),
+            ) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
                     let tb = if pg_oids.get(*col).copied() == Some(1042) {
                         trim_bpchar_bytes(b)
@@ -1134,6 +1362,16 @@ fn agg_slot_to_key_value(
                 KeyValue::F64(*sum / (*count as f64))
             }
         }
+        (
+            AggSlot::AvgLen { sum_bytes, count },
+            AggKind::SumOctetLength(_) | AggKind::SumCharLength(_),
+        ) => {
+            if *count == 0 {
+                KeyValue::Null
+            } else {
+                KeyValue::I64(*sum_bytes as i64)
+            }
+        }
         (AggSlot::AvgLen { sum_bytes, count }, _) => {
             if *count == 0 {
                 KeyValue::Null
@@ -1172,8 +1410,14 @@ fn agg_slot_to_key_value(
 pub(super) fn passes_having(having: Option<HavingPred>, count_star: u64) -> bool {
     match having {
         None => true,
-        Some(HavingPred::CountStarGt(n)) => count_star > n,
-        Some(HavingPred::CountStarGtEq(n)) => count_star >= n,
+        Some(HavingPred::CountStarCmp { op, val }) => match op {
+            CmpOp::Eq => count_star == val,
+            CmpOp::Neq => count_star != val,
+            CmpOp::Lt => count_star < val,
+            CmpOp::LtEq => count_star <= val,
+            CmpOp::Gt => count_star > val,
+            CmpOp::GtEq => count_star >= val,
+        },
     }
 }
 
@@ -1374,8 +1618,8 @@ pub(crate) fn exec_group_by(
         match gk {
             GroupKeyExpr::Col(c)
             | GroupKeyExpr::ColAddConst { col: c, .. }
-            | GroupKeyExpr::ExtractMinute(c)
-            | GroupKeyExpr::DateTruncMinute(c)
+            | GroupKeyExpr::Extract { col: c, .. }
+            | GroupKeyExpr::DateTrunc { col: c, .. }
             | GroupKeyExpr::RegexpReplace { col: c, .. } => {
                 needed_cols.insert(*c);
             }
@@ -1399,6 +1643,8 @@ pub(crate) fn exec_group_by(
             | AggKind::CountDistinct(c)
             | AggKind::SumCol { col: c, .. }
             | AggKind::AvgCol { col: c, .. }
+            | AggKind::SumOctetLength(c)
+            | AggKind::SumCharLength(c)
             | AggKind::AvgOctetLength(c)
             | AggKind::AvgCharLength(c)
             | AggKind::MinCol(c)
@@ -1439,7 +1685,10 @@ pub(crate) fn exec_group_by(
             {
                 Some((*c, false))
             }
-            GroupKeyExpr::DateTruncMinute(c) => Some((*c, true)),
+            GroupKeyExpr::DateTrunc {
+                col: c,
+                unit: TimeUnit::Minute,
+            } => Some((*c, true)),
             _ => None,
         }
     } else if group_keys.iter().all(|gk| match gk {
@@ -1783,7 +2032,7 @@ pub(crate) fn exec_group_by(
             let has_col_add_const = group_keys
                 .iter()
                 .any(|gk| matches!(gk, GroupKeyExpr::ColAddConst { .. }));
-            if having.is_none() && k > 0 && k <= 1000 && !has_col_add_const {
+            if having.is_none() && k > 0 && k <= MAX_RESULT_ROWS && !has_col_add_const {
                 run_arena_count_unordered_limit(
                     desc,
                     filter,
@@ -2653,8 +2902,8 @@ fn derived_key_reads(col: usize, group_keys: &[GroupKeyExpr]) -> bool {
     group_keys.iter().any(|gk| match gk {
         GroupKeyExpr::Col(_) | GroupKeyExpr::ConstI64(_) => false,
         GroupKeyExpr::ColAddConst { col: c, .. }
-        | GroupKeyExpr::ExtractMinute(c)
-        | GroupKeyExpr::DateTruncMinute(c)
+        | GroupKeyExpr::Extract { col: c, .. }
+        | GroupKeyExpr::DateTrunc { col: c, .. }
         | GroupKeyExpr::RegexpReplace { col: c, .. } => *c == col,
         GroupKeyExpr::CaseWhenZero {
             cond_cols,
@@ -3769,9 +4018,7 @@ pub(super) fn build_i64_output_row(
             GroupOutputRef::Agg(_) => Ok(KeyValue::I64(cnt as i64)),
             GroupOutputRef::Key(ki) => match &group_keys[ki] {
                 GroupKeyExpr::ColAddConst { add, .. } => col_add_const_kv(key, *add),
-                GroupKeyExpr::DateTruncMinute(_) => {
-                    Ok(key.map_or(KeyValue::Null, KeyValue::TsMicro))
-                }
+                GroupKeyExpr::DateTrunc { .. } => Ok(key.map_or(KeyValue::Null, KeyValue::TsMicro)),
                 _ => Ok(i64_to_typed_kv(key, col_types[base_col], 0)),
             },
         })
@@ -4001,7 +4248,7 @@ fn run_i64_general(
                                 GroupKeyExpr::ColAddConst { add, .. } => {
                                     col_add_const_kv(Some(k), *add)
                                 }
-                                GroupKeyExpr::DateTruncMinute(_) => Ok(KeyValue::TsMicro(k)),
+                                GroupKeyExpr::DateTrunc { .. } => Ok(KeyValue::TsMicro(k)),
                                 _ => Ok(i64_to_typed_kv(Some(k), col_types[col], 0)),
                             })
                             .collect::<Result<Vec<_>, _>>()?;
@@ -5493,15 +5740,17 @@ fn output_col_type(
             GroupKeyExpr::Col(c) => col_types[*c],
             GroupKeyExpr::ColAddConst { .. } => ColType::I64,
             GroupKeyExpr::ConstI64(_) => ColType::I64,
-            GroupKeyExpr::ExtractMinute(_) => ColType::I32,
-            GroupKeyExpr::DateTruncMinute(_) => ColType::TsMicro,
+            GroupKeyExpr::Extract { .. } => ColType::I32,
+            GroupKeyExpr::DateTrunc { .. } => ColType::TsMicro,
             GroupKeyExpr::RegexpReplace { .. } | GroupKeyExpr::CaseWhenZero { .. } => ColType::Utf8,
         },
         GroupOutputRef::Agg(ai) => match aggs[ai].kind {
             AggKind::CountStar
             | AggKind::CountNull
             | AggKind::CountCol(_)
-            | AggKind::CountDistinct(_) => ColType::I64,
+            | AggKind::CountDistinct(_)
+            | AggKind::SumOctetLength(_)
+            | AggKind::SumCharLength(_) => ColType::I64,
             AggKind::SumCol { col, .. } => {
                 if col_types[col] == ColType::F64 {
                     ColType::F64
@@ -5619,13 +5868,13 @@ mod tests {
     }
 
     #[test]
-    fn test_regexp_replace_url_host_and_www_backtracking() {
+    fn test_regexp_replace_delimited_capture_and_backtracking() {
         for pat in [
             r"^https?://(?:www\.)?([^/]+)/.*$",
             r"(?s)^https?://(?:www\.)?([^/]+)/.*$",
         ] {
             let compiled = CompiledRegexpReplace::compile(pat, r"\1").unwrap();
-            assert!(matches!(compiled, CompiledRegexpReplace::UrlHost));
+            assert!(matches!(compiled, CompiledRegexpReplace::Delimited { .. }));
             assert_eq!(apply_rr(pat, r"\1", "http://www./foo"), "www.");
             assert_eq!(apply_rr(pat, r"\1", "http://www.//foo"), "www.");
             assert_eq!(apply_rr(pat, r"\1", "https://www./"), "www.");
@@ -5645,11 +5894,21 @@ mod tests {
             assert_eq!(apply_rr(pat, r"\1", ""), "");
             assert_eq!(apply_rr(pat, r"\1", "abc"), "abc");
         }
+        // Arbitrary non-URL delimited patterns also compile to Delimited
+        let user_pat = r"^user:(?:admin_)?([^:]+):.*$";
+        assert!(matches!(
+            CompiledRegexpReplace::compile(user_pat, r"\1").unwrap(),
+            CompiledRegexpReplace::Delimited { .. }
+        ));
+        assert_eq!(apply_rr(user_pat, r"\1", "user:admin_alice:42"), "alice");
+        assert_eq!(apply_rr(user_pat, r"\1", "user:bob:42"), "bob");
+        assert_eq!(apply_rr(user_pat, r"\1", "user:admin_:42"), "admin_");
+        assert_eq!(apply_rr(user_pat, r"\1", "other:bob:42"), "other:bob:42");
     }
 
     #[test]
     fn test_regexp_replace_general_pg17_semantics() {
-        // $1 must NOT trigger UrlHost
+        // $1 must NOT trigger Delimited fast path
         let c = CompiledRegexpReplace::compile(r"^https?://(?:www\.)?([^/]+)/.*$", "$1").unwrap();
         assert!(matches!(c, CompiledRegexpReplace::General { .. }));
         assert_eq!(

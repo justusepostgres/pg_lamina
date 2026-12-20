@@ -48,14 +48,9 @@ struct RadixNumItem16 {
 const RADIX_1024: usize = 1024;
 const NUM_STR_BUCKETS: usize = 64;
 
-/// Compact 16-byte RLE run for 2-key `(i64, i32)` empty-string radix.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EmptyRun16 {
-    k0: i64,
-    k1: i32,
-    cnt: u32,
-}
+use lamina_core::agg::{flush_rle_run, push_rle_run, RleRun};
+
+type KeyPairRun = RleRun<i64, i32>;
 
 /// 2-cycle multiply-xor-shift hasher for Pass-2 integer `HashMap`s.
 #[derive(Default, Clone, Copy)]
@@ -822,7 +817,10 @@ pub(super) fn detect_int_plus_str_count(
             {
                 int_keys.push((ki, *c, false));
             }
-            GroupKeyExpr::ExtractMinute(c) => {
+            GroupKeyExpr::Extract {
+                col: c,
+                unit: crate::exec_v2::plan::TimeUnit::Minute,
+            } => {
                 int_keys.push((ki, *c, true));
             }
             _ => return None,
@@ -1338,7 +1336,7 @@ fn run_i64_plus_str_count(
 }
 
 /// Compact 16-byte RLE fast path (`(i64, i32/minute, str)` + `COUNT(*)`):
-/// Uses `EmptyRun16` (16 bytes vs 32 bytes for `(u128, u32)`) + direct raw-slice loop
+/// Uses `RleRun<i64, i32>` (16 bytes vs 32 bytes for `(u128, u32)`) + direct raw-slice loop
 /// + 64-bucket `ArenaBucket` for non-empty strings.
 #[allow(clippy::too_many_arguments)]
 fn run_i64_i32_plus_str_count(
@@ -1362,7 +1360,7 @@ fn run_i64_i32_plus_str_count(
     let i1_spec = plan.int_keys[1];
 
     struct ThreadSplit16 {
-        empty_buckets: Vec<Vec<EmptyRun16>>,
+        empty_buckets: Vec<Vec<KeyPairRun>>,
         nonempty_buckets: Vec<StrScatterBucket>,
     }
 
@@ -1372,7 +1370,7 @@ fn run_i64_i32_plus_str_count(
         let next_ref = &next_chunk;
         let hs = hasher_state.clone();
         {
-            let mut empty_buckets: Vec<Vec<EmptyRun16>> =
+            let mut empty_buckets: Vec<Vec<KeyPairRun>> =
                 (0..RADIX_1024).map(|_| Vec::new()).collect();
             let mut nonempty_buckets: Vec<StrScatterBucket> = (0..NUM_STR_BUCKETS)
                 .map(|_| StrScatterBucket::new())
@@ -1456,7 +1454,7 @@ fn run_i64_i32_plus_str_count(
                                 },
                             ) = (i0_raw, i1_raw, s_raw)
                             {
-                                let mut prev_e: Option<EmptyRun16> = None;
+                                let mut prev_e: Option<KeyPairRun> = None;
                                 let mut min_lo: i64 = i64::MAX;
                                 let mut min_hi: i64 = i64::MIN;
                                 let mut cached_min: i32 = 0;
@@ -1487,18 +1485,9 @@ fn run_i64_i32_plus_str_count(
                                     let s = offsets[r] as usize;
                                     let e = offsets[r + 1] as usize;
                                     if s == e {
-                                        if let Some(ref mut pr) = prev_e {
-                                            if pr.k0 == v0 && pr.k1 == v1 {
-                                                pr.cnt += 1;
-                                                continue;
-                                            }
+                                        push_rle_run(&mut prev_e, v0, v1, |pr| {
                                             empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)]
-                                                .push(*pr);
-                                        }
-                                        prev_e = Some(EmptyRun16 {
-                                            k0: v0,
-                                            k1: v1,
-                                            cnt: 1,
+                                                .push(pr);
                                         });
                                     } else {
                                         key_buf.clear();
@@ -1509,14 +1498,14 @@ fn run_i64_i32_plus_str_count(
                                         nonempty_buckets[(h >> 58) as usize].push(h, &key_buf);
                                     }
                                 }
-                                if let Some(pr) = prev_e {
+                                if let Some(pr) = flush_rle_run(&mut prev_e) {
                                     empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(pr);
                                 }
                                 continue;
                             }
                         }
 
-                        let mut prev_e: Option<EmptyRun16> = None;
+                        let mut prev_e: Option<KeyPairRun> = None;
                         let mut step = |r: usize| {
                             let mut v0 = i0_raw.get_i64(r).unwrap_or(0);
                             if i0_spec.2 {
@@ -1544,17 +1533,8 @@ fn run_i64_i32_plus_str_count(
                             }
                             let sb = s_raw.get_str_bytes(r).unwrap_or(b"");
                             if sb.is_empty() {
-                                if let Some(ref mut pr) = prev_e {
-                                    if pr.k0 == v0 && pr.k1 == v1 {
-                                        pr.cnt += 1;
-                                        return;
-                                    }
-                                    empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(*pr);
-                                }
-                                prev_e = Some(EmptyRun16 {
-                                    k0: v0,
-                                    k1: v1,
-                                    cnt: 1,
+                                push_rle_run(&mut prev_e, v0, v1, |pr| {
+                                    empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(pr);
                                 });
                             } else {
                                 key_buf.clear();
@@ -1598,7 +1578,7 @@ fn run_i64_i32_plus_str_count(
         return Err(e);
     }
 
-    let mut per_empty: Vec<Vec<Vec<EmptyRun16>>> = (0..RADIX_1024)
+    let mut per_empty: Vec<Vec<Vec<KeyPairRun>>> = (0..RADIX_1024)
         .map(|_| Vec::with_capacity(thread_res.len()))
         .collect();
     let mut per_nonempty: Vec<Vec<StrScatterBucket>> = (0..NUM_STR_BUCKETS)
@@ -1617,7 +1597,7 @@ fn run_i64_i32_plus_str_count(
         }
     }
 
-    let empty_slots: Vec<Mutex<Option<Vec<Vec<EmptyRun16>>>>> =
+    let empty_slots: Vec<Mutex<Option<Vec<Vec<KeyPairRun>>>>> =
         per_empty.into_iter().map(|v| Mutex::new(Some(v))).collect();
     let nonempty_slots: Vec<Mutex<Option<Vec<StrScatterBucket>>>> = per_nonempty
         .into_iter()
@@ -1791,7 +1771,7 @@ pub(super) fn run_int_plus_str_count(
     workers: usize,
     hasher_state: &RandomState,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
-    // Only take this fast path when key columns have no nulls (true for UserID, EventTime, SearchEngineID, SearchPhrase).
+    // Only take this fast path when key columns have no nulls.
     let any_nulls = desc.parts.iter().any(|p| {
         p.meta().columns[plan.str_col].has_nulls
             || plan
@@ -2216,8 +2196,10 @@ pub(super) fn detect_regexp_host_agg(
     for a in aggs {
         match a.kind {
             AggKind::CountStar => {}
-            AggKind::AvgOctetLength(c) if c == *col => has_octet = true,
-            AggKind::AvgCharLength(c) if c == *col => has_char = true,
+            AggKind::AvgOctetLength(c) | AggKind::SumOctetLength(c) if c == *col => {
+                has_octet = true
+            }
+            AggKind::AvgCharLength(c) | AggKind::SumCharLength(c) if c == *col => has_char = true,
             AggKind::MinCol(c) if c == *col => has_min = true,
             _ => return None,
         }
@@ -2300,7 +2282,7 @@ pub(super) fn dict_host_buckets(
     workers: usize,
     hasher_state: &RandomState,
 ) -> Result<Option<Vec<Vec<HostBucket>>>, String> {
-    use super::{dict_fast, group_by::url_host};
+    use super::dict_fast;
     let Some(dicts) = dict_fast::sorted_dicts(desc, plan.col)? else {
         return Ok(None);
     };
@@ -2324,7 +2306,6 @@ pub(super) fn dict_host_buckets(
     let ranges: Vec<&[(usize, usize)]> = tasks
         .chunks(tasks.len().div_ceil(workers.max(1) * 4).max(1))
         .collect();
-    let is_url_host = matches!(plan.compiled, CompiledRegexpReplace::UrlHost);
     let next = AtomicUsize::new(0);
     let results: Vec<Result<Vec<HostBucket>, String>> =
         crate::exec_v2::pool::run_parallel(workers.min(ranges.len()).max(1), |_| {
@@ -2332,7 +2313,7 @@ pub(super) fn dict_host_buckets(
             let mut buckets: Vec<HostBucket> =
                 (0..NUM_BUCKETS).map(|_| HostBucket::new()).collect();
             let mut rx_scratch = Vec::new();
-            // Output key of the current run for regexes whose output may not borrow the input.
+            // Output key of the current run when not borrowed from the block.
             let mut owned_host: Vec<u8> = Vec::new();
             let mut range_tasks: &[(usize, usize)] = &[];
             loop {
@@ -2350,23 +2331,18 @@ pub(super) fn dict_host_buckets(
                 let blk = dicts[p].load_block(b)?;
                 let first = blk.first_code() as usize;
                 let hist = &counts.per_part[p][first..first + blk.len()];
-                // Current run: (count, length sum, local index of its first entry). The
-                // run's key is `url_host(entry(first))` (borrowed from the block) for
-                // `UrlHost`, else `owned_host`.
-                let mut run: Option<(u64, u64, usize)> = None;
-                // `UrlHost`: the current run's host, borrowed from the block.
+                // Current run: (count, length sum, local index of its first entry, borrowed).
+                let mut run: Option<(u64, u64, usize, bool)> = None;
                 let mut run_host: &[u8] = &[];
-                let flush =
-                    |buckets: &mut [HostBucket], run: (u64, u64, usize), owned_host: &[u8]| {
-                        let (c, sum, min_i) = run;
-                        let min = blk.entry(min_i);
-                        let host = if is_url_host {
-                            url_host(min)
-                        } else {
-                            owned_host
-                        };
-                        add_host_group(buckets, &hs, track_min, host, c, sum, min);
-                    };
+                let flush = |buckets: &mut [HostBucket],
+                             run: (u64, u64, usize, bool),
+                             run_host: &[u8],
+                             owned_host: &[u8]| {
+                    let (c, sum, min_i, borrowed) = run;
+                    let min = blk.entry(min_i);
+                    let host = if borrowed { run_host } else { owned_host };
+                    add_host_group(buckets, &hs, track_min, host, c, sum, min);
+                };
                 for (i, &cnt) in hist.iter().enumerate() {
                     if cnt == 0 {
                         continue;
@@ -2378,12 +2354,15 @@ pub(super) fn dict_host_buckets(
                     } else {
                         s.len() as u64
                     };
-                    // Only non-`UrlHost` regexes need the scratch buffer.
-                    let general = (!is_url_host).then(|| plan.compiled.apply(s, &mut rx_scratch));
-                    let same = match (run, general) {
-                        (None, _) => false,
-                        (Some(_), Some(h)) => h == owned_host.as_slice(),
-                        (Some(_), None) => url_host(s) == run_host,
+                    let borrowed_hit = plan.compiled.apply_borrowed(s);
+                    let cur_key = match borrowed_hit {
+                        Some(h) => h,
+                        None => plan.compiled.apply(s, &mut rx_scratch),
+                    };
+                    let same = match run {
+                        None => false,
+                        Some((_, _, _, true)) => cur_key == run_host,
+                        Some((_, _, _, false)) => cur_key == owned_host.as_slice(),
                     };
                     if same {
                         let r = run.as_mut().unwrap();
@@ -2392,19 +2371,20 @@ pub(super) fn dict_host_buckets(
                         continue;
                     }
                     if let Some(r) = run {
-                        flush(&mut buckets, r, &owned_host);
+                        flush(&mut buckets, r, run_host, &owned_host);
                     }
-                    match general {
-                        Some(h) => {
-                            owned_host.clear();
-                            owned_host.extend_from_slice(h);
-                        }
-                        None => run_host = url_host(s),
-                    }
-                    run = Some((cnt, cnt * len, i));
+                    let is_borrowed = if let Some(h) = borrowed_hit {
+                        run_host = h;
+                        true
+                    } else {
+                        owned_host.clear();
+                        owned_host.extend_from_slice(cur_key);
+                        false
+                    };
+                    run = Some((cnt, cnt * len, i, is_borrowed));
                 }
                 if let Some(r) = run {
-                    flush(&mut buckets, r, &owned_host);
+                    flush(&mut buckets, r, run_host, &owned_host);
                 }
             }
             Ok(buckets)
@@ -2429,6 +2409,13 @@ fn host_output_row(
             GroupOutputRef::Key(_) => text(host),
             GroupOutputRef::Agg(ai) => match aggs[ai].kind {
                 AggKind::CountStar => KeyValue::I64(count as i64),
+                AggKind::SumOctetLength(_) | AggKind::SumCharLength(_) => {
+                    if count == 0 {
+                        KeyValue::Null
+                    } else {
+                        KeyValue::I64(sum_len as i64)
+                    }
+                }
                 AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => {
                     KeyValue::F64(sum_len as f64 / count as f64)
                 }
@@ -2456,7 +2443,7 @@ pub(super) fn run_regexp_host_agg(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let col = plan.col;
 
-    // Fast fuse when filter is simply `col <> ''` (e.g. `WHERE Referer <> ''`), avoiding
+    // Fast fuse when filter is simply `col <> ''`, avoiding
     // double pass + `Selection::Rows` allocation on every granule!
     let fused_nonempty_filter = matches!(
         filter,
@@ -2762,7 +2749,7 @@ impl std::hash::Hasher for PreHashedHasher {
 
 /// Ultra-fast two-pass radix 128-bit fingerprint + late string materialization for
 /// `SELECT <utf8_col>, COUNT(*) GROUP BY <utf8_col> ORDER BY COUNT(*) DESC LIMIT K`.
-/// - Skips `""` into a scalar counter (0 scatter/probes on 85% empty `SearchPhrase`!).
+/// - Skips `""` into a scalar counter (0 scatter/probes on sparse/mostly-empty string columns).
 /// - Pass 1: 16 threads scatter 24-byte `(h1, h2, row_ref)` into 256 flat Vecs (0 string copies!).
 /// - Pass 2: 16 threads aggregate each bucket in a single L3-resident `HashMap` with zero re-hashing.
 /// - Pass 3: Materializes ONLY the `<= k` winning strings directly from `PartReader`!
@@ -3137,7 +3124,7 @@ struct KeyAccs {
     sparse: HashMap<i32, InlineNumAcc, RandomState>,
 }
 
-/// Widest key range accumulated densely (entries per thread; e.g. `RegionID` spans ~131K).
+/// Widest key range accumulated densely (entries per thread; bounded by `DENSE_KEY_BUDGET_BYTES`).
 const DENSE_KEY_RANGE: i64 = 1 << 18;
 /// Bytes all threads' dense per-key arrays may use together.
 const DENSE_KEY_BUDGET_BYTES: usize = 256 << 20;
@@ -3900,7 +3887,7 @@ pub(super) fn detect_i32_avg_len_count(
     for a in aggs {
         match a.kind {
             AggKind::CountStar => {}
-            AggKind::AvgOctetLength(c) => {
+            AggKind::AvgOctetLength(c) | AggKind::SumOctetLength(c) => {
                 if let Some(prev) = str_col {
                     if prev != (c, false) {
                         return None;
@@ -3909,7 +3896,7 @@ pub(super) fn detect_i32_avg_len_count(
                     str_col = Some((c, false));
                 }
             }
-            AggKind::AvgCharLength(c) => {
+            AggKind::AvgCharLength(c) | AggKind::SumCharLength(c) => {
                 if let Some(prev) = str_col {
                     if prev != (c, true) {
                         return None;
@@ -3962,12 +3949,21 @@ pub(super) fn run_i32_avg_len_count(
         }) if *fc == str_col && s.is_empty()
     );
 
-    // 2-stage HAVING COUNT(*) > N zone-map pushdown (e.g. `HAVING COUNT(*) > 100000`):
-    // Stage 1 scans ONLY the compact 4-byte `key_col` (~30ms) to find the exact qualifying
-    // keys, then prunes ~85% of heavy `str_col` (`URL`) granules via `key_col`'s `.mm` zone maps!
+    // 2-stage HAVING COUNT(*) >= min_cnt zone-map pushdown:
+    // When the lower bound is selective enough (>= 0.1% of rows, floored at 1,024),
+    // Stage 1 scans only the compact integer `key_col` to find qualifying keys, then
+    // prunes heavy `str_col` granules via `key_col`'s `.mm` zone maps.
+    let total_rows: u64 = desc.parts.iter().map(|p| p.meta().row_count).sum();
+    let pushdown_floor = (total_rows / 1000).max(1_024);
     let having_min_count: Option<u64> = match having {
-        Some(HavingPred::CountStarGt(n)) if n >= 10_000 => Some(n.saturating_add(1)),
-        Some(HavingPred::CountStarGtEq(n)) if n >= 10_000 => Some(n),
+        Some(HavingPred::CountStarCmp {
+            op: crate::exec_v2::plan::CmpOp::Gt,
+            val: n,
+        }) if n.saturating_add(1) >= pushdown_floor => Some(n.saturating_add(1)),
+        Some(HavingPred::CountStarCmp {
+            op: crate::exec_v2::plan::CmpOp::GtEq | crate::exec_v2::plan::CmpOp::Eq,
+            val: n,
+        }) if n >= pushdown_floor => Some(n),
         _ => None,
     };
     let mut pruned_chunks_owned: Option<Vec<(usize, Vec<usize>)>> = None;
@@ -4095,7 +4091,7 @@ pub(super) fn run_i32_avg_len_count(
                             // Fast subcolumn path: read compact `col_<n>.lbin` instead of heavy
                             // `col_<n>.bin` string payload (like ClickHouse String.size0)!
                             if let (Some(lmarks), Some(lcur)) = (len_marks, len_cursor.as_mut()) {
-                                // Constant key_col granule (very common when sorted by CounterID!):
+                                // Constant key_col granule (common when sorted by key_col):
                                 let const_key = match key_zm {
                                     Some(crate::format_v2::index::ColumnZoneMaps::Fixed(v)) => {
                                         v.get(g).and_then(|m| {
@@ -4303,6 +4299,13 @@ pub(super) fn run_i32_avg_len_count(
                     GroupOutputRef::Key(_) => key_kv.clone(),
                     GroupOutputRef::Agg(ai) => match aggs[ai].kind {
                         AggKind::CountStar => KeyValue::I64(cnt as i64),
+                        AggKind::SumOctetLength(_) | AggKind::SumCharLength(_) => {
+                            if str_cnt == 0 {
+                                KeyValue::Null
+                            } else {
+                                KeyValue::I64(sum_len as i64)
+                            }
+                        }
                         AggKind::AvgOctetLength(_) | AggKind::AvgCharLength(_) => {
                             if str_cnt == 0 {
                                 KeyValue::Null

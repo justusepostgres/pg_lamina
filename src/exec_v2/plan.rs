@@ -156,6 +156,16 @@ impl NativePred {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeUnit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Month,
+    Year,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AggKind {
     CountStar,
@@ -164,6 +174,8 @@ pub(crate) enum AggKind {
     CountDistinct(usize),
     SumCol { col: usize, add_const: i64 },
     AvgCol { col: usize, add_const: i64 },
+    SumOctetLength(usize),
+    SumCharLength(usize),
     AvgOctetLength(usize),
     AvgCharLength(usize),
     MinCol(usize),
@@ -178,8 +190,14 @@ pub(crate) enum GroupKeyExpr {
         col: usize,
         add: i64,
     },
-    ExtractMinute(usize),
-    DateTruncMinute(usize),
+    Extract {
+        col: usize,
+        unit: TimeUnit,
+    },
+    DateTrunc {
+        col: usize,
+        unit: TimeUnit,
+    },
     RegexpReplace {
         col: usize,
         pattern: String,
@@ -204,10 +222,10 @@ pub(crate) struct GroupOutputItem {
     pub(crate) output_name: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HavingPred {
-    CountStarGt(u64),
-    CountStarGtEq(u64),
+    /// Any comparison on `COUNT(*)` (`=`, `<>`, `<`, `<=`, `>`, `>=`).
+    CountStarCmp { op: CmpOp, val: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -1158,19 +1176,33 @@ fn lower_agg_expr(
             }
         }
         ("sum", false, FunctionArgExpr::Expr(e)) => {
-            let (col, add_const) = extract_col_plus_const(e, schema, col_types)?;
-            if !matches!(
-                col_types[col],
-                ColType::I16 | ColType::I32 | ColType::I64 | ColType::F64
-            ) {
-                return None;
-            }
-            let dname = if add_const == 0 {
-                format!("sum({})", schema.field(col).name())
+            if let Some((str_col, is_char_len)) = extract_str_length_col(e, schema, col_types) {
+                if is_char_len {
+                    (
+                        AggKind::SumCharLength(str_col),
+                        format!("sum(length({}))", schema.field(str_col).name()),
+                    )
+                } else {
+                    (
+                        AggKind::SumOctetLength(str_col),
+                        format!("sum(octet_length({}))", schema.field(str_col).name()),
+                    )
+                }
             } else {
-                format!("sum({} + Int64({add_const}))", schema.field(col).name())
-            };
-            (AggKind::SumCol { col, add_const }, dname)
+                let (col, add_const) = extract_col_plus_const(e, schema, col_types)?;
+                if !matches!(
+                    col_types[col],
+                    ColType::I16 | ColType::I32 | ColType::I64 | ColType::F64
+                ) {
+                    return None;
+                }
+                let dname = if add_const == 0 {
+                    format!("sum({})", schema.field(col).name())
+                } else {
+                    format!("sum({} + Int64({add_const}))", schema.field(col).name())
+                };
+                (AggKind::SumCol { col, add_const }, dname)
+            }
         }
         ("avg", false, FunctionArgExpr::Expr(e)) => {
             if let Some((str_col, is_char_len)) = extract_str_length_col(e, schema, col_types) {
@@ -1286,12 +1318,26 @@ fn lower_group_key_expr(
         }
     }
     if let SqlExpr::Extract { field, expr, .. } = expr {
-        if matches!(field, sqlparser::ast::DateTimeField::Minute) {
+        let unit = match field {
+            sqlparser::ast::DateTimeField::Second => Some((TimeUnit::Second, "second")),
+            sqlparser::ast::DateTimeField::Minute => Some((TimeUnit::Minute, "minute")),
+            sqlparser::ast::DateTimeField::Hour => Some((TimeUnit::Hour, "hour")),
+            sqlparser::ast::DateTimeField::Day => Some((TimeUnit::Day, "day")),
+            sqlparser::ast::DateTimeField::Month => Some((TimeUnit::Month, "month")),
+            sqlparser::ast::DateTimeField::Year => Some((TimeUnit::Year, "year")),
+            _ => None,
+        };
+        if let Some((unit, unit_name)) = unit {
             let col = resolve_col(schema, expr)?;
-            if col_types[col] == ColType::TsMicro {
+            let valid_type = match col_types[col] {
+                ColType::TsMicro => true,
+                ColType::Date32 => matches!(unit, TimeUnit::Day | TimeUnit::Month | TimeUnit::Year),
+                _ => false,
+            };
+            if valid_type {
                 return Some((
-                    GroupKeyExpr::ExtractMinute(col),
-                    format!("extract(minute, {})", schema.field(col).name()),
+                    GroupKeyExpr::Extract { col, unit },
+                    format!("extract({unit_name}, {})", schema.field(col).name()),
                 ));
             }
         }
@@ -1308,13 +1354,20 @@ fn lower_group_key_expr(
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(a1)) = &arg_list.args[1] else {
                 return None;
             };
-            if let Some(KeyValue::Utf8(unit)) = parse_literal_for_type(a0, ColType::Utf8) {
-                if unit.eq_ignore_ascii_case("minute") {
+            if let Some(KeyValue::Utf8(unit_str)) = parse_literal_for_type(a0, ColType::Utf8) {
+                let unit = match unit_str.to_ascii_lowercase().as_str() {
+                    "second" | "seconds" => Some((TimeUnit::Second, "second")),
+                    "minute" | "minutes" => Some((TimeUnit::Minute, "minute")),
+                    "hour" | "hours" => Some((TimeUnit::Hour, "hour")),
+                    "day" | "days" => Some((TimeUnit::Day, "day")),
+                    _ => None,
+                };
+                if let Some((unit, unit_name)) = unit {
                     let col = resolve_col(schema, a1)?;
                     if col_types[col] == ColType::TsMicro {
                         return Some((
-                            GroupKeyExpr::DateTruncMinute(col),
-                            format!("date_trunc('minute', {})", schema.field(col).name()),
+                            GroupKeyExpr::DateTrunc { col, unit },
+                            format!("date_trunc('{unit_name}', {})", schema.field(col).name()),
                         ));
                     }
                 }
@@ -1449,12 +1502,17 @@ fn lower_having(expr: &SqlExpr) -> Option<HavingPred> {
     ) {
         return None;
     }
-    let n = parse_usize_expr(right)? as u64;
-    match op {
-        BinaryOperator::Gt => Some(HavingPred::CountStarGt(n)),
-        BinaryOperator::GtEq => Some(HavingPred::CountStarGtEq(n)),
-        _ => None,
-    }
+    let val = parse_usize_expr(right)? as u64;
+    let cmp = match op {
+        BinaryOperator::Eq => CmpOp::Eq,
+        BinaryOperator::NotEq => CmpOp::Neq,
+        BinaryOperator::Lt => CmpOp::Lt,
+        BinaryOperator::LtEq => CmpOp::LtEq,
+        BinaryOperator::Gt => CmpOp::Gt,
+        BinaryOperator::GtEq => CmpOp::GtEq,
+        _ => return None,
+    };
+    Some(HavingPred::CountStarCmp { op: cmp, val })
 }
 
 fn parse_usize_expr(expr: &SqlExpr) -> Option<usize> {
@@ -2240,8 +2298,8 @@ fn lower_group_by_query(
             } else {
                 let unnamed_ob_name = match &gk {
                     GroupKeyExpr::Col(col) => Some(schema.field(*col).name().clone()),
-                    GroupKeyExpr::ExtractMinute(_) => Some("extract".to_string()),
-                    GroupKeyExpr::DateTruncMinute(_) => Some("date_trunc".to_string()),
+                    GroupKeyExpr::Extract { .. } => Some("extract".to_string()),
+                    GroupKeyExpr::DateTrunc { .. } => Some("date_trunc".to_string()),
                     GroupKeyExpr::RegexpReplace { .. } => Some("regexp_replace".to_string()),
                     GroupKeyExpr::CaseWhenZero { .. } => Some("case".to_string()),
                     GroupKeyExpr::ConstI64(_) | GroupKeyExpr::ColAddConst { .. } => None,
@@ -2337,8 +2395,8 @@ fn lower_group_by_query(
             GroupKeyExpr::ConstI64(_) => true,
             GroupKeyExpr::Col(_) => false,
             GroupKeyExpr::ColAddConst { col, .. }
-            | GroupKeyExpr::ExtractMinute(col)
-            | GroupKeyExpr::DateTruncMinute(col)
+            | GroupKeyExpr::Extract { col, .. }
+            | GroupKeyExpr::DateTrunc { col, .. }
             | GroupKeyExpr::RegexpReplace { col, .. } => is_col_grouped(*col),
             GroupKeyExpr::CaseWhenZero {
                 cond_cols,

@@ -2240,34 +2240,81 @@ pub fn split_at_ascii_byte<'a>(bytes: &'a [u8], delim: u8) -> (res: Option<(&'a 
     None
 }
 
+/// Verified ASCII prefix-and-delimiter capture extractor.
+///
+/// Evaluates a sequence of `(literal, optional)` ASCII prefix steps followed by a
+/// non-empty field terminated by ASCII byte `delim`:
+/// - Returns `Some(field)` when all required prefixes match and `delim` appears at
+///   index > 0 in the remaining slice.
+/// - Returns `Some(input)` when no match is possible and no optional prefix was
+///   consumed (proving backtracking cannot succeed).
+/// - Returns `None` when an optional prefix was consumed before a mismatch (so the
+///   caller should fall back to the full regex engine for backtracking), or when
+///   any prefix literal or `delim` is non-ASCII.
+///
+/// Formally verified: if `input` is valid UTF-8, any `Some(out)` is valid UTF-8.
 #[inline]
-pub fn extract_url_host_bytes<'a>(input: &'a [u8]) -> (res: &'a [u8])
+pub fn extract_delimited_field_bytes<'a>(
+    input: &'a [u8],
+    prefixes: &[(&[u8], bool)],
+    delim: u8,
+) -> (res: Option<&'a [u8]>)
     ensures
-        valid_utf8(input@) ==> valid_utf8(res@),
+        res matches Some(out) ==> (valid_utf8(input@) ==> valid_utf8(out@)),
 {
-    let p_http: [u8; 7] = [b'h', b't', b't', b'p', b':', b'/', b'/'];
-    let p_https: [u8; 8] = [b'h', b't', b't', b'p', b's', b':', b'/', b'/'];
-    let p_www: [u8; 4] = [b'w', b'w', b'w', b'.'];
-    let rest = if let Some(r) = strip_ascii_prefix(input, p_http.as_slice()) {
-        r
-    } else if let Some(r) = strip_ascii_prefix(input, p_https.as_slice()) {
-        r
-    } else {
-        return input;
-    };
-    let rest = match strip_ascii_prefix(rest, p_www.as_slice()) {
-        Some(r) => r,
-        None => rest,
-    };
-    match split_at_ascii_byte(rest, b'/') {
-        Some((host, _)) => {
-            if host.len() > 0 {
-                host
-            } else {
-                input
+    if delim >= 0x80u8 {
+        return None;
+    }
+    let mut rest: &'a [u8] = input;
+    let mut consumed_optional = false;
+    let mut i: usize = 0;
+    let n = prefixes.len();
+    while i < n
+        invariant
+            0 <= i <= n == prefixes@.len(),
+            valid_utf8(input@) ==> valid_utf8(rest@),
+        decreases n - i,
+    {
+        let (lit, optional) = prefixes[i];
+        if !is_ascii_bytes(lit) {
+            return None;
+        }
+        match strip_ascii_prefix(rest, lit) {
+            Some(next) => {
+                rest = next;
+                if optional {
+                    consumed_optional = true;
+                }
+            }
+            None => {
+                if !optional {
+                    if !consumed_optional {
+                        return Some(input);
+                    } else {
+                        return None;
+                    }
+                }
             }
         }
-        None => input,
+        i += 1;
+    }
+    match split_at_ascii_byte(rest, delim) {
+        Some((field, _)) => {
+            if field.len() > 0 {
+                Some(field)
+            } else if !consumed_optional {
+                Some(input)
+            } else {
+                None
+            }
+        }
+        None => {
+            if !consumed_optional {
+                Some(input)
+            } else {
+                None
+            }
+        }
     }
 }
 
