@@ -124,10 +124,10 @@ DO $$ BEGIN
         'count(*) after append_table mismatch';
 END $$;
 
--- compact_table rebuilds from linked heap source (4 rows in orders_heap)
+-- compact_table preserves appended rows alongside linked heap source (4 heap rows + 1 appended row = 5)
 SELECT lamina.compact_table('orders');
 DO $$ BEGIN
-    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM orders') q) = '4',
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM orders') q) = '5',
         'count(*) after compact_table mismatch';
 END $$;
 

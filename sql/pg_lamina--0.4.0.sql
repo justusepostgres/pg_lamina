@@ -86,16 +86,6 @@ RETURNS bigint AS 'MODULE_PATHNAME', 'compact_table_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.compact_table(text) FROM PUBLIC;
 
-CREATE FUNCTION lamina.attach_staging_table(source regclass, destination text)
-RETURNS void AS 'MODULE_PATHNAME', 'attach_staging_table_wrapper'
-LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
-REVOKE ALL ON FUNCTION lamina.attach_staging_table(regclass, text) FROM PUBLIC;
-
-CREATE FUNCTION lamina.detach_staging_table(source regclass, destination text)
-RETURNS void AS 'MODULE_PATHNAME', 'detach_staging_table_wrapper'
-LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
-REVOKE ALL ON FUNCTION lamina.detach_staging_table(regclass, text) FROM PUBLIC;
-
 CREATE FUNCTION lamina.flush_table(destination text)
 RETURNS bigint AS 'MODULE_PATHNAME', 'flush_table_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
@@ -116,6 +106,34 @@ RETURNS trigger AS 'MODULE_PATHNAME', '_ingest_trigger_wrapper'
 LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
 SET search_path = pg_catalog, lamina;
 REVOKE ALL ON FUNCTION lamina._ingest_trigger() FROM PUBLIC;
+
+CREATE FUNCTION lamina._before_delete_table_trigger()
+RETURNS trigger AS $$
+DECLARE
+    qsrc text;
+BEGIN
+    IF OLD.source_relid IS NOT NULL THEN
+        SELECT format('%I.%I', n.nspname, c.relname) INTO qsrc
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = OLD.source_relid;
+        IF qsrc IS NOT NULL THEN
+            BEGIN
+                EXECUTE format('DROP TRIGGER IF EXISTS _lamina_insert_%s ON %s', OLD.id, qsrc);
+                EXECUTE format('DROP TRIGGER IF EXISTS _lamina_mutate_%s ON %s', OLD.id, qsrc);
+            EXCEPTION
+                WHEN undefined_table THEN NULL;
+            END;
+        END IF;
+    END IF;
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._before_delete_table_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_before_cleanup
+BEFORE DELETE ON lamina.tables
+FOR EACH ROW EXECUTE FUNCTION lamina._before_delete_table_trigger();
 
 CREATE FUNCTION lamina._cleanup_table_trigger()
 RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_table_trigger_wrapper'

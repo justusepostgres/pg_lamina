@@ -90,6 +90,23 @@ pub(crate) struct SourceColumn {
     pub type_oid: u32,
     pub arrow_type: String,
     pub attnum: Option<i16>,
+    pub atttypmod: Option<i32>,
+}
+
+pub(crate) fn bpchar_width(type_oid: u32, atttypmod: Option<i32>) -> Option<usize> {
+    if type_oid == 1042 {
+        atttypmod.and_then(|m| (m > 4).then_some((m - 4) as usize))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn varchar_width(type_oid: u32, atttypmod: Option<i32>) -> Option<usize> {
+    if type_oid == 1043 {
+        atttypmod.and_then(|m| (m > 4).then_some((m - 4) as usize))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn source_schema_to_json(columns: &[SourceColumn]) -> Value {
@@ -103,6 +120,9 @@ pub(crate) fn source_schema_to_json(columns: &[SourceColumn]) -> Value {
                 map.insert("arrow_type".to_owned(), Value::String(c.arrow_type.clone()));
                 if let Some(attnum) = c.attnum {
                     map.insert("attnum".to_owned(), json!(attnum));
+                }
+                if let Some(atttypmod) = c.atttypmod.filter(|&m| m >= 0) {
+                    map.insert("atttypmod".to_owned(), json!(atttypmod));
                 }
                 Value::Object(map)
             })
@@ -146,6 +166,21 @@ pub(crate) fn source_schema_from_json(value: &Value) -> Result<Vec<SourceColumn>
                 Some(num)
             }
         };
+        let atttypmod = match obj.get("atttypmod") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_i64().ok_or_else(|| {
+                    format!("source_schema[{idx}].atttypmod must be a 32-bit integer")
+                })?;
+                let tm = i32::try_from(raw)
+                    .ok()
+                    .filter(|&m| m == -1 || m >= 0)
+                    .ok_or_else(|| {
+                        format!("source_schema[{idx}].atttypmod must be -1 or non-negative")
+                    })?;
+                (tm >= 0).then_some(tm)
+            }
+        };
         let expected_dt = field_type(type_oid)?;
         let parsed_dt = arrow_type_from_name(arrow_type)?;
         if expected_dt != parsed_dt {
@@ -159,6 +194,7 @@ pub(crate) fn source_schema_from_json(value: &Value) -> Result<Vec<SourceColumn>
             type_oid,
             arrow_type: arrow_type.to_owned(),
             attnum,
+            atttypmod,
         });
     }
     Ok(columns)
@@ -197,6 +233,33 @@ pub(crate) fn validate_matching_schema(
             )
             .into());
         }
+        if exp.type_oid == 1042 && exp.atttypmod != act.atttypmod {
+            let fmt_tm =
+                |tm: Option<i32>| tm.map_or_else(|| "unbounded".to_owned(), |m| m.to_string());
+            return Err(format!(
+                "source schema mismatch at column {}: expected bpchar typmod {}, got {}",
+                i + 1,
+                fmt_tm(exp.atttypmod),
+                fmt_tm(act.atttypmod)
+            )
+            .into());
+        }
+        if exp.type_oid == 1043 {
+            if let Some(em) = exp.atttypmod {
+                if !matches!(act.atttypmod, Some(am) if am <= em) {
+                    let act_str = act
+                        .atttypmod
+                        .map_or_else(|| "unbounded".to_owned(), |m| m.to_string());
+                    return Err(format!(
+                        "source schema mismatch at column {}: expected varchar typmod <= {}, got {}",
+                        i + 1,
+                        em,
+                        act_str
+                    )
+                    .into());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -208,8 +271,11 @@ pub(crate) fn heap_schema_matches(stored: &[SourceColumn], live: &[SourceColumn]
                 && s.type_oid == l.type_oid
                 && s.arrow_type == l.arrow_type
                 && match (s.attnum, l.attnum) {
-                    (Some(sa), Some(la)) => sa == la,
-                    (None, _) | (_, None) => true,
+                    (Some(sa), Some(la)) => sa == la && s.atttypmod == l.atttypmod,
+                    (None, _) | (_, None) => match (s.atttypmod, l.atttypmod) {
+                        (Some(sm), Some(lm)) => sm == lm,
+                        (None, _) | (_, None) => true,
+                    },
                 }
         })
 }
@@ -250,6 +316,7 @@ pub(crate) fn inspect_live_columns_from_relation(rel: &PgRelation) -> Result<Vec
             type_oid,
             arrow_type: arrow_type_name(&dt)?.to_owned(),
             attnum: Some(attr.attnum),
+            atttypmod: (attr.atttypmod >= 0).then_some(attr.atttypmod),
         });
     }
     Ok(columns)
@@ -422,6 +489,7 @@ mod tests {
                     type_oid: oid,
                     arrow_type: arrow.to_owned(),
                     attnum: Some((i + 1) as i16),
+                    atttypmod: (oid == 1042).then_some(8),
                 }
             })
             .collect();
@@ -435,14 +503,24 @@ mod tests {
             .iter()
             .map(|c| SourceColumn {
                 attnum: None,
+                atttypmod: None,
                 ..c.clone()
             })
             .collect();
         let legacy_json = source_schema_to_json(&legacy_cols);
         for item in legacy_json.as_array().unwrap() {
             assert!(item.as_object().unwrap().get("attnum").is_none());
+            assert!(item.as_object().unwrap().get("atttypmod").is_none());
         }
         assert_eq!(source_schema_from_json(&legacy_json).unwrap(), legacy_cols);
+        assert_eq!(bpchar_width(1042, Some(8)), Some(4));
+        assert_eq!(bpchar_width(1042, Some(4)), None);
+        assert_eq!(bpchar_width(25, Some(8)), None);
+        assert_eq!(varchar_width(1043, Some(8)), Some(4));
+        assert_eq!(varchar_width(1043, Some(4)), None);
+        assert_eq!(varchar_width(1043, None), None);
+        assert_eq!(varchar_width(1042, Some(8)), None);
+        assert_eq!(varchar_width(25, Some(8)), None);
 
         // Explicit legacy JSON without `"attnum"` or with `"attnum": null` parses cleanly.
         let legacy_raw = json!([
@@ -469,12 +547,14 @@ mod tests {
                 type_oid: 20,
                 arrow_type: "Int64".to_owned(),
                 attnum: Some(1),
+                atttypmod: None,
             },
             SourceColumn {
                 name: "label".to_owned(),
                 type_oid: 25,
                 arrow_type: "Utf8".to_owned(),
                 attnum: Some(2),
+                atttypmod: None,
             },
         ];
         assert!(validate_matching_schema(&base, &base).is_ok());
@@ -517,12 +597,14 @@ mod tests {
                 type_oid: 23,
                 arrow_type: "Int32".to_owned(),
                 attnum: Some(1),
+                atttypmod: None,
             },
             SourceColumn {
                 name: "b".to_owned(),
                 type_oid: 23,
                 arrow_type: "Int32".to_owned(),
                 attnum: Some(2),
+                atttypmod: None,
             },
         ];
         assert!(heap_schema_matches(&stored, &stored));
@@ -550,16 +632,79 @@ mod tests {
                 type_oid: 23,
                 arrow_type: "Int32".to_owned(),
                 attnum: Some(2),
+                atttypmod: None,
             },
             SourceColumn {
                 name: "b".to_owned(),
                 type_oid: 23,
                 arrow_type: "Int32".to_owned(),
                 attnum: Some(4),
+                atttypmod: None,
             },
         ];
         assert!(validate_matching_schema(&stored, &staging).is_ok());
         assert!(validate_matching_schema(&legacy, &staging).is_ok());
         assert!(validate_matching_schema(&staging, &legacy).is_ok());
+
+        // bpchar typmod mismatch detected by both heap_schema_matches and validate_matching_schema
+        let c4 = vec![SourceColumn {
+            name: "c".to_owned(),
+            type_oid: 1042,
+            arrow_type: "Utf8".to_owned(),
+            attnum: Some(1),
+            atttypmod: Some(8),
+        }];
+        let c8 = vec![SourceColumn {
+            name: "c".to_owned(),
+            type_oid: 1042,
+            arrow_type: "Utf8".to_owned(),
+            attnum: Some(1),
+            atttypmod: Some(12),
+        }];
+        let c_unb = vec![SourceColumn {
+            name: "c".to_owned(),
+            type_oid: 1042,
+            arrow_type: "Utf8".to_owned(),
+            attnum: Some(1),
+            atttypmod: None,
+        }];
+        assert!(!heap_schema_matches(&c4, &c8));
+        assert!(!heap_schema_matches(&c4, &c_unb));
+        assert!(!heap_schema_matches(&c_unb, &c4));
+        assert!(validate_matching_schema(&c4, &c4).is_ok());
+        assert!(validate_matching_schema(&c4, &c8).is_err());
+        assert!(validate_matching_schema(&c4, &c_unb).is_err());
+        assert!(validate_matching_schema(&c_unb, &c4).is_err());
+
+        // varchar(N) typmod enforcement: reject narrowing or unbounded -> bounded; allow widening
+        let v4 = vec![SourceColumn {
+            name: "v".to_owned(),
+            type_oid: 1043,
+            arrow_type: "Utf8".to_owned(),
+            attnum: Some(1),
+            atttypmod: Some(8),
+        }];
+        let v10 = vec![SourceColumn {
+            name: "v".to_owned(),
+            type_oid: 1043,
+            arrow_type: "Utf8".to_owned(),
+            attnum: Some(1),
+            atttypmod: Some(14),
+        }];
+        let v_unb = vec![SourceColumn {
+            name: "v".to_owned(),
+            type_oid: 1043,
+            arrow_type: "Utf8".to_owned(),
+            attnum: Some(1),
+            atttypmod: None,
+        }];
+        assert!(validate_matching_schema(&v4, &v4).is_ok());
+        assert!(validate_matching_schema(&v10, &v4).is_ok());
+        assert!(validate_matching_schema(&v_unb, &v4).is_ok());
+        assert!(validate_matching_schema(&v4, &v10).is_err());
+        assert!(validate_matching_schema(&v4, &v_unb).is_err());
+        assert!(!heap_schema_matches(&v4, &v10));
+        assert!(!heap_schema_matches(&v4, &v_unb));
+        assert!(!heap_schema_matches(&v_unb, &v4));
     }
 }

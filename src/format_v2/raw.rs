@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, Metadata},
     os::unix::fs::{FileExt, MetadataExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -54,9 +54,14 @@ struct CachedBinFile {
     stamp: FileStamp,
 }
 
+static BIN_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinFile>>> = OnceLock::new();
+
+fn bin_file_cache() -> &'static Mutex<HashMap<PathBuf, CachedBinFile>> {
+    BIN_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(MAX_OPEN_BIN_FILES)))
+}
+
 fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinFile>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(MAX_OPEN_BIN_FILES)));
+    let cache = bin_file_cache();
 
     for attempt in 0..2 {
         let disk_meta = match fs::metadata(&path) {
@@ -112,7 +117,10 @@ fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
                 }
                 if opened_stamp == fresh_stamp {
                     if g.len() >= MAX_OPEN_BIN_FILES && !g.contains_key(&path) {
-                        g.clear();
+                        g.retain(|_, v| v.file.metadata().is_ok_and(|m| m.nlink() > 0));
+                        if g.len() >= MAX_OPEN_BIN_FILES {
+                            g.clear();
+                        }
                     }
                     g.insert(
                         path,
@@ -128,8 +136,11 @@ fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
             return Ok(opened);
         }
 
-        if g.len() >= MAX_OPEN_BIN_FILES {
-            g.clear();
+        if g.len() >= MAX_OPEN_BIN_FILES && !g.contains_key(&path) {
+            g.retain(|_, v| v.file.metadata().is_ok_and(|m| m.nlink() > 0));
+            if g.len() >= MAX_OPEN_BIN_FILES {
+                g.clear();
+            }
         }
         g.insert(
             path,
@@ -144,6 +155,46 @@ fn open_cached_bin_file(path: PathBuf) -> Result<Arc<File>, String> {
     Ok(Arc::new(
         File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?,
     ))
+}
+
+/// Immediately evict cached `.bin`/`.lbin` file descriptors whose path equals or starts
+/// with any directory prefix in `prefixes`, and also prune any unlinked (`nlink() == 0`) entries.
+pub(crate) fn evict_cached_bin_files_for_prefixes(prefixes: &[PathBuf]) {
+    if prefixes.is_empty() {
+        return;
+    }
+    let Some(cache) = BIN_FILE_CACHE.get() else {
+        return;
+    };
+    let mut g = cache.lock().unwrap();
+    g.retain(|path, entry| {
+        let matches_prefix = prefixes
+            .iter()
+            .any(|p| path == p || path.starts_with(p as &Path));
+        !matches_prefix && entry.file.metadata().is_ok_and(|m| m.nlink() > 0)
+    });
+}
+
+/// Prune any cached `.bin`/`.lbin` file descriptors whose underlying file has been unlinked
+/// (`nlink() == 0`).
+pub(crate) fn prune_unlinked_bin_files() {
+    let Some(cache) = BIN_FILE_CACHE.get() else {
+        return;
+    };
+    let mut g = cache.lock().unwrap();
+    g.retain(|_, entry| entry.file.metadata().is_ok_and(|m| m.nlink() > 0));
+}
+
+pub(crate) fn bin_cache_len() -> usize {
+    BIN_FILE_CACHE.get().map_or(0, |c| c.lock().unwrap().len())
+}
+
+/// Clear all cached `.bin`/`.lbin` file descriptors from the current process's cache
+/// (used at the end of in-process fallback queries so idle backends hold zero `.bin` FDs).
+pub(crate) fn clear_bin_file_cache() {
+    if let Some(cache) = BIN_FILE_CACHE.get() {
+        cache.lock().unwrap().clear();
+    }
 }
 
 /// Reusable per-thread decompression scratch buffers for a single column scan.
@@ -1048,5 +1099,57 @@ mod tests {
         fs::remove_dir_all(&part_dir).unwrap();
         let got3 = write_and_query_i32_part(&part_dir, &[777, 888, 999, 1000, 1001]);
         assert_eq!(got3, vec![777, 888, 999, 1000, 1001]);
+    }
+
+    #[test]
+    fn evict_and_prune_drop_unlinked_and_matching_prefix_bin_fds() {
+        let tr = TestRoot::new("evict_prefix");
+        let p_t1 = tr.root.join("10/0/col_0.bin");
+        let p_t1_p1 = tr.root.join("10/1/col_0.bin");
+        let p_t100 = tr.root.join("100/0/col_0.bin");
+        let p_t2 = tr.root.join("20/0/col_0.bin");
+
+        write_bytes(&p_t1, b"table10_p0");
+        write_bytes(&p_t1_p1, b"table10_p1");
+        write_bytes(&p_t100, b"table100_p0");
+        write_bytes(&p_t2, b"table20_p0");
+
+        let w_t1 = Arc::downgrade(&open_cached_bin_file(p_t1.clone()).unwrap());
+        let w_t1_p1 = Arc::downgrade(&open_cached_bin_file(p_t1_p1.clone()).unwrap());
+        let w_t100 = Arc::downgrade(&open_cached_bin_file(p_t100.clone()).unwrap());
+        let w_t2 = Arc::downgrade(&open_cached_bin_file(p_t2.clone()).unwrap());
+
+        assert!(w_t1.upgrade().is_some());
+        assert!(w_t1_p1.upgrade().is_some());
+        assert!(w_t100.upgrade().is_some());
+        assert!(w_t2.upgrade().is_some());
+
+        // Prefix eviction for table 10 must drop 10/* without touching 100/* or 20/*.
+        evict_cached_bin_files_for_prefixes(&[tr.root.join("10")]);
+        assert!(
+            w_t1.upgrade().is_none(),
+            "table 10 part 0 FD must be dropped"
+        );
+        assert!(
+            w_t1_p1.upgrade().is_none(),
+            "table 10 part 1 FD must be dropped"
+        );
+        assert!(
+            w_t100.upgrade().is_some(),
+            "table 100 must NOT match table 10 prefix"
+        );
+        assert!(w_t2.upgrade().is_some(), "table 20 must remain cached");
+
+        // Deleting table 20 on disk and running prune_unlinked_bin_files drops its nlink()==0 FD.
+        fs::remove_dir_all(tr.root.join("20")).unwrap();
+        prune_unlinked_bin_files();
+        assert!(
+            w_t2.upgrade().is_none(),
+            "unlinked table 20 FD must be pruned"
+        );
+        assert!(
+            w_t100.upgrade().is_some(),
+            "live table 100 FD must stay cached"
+        );
     }
 }

@@ -95,6 +95,19 @@ pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
     }
 }
 
+/// Trim trailing ASCII spaces (`0x20`) for PostgreSQL `bpchar` (`char(N)`) comparison semantics.
+#[inline]
+pub(crate) fn trim_bpchar_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = b.split_last() {
+        if last == b' ' {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
 /// Scalar value representation used in zone maps, primary-key indexes, and predicate pruning.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KeyValue {
@@ -112,6 +125,11 @@ pub(crate) enum KeyValue {
 impl KeyValue {
     /// SQL ASC NULLS LAST comparison (matches `pg_lamina` sort order).
     pub(crate) fn cmp_asc_nulls_last(&self, other: &Self) -> Ordering {
+        self.cmp_asc_nulls_last_bpchar(other, false)
+    }
+
+    /// SQL ASC NULLS LAST comparison with optional `bpchar` trailing-space-insensitive semantics.
+    pub(crate) fn cmp_asc_nulls_last_bpchar(&self, other: &Self, is_bpchar: bool) -> Ordering {
         match (self, other) {
             (Self::Null, Self::Null) => Ordering::Equal,
             (Self::Null, _) => Ordering::Greater,
@@ -120,10 +138,22 @@ impl KeyValue {
             (Self::I16(a), Self::I16(b)) => a.cmp(b),
             (Self::I32(a), Self::I32(b)) => a.cmp(b),
             (Self::I64(a), Self::I64(b)) => a.cmp(b),
+            (Self::I16(a), Self::I32(b)) => (*a as i64).cmp(&(*b as i64)),
+            (Self::I16(a), Self::I64(b)) => (*a as i64).cmp(b),
+            (Self::I32(a), Self::I16(b)) => (*a as i64).cmp(&(*b as i64)),
+            (Self::I32(a), Self::I64(b)) => (*a as i64).cmp(b),
+            (Self::I64(a), Self::I16(b)) => a.cmp(&(*b as i64)),
+            (Self::I64(a), Self::I32(b)) => a.cmp(&(*b as i64)),
             (Self::F64(a), Self::F64(b)) => pg_f64_cmp(*a, *b),
             (Self::Date32(a), Self::Date32(b)) => a.cmp(b),
             (Self::TsMicro(a), Self::TsMicro(b)) => a.cmp(b),
-            (Self::Utf8(a), Self::Utf8(b)) => a.as_bytes().cmp(b.as_bytes()),
+            (Self::Utf8(a), Self::Utf8(b)) => {
+                if is_bpchar {
+                    trim_bpchar_bytes(a.as_bytes()).cmp(trim_bpchar_bytes(b.as_bytes()))
+                } else {
+                    a.as_bytes().cmp(b.as_bytes())
+                }
+            }
             _ => Ordering::Equal,
         }
     }
@@ -197,6 +227,11 @@ impl FixedZoneMap {
 /// Per-granule sound prefix zone map for UTF-8 string columns (40 bytes/granule).
 /// `min_prefix` is a truncated lower bound; `max_prefix` is incremented if truncated
 /// (or flagged `max_unbounded` when `max_len == u16::MAX` and all 16 bytes are 0xFF).
+///
+/// Note on `bpchar`: `writer.rs` trims trailing ASCII spaces (`trim_bpchar_bytes`) before
+/// calling `from_min_max_with_empty`. Because prefix increment on a `> 16`-byte bound ending in
+/// `0x1F` produces `0x20` (`' '`) at byte 15, readers MUST NOT call `trim_bpchar_bytes` on
+/// `max_bytes()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StringZoneMap {
     pub(crate) null_count: u32,
@@ -358,10 +393,21 @@ impl ColumnZoneMaps {
         }
     }
 
-    /// Returns `true` if granule `g` may satisfy `col <op> lit` (conservative: never false-negative).
+    /// Returns `true` if granule `g` may satisfy `col = lit` (conservative: never false-negative).
     pub(crate) fn may_match_eq(
         &self,
         col_type: ColType,
+        g: usize,
+        val: &KeyValue,
+        granule_rows: usize,
+    ) -> bool {
+        self.may_match_eq_typed(col_type, false, g, val, granule_rows)
+    }
+
+    pub(crate) fn may_match_eq_typed(
+        &self,
+        col_type: ColType,
+        is_bpchar: bool,
         g: usize,
         val: &KeyValue,
         granule_rows: usize,
@@ -387,11 +433,23 @@ impl ColumnZoneMaps {
                 if zm.null_count as usize == granule_rows {
                     return false;
                 }
-                let b = s.as_bytes();
-                if b < zm.min_bytes() {
+                let b = if is_bpchar {
+                    trim_bpchar_bytes(s.as_bytes())
+                } else {
+                    s.as_bytes()
+                };
+                let min_b = if is_bpchar {
+                    trim_bpchar_bytes(zm.min_bytes())
+                } else {
+                    zm.min_bytes()
+                };
+                if b < min_b {
                     return false;
                 }
                 if let Some(max_b) = zm.max_bytes() {
+                    // Do NOT trim trailing spaces from `max_b` for bpchar: `writer.rs` already
+                    // trimmed `max_s` before `from_min_max_with_empty`, and prefix increment of a
+                    // `> 16`-byte value ending in `0x1F` produces a synthetic `0x20` at byte 15.
                     if b > max_b {
                         return false;
                     }
@@ -405,6 +463,18 @@ impl ColumnZoneMaps {
     pub(crate) fn may_match_range(
         &self,
         col_type: ColType,
+        g: usize,
+        lo: Option<(&KeyValue, bool)>, // (bound, inclusive)
+        hi: Option<(&KeyValue, bool)>,
+        granule_rows: usize,
+    ) -> bool {
+        self.may_match_range_typed(col_type, false, g, lo, hi, granule_rows)
+    }
+
+    pub(crate) fn may_match_range_typed(
+        &self,
+        col_type: ColType,
+        is_bpchar: bool,
         g: usize,
         lo: Option<(&KeyValue, bool)>, // (bound, inclusive)
         hi: Option<(&KeyValue, bool)>,
@@ -470,19 +540,31 @@ impl ColumnZoneMaps {
                     return false;
                 }
                 if let Some((KeyValue::Utf8(l), inc)) = lo {
+                    let lb = if is_bpchar {
+                        trim_bpchar_bytes(l.as_bytes())
+                    } else {
+                        l.as_bytes()
+                    };
                     if let Some(max_b) = zm.max_bytes() {
-                        if if inc {
-                            max_b < l.as_bytes()
-                        } else {
-                            max_b <= l.as_bytes()
-                        } {
+                        // Do NOT trim `max_b` for bpchar (preserves `0x1F -> 0x20` prefix carries).
+                        if if inc { max_b < lb } else { max_b <= lb } {
                             return false;
                         }
                     }
                 }
                 if let Some((KeyValue::Utf8(h), _inc)) = hi {
+                    let hb = if is_bpchar {
+                        trim_bpchar_bytes(h.as_bytes())
+                    } else {
+                        h.as_bytes()
+                    };
+                    let min_b = if is_bpchar {
+                        trim_bpchar_bytes(zm.min_bytes())
+                    } else {
+                        zm.min_bytes()
+                    };
                     // min_bytes is a truncated lower bound; only safe to prune when min_bytes > h.
-                    if zm.min_bytes() > h.as_bytes() {
+                    if min_b > hb {
                         return false;
                     }
                 }
@@ -649,12 +731,21 @@ impl PrimaryKeyIndex {
     /// Binary search for the range of granules `[lo, hi)` that could contain rows matching
     /// an equality prefix `prefix` (e.g. `[CounterID=62]` or `[CounterID=62, EventDate=2013-07-15]`).
     pub(crate) fn range_for_prefix(&self, prefix: &[KeyValue]) -> (usize, usize) {
+        self.range_for_prefix_typed(prefix, &[])
+    }
+
+    pub(crate) fn range_for_prefix_typed(
+        &self,
+        prefix: &[KeyValue],
+        key_is_bpchar: &[bool],
+    ) -> (usize, usize) {
         if self.entries.is_empty() || prefix.is_empty() || prefix.len() > self.key_types.len() {
             return (0, self.entries.len());
         }
         let cmp_prefix = |row: &[KeyValue]| -> Ordering {
-            for (a, b) in row.iter().zip(prefix.iter()) {
-                let ord = a.cmp_asc_nulls_last(b);
+            for (i, (a, b)) in row.iter().zip(prefix.iter()).enumerate() {
+                let is_bp = key_is_bpchar.get(i).copied().unwrap_or(false);
+                let ord = a.cmp_asc_nulls_last_bpchar(b, is_bp);
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -673,5 +764,174 @@ impl PrimaryKeyIndex {
             .entries
             .partition_point(|row| cmp_prefix(row) != Ordering::Greater);
         (lo, hi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bpchar_trim_zonemap_and_primary_index() {
+        assert_eq!(trim_bpchar_bytes(b"a   "), b"a");
+        assert_eq!(trim_bpchar_bytes(b"    "), b"");
+        assert_eq!(trim_bpchar_bytes(b" a "), b" a");
+        assert_eq!(trim_bpchar_bytes(b"a\t  "), b"a\t");
+
+        assert_eq!(
+            KeyValue::Utf8("a   ".into())
+                .cmp_asc_nulls_last_bpchar(&KeyValue::Utf8("a".into()), true),
+            Ordering::Equal
+        );
+        assert_eq!(
+            KeyValue::Utf8("    ".into())
+                .cmp_asc_nulls_last_bpchar(&KeyValue::Utf8("".into()), true),
+            Ordering::Equal
+        );
+        assert_eq!(
+            KeyValue::Utf8("a\t  ".into())
+                .cmp_asc_nulls_last_bpchar(&KeyValue::Utf8("a   ".into()), true),
+            Ordering::Greater
+        );
+
+        let zm = ColumnZoneMaps::Utf8(vec![
+            StringZoneMap::from_min_max_with_empty(0, false, Some(b"a"), Some(b"a")),
+            StringZoneMap::from_min_max_with_empty(0, true, Some(b"b"), Some(b"c")),
+        ]);
+        assert!(zm.may_match_eq_typed(ColType::Utf8, true, 0, &KeyValue::Utf8("a   ".into()), 4));
+        assert!(zm.may_match_eq_typed(ColType::Utf8, true, 0, &KeyValue::Utf8("a".into()), 4));
+        assert!(!zm.may_match_eq_typed(ColType::Utf8, true, 0, &KeyValue::Utf8("".into()), 4));
+        assert!(zm.may_match_eq_typed(ColType::Utf8, true, 1, &KeyValue::Utf8("    ".into()), 4));
+        assert!(zm.may_match_range_typed(
+            ColType::Utf8,
+            true,
+            0,
+            Some((&KeyValue::Utf8("a     ".into()), true)),
+            Some((&KeyValue::Utf8("b ".into()), true)),
+            4
+        ));
+
+        let idx = PrimaryKeyIndex {
+            key_types: vec![ColType::Utf8],
+            entries: vec![
+                vec![KeyValue::Utf8("a   ".into())],
+                vec![KeyValue::Utf8("b   ".into())],
+            ],
+        };
+        assert_eq!(
+            idx.range_for_prefix_typed(&[KeyValue::Utf8("a".into())], &[true]),
+            (0, 1)
+        );
+        assert_eq!(
+            idx.range_for_prefix_typed(&[KeyValue::Utf8("b".into())], &[true]),
+            (0, 2)
+        );
+    }
+
+    #[test]
+    fn t5_r3_gap01_bpchar_zonemap_0x1f_and_0xff_prefix_carries() {
+        // Case 1: max_s len > 16 with byte 15 == 0x1F -> prefix increment produces 0x20 (' ') at byte 15.
+        let s_1f = "aaaaaaaaaaaaaaa\x1fa";
+        let s_base = "aaaaaaaaaaaaaaa";
+        let s_10 = "aaaaaaaaaaaaaaa\x10";
+        // Case 2: 0xFF carry into 0x1F -> [..., 0x20, 0x00].
+        let mut b_ff_1f = vec![b'a'; 14];
+        b_ff_1f.extend_from_slice(&[0x1F, 0xFF, b'a']);
+        let s_ff_1f = String::from_utf8(vec![b'a'; 14]).unwrap(); // unused; test byte slice directly
+        let _ = s_ff_1f;
+        // Case 3: all-0xFF prefix > 16 bytes -> unbounded (max_bytes == None).
+        let b_all_ff = [0xFFu8; 17];
+        // Case 4: normal padded bpchar strings (<= 16 bytes after trim_bpchar_bytes in writer.rs).
+        let zm = ColumnZoneMaps::Utf8(vec![
+            StringZoneMap::from_min_max_with_empty(
+                0,
+                false,
+                Some(s_base.as_bytes()),
+                Some(s_1f.as_bytes()),
+            ),
+            StringZoneMap::from_min_max_with_empty(0, false, Some(b"a"), Some(&b_ff_1f)),
+            StringZoneMap::from_min_max_with_empty(0, false, Some(b"x"), Some(&b_all_ff)),
+            StringZoneMap::from_min_max_with_empty(0, false, Some(b"ab"), Some(b"ab")),
+            StringZoneMap::from_min_max_with_empty(0, true, None, Some(b"")),
+        ]);
+
+        // Granule 0: max_bytes() must retain the synthetic 0x20 byte and NOT prune 0x1Fa or > base!
+        assert_eq!(
+            zm.as_utf8_entry_max(0),
+            Some(b"aaaaaaaaaaaaaaa ".as_slice())
+        );
+        assert!(zm.may_match_eq_typed(ColType::Utf8, true, 0, &KeyValue::Utf8(s_1f.into()), 10));
+        assert!(zm.may_match_eq_typed(
+            ColType::Utf8,
+            true,
+            0,
+            &KeyValue::Utf8(format!("{s_1f}   ")),
+            10
+        ));
+        assert!(!zm.may_match_eq_typed(ColType::Utf8, true, 0, &KeyValue::Utf8("b".into()), 10));
+        assert!(zm.may_match_range_typed(
+            ColType::Utf8,
+            true,
+            0,
+            Some((&KeyValue::Utf8(s_base.into()), false)),
+            None,
+            10
+        ));
+        assert!(zm.may_match_range_typed(
+            ColType::Utf8,
+            true,
+            0,
+            Some((&KeyValue::Utf8(s_1f.into()), true)),
+            None,
+            10
+        ));
+        assert!(zm.may_match_range_typed(
+            ColType::Utf8,
+            true,
+            0,
+            Some((&KeyValue::Utf8(s_10.into()), false)),
+            None,
+            10
+        ));
+
+        // Granule 1: 0xFF carry into 0x1F produces 0x20 0x00 and matches byte prefix safely.
+        let mut expected_carry = vec![b'a'; 14];
+        expected_carry.extend_from_slice(&[0x20, 0x00]);
+        assert_eq!(zm.as_utf8_entry_max(1), Some(expected_carry.as_slice()));
+        assert!(zm.may_match_range_typed(
+            ColType::Utf8,
+            true,
+            1,
+            Some((&KeyValue::Utf8("aaaaaaaaaaaaaa\x1f".into()), false)),
+            None,
+            10
+        ));
+
+        // Granule 2: all-0xFF unbounded upper bound never prunes lower-bound queries.
+        assert_eq!(zm.as_utf8_entry_max(2), None);
+        assert!(zm.may_match_range_typed(
+            ColType::Utf8,
+            true,
+            2,
+            Some((&KeyValue::Utf8("zzzzzzzzzzzzzzzzzz".into()), false)),
+            None,
+            10
+        ));
+
+        // Granules 3 & 4: normal bpchar ('ab  ', '    ') still prune accurately.
+        assert!(zm.may_match_eq_typed(ColType::Utf8, true, 3, &KeyValue::Utf8("ab   ".into()), 10));
+        assert!(!zm.may_match_eq_typed(ColType::Utf8, true, 3, &KeyValue::Utf8("ac".into()), 10));
+        assert!(zm.may_match_eq_typed(ColType::Utf8, true, 4, &KeyValue::Utf8("    ".into()), 10));
+        assert!(!zm.may_match_eq_typed(ColType::Utf8, true, 4, &KeyValue::Utf8("a".into()), 10));
+    }
+}
+
+#[cfg(test)]
+impl ColumnZoneMaps {
+    fn as_utf8_entry_max(&self, g: usize) -> Option<&[u8]> {
+        match self {
+            Self::Utf8(v) => v[g].max_bytes(),
+            Self::Fixed(_) => None,
+        }
     }
 }

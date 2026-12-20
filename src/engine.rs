@@ -21,12 +21,14 @@ pub(crate) struct Output {
     pub(crate) elapsed_ms: f64,
     pub(crate) catalog_ms: f64,
     pub(crate) exec_ms: f64,
+    pub(crate) execution_mode: &'static str,
 }
 
 impl Output {
     pub(crate) fn profile(self) -> Value {
         json!({
             "engine": "native_v2",
+            "execution_mode": self.execution_mode,
             "elapsed_ms": self.elapsed_ms,
             "phases_ms": {
                 "catalog": self.catalog_ms,
@@ -101,18 +103,54 @@ fn referenced_names(sql: &str) -> Result<Vec<String>> {
     let stmts =
         Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| format!("parse SQL: {e}"))?;
     if stmts.len() != 1 {
-        return Err("expected a single SQL statement".into());
+        return Err("lamina.query only supports single read-only SELECT statements".into());
+    }
+    let Statement::Query(q) = &stmts[0] else {
+        return Err("lamina.query only supports single read-only SELECT statements".into());
+    };
+    if !q.locks.is_empty() || matches!(q.body.as_ref(), SetExpr::Select(s) if s.into.is_some()) {
+        return Err("lamina.query only supports single read-only SELECT statements".into());
     }
     let mut names = BTreeSet::new();
-    if let Statement::Query(q) = &stmts[0] {
-        collect_tables_from_query(q, &mut names);
-    }
+    collect_tables_from_query(q, &mut names);
     Ok(names.into_iter().collect())
+}
+
+struct LatestSnapshotGuard(bool);
+
+impl LatestSnapshotGuard {
+    fn push() -> Self {
+        unsafe {
+            let snap = pgrx::pg_sys::GetLatestSnapshot();
+            if !snap.is_null() {
+                pgrx::pg_sys::PushActiveSnapshot(snap);
+                Self(true)
+            } else {
+                Self(false)
+            }
+        }
+    }
+}
+
+impl Drop for LatestSnapshotGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                pgrx::pg_sys::PopActiveSnapshot();
+            }
+        }
+    }
 }
 
 fn lookup_v2_table(
     target_name: &str,
+    latest_snapshot: bool,
 ) -> Result<Option<(i64, String, u64, Vec<String>, Option<String>, Vec<String>)>> {
+    let _snap_guard = if latest_snapshot {
+        Some(LatestSnapshotGuard::push())
+    } else {
+        None
+    };
     Spi::connect(|client| {
         let rows = client.select(
             "SELECT t.id, t.name, t.row_count, t.sort_keys, t.source_schema::text,
@@ -143,8 +181,20 @@ fn lookup_v2_table(
 }
 
 pub(crate) fn query(sql: &str) -> Result<Output> {
+    struct BackendBinCacheGuard;
+    impl Drop for BackendBinCacheGuard {
+        fn drop(&mut self) {
+            if !crate::bgworker::is_native_engine_process() {
+                crate::format_v2::raw::clear_bin_file_cache();
+            }
+        }
+    }
+    let _bin_cache_guard = BackendBinCacheGuard;
+
     let started = Instant::now();
     let names = referenced_names(sql)?;
+    exec_v2::plan::check_unsupported_ordered_set(sql)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if names.len() != 1 {
         return Err(format!(
             "native v2 engine requires a single table reference, found {}",
@@ -152,72 +202,95 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         )
         .into());
     }
-    let Some((table_id, table_name, row_count, sort_key_names, source_schema_str, rel_paths)) =
-        lookup_v2_table(&names[0])?
-    else {
+    let Some(initial) = lookup_v2_table(&names[0], false)? else {
         return Err(format!("lamina v2 table '{}' not found", names[0]).into());
+    };
+    let mut table_id = initial.0;
+    let mut pin = crate::native_store::QueryTablePin::acquire(table_id)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let (table_id, table_name, row_count, sort_key_names, source_schema_str, rel_paths) = loop {
+        let Some(fresh) = lookup_v2_table(&names[0], true)? else {
+            drop(pin);
+            crate::native_store::try_reap_trash_for_db(crate::native_store::current_db_oid());
+            return Err(format!("lamina v2 table '{}' not found", names[0]).into());
+        };
+        if fresh.0 == table_id {
+            break fresh;
+        }
+        drop(pin);
+        table_id = fresh.0;
+        pin = crate::native_store::QueryTablePin::acquire(table_id)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     };
     let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
     let workers = crate::effective_query_workers();
 
-    // Fast path: dispatch resolved part paths directly to the persistent bgworker (0 file opens here!).
-    if !rel_paths.is_empty() && crate::bgworker::is_available() {
-        let mut part_dirs = Vec::with_capacity(rel_paths.len());
+    let result: Result<Output> = (|| {
+        // Fast path: dispatch resolved part paths directly to the persistent bgworker (0 file opens here!).
+        if !rel_paths.is_empty() && crate::bgworker::is_available() {
+            let mut part_dirs = Vec::with_capacity(rel_paths.len());
+            for rel in &rel_paths {
+                let dir = crate::native_store::resolve_part_dir(rel)?;
+                part_dirs.push(dir.to_string_lossy().into_owned());
+            }
+            let exec_started = Instant::now();
+            if let Some(rows) =
+                crate::bgworker::try_dispatch_native_paths(sql, &table_name, part_dirs, workers)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            {
+                return Ok(Output {
+                    rows,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    catalog_ms,
+                    exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
+                    execution_mode: "bgworker",
+                });
+            }
+        }
+
+        // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or empty table).
+        let mut parts = Vec::with_capacity(rel_paths.len());
         for rel in &rel_paths {
             let dir = crate::native_store::resolve_part_dir(rel)?;
-            part_dirs.push(dir.to_string_lossy().into_owned());
+            parts.push(Arc::new(PartReader::open(&dir)?));
         }
+        let (schema, sort_keys) = if let Some(first) = parts.first() {
+            (first.meta().arrow_schema(), first.meta().sort_keys.clone())
+        } else {
+            let raw_json = source_schema_str.ok_or("missing source_schema on empty v2 table")?;
+            let val: Value = serde_json::from_str(&raw_json)?;
+            let cols = crate::convert::schema::source_schema_from_json(&val)?;
+            let schema = crate::convert::schema::source_arrow_schema(&cols)?;
+            let sk: Vec<usize> = sort_key_names
+                .iter()
+                .filter_map(|k| schema.index_of(k).ok())
+                .collect();
+            (schema, sk)
+        };
+        let desc = V2TableDesc {
+            table_id,
+            name: table_name,
+            schema,
+            sort_keys,
+            row_count,
+            parts,
+        };
         let exec_started = Instant::now();
-        if let Some(rows) =
-            crate::bgworker::try_dispatch_native_paths(sql, &table_name, part_dirs, workers)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-        {
-            return Ok(Output {
-                rows,
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                catalog_ms,
-                exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-    }
+        let Some(rows) = exec_v2::try_execute_native(sql, &desc, workers)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        else {
+            return Err("query shape is not yet supported by the native v2 executor".into());
+        };
+        Ok(Output {
+            rows,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            catalog_ms,
+            exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
+            execution_mode: "in_process",
+        })
+    })();
 
-    // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or empty table).
-    let mut parts = Vec::with_capacity(rel_paths.len());
-    for rel in &rel_paths {
-        let dir = crate::native_store::resolve_part_dir(rel)?;
-        parts.push(Arc::new(PartReader::open(&dir)?));
-    }
-    let (schema, sort_keys) = if let Some(first) = parts.first() {
-        (first.meta().arrow_schema(), first.meta().sort_keys.clone())
-    } else {
-        let raw_json = source_schema_str.ok_or("missing source_schema on empty v2 table")?;
-        let val: Value = serde_json::from_str(&raw_json)?;
-        let cols = crate::convert::schema::source_schema_from_json(&val)?;
-        let schema = crate::convert::schema::source_arrow_schema(&cols)?;
-        let sk: Vec<usize> = sort_key_names
-            .iter()
-            .filter_map(|k| schema.index_of(k).ok())
-            .collect();
-        (schema, sk)
-    };
-    let desc = V2TableDesc {
-        table_id,
-        name: table_name,
-        schema,
-        sort_keys,
-        row_count,
-        parts,
-    };
-    let exec_started = Instant::now();
-    let Some(rows) = exec_v2::try_execute_native(sql, &desc, workers)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-    else {
-        return Err("query shape is not yet supported by the native v2 executor".into());
-    };
-    Ok(Output {
-        rows,
-        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        catalog_ms,
-        exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
-    })
+    drop(pin);
+    crate::native_store::try_reap_trash_for_db(crate::native_store::current_db_oid());
+    result
 }

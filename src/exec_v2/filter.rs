@@ -8,7 +8,7 @@ use memchr::memmem;
 use crate::{
     exec_v2::plan::{CmpOp, LikePattern, NativePred},
     format_v2::{
-        index::{pg_f64_cmp, ColumnZoneMaps, KeyValue},
+        index::{pg_f64_cmp, trim_bpchar_bytes, ColumnZoneMaps, KeyValue},
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
         ColType,
@@ -51,6 +51,7 @@ pub(crate) fn split_conjuncts<'a>(pred: &'a NativePred, out: &mut Vec<&'a Native
 
 pub(crate) fn pred_cost(pred: &NativePred, part: &PartReader) -> u8 {
     match pred {
+        NativePred::Unknown => 0,
         NativePred::Cmp { col, .. }
         | NativePred::Between { col, .. }
         | NativePred::IsNull { col, .. } => {
@@ -123,7 +124,13 @@ pub(crate) fn prune_granules_native(
         }
         if !prefix.is_empty() {
             if let Some(pk_idx) = part.primary_index()? {
-                let (plo, phi) = pk_idx.range_for_prefix(&prefix);
+                let key_is_bpchar: Vec<bool> = meta
+                    .sort_keys
+                    .iter()
+                    .take(prefix.len())
+                    .map(|&sk| meta.columns[sk].pg_oid == 1042)
+                    .collect();
+                let (plo, phi) = pk_idx.range_for_prefix_typed(&prefix, &key_is_bpchar);
                 lo = lo.max(plo);
                 hi = hi.min(phi);
             }
@@ -137,20 +144,53 @@ pub(crate) fn prune_granules_native(
     let mut surviving: Vec<usize> = (lo..hi).collect();
     for c in &conjuncts {
         match c {
+            NativePred::Unknown => {
+                surviving.clear();
+            }
             NativePred::Cmp { col, op, val } => {
                 let zm = part.zone_maps(*col)?;
-                let ct = meta.columns[*col].col_type;
+                let cm = &meta.columns[*col];
+                let ct = cm.col_type;
+                let is_bpchar = cm.pg_oid == 1042;
                 surviving.retain(|&g| {
                     let g_rows = meta.granule_row_count(g);
                     match op {
-                        CmpOp::Eq => zm.may_match_eq(ct, g, val, g_rows),
-                        CmpOp::Gt => zm.may_match_range(ct, g, Some((val, false)), None, g_rows),
-                        CmpOp::GtEq => zm.may_match_range(ct, g, Some((val, true)), None, g_rows),
-                        CmpOp::Lt => zm.may_match_range(ct, g, None, Some((val, false)), g_rows),
-                        CmpOp::LtEq => zm.may_match_range(ct, g, None, Some((val, true)), g_rows),
+                        CmpOp::Eq => zm.may_match_eq_typed(ct, is_bpchar, g, val, g_rows),
+                        CmpOp::Gt => zm.may_match_range_typed(
+                            ct,
+                            is_bpchar,
+                            g,
+                            Some((val, false)),
+                            None,
+                            g_rows,
+                        ),
+                        CmpOp::GtEq => zm.may_match_range_typed(
+                            ct,
+                            is_bpchar,
+                            g,
+                            Some((val, true)),
+                            None,
+                            g_rows,
+                        ),
+                        CmpOp::Lt => zm.may_match_range_typed(
+                            ct,
+                            is_bpchar,
+                            g,
+                            None,
+                            Some((val, false)),
+                            g_rows,
+                        ),
+                        CmpOp::LtEq => zm.may_match_range_typed(
+                            ct,
+                            is_bpchar,
+                            g,
+                            None,
+                            Some((val, true)),
+                            g_rows,
+                        ),
                         CmpOp::Neq => {
                             // Prune granule if every row is null OR min == max == val!
-                            may_match_neq(zm, ct, g, val, g_rows)
+                            may_match_neq(zm, ct, is_bpchar, g, val, g_rows)
                         }
                     }
                 });
@@ -162,23 +202,44 @@ pub(crate) fn prune_granules_native(
                 negated: false,
             } => {
                 let zm = part.zone_maps(*col)?;
-                let ct = meta.columns[*col].col_type;
+                let cm = &meta.columns[*col];
+                let ct = cm.col_type;
+                let is_bpchar = cm.pg_oid == 1042;
                 surviving.retain(|&g| {
                     let g_rows = meta.granule_row_count(g);
-                    zm.may_match_range(ct, g, Some((lo, true)), Some((hi, true)), g_rows)
+                    zm.may_match_range_typed(
+                        ct,
+                        is_bpchar,
+                        g,
+                        Some((lo, true)),
+                        Some((hi, true)),
+                        g_rows,
+                    )
                 });
             }
             NativePred::InList {
                 col,
                 vals,
-                negated: false,
+                negated,
+                has_null,
             } => {
-                let zm = part.zone_maps(*col)?;
-                let ct = meta.columns[*col].col_type;
-                surviving.retain(|&g| {
-                    let g_rows = meta.granule_row_count(g);
-                    vals.iter().any(|v| zm.may_match_eq(ct, g, v, g_rows))
-                });
+                if *has_null && *negated {
+                    surviving.clear();
+                } else if !*negated {
+                    if vals.is_empty() {
+                        surviving.clear();
+                    } else {
+                        let zm = part.zone_maps(*col)?;
+                        let cm = &meta.columns[*col];
+                        let ct = cm.col_type;
+                        let is_bpchar = cm.pg_oid == 1042;
+                        surviving.retain(|&g| {
+                            let g_rows = meta.granule_row_count(g);
+                            vals.iter()
+                                .any(|v| zm.may_match_eq_typed(ct, is_bpchar, g, v, g_rows))
+                        });
+                    }
+                }
             }
             NativePred::IsNull { col, negated } => {
                 let zm = part.zone_maps(*col)?;
@@ -239,6 +300,7 @@ pub(crate) fn prune_granules_native(
 fn may_match_neq(
     zm: &ColumnZoneMaps,
     ct: ColType,
+    is_bpchar: bool,
     g: usize,
     val: &KeyValue,
     g_rows: usize,
@@ -265,7 +327,17 @@ fn may_match_neq(
                 return false;
             }
             if let Some(max_b) = e.max_bytes() {
-                if e.min_bytes() == s.as_bytes() && max_b == s.as_bytes() {
+                // Do NOT trim `max_b` for bpchar: `writer.rs` already trimmed `max_s` before
+                // building `StringZoneMap`, and prefix increment can turn `0x1F` into `0x20`.
+                let (min_b, sb) = if is_bpchar {
+                    (
+                        trim_bpchar_bytes(e.min_bytes()),
+                        trim_bpchar_bytes(s.as_bytes()),
+                    )
+                } else {
+                    (e.min_bytes(), s.as_bytes())
+                };
+                if min_b == sb && max_b == sb {
                     return false;
                 }
             }
@@ -288,6 +360,7 @@ pub(crate) fn eval_pred_on_granule(
         return Ok(Selection::None);
     }
     match pred {
+        NativePred::Unknown => Ok(Selection::None),
         NativePred::And(l, r) => {
             let s1 = eval_pred_on_granule(part, cursors, g, rows, l, in_sel)?;
             eval_pred_on_granule(part, cursors, g, rows, r, s1)
@@ -305,8 +378,9 @@ pub(crate) fn eval_pred_on_granule(
             eval_pred_on_granule(part, cursors, g, rows, &neg, in_sel)
         }
         NativePred::Cmp { col, op, val } => {
-            // Fast path 1: `col <> ''` on Utf8Plain / Utf8Dict!
-            if *op == CmpOp::Neq {
+            let is_bpchar = part.meta().columns[*col].pg_oid == 1042;
+            // Fast path 1: `col <> ''` on Utf8Plain / Utf8Dict (never for bpchar where '    ' == '')!
+            if *op == CmpOp::Neq && !is_bpchar {
                 if let KeyValue::Utf8(ref target) = val {
                     if target.is_empty() {
                         let cm = &part.meta().columns[*col];
@@ -349,7 +423,7 @@ pub(crate) fn eval_pred_on_granule(
                     },
                     CmpOp::Neq,
                     KeyValue::Utf8(target),
-                ) if target.is_empty() => {
+                ) if !is_bpchar && target.is_empty() => {
                     if let Some(ec) = dict.empty_code() {
                         match &in_sel {
                             Selection::All => {
@@ -436,7 +510,12 @@ pub(crate) fn eval_pred_on_granule(
                         let KeyValue::Utf8(ref target) = val else {
                             return false;
                         };
-                        cmp_ord(b.cmp(target.as_bytes()), *op)
+                        let (rb, tb) = if is_bpchar {
+                            (trim_bpchar_bytes(b), trim_bpchar_bytes(target.as_bytes()))
+                        } else {
+                            (b, target.as_bytes())
+                        };
+                        cmp_ord(rb.cmp(tb), *op)
                     }
                     RawGranule::F64 { .. } => {
                         let Some(x) = raw.get_f64(r) else {
@@ -467,6 +546,7 @@ pub(crate) fn eval_pred_on_granule(
             hi,
             negated,
         } => {
+            let is_bpchar = part.meta().columns[*col].pg_oid == 1042;
             let raw = decode_col(part, cursors, *col, g, rows)?;
             let mut out = Vec::new();
             let check = |r: usize| -> bool {
@@ -478,7 +558,16 @@ pub(crate) fn eval_pred_on_granule(
                         let (KeyValue::Utf8(l), KeyValue::Utf8(h)) = (lo, hi) else {
                             return false;
                         };
-                        b >= l.as_bytes() && b <= h.as_bytes()
+                        let (rb, lb, hb) = if is_bpchar {
+                            (
+                                trim_bpchar_bytes(b),
+                                trim_bpchar_bytes(l.as_bytes()),
+                                trim_bpchar_bytes(h.as_bytes()),
+                            )
+                        } else {
+                            (b, l.as_bytes(), h.as_bytes())
+                        };
+                        rb >= lb && rb <= hb
                     }
                     RawGranule::F64 { .. } => {
                         let Some(x) = raw.get_f64(r) else {
@@ -505,7 +594,16 @@ pub(crate) fn eval_pred_on_granule(
             filter_rows(rows, &in_sel, check, &mut out);
             Ok(vec_to_sel(out, rows))
         }
-        NativePred::InList { col, vals, negated } => {
+        NativePred::InList {
+            col,
+            vals,
+            negated,
+            has_null,
+        } => {
+            if (*has_null && *negated) || vals.is_empty() {
+                return Ok(Selection::None);
+            }
+            let is_bpchar = part.meta().columns[*col].pg_oid == 1042;
             let raw = decode_col(part, cursors, *col, g, rows)?;
             let mut out = Vec::new();
             let check = |r: usize| -> bool {
@@ -514,8 +612,10 @@ pub(crate) fn eval_pred_on_granule(
                         let Some(b) = raw.get_str_bytes(r) else {
                             return false;
                         };
-                        vals.iter()
-                            .any(|v| matches!(v, KeyValue::Utf8(s) if s.as_bytes() == b))
+                        let rb = if is_bpchar { trim_bpchar_bytes(b) } else { b };
+                        vals.iter().any(|v| {
+                            matches!(v, KeyValue::Utf8(s) if (if is_bpchar { trim_bpchar_bytes(s.as_bytes()) } else { s.as_bytes() }) == rb)
+                        })
                     }
                     RawGranule::F64 { .. } => {
                         let Some(x) = raw.get_f64(r) else {
@@ -932,5 +1032,69 @@ fn union_selection(a: Selection, b: Selection) -> Selection {
             out.extend_from_slice(&vb[j..]);
             Selection::Rows(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format_v2::index::StringZoneMap;
+
+    #[test]
+    fn t5_r3_gap01_may_match_neq_bpchar_0x1f_carry() {
+        let s_base = "aaaaaaaaaaaaaaa";
+        let s_1f = "aaaaaaaaaaaaaaa\x1fa";
+        let zm = ColumnZoneMaps::Utf8(vec![
+            StringZoneMap::from_min_max_with_empty(
+                0,
+                false,
+                Some(s_base.as_bytes()),
+                Some(s_1f.as_bytes()),
+            ),
+            StringZoneMap::from_min_max_with_empty(0, false, Some(b"ab"), Some(b"ab")),
+            StringZoneMap::from_min_max_with_empty(0, true, None, Some(b"")),
+        ]);
+        // Granule 0 has both s_base and s_1f (max_bytes = "aaaaaaaaaaaaaaa "), so != s_base MUST NOT prune!
+        assert!(may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            0,
+            &KeyValue::Utf8(s_base.into()),
+            10
+        ));
+        assert!(may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            0,
+            &KeyValue::Utf8(format!("{s_base}   ")),
+            10
+        ));
+        // Constant bpchar granules ('ab  ' and '    ') still prune accurately for !=.
+        assert!(!may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            1,
+            &KeyValue::Utf8("ab   ".into()),
+            10
+        ));
+        assert!(may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            1,
+            &KeyValue::Utf8("ac".into()),
+            10
+        ));
+        assert!(!may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            2,
+            &KeyValue::Utf8("    ".into()),
+            10
+        ));
     }
 }

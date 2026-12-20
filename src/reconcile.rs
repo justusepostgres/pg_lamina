@@ -1,6 +1,15 @@
 //! Heap change tracking (statement triggers + delta buffer) and Format v2
 //! incremental flush / atomic rebuild reconciliation.
 
+use std::{cmp::Ordering, collections::HashSet, fs, path::Path, sync::Arc, time::SystemTime};
+
+use arrow::{
+    array::{
+        Array, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+        StringArray, TimestampMicrosecondArray,
+    },
+    record_batch::RecordBatch,
+};
 use pgrx::{pg_sys, prelude::*, PgTriggerOperation};
 
 use crate::{
@@ -9,10 +18,32 @@ use crate::{
         schema::{self, identifier, SourceColumn},
         Result,
     },
+    format_v2::{
+        index::{pg_f64_cmp, trim_bpchar_bytes},
+        reader::PartReader,
+        ColType,
+    },
+    ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     native_store,
 };
 
 const COMPACT_PART_THRESHOLD: i64 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileMode {
+    Reconcile,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockWaitPolicy {
+    /// Background reconciler: skip immediately on any contention.
+    SkipImmediate,
+    /// `reconcile_all()`: retry non-blockingly up to 200ms, then skip without blocking.
+    WaitGraceThenSkip,
+    /// `reconcile_table()` / `compact_table()`: retry up to 200ms, then wait blocking.
+    WaitBlocking,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileOutcome {
@@ -54,9 +85,10 @@ pub(crate) fn create_delta_table(table_id: i64, columns: &[SourceColumn]) -> Res
     let delta_name = delta_table_name(table_id);
     let mut col_defs = Vec::with_capacity(columns.len());
     for c in columns {
+        let typmod = c.atttypmod.unwrap_or(-1);
         let type_sql = Spi::get_one_with_args::<String>(
-            "SELECT pg_catalog.format_type($1::oid, -1)",
-            &[pg_sys::Oid::from(c.type_oid).into()],
+            "SELECT pg_catalog.format_type($1::oid, $2::int4)",
+            &[pg_sys::Oid::from(c.type_oid).into(), typmod.into()],
         )?
         .ok_or_else(|| format!("failed to format type OID {}", c.type_oid))?;
         col_defs.push(format!("{} {type_sql}", identifier(&c.name)));
@@ -96,14 +128,21 @@ pub(crate) fn attach_source_triggers(qualified_source: &str, table_id: i64) -> R
 
 /// Drop change-tracking triggers from `source_relid` if the relation still exists.
 pub(crate) fn detach_source_triggers(source_relid: pg_sys::Oid, table_id: i64) -> Result<()> {
-    let oid_u32 = source_relid.to_u32();
-    let Some(qualified_source) = Spi::get_one::<String>(&format!(
-        "SELECT format('%I.%I', n.nspname, c.relname)
-         FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.oid = {oid_u32}"
-    ))?
-    else {
+    let qualified_source = Spi::connect(|client| -> Result<Option<String>> {
+        let mut rows = client.select(
+            "SELECT format('%I.%I', n.nspname, c.relname)
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.oid = $1",
+            None,
+            &[source_relid.into()],
+        )?;
+        match rows.next() {
+            Some(r) => Ok(r.get::<String>(1)?),
+            None => Ok(None),
+        }
+    })?;
+    let Some(qualified_source) = qualified_source else {
         return Ok(());
     };
     let ins_trig = insert_trigger_name(table_id);
@@ -117,17 +156,26 @@ pub(crate) fn detach_source_triggers(source_relid: pg_sys::Oid, table_id: i64) -
     Ok(())
 }
 
-/// Ensure a `lamina.sync_state` row exists for `table_id`, lock it `FOR UPDATE`,
-/// and return its monotonically increasing `next_part_id`.
+/// Ensure a `lamina.sync_state` row exists for `table_id`, lock `lamina.tables` before
+/// `lamina.sync_state` (canonical lock order), clean uncommitted parts, and return `next_part_id`.
 pub(crate) fn lock_and_get_next_part_id(table_id: i64) -> Result<i64> {
-    Spi::connect_mut(|client| -> Result<i64> {
-        client.update(
-            "INSERT INTO lamina.sync_state (table_id, next_part_id)
-             VALUES ($1, COALESCE((SELECT MAX(part_id) + 1 FROM lamina.parts WHERE table_id = $1), 0))
-             ON CONFLICT (table_id) DO NOTHING",
+    let (next_id, committed_parts) = Spi::connect_mut(|client| -> Result<(i64, HashSet<i64>)> {
+        let mut trows = client.update(
+            "SELECT id FROM lamina.tables WHERE id = $1 AND format_version = 2 FOR UPDATE",
             None,
             &[table_id.into()],
         )?;
+        if trows.next().is_none() {
+            return Err(format!("lamina v2 table id {table_id} not found").into());
+        }
+
+        client.update(
+                "INSERT INTO lamina.sync_state (table_id, next_part_id)
+                 VALUES ($1, COALESCE((SELECT MAX(part_id) + 1 FROM lamina.parts WHERE table_id = $1), 0))
+                 ON CONFLICT (table_id) DO NOTHING",
+                None,
+                &[table_id.into()],
+            )?;
         let mut rows = client.update(
             "SELECT next_part_id FROM lamina.sync_state WHERE table_id = $1 FOR UPDATE",
             None,
@@ -135,8 +183,22 @@ pub(crate) fn lock_and_get_next_part_id(table_id: i64) -> Result<i64> {
         )?;
         let row = rows.next().ok_or("missing sync_state row")?;
         let next_id = row.get::<i64>(1)?.unwrap_or(0);
-        Ok(next_id)
-    })
+
+        let prows = client.update(
+            "SELECT part_id FROM lamina.parts WHERE table_id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        let mut committed = HashSet::new();
+        for r in prows {
+            if let Some(pid) = r.get::<i64>(1)? {
+                committed.insert(pid);
+            }
+        }
+        Ok((next_id, committed))
+    })?;
+    native_store::cleanup_uncommitted_parts_in_table_dir(table_id, next_id, &committed_parts)?;
+    Ok(next_id)
 }
 
 /// Statement trigger handler installed on converted heap tables.
@@ -349,7 +411,18 @@ pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()
         .flatten();
 
     if let Some(relid) = source_relid {
-        let _ = detach_source_triggers(relid, table_id);
+        if relid != pg_sys::InvalidOid {
+            if unsafe {
+                pg_sys::ConditionalLockRelationOid(
+                    relid,
+                    pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
+                )
+            } {
+                let _ = detach_source_triggers(relid, table_id);
+            } else {
+                native_store::schedule_detach_on_commit(relid.to_u32(), table_id);
+            }
+        }
     }
     if let Some(dt) = delta_table {
         let qdelta = qualified_delta_table(&dt);
@@ -357,15 +430,22 @@ pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()
     }
     if let Ok(dir) = native_store::table_dir(table_id) {
         if dir.exists() {
-            native_store::schedule_remove_on_commit(dir);
+            native_store::schedule_retire_on_commit(table_id, dir);
         }
+    }
+    native_store::schedule_prune_empty_db_dirs_on_commit();
+    let is_empty =
+        Spi::get_one::<bool>("SELECT NOT EXISTS (SELECT 1 FROM lamina.tables)")?.unwrap_or(false);
+    if is_empty {
+        native_store::schedule_empty_db_cleanup_on_commit();
     }
     Ok(())
 }
 
 /// Statement-level `BEFORE TRUNCATE ON lamina.tables` cleanup trigger:
-/// detaches source triggers, drops delta tables, and schedules Format v2
-/// table directories for removal on commit.
+/// detaches source triggers (or defers if source relation is concurrently DML-locked),
+/// drops delta tables, and schedules Format v2 table directories (and empty DB cleanup)
+/// for removal on commit.
 pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
     let rows_to_clean = Spi::connect(
         |client| -> Result<Vec<(i64, Option<pg_sys::Oid>, Option<String>)>> {
@@ -386,7 +466,18 @@ pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
 
     for (table_id, source_relid, delta_table) in rows_to_clean {
         if let Some(relid) = source_relid {
-            let _ = detach_source_triggers(relid, table_id);
+            if relid != pg_sys::InvalidOid {
+                if unsafe {
+                    pg_sys::ConditionalLockRelationOid(
+                        relid,
+                        pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
+                    )
+                } {
+                    let _ = detach_source_triggers(relid, table_id);
+                } else {
+                    native_store::schedule_detach_on_commit(relid.to_u32(), table_id);
+                }
+            }
         }
         if let Some(dt) = delta_table {
             let qdelta = qualified_delta_table(&dt);
@@ -394,14 +485,16 @@ pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
         }
         if let Ok(dir) = native_store::table_dir(table_id) {
             if dir.exists() {
-                native_store::schedule_remove_on_commit(dir);
+                native_store::schedule_retire_on_commit(table_id, dir);
             }
         }
     }
+    native_store::schedule_empty_db_cleanup_on_commit();
     Ok(())
 }
 
 struct TableSyncMeta {
+    source_name: String,
     source_relid: Option<pg_sys::Oid>,
     delta_table: Option<String>,
     sort_keys: Vec<String>,
@@ -413,7 +506,7 @@ struct TableSyncMeta {
 fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
     Spi::connect_mut(|client| -> Result<Option<TableSyncMeta>> {
         let mut rows = client.update(
-            "SELECT t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
+            "SELECT t.source_name, t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
                     (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id)
              FROM lamina.tables t
              WHERE t.id = $1 AND t.format_version = 2",
@@ -423,17 +516,19 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
         let Some(row) = rows.next() else {
             return Ok(None);
         };
-        let source_relid = row.get::<pg_sys::Oid>(1)?;
-        let delta_table = row.get::<String>(2)?;
-        let sort_keys = row.get::<Vec<String>>(3)?.unwrap_or_default();
+        let source_name = row.get::<String>(1)?.unwrap_or_default();
+        let source_relid = row.get::<pg_sys::Oid>(2)?;
+        let delta_table = row.get::<String>(3)?;
+        let sort_keys = row.get::<Vec<String>>(4)?.unwrap_or_default();
         let schema_str = row
-            .get::<String>(4)?
+            .get::<String>(5)?
             .ok_or("missing source_schema on lamina v2 table")?;
-        let row_count = row.get::<i64>(5)?.unwrap_or(0);
-        let part_count = row.get::<i64>(6)?.unwrap_or(0);
+        let row_count = row.get::<i64>(6)?.unwrap_or(0);
+        let part_count = row.get::<i64>(7)?.unwrap_or(0);
         let val: serde_json::Value = serde_json::from_str(&schema_str)?;
         let columns = schema::source_schema_from_json(&val)?;
         Ok(Some(TableSyncMeta {
+            source_name,
             source_relid,
             delta_table,
             sort_keys,
@@ -444,82 +539,1101 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
     })
 }
 
-/// Reconcile a single Format v2 table by `table_id`.
-/// - If `force_rebuild || needs_rebuild`: streams the full source heap table into fresh parts
-///   and atomically swaps `lamina.parts` (scheduling old part dirs for `remove_on_commit`).
-/// - Else if `pending_inserts > 0`: flushes buffered rows from `lamina._delta_<id>` into new
-///   Format v2 part(s) (or auto-compacts via rebuild if part count >= `COMPACT_PART_THRESHOLD`).
-/// - When `skip_locked` is true (used by the background reconciler), returns `SkippedLocked`
-///   immediately if an active user transaction holds the `sync_state` row lock.
+struct SecCtxGuard {
+    saved_uid: pg_sys::Oid,
+    saved_sec_ctx: std::ffi::c_int,
+}
+
+impl SecCtxGuard {
+    unsafe fn enter_superuser() -> Self {
+        let mut saved_uid = pg_sys::InvalidOid;
+        let mut saved_sec_ctx: std::ffi::c_int = 0;
+        pg_sys::GetUserIdAndSecContext(&mut saved_uid, &mut saved_sec_ctx);
+        pg_sys::SetUserIdAndSecContext(
+            pg_sys::Oid::from(pg_sys::BOOTSTRAP_SUPERUSERID),
+            saved_sec_ctx | (pg_sys::SECURITY_LOCAL_USERID_CHANGE as std::ffi::c_int),
+        );
+        Self {
+            saved_uid,
+            saved_sec_ctx,
+        }
+    }
+}
+
+impl Drop for SecCtxGuard {
+    fn drop(&mut self) {
+        unsafe {
+            pg_sys::SetUserIdAndSecContext(self.saved_uid, self.saved_sec_ctx);
+        }
+    }
+}
+
+/// Detach any Format v2 tables linked to `relid` when `DROP TABLE` fires (`OAT_DROP`).
+/// Uses `SecCtxGuard` so non-superuser `DROP TABLE` DDL can inspect/update `lamina`
+/// metadata without schema-permission failures, and `FOR UPDATE SKIP LOCKED` to remain
+/// deadlock-free (since `DROP TABLE` already holds `AccessExclusiveLock(relid)`).
+pub(crate) fn handle_source_relation_drop(relid: pg_sys::Oid) -> Result<()> {
+    if relid == pg_sys::InvalidOid {
+        return Ok(());
+    }
+    let _sec_guard = unsafe { SecCtxGuard::enter_superuser() };
+    let _snap_guard = convert::TransactionSnapshotGuard::ensure_active();
+    let targets = Spi::connect_mut(|client| -> Result<Vec<(i64, Option<String>)>> {
+        let rows = client.update(
+            "SELECT id, delta_table
+             FROM lamina.tables
+             WHERE source_relid = $1
+             ORDER BY id
+             FOR UPDATE SKIP LOCKED",
+            None,
+            &[relid.into()],
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(id) = r.get::<i64>(1)? {
+                out.push((id, r.get::<String>(2)?));
+            }
+        }
+        Ok(out)
+    })?;
+
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let has_sync_state = Spi::connect_mut(|client| -> Result<bool> {
+        let mut rows = client.update(
+            "SELECT pg_catalog.to_regclass('lamina.sync_state') IS NOT NULL",
+            None,
+            &[],
+        )?;
+        Ok(rows
+            .next()
+            .and_then(|r| r.get::<bool>(1).ok().flatten())
+            .unwrap_or(false))
+    })?;
+
+    for (table_id, delta_table) in targets {
+        Spi::connect_mut(|client| -> Result<()> {
+            client.update(
+                "UPDATE lamina.tables
+                 SET source_relid = NULL,
+                     delta_table = NULL
+                 WHERE id = $1",
+                None,
+                &[table_id.into()],
+            )?;
+            if has_sync_state {
+                client.update(
+                    "UPDATE lamina.sync_state
+                     SET pending_inserts = 0,
+                         needs_rebuild = false,
+                         dirty_since = NULL,
+                         last_error = COALESCE(last_error, 'linked source heap table was dropped')
+                     WHERE table_id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+            }
+            Ok(())
+        })?;
+        if let Some(dt) = delta_table {
+            let qdelta = qualified_delta_table(&dt);
+            Spi::run(&format!("DROP TABLE IF EXISTS {qdelta}"))?;
+        }
+    }
+    Ok(())
+}
+
+trait BatchStream {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>>;
+}
+
+struct PartGranuleStream {
+    reader: Arc<PartReader>,
+    col_map: Vec<usize>,
+    next_granule: usize,
+    granule_count: usize,
+}
+
+impl BatchStream for PartGranuleStream {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.next_granule >= self.granule_count {
+            return Ok(None);
+        }
+        let g = self.next_granule;
+        self.next_granule += 1;
+        let batch = self
+            .reader
+            .read_granules_batch(&self.col_map, &[g])
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        Ok(Some(batch))
+    }
+}
+
+struct SpiDeltaStream<'a, 'b> {
+    cursor: &'a mut pgrx::spi::SpiCursor<'b>,
+    schema: &'a Arc<arrow::datatypes::Schema>,
+}
+
+impl<'a, 'b> BatchStream for SpiDeltaStream<'a, 'b> {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        convert::fetch::next(self.cursor, self.schema)
+    }
+}
+
+#[inline]
+fn cmp_array_row_key(
+    a: &dyn Array,
+    ra: usize,
+    b: &dyn Array,
+    rb: usize,
+    col_type: ColType,
+    is_bpchar: bool,
+) -> Ordering {
+    match (a.is_null(ra), b.is_null(rb)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater, // ASC NULLS LAST
+        (false, true) => Ordering::Less,
+        (false, false) => match col_type {
+            ColType::Bool => {
+                let aa = a.as_any().downcast_ref::<BooleanArray>().unwrap();
+                let bb = b.as_any().downcast_ref::<BooleanArray>().unwrap();
+                aa.value(ra).cmp(&bb.value(rb))
+            }
+            ColType::I16 => {
+                let aa = a.as_any().downcast_ref::<Int16Array>().unwrap();
+                let bb = b.as_any().downcast_ref::<Int16Array>().unwrap();
+                aa.value(ra).cmp(&bb.value(rb))
+            }
+            ColType::I32 => {
+                let aa = a.as_any().downcast_ref::<Int32Array>().unwrap();
+                let bb = b.as_any().downcast_ref::<Int32Array>().unwrap();
+                aa.value(ra).cmp(&bb.value(rb))
+            }
+            ColType::Date32 => {
+                let aa = a.as_any().downcast_ref::<Date32Array>().unwrap();
+                let bb = b.as_any().downcast_ref::<Date32Array>().unwrap();
+                aa.value(ra).cmp(&bb.value(rb))
+            }
+            ColType::I64 => {
+                let aa = a.as_any().downcast_ref::<Int64Array>().unwrap();
+                let bb = b.as_any().downcast_ref::<Int64Array>().unwrap();
+                aa.value(ra).cmp(&bb.value(rb))
+            }
+            ColType::TsMicro => {
+                let aa = a
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                let bb = b
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                aa.value(ra).cmp(&bb.value(rb))
+            }
+            ColType::F64 => {
+                let aa = a.as_any().downcast_ref::<Float64Array>().unwrap();
+                let bb = b.as_any().downcast_ref::<Float64Array>().unwrap();
+                pg_f64_cmp(aa.value(ra), bb.value(rb))
+            }
+            ColType::Utf8 => {
+                let aa = a.as_any().downcast_ref::<StringArray>().unwrap();
+                let bb = b.as_any().downcast_ref::<StringArray>().unwrap();
+                if is_bpchar {
+                    trim_bpchar_bytes(aa.value(ra).as_bytes())
+                        .cmp(trim_bpchar_bytes(bb.value(rb).as_bytes()))
+                } else {
+                    aa.value(ra).as_bytes().cmp(bb.value(rb).as_bytes())
+                }
+            }
+        },
+    }
+}
+
+struct MergeCursor<'a> {
+    stream: Box<dyn BatchStream + 'a>,
+    batch: RecordBatch,
+    row: usize,
+}
+
+#[inline]
+fn cmp_cursors(
+    a: &MergeCursor<'_>,
+    b: &MergeCursor<'_>,
+    sort_key_ordinals: &[usize],
+    col_types: &[ColType],
+    col_is_bpchar: &[bool],
+) -> Ordering {
+    for &ord in sort_key_ordinals {
+        let c = cmp_array_row_key(
+            a.batch.column(ord).as_ref(),
+            a.row,
+            b.batch.column(ord).as_ref(),
+            b.row,
+            col_types[ord],
+            col_is_bpchar.get(ord).copied().unwrap_or(false),
+        );
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    Ordering::Equal
+}
+
+fn sift_down_heap(
+    heap: &mut [usize],
+    mut idx: usize,
+    cursors: &[MergeCursor<'_>],
+    sort_key_ordinals: &[usize],
+    col_types: &[ColType],
+    col_is_bpchar: &[bool],
+) {
+    let n = heap.len();
+    loop {
+        let left = 2 * idx + 1;
+        if left >= n {
+            break;
+        }
+        let right = left + 1;
+        let mut smallest = left;
+        if right < n
+            && cmp_cursors(
+                &cursors[heap[right]],
+                &cursors[heap[left]],
+                sort_key_ordinals,
+                col_types,
+                col_is_bpchar,
+            ) == Ordering::Less
+        {
+            smallest = right;
+        }
+        if cmp_cursors(
+            &cursors[heap[smallest]],
+            &cursors[heap[idx]],
+            sort_key_ordinals,
+            col_types,
+            col_is_bpchar,
+        ) == Ordering::Less
+        {
+            heap.swap(idx, smallest);
+            idx = smallest;
+        } else {
+            break;
+        }
+    }
+}
+
+fn next_non_empty_batch(stream: &mut dyn BatchStream) -> Result<Option<RecordBatch>> {
+    while let Some(batch) = stream.next_batch()? {
+        if batch.num_rows() > 0 {
+            return Ok(Some(batch));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_streams_into_parts<'a, F>(
+    streams: Vec<Box<dyn BatchStream + 'a>>,
+    col_types: &[ColType],
+    col_is_bpchar: &[bool],
+    sort_key_ordinals: &[usize],
+    all_sorted: bool,
+    start_part_id: i64,
+    target_part_rows: usize,
+    mut write_part: F,
+) -> Result<(i64, Vec<WrittenPartRecord>, i64)>
+where
+    F: FnMut(i64, &[FlatColumn], usize, bool) -> Result<WrittenPartRecord>,
+{
+    let new_flat = |cap: usize| -> Vec<FlatColumn> {
+        col_types
+            .iter()
+            .map(|&ct| FlatColumn::new(ct, cap))
+            .collect()
+    };
+
+    let mut flat_cols = new_flat(65_536);
+    let mut part_rows: usize = 0;
+    let mut total_rows: i64 = 0;
+    let mut next_part_id = start_part_id;
+    let mut parts = Vec::new();
+
+    if sort_key_ordinals.is_empty() || !all_sorted {
+        let write_sorted = !sort_key_ordinals.is_empty();
+        for mut stream in streams {
+            while let Some(batch) = stream.next_batch()? {
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                for (c, arr) in batch.columns().iter().enumerate() {
+                    flat_cols[c].push_array(arr)?;
+                }
+                part_rows += n;
+                total_rows += n as i64;
+                if part_rows >= target_part_rows {
+                    let rec = write_part(next_part_id, &flat_cols, part_rows, !write_sorted)?;
+                    parts.push(rec);
+                    next_part_id += 1;
+                    part_rows = 0;
+                    flat_cols = new_flat(65_536);
+                }
+            }
+        }
+        if part_rows > 0 {
+            let rec = write_part(next_part_id, &flat_cols, part_rows, !write_sorted)?;
+            parts.push(rec);
+            next_part_id += 1;
+        }
+        return Ok((total_rows, parts, next_part_id));
+    }
+
+    // Streaming k-way merge over sorted cursors (`ASC NULLS LAST`).
+    let mut cursors: Vec<MergeCursor<'a>> = Vec::with_capacity(streams.len());
+    for mut stream in streams {
+        if let Some(batch) = next_non_empty_batch(stream.as_mut())? {
+            cursors.push(MergeCursor {
+                stream,
+                batch,
+                row: 0,
+            });
+        }
+    }
+
+    let mut heap: Vec<usize> = (0..cursors.len()).collect();
+    for idx in (0..heap.len() / 2).rev() {
+        sift_down_heap(
+            &mut heap,
+            idx,
+            &cursors,
+            sort_key_ordinals,
+            col_types,
+            col_is_bpchar,
+        );
+    }
+
+    while !heap.is_empty() {
+        if heap.len() == 1 {
+            let cur_idx = heap.pop().unwrap();
+            let cur = &mut cursors[cur_idx];
+            let rem = cur.batch.num_rows() - cur.row;
+            if rem > 0 {
+                let push_batch = if cur.row == 0 {
+                    cur.batch.clone()
+                } else {
+                    cur.batch.slice(cur.row, rem)
+                };
+                for (c, arr) in push_batch.columns().iter().enumerate() {
+                    flat_cols[c].push_array(arr)?;
+                }
+                part_rows += rem;
+                total_rows += rem as i64;
+                if part_rows >= target_part_rows {
+                    let rec = write_part(next_part_id, &flat_cols, part_rows, true)?;
+                    parts.push(rec);
+                    next_part_id += 1;
+                    part_rows = 0;
+                    flat_cols = new_flat(65_536);
+                }
+            }
+            while let Some(batch) = next_non_empty_batch(cur.stream.as_mut())? {
+                let n = batch.num_rows();
+                for (c, arr) in batch.columns().iter().enumerate() {
+                    flat_cols[c].push_array(arr)?;
+                }
+                part_rows += n;
+                total_rows += n as i64;
+                if part_rows >= target_part_rows {
+                    let rec = write_part(next_part_id, &flat_cols, part_rows, true)?;
+                    parts.push(rec);
+                    next_part_id += 1;
+                    part_rows = 0;
+                    flat_cols = new_flat(65_536);
+                }
+            }
+            break;
+        }
+
+        let best = heap[0];
+        let row = cursors[best].row;
+        for (c, arr) in cursors[best].batch.columns().iter().enumerate() {
+            flat_cols[c].push_array_row(arr.as_ref(), row)?;
+        }
+        part_rows += 1;
+        total_rows += 1;
+
+        cursors[best].row += 1;
+        if cursors[best].row >= cursors[best].batch.num_rows() {
+            if let Some(next_b) = next_non_empty_batch(cursors[best].stream.as_mut())? {
+                cursors[best].batch = next_b;
+                cursors[best].row = 0;
+                sift_down_heap(
+                    &mut heap,
+                    0,
+                    &cursors,
+                    sort_key_ordinals,
+                    col_types,
+                    col_is_bpchar,
+                );
+            } else {
+                let last = heap.pop().unwrap();
+                if !heap.is_empty() {
+                    heap[0] = last;
+                    sift_down_heap(
+                        &mut heap,
+                        0,
+                        &cursors,
+                        sort_key_ordinals,
+                        col_types,
+                        col_is_bpchar,
+                    );
+                }
+            }
+        } else {
+            sift_down_heap(
+                &mut heap,
+                0,
+                &cursors,
+                sort_key_ordinals,
+                col_types,
+                col_is_bpchar,
+            );
+        }
+
+        if part_rows >= target_part_rows {
+            let rec = write_part(next_part_id, &flat_cols, part_rows, true)?;
+            parts.push(rec);
+            next_part_id += 1;
+            part_rows = 0;
+            flat_cols = new_flat(65_536);
+        }
+    }
+
+    if part_rows > 0 {
+        let rec = write_part(next_part_id, &flat_cols, part_rows, true)?;
+        parts.push(rec);
+        next_part_id += 1;
+    }
+
+    Ok((total_rows, parts, next_part_id))
+}
+
+/// Merge all committed `lamina.parts` (preserving `append_table` and Parquet rows) plus
+/// any buffered `_delta_<id>` inserts into clean Format v2 part(s), then swap catalog & retire
+/// old parts on commit.
+fn compact_parts_and_delta(
+    table_id: i64,
+    next_part_id: i64,
+    meta: &TableSyncMeta,
+    pending_inserts: i64,
+    is_parquet: bool,
+) -> Result<ReconcileOutcome> {
+    if meta.columns.is_empty() {
+        return Err("zero-column tables are unsupported".into());
+    }
+    let codec = crate::configured_storage_compression();
+    let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
+    let col_types: Vec<ColType> = arrow_schema
+        .fields()
+        .iter()
+        .map(|f| ColType::from_arrow(f.data_type()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let effective_sort_keys: Vec<String> = meta
+        .sort_keys
+        .iter()
+        .filter(|k| meta.columns.iter().any(|c| c.name == **k))
+        .cloned()
+        .collect();
+    let sort_key_ordinals: Vec<usize> = effective_sort_keys
+        .iter()
+        .filter_map(|k| arrow_schema.index_of(k).ok())
+        .collect();
+
+    let old_rel_paths: Vec<String> = Spi::connect_mut(|client| -> Result<Vec<String>> {
+        let rows = client.update(
+            "SELECT rel_path FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+            None,
+            &[table_id.into()],
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(p) = r.get::<String>(1)? {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    })?;
+
+    let mut part_sources: Vec<(Arc<PartReader>, Vec<usize>)> =
+        Vec::with_capacity(old_rel_paths.len());
+    for rel in &old_rel_paths {
+        let dir = native_store::resolve_part_dir(rel)?;
+        let reader = Arc::new(PartReader::open(&dir)?);
+        if reader.meta().row_count == 0 {
+            continue;
+        }
+        let mut col_map = Vec::with_capacity(meta.columns.len());
+        for (c, col) in meta.columns.iter().enumerate() {
+            let idx = reader
+                .meta()
+                .columns
+                .iter()
+                .position(|pc| pc.name == col.name)
+                .ok_or_else(|| {
+                    format!(
+                        "part {} missing column '{}' during compaction",
+                        dir.display(),
+                        col.name
+                    )
+                })?;
+            if reader.meta().columns[idx].col_type != col_types[c] {
+                return Err(format!(
+                    "part {} column '{}' type mismatch during compaction",
+                    dir.display(),
+                    col.name
+                )
+                .into());
+            }
+            col_map.push(idx);
+        }
+        part_sources.push((reader, col_map));
+    }
+
+    let all_parts_sorted = part_sources.iter().all(|(p, col_map)| {
+        let p_sk = &p.meta().sort_keys;
+        p_sk.len() == sort_key_ordinals.len()
+            && sort_key_ordinals
+                .iter()
+                .zip(p_sk.iter())
+                .all(|(&t_ord, &p_ord)| col_map[t_ord] == p_ord)
+    });
+
+    let delta_info = if pending_inserts > 0 && !is_parquet {
+        let delta_name = meta
+            .delta_table
+            .as_deref()
+            .ok_or("missing delta_table for compaction flush")?;
+        let qdelta = qualified_delta_table(delta_name);
+        let sql = convert::build_select_sql(&qdelta, &meta.columns, &effective_sort_keys);
+        Some((qdelta, sql))
+    } else {
+        None
+    };
+
+    let col_is_bpchar: Vec<bool> = meta.columns.iter().map(|c| c.type_oid == 1042).collect();
+
+    let (new_total, new_parts, new_next_part_id) = if let Some((_, ref delta_sql)) = delta_info {
+        let _snap_guard = convert::TransactionSnapshotGuard::push();
+        Spi::connect(|client| -> Result<(i64, Vec<WrittenPartRecord>, i64)> {
+            let mut cursor = client.open_cursor(delta_sql, &[]);
+            let mut streams: Vec<Box<dyn BatchStream + '_>> =
+                Vec::with_capacity(part_sources.len() + 1);
+            for (reader, col_map) in &part_sources {
+                let granule_count = reader.meta().granule_count as usize;
+                streams.push(Box::new(PartGranuleStream {
+                    reader: reader.clone(),
+                    col_map: col_map.clone(),
+                    next_granule: 0,
+                    granule_count,
+                }));
+            }
+            streams.push(Box::new(SpiDeltaStream {
+                cursor: &mut cursor,
+                schema: &arrow_schema,
+            }));
+            merge_streams_into_parts(
+                streams,
+                &col_types,
+                &col_is_bpchar,
+                &sort_key_ordinals,
+                all_parts_sorted,
+                next_part_id,
+                TARGET_PART_ROWS,
+                |pid, flat_cols, rows, already_sorted| {
+                    ingest_v2::write_flat_columns_as_part(
+                        table_id,
+                        pid,
+                        &meta.columns,
+                        &col_types,
+                        &sort_key_ordinals,
+                        flat_cols,
+                        rows,
+                        already_sorted,
+                        codec,
+                    )
+                },
+            )
+        })?
+    } else {
+        let mut streams: Vec<Box<dyn BatchStream>> = Vec::with_capacity(part_sources.len());
+        for (reader, col_map) in &part_sources {
+            let granule_count = reader.meta().granule_count as usize;
+            streams.push(Box::new(PartGranuleStream {
+                reader: reader.clone(),
+                col_map: col_map.clone(),
+                next_granule: 0,
+                granule_count,
+            }));
+        }
+        merge_streams_into_parts(
+            streams,
+            &col_types,
+            &col_is_bpchar,
+            &sort_key_ordinals,
+            all_parts_sorted,
+            next_part_id,
+            TARGET_PART_ROWS,
+            |pid, flat_cols, rows, already_sorted| {
+                ingest_v2::write_flat_columns_as_part(
+                    table_id,
+                    pid,
+                    &meta.columns,
+                    &col_types,
+                    &sort_key_ordinals,
+                    flat_cols,
+                    rows,
+                    already_sorted,
+                    codec,
+                )
+            },
+        )?
+    };
+
+    Spi::connect_mut(|client| -> Result<()> {
+        client.update(
+            "DELETE FROM lamina.parts WHERE table_id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        Ok(())
+    })?;
+    convert::insert_part_records(table_id, &new_parts)?;
+
+    if let Some((qdelta, _)) = delta_info {
+        Spi::run(&format!("DELETE FROM {qdelta}"))?;
+    }
+
+    Spi::connect_mut(|client| -> Result<()> {
+        client.update(
+            "UPDATE lamina.tables SET row_count = $1 WHERE id = $2",
+            None,
+            &[new_total.into(), table_id.into()],
+        )?;
+        client.update(
+            "UPDATE lamina.sync_state
+             SET pending_inserts = 0,
+                 needs_rebuild = false,
+                 dirty_since = NULL,
+                 next_part_id = $1,
+                 last_reconciled_at = now(),
+                 last_error = NULL
+             WHERE table_id = $2",
+            None,
+            &[new_next_part_id.into(), table_id.into()],
+        )?;
+        Ok(())
+    })?;
+
+    for rel in old_rel_paths {
+        if let Ok(dir) = native_store::resolve_part_dir(&rel) {
+            native_store::schedule_retire_on_commit(table_id, dir);
+        }
+    }
+
+    Ok(ReconcileOutcome::Rebuilt { total: new_total })
+}
+
+/// Reconcile or compact a single Format v2 table by `table_id`.
+/// - Acquires `ConditionalLockRelationOid(source_relid, AccessShareLock)` BEFORE locking
+///   `lamina.tables FOR UPDATE SKIP LOCKED` so `reconcile_table_by_id` never holds the
+///   `lamina.tables` row lock while waiting on `AccessExclusiveLock(source_relid)` (allowing
+///   concurrent `DROP TABLE` `OAT_DROP` to clean up `_delta_<id>` and `source_relid` without
+///   skipping), and immediately releases `AccessShareLock(source_relid)` if `lamina.tables`
+///   is row-locked by `DELETE FROM lamina.tables` (`ISS-017` deadlock freedom).
+/// - Cleans uncommitted crash-orphan part dirs (`part_id >= next_part_id` not in `lamina.parts`).
+/// - Rejects `ReconcileMode::Reconcile` on Parquet-only tables and rejects both `Reconcile`
+///   and `Compact` on heap tables whose linked source was dropped.
+/// - If `needs_rebuild || schema_changed` (on live heap tables): rebuilds from `source_relid`.
+/// - Else if `ReconcileMode::Compact` or (`pending_inserts > 0 && part_count >= COMPACT_PART_THRESHOLD`):
+///   merges committed `lamina.parts` (preserving `append_table` and Parquet rows) + `_delta_<id>`.
+/// - Else if `pending_inserts > 0`: flushes buffered rows from `lamina._delta_<id>` into new part(s).
+/// - When `wait_policy` is `LockWaitPolicy::SkipImmediate` (used by the background reconciler),
+///   returns `SkippedLocked` immediately if an active user transaction holds the table, source
+///   relation, or `sync_state` lock.
+/// - When `wait_policy` is `LockWaitPolicy::WaitGraceThenSkip` (used by `reconcile_all()`),
+///   retries non-blockingly up to 200ms and returns `SkippedLocked` without blocking so
+///   multi-table transactions never deadlock (`40P01`) against concurrent `DELETE`/`DROP`.
+/// - When `wait_policy` is `LockWaitPolicy::WaitBlocking` (used by single-table `reconcile_table`
+///   and `compact_table`), retries up to 200ms and then waits blocking.
 pub(crate) fn reconcile_table_by_id(
     table_id: i64,
-    force_rebuild: bool,
-    skip_locked: bool,
+    mode: ReconcileMode,
+    wait_policy: LockWaitPolicy,
 ) -> Result<ReconcileOutcome> {
-    let lock_sql = if skip_locked {
-        "SELECT pending_inserts, needs_rebuild, next_part_id
-         FROM lamina.sync_state
-         WHERE table_id = $1
-         FOR UPDATE SKIP LOCKED"
-    } else {
+    let lockmode = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+    let mut lock_wait_iters: u32 = 0;
+    let mut locked_source_relid: Option<pg_sys::Oid> = None;
+    let mut locked_tbl: Option<(i64, Option<pg_sys::Oid>, String)> = None;
+
+    loop {
+        // Use `update()` (`read_only = false`) so PostgreSQL refreshes the active snapshot
+        // in READ COMMITTED mode and observes concurrent `OAT_DROP` / `DELETE` commits.
+        let peek = Spi::connect_mut(|client| -> Result<Option<(Option<pg_sys::Oid>, String)>> {
+            let mut rows = client.update(
+                "SELECT source_relid, source_name
+                 FROM lamina.tables
+                 WHERE id = $1 AND format_version = 2",
+                None,
+                &[table_id.into()],
+            )?;
+            let Some(row) = rows.next() else {
+                return Ok(None);
+            };
+            Ok(Some((
+                row.get::<pg_sys::Oid>(1)?,
+                row.get::<String>(2)?.unwrap_or_default(),
+            )))
+        })?;
+
+        let Some((peek_relid, peek_source_name)) = peek else {
+            break;
+        };
+
+        let peek_is_parquet = peek_source_name.starts_with("parquet:");
+        if mode == ReconcileMode::Reconcile && peek_is_parquet {
+            return Err(
+                "Parquet-ingested table has no linked heap source table to reconcile".into(),
+            );
+        }
+
+        let mut acquired_relid: Option<pg_sys::Oid> = None;
+        if !peek_is_parquet {
+            if let Some(relid) = peek_relid {
+                if relid != pg_sys::InvalidOid {
+                    let got = if unsafe { pg_sys::ConditionalLockRelationOid(relid, lockmode) } {
+                        true
+                    } else if wait_policy == LockWaitPolicy::SkipImmediate {
+                        return Ok(ReconcileOutcome::SkippedLocked);
+                    } else if lock_wait_iters < 200 {
+                        lock_wait_iters += 1;
+                        unsafe {
+                            pg_sys::CHECK_FOR_INTERRUPTS!();
+                            pg_sys::pg_usleep(1000);
+                        }
+                        continue;
+                    } else if wait_policy == LockWaitPolicy::WaitBlocking {
+                        unsafe {
+                            pg_sys::LockRelationOid(relid, lockmode);
+                        }
+                        true
+                    } else {
+                        return Ok(ReconcileOutcome::SkippedLocked);
+                    };
+                    if got {
+                        acquired_relid = Some(relid);
+                    }
+                }
+            }
+        }
+
+        // Lock `lamina.tables` row with `FOR UPDATE SKIP LOCKED` AFTER acquiring
+        // `AccessShareLock(source_relid)`. If `lamina.tables` is already row-locked
+        // (e.g., by `DELETE FROM lamina.tables`), immediately release `AccessShareLock`
+        // so `DELETE` never deadlocks against `reconcile_table_by_id` (`ISS-017`).
+        let tbl_row = Spi::connect_mut(
+            |client| -> Result<Option<(i64, Option<pg_sys::Oid>, String)>> {
+                let mut rows = client.update(
+                    "SELECT id, source_relid, source_name
+                     FROM lamina.tables
+                     WHERE id = $1 AND format_version = 2
+                     FOR UPDATE SKIP LOCKED",
+                    None,
+                    &[table_id.into()],
+                )?;
+                let Some(row) = rows.next() else {
+                    return Ok(None);
+                };
+                let Some(id) = row.get::<i64>(1)? else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    id,
+                    row.get::<pg_sys::Oid>(2)?,
+                    row.get::<String>(3)?.unwrap_or_default(),
+                )))
+            },
+        )?;
+
+        let Some(row_tuple) = tbl_row else {
+            if let Some(relid) = acquired_relid {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+            }
+            let still_exists = Spi::connect_mut(|client| -> Result<bool> {
+                let mut rows = client.update(
+                    "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1 AND format_version = 2)",
+                    None,
+                    &[table_id.into()],
+                )?;
+                Ok(rows
+                    .next()
+                    .and_then(|r| r.get::<bool>(1).ok().flatten())
+                    .unwrap_or(false))
+            })?;
+            if !still_exists {
+                break;
+            }
+            if wait_policy == LockWaitPolicy::SkipImmediate {
+                return Ok(ReconcileOutcome::SkippedLocked);
+            }
+            if pg_sys::IsolationUsesXactSnapshot!() || lock_wait_iters >= 200 {
+                if wait_policy != LockWaitPolicy::WaitBlocking {
+                    return Ok(ReconcileOutcome::SkippedLocked);
+                }
+                let fallback_row = Spi::connect_mut(
+                    |client| -> Result<Option<(i64, Option<pg_sys::Oid>, String)>> {
+                        let mut rows = client.update(
+                            "SELECT id, source_relid, source_name
+                             FROM lamina.tables
+                             WHERE id = $1 AND format_version = 2
+                             FOR UPDATE",
+                            None,
+                            &[table_id.into()],
+                        )?;
+                        let Some(row) = rows.next() else {
+                            return Ok(None);
+                        };
+                        let Some(id) = row.get::<i64>(1)? else {
+                            return Ok(None);
+                        };
+                        Ok(Some((
+                            id,
+                            row.get::<pg_sys::Oid>(2)?,
+                            row.get::<String>(3)?.unwrap_or_default(),
+                        )))
+                    },
+                )?;
+                if let Some(row_tuple) = fallback_row {
+                    if let Some(new_relid) = row_tuple.1 {
+                        if new_relid != pg_sys::InvalidOid && !row_tuple.2.starts_with("parquet:") {
+                            if unsafe { pg_sys::ConditionalLockRelationOid(new_relid, lockmode) } {
+                                locked_source_relid = Some(new_relid);
+                            } else {
+                                return Err(
+                                    "source table is locked concurrently; retry reconcile".into()
+                                );
+                            }
+                        }
+                    }
+                    locked_tbl = Some(row_tuple);
+                }
+                break;
+            }
+            lock_wait_iters += 1;
+            unsafe {
+                pg_sys::CHECK_FOR_INTERRUPTS!();
+                pg_sys::pg_usleep(1000);
+            }
+            continue;
+        };
+
+        if row_tuple.1 != acquired_relid {
+            if let Some(relid) = acquired_relid {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+                acquired_relid = None;
+            }
+            if let Some(new_relid) = row_tuple.1 {
+                if new_relid != pg_sys::InvalidOid && !row_tuple.2.starts_with("parquet:") {
+                    if unsafe { pg_sys::ConditionalLockRelationOid(new_relid, lockmode) } {
+                        acquired_relid = Some(new_relid);
+                    } else if wait_policy != LockWaitPolicy::WaitBlocking {
+                        return Ok(ReconcileOutcome::SkippedLocked);
+                    } else {
+                        return Err("source table is locked concurrently; retry reconcile".into());
+                    }
+                }
+            }
+        }
+
+        locked_source_relid = acquired_relid;
+        locked_tbl = Some(row_tuple);
+        break;
+    }
+
+    let Some((_, _, source_name)) = locked_tbl else {
+        return Ok(ReconcileOutcome::UpToDate(0));
+    };
+
+    let is_parquet = source_name.starts_with("parquet:");
+    if mode == ReconcileMode::Reconcile && is_parquet {
+        if let Some(relid) = locked_source_relid {
+            unsafe {
+                pg_sys::UnlockRelationOid(relid, lockmode);
+            }
+        }
+        return Err("Parquet-ingested table has no linked heap source table to reconcile".into());
+    }
+
+    if let Some(relid) = locked_source_relid {
+        if relid != pg_sys::InvalidOid {
+            let rel_ptr =
+                unsafe { pg_sys::try_relation_open(relid, pg_sys::NoLock as pg_sys::LOCKMODE) };
+            if rel_ptr.is_null() {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+                locked_source_relid = None;
+            } else {
+                unsafe {
+                    pg_sys::relation_close(rel_ptr, pg_sys::NoLock as pg_sys::LOCKMODE);
+                }
+            }
+        }
+    }
+
+    if mode == ReconcileMode::Compact && is_parquet {
+        Spi::connect_mut(|client| -> Result<()> {
+            client.update(
+                "INSERT INTO lamina.sync_state (table_id, next_part_id)
+                 VALUES ($1, COALESCE((SELECT MAX(part_id) + 1 FROM lamina.parts WHERE table_id = $1), 0))
+                 ON CONFLICT (table_id) DO NOTHING",
+                None,
+                &[table_id.into()],
+            )?;
+            Ok(())
+        })?;
+    }
+
+    let lock_sql = if wait_policy == LockWaitPolicy::WaitBlocking {
         "SELECT pending_inserts, needs_rebuild, next_part_id
          FROM lamina.sync_state
          WHERE table_id = $1
          FOR UPDATE"
+    } else {
+        "SELECT pending_inserts, needs_rebuild, next_part_id
+         FROM lamina.sync_state
+         WHERE table_id = $1
+         FOR UPDATE SKIP LOCKED"
     };
 
-    let sync_row = Spi::connect_mut(|client| -> Result<Option<(i64, bool, i64)>> {
-        let mut rows = client.update(lock_sql, None, &[table_id.into()])?;
-        let Some(row) = rows.next() else {
-            return Ok(None);
-        };
-        Ok(Some((
-            row.get::<i64>(1)?.unwrap_or(0),
-            row.get::<bool>(2)?.unwrap_or(false),
-            row.get::<i64>(3)?.unwrap_or(0),
-        )))
-    })?;
+    let sync_row = loop {
+        let row_opt = Spi::connect_mut(|client| -> Result<Option<(i64, bool, i64)>> {
+            let mut rows = client.update(lock_sql, None, &[table_id.into()])?;
+            let Some(row) = rows.next() else {
+                return Ok(None);
+            };
+            Ok(Some((
+                row.get::<i64>(1)?.unwrap_or(0),
+                row.get::<bool>(2)?.unwrap_or(false),
+                row.get::<i64>(3)?.unwrap_or(0),
+            )))
+        })?;
+        if row_opt.is_some() || wait_policy == LockWaitPolicy::WaitBlocking {
+            break row_opt;
+        }
+        let still_exists = Spi::connect_mut(|client| -> Result<bool> {
+            let mut rows = client.update(
+                "SELECT EXISTS (SELECT 1 FROM lamina.sync_state WHERE table_id = $1)",
+                None,
+                &[table_id.into()],
+            )?;
+            Ok(rows
+                .next()
+                .and_then(|r| r.get::<bool>(1).ok().flatten())
+                .unwrap_or(false))
+        })?;
+        if !still_exists {
+            if let Some(relid) = locked_source_relid {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+            }
+            return match wait_policy {
+                LockWaitPolicy::SkipImmediate => Ok(ReconcileOutcome::UpToDate(0)),
+                LockWaitPolicy::WaitGraceThenSkip | LockWaitPolicy::WaitBlocking => {
+                    Err(format!("no sync_state found for lamina table id {table_id}").into())
+                }
+            };
+        }
+        if wait_policy == LockWaitPolicy::SkipImmediate
+            || pg_sys::IsolationUsesXactSnapshot!()
+            || lock_wait_iters >= 200
+        {
+            return Ok(ReconcileOutcome::SkippedLocked);
+        }
+        lock_wait_iters += 1;
+        unsafe {
+            pg_sys::CHECK_FOR_INTERRUPTS!();
+            pg_sys::pg_usleep(1000);
+        }
+    };
 
     let Some((pending_inserts, needs_rebuild, next_part_id)) = sync_row else {
-        return if skip_locked {
-            Ok(ReconcileOutcome::SkippedLocked)
-        } else {
-            Err(format!("no sync_state found for lamina table id {table_id}").into())
-        };
+        if let Some(relid) = locked_source_relid {
+            unsafe {
+                pg_sys::UnlockRelationOid(relid, lockmode);
+            }
+        }
+        return Err(format!("no sync_state found for lamina table id {table_id}").into());
     };
+
+    let committed_parts: HashSet<i64> = Spi::connect_mut(|client| -> Result<HashSet<i64>> {
+        let rows = client.update(
+            "SELECT part_id FROM lamina.parts WHERE table_id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        let mut set = HashSet::new();
+        for r in rows {
+            if let Some(pid) = r.get::<i64>(1)? {
+                set.insert(pid);
+            }
+        }
+        Ok(set)
+    })?;
+    native_store::cleanup_uncommitted_parts_in_table_dir(table_id, next_part_id, &committed_parts)?;
 
     let Some(meta) = load_table_sync_meta(table_id)? else {
         return Ok(ReconcileOutcome::UpToDate(0));
     };
+    let is_parquet = is_parquet || meta.source_name.starts_with("parquet:");
 
-    let (qualified_source, live_columns) = match meta.source_relid {
-        Some(relid) => match schema::inspect_open_source(relid)? {
-            Some((qualified, cols)) => (Some(qualified), Some(cols)),
+    let (qualified_source, live_columns) = if is_parquet {
+        (None, None)
+    } else {
+        let inspected = match meta.source_relid {
+            Some(relid) => match schema::inspect_open_source(relid)? {
+                Some((qualified, cols)) => (Some(qualified), Some(cols)),
+                None => (None, None),
+            },
             None => (None, None),
-        },
-        None => (None, None),
+        };
+        if meta.source_relid.is_none() || inspected.0.is_none() {
+            return Err("linked source heap table was dropped or is missing".into());
+        }
+        inspected
     };
     let schema_changed = live_columns
         .as_ref()
         .is_some_and(|live| !schema::heap_schema_matches(&meta.columns, live));
 
-    let should_rebuild = force_rebuild
-        || needs_rebuild
-        || schema_changed
-        || (pending_inserts > 0
-            && meta.part_count >= COMPACT_PART_THRESHOLD
-            && meta.source_relid.is_some());
+    let should_rebuild = !is_parquet && (needs_rebuild || schema_changed);
+    let should_compact = !should_rebuild
+        && (mode == ReconcileMode::Compact
+            || (pending_inserts > 0 && meta.part_count >= COMPACT_PART_THRESHOLD));
 
-    if !should_rebuild && pending_inserts <= 0 {
+    if !should_rebuild && !should_compact && pending_inserts <= 0 {
         return Ok(ReconcileOutcome::UpToDate(meta.row_count));
     }
 
     if should_rebuild {
-        if meta.source_relid.is_none() {
-            return Err("table has no linked heap source table to rebuild from".into());
-        }
         let qualified_source =
-            qualified_source.ok_or("linked source heap table no longer exists")?;
+            qualified_source.ok_or("linked source heap table was dropped or is missing")?;
         let effective_columns = live_columns.unwrap_or_else(|| meta.columns.clone());
         if effective_columns.is_empty() {
             return Err("zero-column tables are unsupported".into());
@@ -659,11 +1773,13 @@ pub(crate) fn reconcile_table_by_id(
 
         for rel in old_rel_paths {
             if let Ok(dir) = native_store::resolve_part_dir(&rel) {
-                native_store::schedule_remove_on_commit(dir);
+                native_store::schedule_retire_on_commit(table_id, dir);
             }
         }
 
         Ok(ReconcileOutcome::Rebuilt { total: new_total })
+    } else if should_compact {
+        compact_parts_and_delta(table_id, next_part_id, &meta, pending_inserts, is_parquet)
     } else {
         let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
         let sort_key_ordinals: Vec<usize> = meta
@@ -720,49 +1836,370 @@ pub(crate) fn reconcile_table_by_id(
 }
 
 fn lookup_table_id(destination: &str) -> Result<i64> {
-    Spi::get_one_with_args::<i64>(
-        "SELECT id FROM lamina.tables WHERE name = $1 AND format_version = 2",
-        &[destination.into()],
-    )?
-    .ok_or_else(|| format!("lamina v2 table '{destination}' not found").into())
+    let id_opt = Spi::connect(|client| -> Result<Option<i64>> {
+        let mut rows = client.select(
+            "SELECT id FROM lamina.tables WHERE name = $1 AND format_version = 2",
+            None,
+            &[destination.into()],
+        )?;
+        match rows.next() {
+            Some(r) => Ok(r.get::<i64>(1)?),
+            None => Ok(None),
+        }
+    })?;
+    id_opt.ok_or_else(|| format!("lamina v2 table '{destination}' not found").into())
 }
 
 /// Reconcile pending heap changes (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) for `destination`.
 pub(crate) fn reconcile_table(destination: &str) -> Result<i64> {
     let table_id = lookup_table_id(destination)?;
-    let outcome = reconcile_table_by_id(table_id, false, false)?;
+    let outcome = reconcile_table_by_id(
+        table_id,
+        ReconcileMode::Reconcile,
+        LockWaitPolicy::WaitBlocking,
+    )?;
+    native_store::try_reap_trash_for_db(native_store::current_db_oid());
+    reap_pending_detaches_for_current_db();
     Ok(outcome.row_count().unwrap_or(0))
 }
 
-/// Compact/rebuild `destination` into clean sorted Format v2 part(s) from its linked heap table.
+/// Compact `destination` by merging its committed Format v2 parts (preserving `append_table`
+/// and Parquet rows) and any buffered `_delta_<id>` rows into clean Format v2 part(s).
 pub(crate) fn compact_table(destination: &str) -> Result<i64> {
     let table_id = lookup_table_id(destination)?;
-    let outcome = reconcile_table_by_id(table_id, true, false)?;
+    let outcome = reconcile_table_by_id(
+        table_id,
+        ReconcileMode::Compact,
+        LockWaitPolicy::WaitBlocking,
+    )?;
+    native_store::try_reap_trash_for_db(native_store::current_db_oid());
+    reap_pending_detaches_for_current_db();
     Ok(outcome.row_count().unwrap_or(0))
 }
 
 /// Reconcile all dirty tables in the current database. Returns the number of tables reconciled.
 pub(crate) fn reconcile_all_dirty() -> Result<i64> {
-    let dirty_ids = list_dirty_table_ids()?;
+    // Acquire `RowExclusiveLock` on `lamina.tables` before querying `lamina.sync_state`
+    // so concurrent `TRUNCATE lamina.tables CASCADE` (`tables -> sync_state`) cannot
+    // interleave and deadlock (`40P01`) with subsequent `reconcile_table_by_id`
+    // (`FOR UPDATE` / `UPDATE` on `lamina.tables`).
+    // Use `WaitGraceThenSkip` for every table so multi-table `reconcile_all()` never
+    // blocks holding prior tables' locks across `DELETE`/`DROP` lock orders (`BUG-3`).
+    Spi::run("LOCK TABLE lamina.tables IN ROW EXCLUSIVE MODE")?;
+    let dirty_ids = Spi::connect(|client| -> Result<Vec<i64>> {
+        let rows = client.select(
+            "SELECT t.id
+             FROM lamina.tables t
+             JOIN lamina.sync_state s ON s.table_id = t.id
+             WHERE t.format_version = 2
+               AND (s.needs_rebuild OR s.pending_inserts > 0)
+             ORDER BY t.source_relid NULLS LAST, t.id",
+            None,
+            &[],
+        )?;
+        let mut ids = Vec::new();
+        for r in rows {
+            if let Some(id) = r.get::<i64>(1)? {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    })?;
     let mut reconciled = 0i64;
     for tid in dirty_ids {
-        match reconcile_table_by_id(tid, false, false)? {
+        match reconcile_table_by_id(
+            tid,
+            ReconcileMode::Reconcile,
+            LockWaitPolicy::WaitGraceThenSkip,
+        )? {
             ReconcileOutcome::Flushed { .. } | ReconcileOutcome::Rebuilt { .. } => {
                 reconciled += 1;
             }
             ReconcileOutcome::UpToDate(_) | ReconcileOutcome::SkippedLocked => {}
         }
     }
+    native_store::try_reap_trash_for_db(native_store::current_db_oid());
+    reap_pending_detaches_for_current_db();
     Ok(reconciled)
+}
+
+pub(crate) fn reap_pending_detaches_for_current_db() {
+    let Ok(detach_dir) = native_store::detach_dir() else {
+        return;
+    };
+    if !detach_dir.exists() {
+        return;
+    }
+    let db_oid = native_store::current_db_oid();
+    let prefix = format!("{db_oid}_");
+    let has_tables =
+        Spi::get_one::<bool>("SELECT pg_catalog.to_regclass('lamina.tables') IS NOT NULL")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+
+    let Ok(entries) = fs::read_dir(&detach_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let mut parts = rest.split('_');
+        let (Some(rel_s), Some(tid_s), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(relid_u32), Ok(table_id)) = (rel_s.parse::<u32>(), tid_s.parse::<i64>()) else {
+            continue;
+        };
+        if !has_tables {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let relid = pg_sys::Oid::from(relid_u32);
+        let still_live = Spi::connect(|client| -> Result<bool> {
+            let mut rows = client.select(
+                "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1 AND source_relid = $2)",
+                None,
+                &[table_id.into(), relid.into()],
+            )?;
+            Ok(rows
+                .next()
+                .and_then(|r| r.get::<bool>(1).ok().flatten())
+                .unwrap_or(false))
+        })
+        .unwrap_or(true);
+        if still_live {
+            continue;
+        }
+        if unsafe {
+            pg_sys::ConditionalLockRelationOid(
+                relid,
+                pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
+            )
+        } {
+            if detach_source_triggers(relid, table_id).is_ok() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = fs::remove_dir(&detach_dir);
+}
+
+fn is_modified_before(path: &Path, cutoff: SystemTime) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|mtime| mtime < cutoff)
+}
+
+/// Sweep crash-orphaned `_tmp` entries, `_trash` manifests, uncommitted `<table_id>` dirs,
+/// and uncommitted `<part_id>` dirs for the current database on postmaster startup.
+pub(crate) fn recover_db_crash_artifacts(pg_start: Option<SystemTime>) -> Result<()> {
+    let db_oid = native_store::current_db_oid();
+    let pgdata = native_store::pg_data_dir()?;
+    let db_dir = pgdata.join("pg_lamina").join(db_oid.to_string());
+    if !db_dir.exists() {
+        return Ok(());
+    }
+
+    let _ = native_store::sweep_stale_tmp_dir(&db_dir, pg_start);
+    native_store::try_reap_trash_for_db(db_oid);
+
+    let has_catalog = Spi::get_one::<bool>(
+        "SELECT pg_catalog.to_regclass('lamina.tables') IS NOT NULL
+         AND pg_catalog.to_regclass('lamina.parts') IS NOT NULL",
+    )?
+    .unwrap_or(false);
+
+    if !has_catalog {
+        if let Some(start) = pg_start {
+            if let Ok(entries) = fs::read_dir(&db_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(_table_id) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    if is_modified_before(&path, start) {
+                        let _ = fs::remove_dir_all(&path);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let has_sync =
+        Spi::get_one::<bool>("SELECT pg_catalog.to_regclass('lamina.sync_state') IS NOT NULL")?
+            .unwrap_or(false);
+
+    let Ok(entries) = fs::read_dir(&db_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let table_path = entry.path();
+        if !table_path.is_dir() {
+            continue;
+        }
+        let Some(table_id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            // Strictly skip _tmp, _trash, and any non-numeric directories.
+            continue;
+        };
+
+        Spi::connect_mut(|client| -> Result<()> {
+            let locked_table = {
+                let mut rows = client.update(
+                    "SELECT id FROM lamina.tables WHERE id = $1 FOR UPDATE SKIP LOCKED",
+                    None,
+                    &[table_id.into()],
+                )?;
+                rows.next().is_some()
+            };
+
+            if !locked_table {
+                let still_exists = {
+                    let mut rows = client.update(
+                        "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1)",
+                        None,
+                        &[table_id.into()],
+                    )?;
+                    rows.next()
+                        .and_then(|r| r.get::<bool>(1).ok().flatten())
+                        .unwrap_or(false)
+                };
+                if still_exists {
+                    // Another transaction holds the row lock on `lamina.tables`; skip.
+                    return Ok(());
+                }
+                if pg_start.is_some_and(|start| is_modified_before(&table_path, start)) {
+                    if let Some(_excl) = native_store::try_acquire_table_exclusive_guard(table_id) {
+                        let _ = fs::remove_dir_all(&table_path);
+                    }
+                }
+                return Ok(());
+            }
+
+            let next_part_id = if has_sync {
+                let has_sync_row = {
+                    let mut rows = client.update(
+                        "SELECT EXISTS (SELECT 1 FROM lamina.sync_state WHERE table_id = $1)",
+                        None,
+                        &[table_id.into()],
+                    )?;
+                    rows.next()
+                        .and_then(|r| r.get::<bool>(1).ok().flatten())
+                        .unwrap_or(false)
+                };
+                if has_sync_row {
+                    let mut rows = client.update(
+                        "SELECT next_part_id FROM lamina.sync_state WHERE table_id = $1 FOR UPDATE SKIP LOCKED",
+                        None,
+                        &[table_id.into()],
+                    )?;
+                    let Some(row) = rows.next() else {
+                        // Another transaction holds `lamina.sync_state`; skip.
+                        return Ok(());
+                    };
+                    Some(row.get::<i64>(1)?.unwrap_or(0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut committed_parts = HashSet::new();
+            for r in client.update(
+                "SELECT part_id FROM lamina.parts WHERE table_id = $1",
+                None,
+                &[table_id.into()],
+            )? {
+                if let Some(pid) = r.get::<i64>(1)? {
+                    committed_parts.insert(pid);
+                }
+            }
+
+            let Some(_excl) = native_store::try_acquire_table_exclusive_guard(table_id) else {
+                return Ok(());
+            };
+
+            if let Ok(part_entries) = fs::read_dir(&table_path) {
+                for part_entry in part_entries.flatten() {
+                    let part_path = part_entry.path();
+                    if !part_path.is_dir() {
+                        continue;
+                    }
+                    let Some(part_id) = part_entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    if committed_parts.contains(&part_id) {
+                        continue;
+                    }
+                    let ge_next = next_part_id.is_some_and(|np| part_id >= np);
+                    let pre_crash =
+                        pg_start.is_some_and(|start| is_modified_before(&part_path, start));
+                    let should_remove = if pg_start.is_some() {
+                        pre_crash && next_part_id.is_none_or(|np| part_id >= np)
+                    } else {
+                        ge_next
+                    };
+                    if should_remove {
+                        let _ = fs::remove_dir_all(&part_path);
+                    }
+                }
+            }
+
+            Ok(())
+        })?;
+    }
+
+    if has_sync {
+        let has_dirty = Spi::get_one::<bool>(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM lamina.tables t
+                JOIN lamina.sync_state s ON s.table_id = t.id
+                WHERE t.format_version = 2
+                  AND (s.needs_rebuild OR s.pending_inserts > 0)
+            )",
+        )?
+        .unwrap_or(false);
+        if has_dirty {
+            let _ = native_store::mark_db_dirty_now(db_oid);
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn list_dirty_table_ids() -> Result<Vec<i64>> {
     Spi::connect(|client| -> Result<Vec<i64>> {
         let rows = client.select(
-            "SELECT table_id
-             FROM lamina.sync_state
-             WHERE needs_rebuild OR pending_inserts > 0
-             ORDER BY dirty_since NULLS LAST, table_id",
+            "SELECT t.id
+             FROM lamina.tables t
+             JOIN lamina.sync_state s ON s.table_id = t.id
+             WHERE t.format_version = 2
+               AND (s.needs_rebuild OR s.pending_inserts > 0)
+             ORDER BY s.dirty_since NULLS LAST, t.id",
             None,
             &[],
         )?;
@@ -785,4 +2222,237 @@ pub(crate) fn record_reconcile_error(table_id: i64, err_msg: &str) {
         )?;
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format_v2::{
+        index::{KeyValue, PrimaryKeyIndex},
+        writer::{finalize_part_dir, write_f64_column, write_i64_column, write_utf8_column},
+        ColumnMeta, CompressionCodec, GRANULE_ROWS,
+    };
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::collections::VecDeque;
+
+    struct VecBatchStream {
+        batches: VecDeque<RecordBatch>,
+    }
+
+    impl BatchStream for VecBatchStream {
+        fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+            Ok(self.batches.pop_front())
+        }
+    }
+
+    #[test]
+    fn merge_streams_kway_sorted_with_nulls_nan_and_part_split() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Float64, true),
+            Field::new("tag", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![
+                    Some(-1.0),
+                    Some(2.0),
+                    Some(f64::NAN),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    None,
+                    Some("z"),
+                ])),
+                Arc::new(Int64Array::from(vec![1, 3, 5, 7])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![
+                    Some(0.0),
+                    Some(f64::INFINITY),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![Some("m"), Some("inf"), Some("n")])),
+                Arc::new(Int64Array::from(vec![2, 4, 8])),
+            ],
+        )
+        .unwrap();
+        let b3 = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Float64Array::from(vec![Some(f64::NEG_INFINITY), Some(1.5)])),
+                Arc::new(StringArray::from(vec![Some("neg"), Some("mid")])),
+                Arc::new(Int64Array::from(vec![0, 6])),
+            ],
+        )
+        .unwrap();
+
+        let streams: Vec<Box<dyn BatchStream>> = vec![
+            Box::new(VecBatchStream {
+                batches: VecDeque::from([b1]),
+            }),
+            Box::new(VecBatchStream {
+                batches: VecDeque::from([b2]),
+            }),
+            Box::new(VecBatchStream {
+                batches: VecDeque::from([b3]),
+            }),
+        ];
+
+        let mut captured_ids: Vec<(i64, Vec<i64>, bool)> = Vec::new();
+        let col_types = [ColType::F64, ColType::Utf8, ColType::I64];
+        let (total, recs, next_id) = merge_streams_into_parts(
+            streams,
+            &col_types,
+            &[false, false, false],
+            &[0, 2],
+            true,
+            10,
+            4,
+            |pid, flat_cols, rows, already_sorted| {
+                let mut ids = Vec::with_capacity(rows);
+                if let FlatColumn::I64(vals, _) = &flat_cols[2] {
+                    ids.extend_from_slice(&vals[..rows]);
+                }
+                captured_ids.push((pid, ids, already_sorted));
+                Ok(WrittenPartRecord {
+                    part_id: pid,
+                    rel_path: format!("1/1/{pid}"),
+                    row_count: rows as i64,
+                    byte_size: 100,
+                    granule_count: 1,
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(total, 9);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(next_id, 13);
+        assert_eq!(captured_ids[0], (10, vec![0, 1, 2, 6], true));
+        assert_eq!(captured_ids[1], (11, vec![3, 4, 5, 7], true));
+        assert_eq!(captured_ids[2], (12, vec![8], true));
+    }
+
+    #[test]
+    fn merge_streams_real_part_readers_unsorted_and_sorted() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".local")
+            .join(format!("pgl_reconcile_merge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p0 = root.join("0");
+        let p1 = root.join("1");
+        fs::create_dir_all(&p0).unwrap();
+        fs::create_dir_all(&p1).unwrap();
+
+        let write_part = |dir: &Path, ids: &[i64], scores: &[f64], tags: &[Option<&str>]| {
+            let w0 = write_i64_column(dir, 0, ids, None, CompressionCodec::Zstd).unwrap();
+            let w1 = write_f64_column(dir, 1, scores, None, CompressionCodec::Lz4).unwrap();
+            let w2 =
+                write_utf8_column(dir, 2, tags.len(), |r| tags[r], CompressionCodec::Zstd).unwrap();
+            let pk = PrimaryKeyIndex {
+                key_types: vec![ColType::I64],
+                entries: vec![vec![KeyValue::I64(ids[0])]],
+            };
+            let cols = vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "score".into(),
+                    col_type: ColType::F64,
+                    pg_oid: 701,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+                ColumnMeta {
+                    name: "tag".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 25,
+                    nullable: true,
+                    encoding: w2.encoding,
+                    codec: w2.codec,
+                    has_nulls: w2.has_nulls,
+                    data_bytes: w2.data_bytes,
+                },
+            ];
+            finalize_part_dir(dir, ids.len() as u64, vec![0], cols, Some(&pk)).unwrap();
+        };
+
+        write_part(
+            &p0,
+            &[1, 4, 7],
+            &[1.0, 4.0, 7.0],
+            &[Some("a"), None, Some("g")],
+        );
+        write_part(
+            &p1,
+            &[2, 3, 9],
+            &[2.0, 3.0, 9.0],
+            &[Some("b"), Some("c"), Some("z")],
+        );
+
+        let r0 = Arc::new(PartReader::open(&p0).unwrap());
+        let r1 = Arc::new(PartReader::open(&p1).unwrap());
+        let streams: Vec<Box<dyn BatchStream>> = vec![
+            Box::new(PartGranuleStream {
+                reader: r0,
+                col_map: vec![0, 1, 2],
+                next_granule: 0,
+                granule_count: 1,
+            }),
+            Box::new(PartGranuleStream {
+                reader: r1,
+                col_map: vec![0, 1, 2],
+                next_granule: 0,
+                granule_count: 1,
+            }),
+        ];
+
+        let mut merged_ids = Vec::new();
+        let (total, _, _) = merge_streams_into_parts(
+            streams,
+            &[ColType::I64, ColType::F64, ColType::Utf8],
+            &[false, false, false],
+            &[0],
+            true,
+            2,
+            GRANULE_ROWS,
+            |pid, flat_cols, rows, already_sorted| {
+                assert!(already_sorted);
+                if let FlatColumn::I64(vals, _) = &flat_cols[0] {
+                    merged_ids.extend_from_slice(&vals[..rows]);
+                }
+                Ok(WrittenPartRecord {
+                    part_id: pid,
+                    rel_path: format!("1/1/{pid}"),
+                    row_count: rows as i64,
+                    byte_size: 100,
+                    granule_count: 1,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(merged_ids, vec![1, 2, 3, 4, 7, 9]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -108,10 +108,10 @@ def query_pg_oracle(
     schema: str | None = None,
     timeout: float = 120.0,
 ) -> list[dict[str, Any]]:
-    """Execute SQL directly on PG17 and strip NULL keys to match lamina JSONB."""
+    """Execute SQL directly on PG and preserve explicit JSON null keys."""
     clean_sql = sql.strip().rstrip(";")
     wrapped = (
-        "SELECT jsonb_strip_nulls(to_jsonb(_oracle_row))::text "
+        "SELECT to_jsonb(_oracle_row)::text "
         f"FROM ({clean_sql}) AS _oracle_row;"
     )
     res = _exec_conn(conn, wrapped, schema=schema, timeout=timeout, check=True)
@@ -204,12 +204,13 @@ def normalize_row(
     bpchar_cols: Iterable[str] = (),
     timestamp_cols: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Normalize a single JSONB row (drop None keys, trim char(N), normalize timestamps & special floats)."""
+    """Normalize a single JSONB row (preserve None values, trim char(N), normalize timestamps & special floats)."""
     bpchar_set = set(bpchar_cols)
     ts_set = set(timestamp_cols)
     out: dict[str, Any] = {}
     for k, v in row.items():
         if v is None:
+            out[k] = None
             continue
         out[k] = normalize_value(
             v,
@@ -240,6 +241,9 @@ def _values_equal(
     rel_tol: float,
     abs_tol: float,
 ) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+
     # Strict bool vs int/float/Decimal separation
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b

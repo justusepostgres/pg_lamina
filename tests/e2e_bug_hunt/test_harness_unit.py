@@ -75,10 +75,12 @@ class OracleUnitTests(unittest.TestCase):
         with self.assertRaises(oracle.OracleMismatch):
             oracle.compare_results([{"c": Decimal("1.0")}], [{"c": 1}], int_cols=("c",))
 
-    def test_bpchar_timestamp_and_null_stripping(self) -> None:
+    def test_bpchar_timestamp_and_explicit_null_keys(self) -> None:
         actual = [{"code": "AB   ", "ts": "2026-01-01 10:00:00.000000", "opt": None}]
-        expected = [{"code": "AB", "ts": "2026-01-01T10:00:00"}]
-        oracle.compare_results(actual, expected, bpchar_cols=("code",), timestamp_cols=("ts",))
+        expected = [{"code": "AB", "ts": "2026-01-01T10:00:00", "opt": None}]
+        oracle.compare_results(actual, expected, bpchar_cols=("code",), timestamp_cols=("ts",), int_cols=("opt",))
+        with self.assertRaises(oracle.OracleMismatch):
+            oracle.compare_results(actual, [{"code": "AB", "ts": "2026-01-01T10:00:00"}])
 
     def test_unordered_bipartite_bucket_match(self) -> None:
         actual = [

@@ -37,11 +37,15 @@ use crate::{
             Selection,
         },
         plan::{
-            try_lower_sql, AggItem, AggKind, NativePlan, NativePlanKind, NativePred, OrderKeySpec,
+            try_lower_sql_with_oids, AggItem, AggKind, NativePlan, NativePlanKind, NativePred,
+            OrderKeySpec,
         },
     },
     format_v2::{
-        index::{canonical_f64_bits, pg_f64_cmp, pg_f64_max, pg_f64_min, ColumnZoneMaps, KeyValue},
+        index::{
+            canonical_f64_bits, pg_f64_cmp, pg_f64_max, pg_f64_min, trim_bpchar_bytes,
+            ColumnZoneMaps, KeyValue,
+        },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
         ColType,
@@ -61,11 +65,12 @@ pub(crate) fn try_execute_native(
     desc: &V2TableDesc,
     workers: usize,
 ) -> Result<Option<Vec<Value>>, String> {
-    let Some(plan) = try_lower_sql(sql, &desc.name, &desc.schema) else {
+    let pg_oids = desc.pg_oids_from_parts();
+    let Some(mut plan) = try_lower_sql_with_oids(sql, &desc.name, &desc.schema, &pg_oids) else {
         return Ok(None);
     };
     let workers = workers.max(1).min(32);
-    let rows = match &plan.kind {
+    let rows = match &mut plan.kind {
         NativePlanKind::UngroupedAgg { aggs } => {
             exec_ungrouped_agg(desc, plan.filter.as_ref(), aggs, workers)?
         }
@@ -94,15 +99,20 @@ pub(crate) fn try_execute_native(
             order_by,
             limit,
             offset,
-        } => exec_scan_select(
-            desc,
-            plan.filter.as_ref(),
-            projections,
-            order_by,
-            *limit,
-            *offset,
-            workers,
-        )?,
+        } => {
+            for spec in order_by.iter_mut() {
+                spec.is_bpchar = desc.is_bpchar(spec.col);
+            }
+            exec_scan_select(
+                desc,
+                plan.filter.as_ref(),
+                projections,
+                order_by,
+                *limit,
+                *offset,
+                workers,
+            )?
+        }
     };
     Ok(Some(rows))
 }
@@ -111,7 +121,9 @@ fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
-    let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+    let mut writer = arrow_json::WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, arrow_json::writer::JsonArray>(Vec::new());
     writer
         .write_batches(&[batch])
         .map_err(|e| format!("arrow_json write: {e}"))?;
@@ -198,6 +210,7 @@ pub(crate) fn utf8_char_len(b: &[u8]) -> usize {
 }
 
 struct ColAggState {
+    is_bpchar: bool,
     count: u64,
     sum_i128: i128,
     sum_char_len: i128,
@@ -211,8 +224,9 @@ struct ColAggState {
 }
 
 impl ColAggState {
-    fn new() -> Self {
+    fn new_typed(is_bpchar: bool) -> Self {
         Self {
+            is_bpchar,
             count: 0,
             sum_i128: 0,
             sum_char_len: 0,
@@ -244,12 +258,36 @@ impl ColAggState {
             self.max_f64 = Some(self.max_f64.map_or(v, |cur| pg_f64_max(cur, v)));
         }
         if let Some(ref v) = other.min_str {
-            if self.min_str.as_ref().map_or(true, |cur| v < cur) {
+            let vb = if self.is_bpchar {
+                trim_bpchar_bytes(v)
+            } else {
+                v.as_slice()
+            };
+            if self.min_str.as_ref().map_or(true, |cur| {
+                let cb = if self.is_bpchar {
+                    trim_bpchar_bytes(cur)
+                } else {
+                    cur.as_slice()
+                };
+                vb < cb
+            }) {
                 self.min_str = Some(v.clone());
             }
         }
         if let Some(ref v) = other.max_str {
-            if self.max_str.as_ref().map_or(true, |cur| v > cur) {
+            let vb = if self.is_bpchar {
+                trim_bpchar_bytes(v)
+            } else {
+                v.as_slice()
+            };
+            if self.max_str.as_ref().map_or(true, |cur| {
+                let cb = if self.is_bpchar {
+                    trim_bpchar_bytes(cur)
+                } else {
+                    cur.as_slice()
+                };
+                vb > cb
+            }) {
                 self.max_str = Some(v.clone());
             }
         }
@@ -261,6 +299,7 @@ enum DistinctState {
     F64(Vec<Vec<u64>>),
     Utf8 {
         has_empty: bool,
+        is_bpchar: bool,
         buckets: Vec<group_by::StrScatterBucket>,
     },
 }
@@ -268,10 +307,11 @@ enum DistinctState {
 const DISTINCT_STR_BUCKETS: usize = 64;
 
 impl DistinctState {
-    fn new(col_type: ColType) -> Self {
+    fn new(col_type: ColType, is_bpchar: bool) -> Self {
         if col_type == ColType::Utf8 {
             Self::Utf8 {
                 has_empty: false,
+                is_bpchar,
                 buckets: (0..DISTINCT_STR_BUCKETS)
                     .map(|_| group_by::StrScatterBucket::new())
                     .collect(),
@@ -325,7 +365,7 @@ fn exec_ungrouped_agg(
                 if col_states.contains_key(&c) {
                     continue;
                 }
-                let mut st = ColAggState::new();
+                let mut st = ColAggState::new_typed(desc.is_bpchar(c));
                 let ct = col_types[c];
                 for part in &desc.parts {
                     let meta = part.meta();
@@ -410,10 +450,13 @@ fn exec_ungrouped_agg(
         {
             let mut local = ThreadAgg {
                 count_star: 0,
-                cols: agg_cols_ref.iter().map(|_| ColAggState::new()).collect(),
+                cols: agg_cols_ref
+                    .iter()
+                    .map(|&c| ColAggState::new_typed(desc.is_bpchar(c)))
+                    .collect(),
                 distincts: dist_cols_ref
                     .iter()
-                    .map(|&c| DistinctState::new(col_types_ref[c]))
+                    .map(|&c| DistinctState::new(col_types_ref[c], desc.is_bpchar(c)))
                     .collect(),
             };
             let mut cur_part_idx: Option<usize> = None;
@@ -506,7 +549,7 @@ fn exec_ungrouped_agg(
     let mut total_count_star = 0u64;
     let mut merged_cols: BTreeMap<usize, ColAggState> = agg_col_list
         .iter()
-        .map(|&c| (c, ColAggState::new()))
+        .map(|&c| (c, ColAggState::new_typed(desc.is_bpchar(c))))
         .collect();
     for tr in &thread_results {
         total_count_star += tr.count_star;
@@ -529,6 +572,7 @@ fn exec_ungrouped_agg(
                 if let DistinctState::Utf8 {
                     has_empty,
                     ref mut buckets,
+                    ..
                 } = tr.distincts[di]
                 {
                     any_empty |= has_empty;
@@ -721,15 +765,23 @@ fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut
             }
         }
         RawGranule::Utf8Plain { .. } | RawGranule::Utf8Dict { .. } => {
+            let is_bpchar = st.is_bpchar;
             let mut step = |r: usize| {
                 if let Some(b) = raw.get_str_bytes(r) {
+                    let tb = if is_bpchar { trim_bpchar_bytes(b) } else { b };
                     st.count += 1;
                     st.sum_i128 += b.len() as i128;
-                    st.sum_char_len += utf8_char_len(b) as i128;
-                    if st.min_str.as_deref().map_or(true, |c| b < c) {
+                    st.sum_char_len += utf8_char_len(tb) as i128;
+                    if st.min_str.as_deref().map_or(true, |c| {
+                        let cb = if is_bpchar { trim_bpchar_bytes(c) } else { c };
+                        tb < cb
+                    }) {
                         st.min_str = Some(b.to_vec());
                     }
-                    if st.max_str.as_deref().map_or(true, |c| b > c) {
+                    if st.max_str.as_deref().map_or(true, |c| {
+                        let cb = if is_bpchar { trim_bpchar_bytes(c) } else { c };
+                        tb > cb
+                    }) {
                         st.max_str = Some(b.to_vec());
                     }
                 }
@@ -893,7 +945,12 @@ fn accumulate_distinct(
                 Selection::None => {}
             }
         }
-        DistinctState::Utf8 { has_empty, buckets } => {
+        DistinctState::Utf8 {
+            has_empty,
+            is_bpchar,
+            buckets,
+        } => {
+            let is_bp = *is_bpchar;
             if let (
                 RawGranule::Utf8Plain {
                     valid: None,
@@ -911,15 +968,22 @@ fn accumulate_distinct(
                     return;
                 }
                 let mut prev_b: &[u8] = b"";
+                let mut has_prev = false;
                 for r in 0..g_rows {
                     let s = offsets[r] as usize;
                     let e = offsets[r + 1] as usize;
-                    if s == e {
+                    let raw_b = &data[s..e];
+                    let b = if is_bp {
+                        trim_bpchar_bytes(raw_b)
+                    } else {
+                        raw_b
+                    };
+                    if b.is_empty() {
                         *has_empty = true;
                         continue;
                     }
-                    let b = &data[s..e];
-                    if b != prev_b {
+                    if !has_prev || b != prev_b {
+                        has_prev = true;
                         prev_b = b;
                         let h = hs.hash_one(b);
                         buckets[(h >> 58) as usize].push(h, b);
@@ -928,11 +992,18 @@ fn accumulate_distinct(
                 return;
             }
             let mut prev_b: &[u8] = b"";
+            let mut has_prev = false;
             let mut step = |r: usize| {
-                if let Some(b) = raw.get_str_bytes(r) {
+                if let Some(raw_b) = raw.get_str_bytes(r) {
+                    let b = if is_bp {
+                        trim_bpchar_bytes(raw_b)
+                    } else {
+                        raw_b
+                    };
                     if b.is_empty() {
                         *has_empty = true;
-                    } else if b != prev_b {
+                    } else if !has_prev || b != prev_b {
+                        has_prev = true;
                         prev_b = b;
                         let h = hs.hash_one(b);
                         buckets[(h >> 58) as usize].push(h, b);
@@ -1143,7 +1214,7 @@ impl TopKCandidate {
                     }
                 }
                 _ => {
-                    let base = a.cmp_asc_nulls_last(b);
+                    let base = a.cmp_asc_nulls_last_bpchar(b, spec.is_bpchar);
                     if spec.descending {
                         base.reverse()
                     } else {
@@ -1201,7 +1272,7 @@ fn extract_key_value(raw: &RawGranule<'_>, row: usize) -> KeyValue {
     }
 }
 
-fn filter_excludes_empty_str(filter: Option<&NativePred>, col: usize) -> bool {
+fn filter_excludes_empty_str(filter: Option<&NativePred>, col: usize, is_bpchar: bool) -> bool {
     let Some(f) = filter else {
         return false;
     };
@@ -1214,7 +1285,7 @@ fn filter_excludes_empty_str(filter: Option<&NativePred>, col: usize) -> bool {
                 col: c,
                 op: crate::exec_v2::plan::CmpOp::Neq | crate::exec_v2::plan::CmpOp::Gt,
                 val: KeyValue::Utf8(s),
-            } if *c == col && s.is_empty()
+            } if *c == col && (if is_bpchar { trim_bpchar_bytes(s.as_bytes()).is_empty() } else { s.is_empty() })
         )
     })
 }
@@ -1280,16 +1351,33 @@ fn can_prune_topk_granule(
             let KeyValue::Utf8(c) = cutoff else {
                 return false;
             };
-            let cb = c.as_bytes();
+            let cb = if spec0.is_bpchar {
+                trim_bpchar_bytes(c.as_bytes())
+            } else {
+                c.as_bytes()
+            };
             if spec0.descending {
+                // Do NOT trim `mx` for bpchar (preserves `0x1F -> 0x20` prefix carries).
                 m.max_bytes().is_some_and(|mx| mx < cb)
             } else if exclude_empty_str {
                 match m.min_non_empty_bytes() {
                     None => true,
-                    Some(mn) => mn > cb,
+                    Some(mn) => {
+                        let mn = if spec0.is_bpchar {
+                            trim_bpchar_bytes(mn)
+                        } else {
+                            mn
+                        };
+                        mn > cb
+                    }
                 }
             } else {
-                m.min_bytes() > cb
+                let mn = if spec0.is_bpchar {
+                    trim_bpchar_bytes(m.min_bytes())
+                } else {
+                    m.min_bytes()
+                };
+                mn > cb
             }
         }
     }
@@ -1324,8 +1412,17 @@ fn row_strictly_worse_than_cutoff(
     }
     match (raw0, worst_key0) {
         (RawGranule::Utf8Plain { .. } | RawGranule::Utf8Dict { .. }, KeyValue::Utf8(w)) => {
-            let b = raw0.get_str_bytes(row).unwrap();
-            let wb = w.as_bytes();
+            let raw_b = raw0.get_str_bytes(row).unwrap();
+            let b = if spec0.is_bpchar {
+                trim_bpchar_bytes(raw_b)
+            } else {
+                raw_b
+            };
+            let wb = if spec0.is_bpchar {
+                trim_bpchar_bytes(w.as_bytes())
+            } else {
+                w.as_bytes()
+            };
             if spec0.descending {
                 b < wb
             } else {
@@ -1362,7 +1459,7 @@ fn cutoff_is_tighter(candidate: &KeyValue, current: &KeyValue, spec0: &OrderKeyS
     match (candidate, current) {
         (KeyValue::Null, _) | (_, KeyValue::Null) => false,
         _ => {
-            let ord = candidate.cmp_asc_nulls_last(current);
+            let ord = candidate.cmp_asc_nulls_last_bpchar(current, spec0.is_bpchar);
             if spec0.descending {
                 ord == Ordering::Greater
             } else {
@@ -1382,8 +1479,8 @@ fn exec_scan_select(
     workers: usize,
 ) -> Result<Vec<Value>, String> {
     let cap_k = match limit {
-        Some(l) => l.saturating_add(offset),
-        None => MAX_RESULT_ROWS + 1,
+        Some(l) => l.min(MAX_RESULT_ROWS + 1).saturating_add(offset),
+        None => (MAX_RESULT_ROWS + 1).saturating_add(offset),
     };
     if limit == Some(0) {
         return Ok(Vec::new());
@@ -1393,7 +1490,7 @@ fn exec_scan_select(
     let use_zm_topk = limit.is_some() && !order_by.is_empty() && cap_k <= 1024;
     let exclude_empty_order0 = order_by
         .first()
-        .is_some_and(|s0| filter_excludes_empty_str(filter, s0.col));
+        .is_some_and(|s0| filter_excludes_empty_str(filter, s0.col, s0.is_bpchar));
     let order0_type = order_by.first().and_then(|s0| {
         desc.parts
             .first()
@@ -1435,6 +1532,11 @@ fn exec_scan_select(
                             } else if exclude_empty_order0 {
                                 match m.min_non_empty_bytes() {
                                     Some(mn) => {
+                                        let mn = if spec0.is_bpchar {
+                                            trim_bpchar_bytes(mn)
+                                        } else {
+                                            mn
+                                        };
                                         buf[..mn.len().min(16)]
                                             .copy_from_slice(&mn[..mn.len().min(16)]);
                                     }
@@ -1443,7 +1545,11 @@ fn exec_scan_select(
                                     }
                                 }
                             } else {
-                                let mn = m.min_bytes();
+                                let mn = if spec0.is_bpchar {
+                                    trim_bpchar_bytes(m.min_bytes())
+                                } else {
+                                    m.min_bytes()
+                                };
                                 buf[..mn.len().min(16)].copy_from_slice(&mn[..mn.len().min(16)]);
                             }
                             (0, buf)
@@ -1748,16 +1854,17 @@ fn exec_scan_select(
         all_winners.sort_by_key(|c| (c.part_idx, c.granule_idx, c.row_in_granule));
     }
 
+    let avail = all_winners.len().saturating_sub(offset);
+    let out_len = match limit {
+        Some(l) => avail.min(l),
+        None => avail,
+    };
+    if out_len > MAX_RESULT_ROWS {
+        return Err("prototype output limit is 10000 rows; use aggregation or LIMIT".into());
+    }
     let sliced: Vec<TopKCandidate> = match limit {
         Some(l) => all_winners.into_iter().skip(offset).take(l).collect(),
-        None => {
-            if all_winners.len().saturating_sub(offset) > MAX_RESULT_ROWS {
-                return Err(
-                    "prototype output limit is 10000 rows; use aggregation or LIMIT".into(),
-                );
-            }
-            all_winners.into_iter().skip(offset).collect()
-        }
+        None => all_winners.into_iter().skip(offset).collect(),
     };
     if sliced.is_empty() {
         return Ok(Vec::new());
@@ -3024,6 +3131,1071 @@ mod tests {
             .unwrap();
             assert_eq!(amp_res[0]["host"], r"\&_mid_bar");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t5_gap01_bpchar_regexp_replace_and_t5_gap02_cross_width_filter_exec() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".local")
+            .join(format!("pgl_t5_gap01_02_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s_vals = vec![-32768i16, 10, 32767, 10, 32767];
+        let i_vals = vec![-2_147_483_648i32, 42, 2_147_483_647, 42, 2_147_483_647];
+        let c_vals: Vec<Option<&str>> =
+            vec![Some("a   "), Some("ab  "), Some("    "), Some("é   "), None];
+        let b_vals = vec![true, false, true, false, true];
+        let n = s_vals.len();
+
+        let w0 = write_i16_column(&dir, 0, &s_vals, None, CompressionCodec::Zstd).unwrap();
+        let w1 = write_i32_column(&dir, 1, &i_vals, None, CompressionCodec::Zstd).unwrap();
+        let w2 = write_utf8_column(&dir, 2, n, |r| c_vals[r], CompressionCodec::Zstd).unwrap();
+        let w3 = crate::format_v2::writer::write_bool_column(
+            &dir,
+            3,
+            &b_vals,
+            None,
+            CompressionCodec::Zstd,
+        )
+        .unwrap();
+
+        let pk = crate::format_v2::index::PrimaryKeyIndex {
+            key_types: vec![ColType::I16, ColType::I32],
+            entries: vec![vec![KeyValue::I16(-32768), KeyValue::I32(-2_147_483_648)]],
+        };
+        finalize_part_dir(
+            &dir,
+            n as u64,
+            vec![0, 1],
+            vec![
+                ColumnMeta {
+                    name: "s".into(),
+                    col_type: ColType::I16,
+                    pg_oid: 21,
+                    nullable: false,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "i".into(),
+                    col_type: ColType::I32,
+                    pg_oid: 23,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+                ColumnMeta {
+                    name: "c".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 1042,
+                    nullable: true,
+                    encoding: w2.encoding,
+                    codec: w2.codec,
+                    has_nulls: w2.has_nulls,
+                    data_bytes: w2.data_bytes,
+                },
+                ColumnMeta {
+                    name: "b".into(),
+                    col_type: ColType::Bool,
+                    pg_oid: 16,
+                    nullable: false,
+                    encoding: w3.encoding,
+                    codec: w3.codec,
+                    has_nulls: w3.has_nulls,
+                    data_bytes: w3.data_bytes,
+                },
+            ],
+            Some(&pk),
+        )
+        .unwrap();
+
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 9,
+            name: "t5_gap".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![0, 1],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            // T5-GAP-01: REGEXP_REPLACE on bpchar (OID 1042) trims trailing spaces before matching
+            let r_end = try_execute_native(
+                "SELECT regexp_replace(c, 'a$', 'X') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            let got_end: Vec<(Option<&str>, i64)> = r_end
+                .iter()
+                .map(|r| (r["r"].as_str(), r["cnt"].as_i64().unwrap()))
+                .collect();
+            assert_eq!(
+                got_end,
+                vec![
+                    (Some(""), 1),
+                    (Some("X"), 1),
+                    (Some("ab"), 1),
+                    (Some("é"), 1),
+                    (None, 1),
+                ]
+            );
+
+            let r_start = try_execute_native(
+                "SELECT regexp_replace(c, '^a', 'X') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            let got_start: Vec<Option<&str>> = r_start.iter().map(|r| r["r"].as_str()).collect();
+            assert_eq!(
+                got_start,
+                vec![Some(""), Some("X"), Some("Xb"), Some("é"), None]
+            );
+
+            let r_spaces = try_execute_native(
+                "SELECT regexp_replace(c, '   ', 'Z') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            let got_spaces: Vec<Option<&str>> = r_spaces.iter().map(|r| r["r"].as_str()).collect();
+            assert_eq!(
+                got_spaces,
+                vec![Some(""), Some("a"), Some("ab"), Some("é"), None]
+            );
+
+            // T5-GAP-02: cross-width i64 comparisons on I16/I32 (including sorted PK index pruning) & string bools
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE s = 40000",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                0
+            );
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE s = 40000 AND i = 42",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                0
+            );
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE s < 40000",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                5
+            );
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE s > -40000",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                5
+            );
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE i = 3000000000",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                0
+            );
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE b = 't'",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                3
+            );
+            assert_eq!(
+                try_execute_native(
+                    "SELECT count(*) AS cnt FROM t5_gap WHERE b = 'false'::boolean",
+                    &desc,
+                    workers
+                )
+                .unwrap()
+                .unwrap()[0]["cnt"],
+                2
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iss011_explicit_nulls_json_and_result_cap() {
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("c", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(7), None])),
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    Some(f64::NAN),
+                    Some(f64::NEG_INFINITY),
+                ])),
+                Arc::new(StringArray::from(vec![None, Some("ab  "), Some("   ")])),
+            ],
+        )
+        .unwrap();
+        let rows = serialize_batch_to_json(&batch).unwrap();
+        assert_eq!(rows.len(), 3);
+        let obj0 = rows[0].as_object().unwrap();
+        assert!(obj0.contains_key("a") && obj0["a"].is_null());
+        assert!(obj0.contains_key("f") && obj0["f"].is_null());
+        assert!(obj0.contains_key("c") && obj0["c"].is_null());
+        assert_eq!(rows[1]["a"], 7);
+        assert_eq!(rows[1]["f"], "NaN");
+        assert_eq!(rows[1]["c"], "ab  ");
+        assert!(rows[2]["a"].is_null());
+        assert_eq!(rows[2]["f"], "-Infinity");
+        assert_eq!(rows[2]["c"], "   ");
+
+        let dir = std::env::temp_dir().join(format!("pg_lamina_iss011_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let n = MAX_RESULT_ROWS + 1;
+        let ids: Vec<i64> = (1..=n as i64).collect();
+        let w0 = write_i64_column(&dir, 0, &ids, None, CompressionCodec::Zstd).unwrap();
+        finalize_part_dir(
+            &dir,
+            n as u64,
+            vec![],
+            vec![ColumnMeta {
+                name: "id".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: false,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            }],
+            None,
+        )
+        .unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 901,
+            name: "cap_t".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        assert!(try_execute_native("SELECT id FROM cap_t", &desc, 2)
+            .unwrap_err()
+            .contains("10000"));
+        assert!(
+            try_execute_native("SELECT id FROM cap_t LIMIT 10001", &desc, 2)
+                .unwrap_err()
+                .contains("10000")
+        );
+        assert!(
+            try_execute_native("SELECT id FROM cap_t LIMIT 1000000000", &desc, 2)
+                .unwrap_err()
+                .contains("10000")
+        );
+        assert!(try_execute_native(
+            "SELECT id FROM cap_t ORDER BY id LIMIT 1000000000",
+            &desc,
+            2
+        )
+        .unwrap_err()
+        .contains("10000"));
+
+        let exact_limit = try_execute_native("SELECT id FROM cap_t LIMIT 10000", &desc, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_limit.len(), 10_000);
+
+        let offset_nolim = try_execute_native("SELECT id FROM cap_t OFFSET 1", &desc, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offset_nolim.len(), 10_000);
+
+        let ordered_offset_nolim =
+            try_execute_native("SELECT id FROM cap_t ORDER BY id OFFSET 1", &desc, 2)
+                .unwrap()
+                .unwrap();
+        assert_eq!(ordered_offset_nolim.len(), 10_000);
+        assert_eq!(ordered_offset_nolim[0]["id"], 2);
+        assert_eq!(ordered_offset_nolim[9_999]["id"], 10_001);
+
+        let filtered_big_lim = try_execute_native(
+            "SELECT id FROM cap_t WHERE id <= 5000 LIMIT 10001",
+            &desc,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(filtered_big_lim.len(), 5_000);
+
+        assert!(
+            try_execute_native("SELECT id, count(*) AS c FROM cap_t GROUP BY id", &desc, 2)
+                .unwrap_err()
+                .contains("10000")
+        );
+        assert!(try_execute_native(
+            "SELECT id, count(*) AS c FROM cap_t GROUP BY id ORDER BY c DESC LIMIT 1000000000",
+            &desc,
+            2
+        )
+        .unwrap_err()
+        .contains("10000"));
+        let gb_lim = try_execute_native(
+            "SELECT id, count(*) AS c FROM cap_t GROUP BY id LIMIT 10000",
+            &desc,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gb_lim.len(), 10_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iss007_count_desc_limit_overflow_non_winning_group() {
+        use crate::format_v2::writer::write_utf8_column_typed;
+
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_iss007_topk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Group 1 has count=4 (winner); Group 2 has count=2 and SUM overflows i64.
+        let k1 = vec![1i64, 1, 1, 1, 2, 2];
+        let k2 = vec![10i64, 10, 10, 10, 20, 20];
+        let ks = vec!["win", "win", "win", "win", "lose", "lose"];
+        let vals = vec![1i64, 1, 1, 1, i64::MAX, 1];
+        let n = k1.len();
+
+        let w0 = write_i64_column(&dir, 0, &k1, None, CompressionCodec::Zstd).unwrap();
+        let w1 = write_i64_column(&dir, 1, &k2, None, CompressionCodec::Zstd).unwrap();
+        let w2 =
+            write_utf8_column_typed(&dir, 2, n, |r| Some(ks[r]), CompressionCodec::Zstd, false)
+                .unwrap();
+        let w3 = write_i64_column(&dir, 3, &vals, None, CompressionCodec::Zstd).unwrap();
+
+        finalize_part_dir(
+            &dir,
+            n as u64,
+            vec![],
+            vec![
+                ColumnMeta {
+                    name: "k1".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "k2".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+                ColumnMeta {
+                    name: "ks".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 25,
+                    nullable: false,
+                    encoding: w2.encoding,
+                    codec: w2.codec,
+                    has_nulls: w2.has_nulls,
+                    data_bytes: w2.data_bytes,
+                },
+                ColumnMeta {
+                    name: "v".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w3.encoding,
+                    codec: w3.codec,
+                    has_nulls: w3.has_nulls,
+                    data_bytes: w3.data_bytes,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 902,
+            name: "topk_ovf".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            for sql in [
+                "SELECT k1, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY k1 ORDER BY c DESC LIMIT 1",
+                "SELECT k1, k2, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY k1, k2 ORDER BY c DESC LIMIT 1",
+                "SELECT ks, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY ks ORDER BY c DESC LIMIT 1",
+            ] {
+                let err = try_execute_native(sql, &desc, workers).unwrap_err();
+                let err_l = err.to_ascii_lowercase();
+                assert!(
+                    err_l.contains("overflow") || err_l.contains("out of range"),
+                    "workers={workers}, sql={sql}, err={err}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iss006_three_valued_logic_null_predicates() {
+        let dir = std::env::temp_dir().join(format!("pg_lamina_iss006_3vl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a_vals = vec![1i64, 2, 6, 0];
+        let a_valid = vec![true, true, true, false];
+        let w0 =
+            write_i64_column(&dir, 0, &a_vals, Some(&a_valid), CompressionCodec::Zstd).unwrap();
+        finalize_part_dir(
+            &dir,
+            4,
+            vec![],
+            vec![ColumnMeta {
+                name: "a".into(),
+                col_type: ColType::I64,
+                pg_oid: 20,
+                nullable: true,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            }],
+            None,
+        )
+        .unwrap();
+
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 903,
+            name: "t3vl".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: 4,
+            parts: vec![part],
+        };
+
+        for (sql, expected) in [
+            ("SELECT count(*) AS c FROM t3vl WHERE a = NULL", 0i64),
+            ("SELECT count(*) AS c FROM t3vl WHERE NOT (a = NULL)", 0i64),
+            ("SELECT count(*) AS c FROM t3vl WHERE a <> NULL", 0i64),
+            ("SELECT count(*) AS c FROM t3vl WHERE a < NULL", 0i64),
+            ("SELECT count(*) AS c FROM t3vl WHERE a IN (1, NULL)", 1i64),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE NOT (a IN (1, NULL))",
+                0i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE a NOT IN (1, NULL)",
+                0i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE a NOT IN (99, NULL)",
+                0i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE NOT (a NOT IN (1, NULL))",
+                1i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE a BETWEEN NULL AND 5",
+                0i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE a NOT BETWEEN NULL AND 5",
+                1i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE a BETWEEN 1 AND NULL",
+                0i64,
+            ),
+            (
+                "SELECT count(*) AS c FROM t3vl WHERE a NOT BETWEEN 1 AND NULL",
+                0i64,
+            ),
+        ] {
+            let res = try_execute_native(sql, &desc, 2).unwrap().unwrap();
+            assert_eq!(res, vec![serde_json::json!({"c": expected})], "sql={sql}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iss018_bpchar_end_to_end_semantics() {
+        use crate::format_v2::writer::write_utf8_column_typed;
+
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_iss018_bpchar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let n = GRANULE_ROWS + 4;
+        let mut codes: Vec<Option<String>> = vec![Some("b   ".to_string()); GRANULE_ROWS];
+        codes[0] = Some("a   ".to_string());
+        codes[1] = Some("    ".to_string());
+        codes[2] = None;
+        // Second granule has shorter unpadded representation "a " and "c   "
+        codes.push(Some("a ".to_string()));
+        codes.push(Some("c   ".to_string()));
+        codes.push(Some("b   ".to_string()));
+        codes.push(Some("    ".to_string()));
+
+        let vals: Vec<i64> = (0..n).map(|i| if i == 0 { 10 } else { 1 }).collect();
+
+        let w0 = write_utf8_column_typed(
+            &dir,
+            0,
+            n,
+            |r| codes[r].as_deref(),
+            CompressionCodec::Zstd,
+            true,
+        )
+        .unwrap();
+        let w1 = write_i64_column(&dir, 1, &vals, None, CompressionCodec::Zstd).unwrap();
+
+        finalize_part_dir(
+            &dir,
+            n as u64,
+            vec![],
+            vec![
+                ColumnMeta {
+                    name: "code".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 1042,
+                    nullable: true,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "v".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 904,
+            name: "tbp".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            // Filter = / <> / <> '' / < / BETWEEN / IN trim trailing spaces, while projection keeps stored spaces
+            let eq_res = try_execute_native(
+                "SELECT code FROM tbp WHERE code = 'a' ORDER BY code",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq_res.len(), 2);
+            let mut eq_strs: Vec<&str> =
+                eq_res.iter().map(|r| r["code"].as_str().unwrap()).collect();
+            eq_strs.sort();
+            assert_eq!(eq_strs, vec!["a ", "a   "]);
+
+            let eq_extra_spaces = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code = 'a      '",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq_extra_spaces[0]["c"], 2);
+
+            // '    ' == '' in bpchar!
+            let neq_empty = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code <> ''",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(neq_empty[0]["c"], (n - 3) as i64);
+
+            let eq_empty = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code = ''",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq_empty[0]["c"], 2);
+
+            let in_res = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code IN ('a', 'c  ', NULL)",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(in_res[0]["c"], 3);
+
+            // LIKE must NOT trim trailing spaces!
+            let like_trimmed = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code LIKE 'a'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(like_trimmed[0]["c"], 0);
+
+            let like_exact = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code LIKE 'a   '",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(like_exact[0]["c"], 1);
+
+            // bpchar vs text TypedString/Cast with trailing spaces must reject cleanly (Ok(None)),
+            // whereas varchar / text without trailing spaces execute accurately.
+            for bad_sql in [
+                "SELECT count(*) AS c FROM tbp WHERE code = text 'a '",
+                "SELECT count(*) AS c FROM tbp WHERE code != text 'a '",
+                "SELECT count(*) AS c FROM tbp WHERE NOT (code = text 'a ')",
+                "SELECT count(*) AS c FROM tbp WHERE code = 'a '::text",
+                "SELECT count(*) AS c FROM tbp WHERE code = ('a '::text)",
+                "SELECT count(*) AS c FROM tbp WHERE code = text ' '",
+                "SELECT count(*) AS c FROM tbp WHERE code IN (text 'a ')",
+                "SELECT count(*) AS c FROM tbp WHERE code BETWEEN text 'a ' AND text 'c'",
+            ] {
+                assert!(
+                    try_execute_native(bad_sql, &desc, workers)
+                        .unwrap()
+                        .is_none(),
+                    "expected Ok(None) for bpchar vs trailing-space text: {bad_sql}"
+                );
+            }
+            let eq_varchar = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code = varchar 'a '",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq_varchar[0]["c"], 2);
+            let eq_varchar4 = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code = 'a '::varchar(4)",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq_varchar4[0]["c"], 2);
+            let eq_text_empty = try_execute_native(
+                "SELECT count(*) AS c FROM tbp WHERE code = text ''",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq_text_empty[0]["c"], 2);
+
+            // Ungrouped aggregates: MIN/MAX/COUNT(DISTINCT)/AVG(length)/AVG(octet_length)
+            let agg = try_execute_native(
+                "SELECT min(code) AS mn, max(code) AS mx, count(distinct code) AS d, avg(length(code)) AS alen, avg(octet_length(code)) AS aoc FROM tbp",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(agg[0]["mn"], "    ");
+            assert_eq!(agg[0]["mx"], "c   ");
+            assert_eq!(agg[0]["d"], 4); // '', 'a', 'b', 'c'
+                                        // length() trims bpchar spaces: 2*'    '(0) + 'a   '(1) + 'a '(1) + 'c   '(1) + (n-6)*'b   '(1) = n - 3 over (n - 1) non-null rows
+            let expected_alen = (n - 3) as f64 / (n - 1) as f64;
+            let expected_aoc = ((n - 2) * 4 + 2) as f64 / (n - 1) as f64;
+            assert!((agg[0]["alen"].as_f64().unwrap() - expected_alen).abs() < 1e-9);
+            assert!((agg[0]["aoc"].as_f64().unwrap() - expected_aoc).abs() < 1e-9);
+
+            // GROUP BY merges 'a   ' and 'a ' into one group, keeping '    ' separate
+            let gb = try_execute_native(
+                "SELECT code, sum(v) AS sv, count(*) AS c FROM tbp GROUP BY code ORDER BY code NULLS LAST",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(gb.len(), 5); // '', 'a', 'b', 'c', NULL
+            assert_eq!(gb[0]["code"].as_str().unwrap().trim_end_matches(' '), "");
+            assert_eq!(gb[0]["c"], 2);
+            assert_eq!(gb[1]["code"].as_str().unwrap().trim_end_matches(' '), "a");
+            assert_eq!(gb[1]["sv"], 11);
+            assert_eq!(gb[1]["c"], 2);
+            assert_eq!(gb[3]["code"], "c   ");
+            assert_eq!(gb[3]["c"], 1);
+            assert!(gb[4]["code"].is_null());
+            assert_eq!(gb[4]["c"], 1);
+
+            // ORDER BY Top-K places '    ' first
+            let ord = try_execute_native(
+                "SELECT code FROM tbp WHERE code IS NOT NULL ORDER BY code ASC LIMIT 4",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ord[0]["code"], "    ");
+            assert_eq!(ord[1]["code"], "    ");
+            assert_eq!(ord[2]["code"].as_str().unwrap().trim_end_matches(' '), "a");
+            assert_eq!(ord[3]["code"].as_str().unwrap().trim_end_matches(' '), "a");
+
+            // CaseWhenZero with bpchar then_col must reject cleanly (Ok(None))
+            for bad_case_sql in [
+                "SELECT CASE WHEN v = 0 THEN code ELSE 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
+                "SELECT CASE WHEN v = 0 THEN code ELSE 'a   ' END AS k, count(*) AS c FROM tbp GROUP BY k",
+                "SELECT CASE WHEN v = 0 THEN code ELSE 'a' END AS k, count(*) AS c FROM tbp GROUP BY k",
+                "SELECT CASE WHEN v = 0 THEN code ELSE varchar 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
+                "SELECT CASE WHEN v = 0 THEN code ELSE text 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
+            ] {
+                assert!(
+                    try_execute_native(bad_case_sql, &desc, workers)
+                        .unwrap()
+                        .is_none(),
+                    "expected Ok(None) for CaseWhenZero with bpchar then_col: {bad_case_sql}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t5_r3_gap01_bpchar_0x1f_granule_pruning_and_topk() {
+        use crate::format_v2::writer::write_utf8_column_typed;
+
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_t5_r3_gap01_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let n = 17_000usize;
+        let s_base = "aaaaaaaaaaaaaaa     ";
+        let s_10 = "aaaaaaaaaaaaaaa\x10    ";
+        let s_1f = "aaaaaaaaaaaaaaa\x1fa   ";
+        let mut ids = Vec::with_capacity(n);
+        let mut codes: Vec<String> = Vec::with_capacity(n);
+        for g in 1..=n {
+            ids.push(g as i64);
+            if g <= GRANULE_ROWS {
+                codes.push(s_10.to_string());
+            } else if g == 16_000 {
+                codes.push(s_1f.to_string());
+            } else {
+                codes.push(s_base.to_string());
+            }
+        }
+
+        let w0 = write_i64_column(&dir, 0, &ids, None, CompressionCodec::Zstd).unwrap();
+        let w1 = write_utf8_column_typed(
+            &dir,
+            1,
+            n,
+            |r| Some(codes[r].as_str()),
+            CompressionCodec::Zstd,
+            true,
+        )
+        .unwrap();
+
+        finalize_part_dir(
+            &dir,
+            n as u64,
+            vec![],
+            vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "c".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 1042,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 905,
+            name: "t_1f".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: n as u64,
+            parts: vec![part],
+        };
+
+        for workers in [1, 4] {
+            let eq = try_execute_native(
+                "SELECT count(*) AS cnt FROM t_1f WHERE c = 'aaaaaaaaaaaaaaa\x1fa'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(eq[0]["cnt"], 1);
+
+            let gt_base = try_execute_native(
+                "SELECT count(*) AS cnt FROM t_1f WHERE c > 'aaaaaaaaaaaaaaa'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(gt_base[0]["cnt"], (GRANULE_ROWS + 1) as i64);
+
+            let gt_10 = try_execute_native(
+                "SELECT count(*) AS cnt FROM t_1f WHERE c > 'aaaaaaaaaaaaaaa\x10'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(gt_10[0]["cnt"], 1);
+
+            let ge_10 = try_execute_native(
+                "SELECT count(*) AS cnt FROM t_1f WHERE c >= 'aaaaaaaaaaaaaaa\x10'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ge_10[0]["cnt"], (GRANULE_ROWS + 1) as i64);
+
+            let ge_1f = try_execute_native(
+                "SELECT count(*) AS cnt FROM t_1f WHERE c >= 'aaaaaaaaaaaaaaa\x1fa'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ge_1f[0]["cnt"], 1);
+
+            let neq_base = try_execute_native(
+                "SELECT count(*) AS cnt FROM t_1f WHERE c != 'aaaaaaaaaaaaaaa'",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(neq_base[0]["cnt"], (GRANULE_ROWS + 1) as i64);
+
+            let topk = try_execute_native(
+                "SELECT id FROM t_1f ORDER BY c DESC LIMIT 1",
+                &desc,
+                workers,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(topk[0]["id"], 16_000);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t5_r3_gap02_varchar_vs_char_and_text_parity() {
+        use crate::format_v2::writer::write_utf8_column_typed;
+
+        let dir =
+            std::env::temp_dir().join(format!("pg_lamina_t5_r3_gap02_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ids = [1i64, 2];
+        let vcs = ["ab", "ab "];
+        let txts = ["ab", "ab "];
+        let w0 = write_i64_column(&dir, 0, &ids, None, CompressionCodec::Zstd).unwrap();
+        let w1 =
+            write_utf8_column_typed(&dir, 1, 2, |r| Some(vcs[r]), CompressionCodec::Zstd, false)
+                .unwrap();
+        let w2 =
+            write_utf8_column_typed(&dir, 2, 2, |r| Some(txts[r]), CompressionCodec::Zstd, false)
+                .unwrap();
+
+        finalize_part_dir(
+            &dir,
+            2,
+            vec![],
+            vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    col_type: ColType::I64,
+                    pg_oid: 20,
+                    nullable: false,
+                    encoding: w0.encoding,
+                    codec: w0.codec,
+                    has_nulls: w0.has_nulls,
+                    data_bytes: w0.data_bytes,
+                },
+                ColumnMeta {
+                    name: "vc".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 1043,
+                    nullable: false,
+                    encoding: w1.encoding,
+                    codec: w1.codec,
+                    has_nulls: w1.has_nulls,
+                    data_bytes: w1.data_bytes,
+                },
+                ColumnMeta {
+                    name: "txt".into(),
+                    col_type: ColType::Utf8,
+                    pg_oid: 25,
+                    nullable: false,
+                    encoding: w2.encoding,
+                    codec: w2.codec,
+                    has_nulls: w2.has_nulls,
+                    data_bytes: w2.data_bytes,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let desc = V2TableDesc {
+            table_id: 906,
+            name: "t_vc".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: 2,
+            parts: vec![part],
+        };
+
+        for bad_sql in [
+            "SELECT id FROM t_vc WHERE vc = 'ab'::char(4) ORDER BY id",
+            "SELECT id FROM t_vc WHERE 'ab'::char(4) = vc ORDER BY id",
+            "SELECT id FROM t_vc WHERE vc = 'ab'::bpchar ORDER BY id",
+            "SELECT id FROM t_vc WHERE vc != 'ab'::char(4) ORDER BY id",
+            "SELECT id FROM t_vc WHERE NOT (vc = 'ab'::char(4)) ORDER BY id",
+            "SELECT id FROM t_vc WHERE vc > 'ab'::char(4) ORDER BY id",
+            "SELECT id FROM t_vc WHERE vc <= 'ab'::char(4) ORDER BY id",
+            "SELECT id FROM t_vc WHERE vc IN ('ab'::char(4)) ORDER BY id",
+            "SELECT id FROM t_vc WHERE vc BETWEEN 'aa' AND 'ab'::char(4) ORDER BY id",
+            "SELECT CASE WHEN id = 0 THEN vc ELSE 'ab'::char(4) END AS k, count(*) AS cnt FROM t_vc GROUP BY k",
+        ] {
+            assert!(
+                try_execute_native(bad_sql, &desc, 2).unwrap().is_none(),
+                "expected Ok(None) for guarded varchar vs char(4)/bpchar: {bad_sql}"
+            );
+        }
+
+        // text (25) vs 'ab'::char(4) matches PG18 (only row 1: 'ab'), and vc LIKE 'ab'::char(4) matches PG18 (row 1).
+        let txt_res = try_execute_native(
+            "SELECT id FROM t_vc WHERE txt = 'ab'::char(4) ORDER BY id",
+            &desc,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(txt_res, vec![serde_json::json!({"id": 1})]);
+
+        let like_res = try_execute_native(
+            "SELECT id FROM t_vc WHERE vc LIKE 'ab'::char(4) ORDER BY id",
+            &desc,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(like_res, vec![serde_json::json!({"id": 1})]);
+
+        let vc_sp_res = try_execute_native(
+            "SELECT id FROM t_vc WHERE vc = 'ab '::varchar(4) ORDER BY id",
+            &desc,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(vc_sp_res, vec![serde_json::json!({"id": 2})]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

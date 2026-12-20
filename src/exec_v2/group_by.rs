@@ -43,7 +43,7 @@ use crate::{
         serialize_batch_to_json, MAX_RESULT_ROWS,
     },
     format_v2::{
-        index::{canonical_f64_bits, pg_f64_max, pg_f64_min, KeyValue},
+        index::{canonical_f64_bits, pg_f64_max, pg_f64_min, trim_bpchar_bytes, KeyValue},
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
         ColType,
@@ -85,20 +85,26 @@ enum AggSlot {
     MaxI64(Option<i64>),
     MinF64(Option<f64>),
     MaxF64(Option<f64>),
-    MinStr(Option<Vec<u8>>),
-    MaxStr(Option<Vec<u8>>),
+    MinStr(Option<Vec<u8>>, bool),
+    MaxStr(Option<Vec<u8>>, bool),
     DistinctI64(AHashSet<i64>),
     DistinctF64(AHashSet<u64>),
-    DistinctUtf8(AHashSet<Vec<u8>>),
+    DistinctUtf8(AHashSet<Vec<u8>>, bool),
 }
 
 struct GeneralAcc {
     count_star: u64,
     slots: Vec<AggSlot>,
+    key_reps: Vec<Option<Vec<u8>>>,
 }
 
 impl GeneralAcc {
-    fn new_typed(aggs: &[AggItem], col_types: &[ColType]) -> Self {
+    fn new_typed(
+        aggs: &[AggItem],
+        col_types: &[ColType],
+        pg_oids: &[u32],
+        num_key_reps: usize,
+    ) -> Self {
         let slots = aggs
             .iter()
             .map(|a| match a.kind {
@@ -116,17 +122,20 @@ impl GeneralAcc {
                 },
                 AggKind::MinCol(col) => match col_types[col] {
                     ColType::F64 => AggSlot::MinF64(None),
-                    ColType::Utf8 => AggSlot::MinStr(None),
+                    ColType::Utf8 => AggSlot::MinStr(None, pg_oids.get(col).copied() == Some(1042)),
                     _ => AggSlot::MinI64(None),
                 },
                 AggKind::MaxCol(col) => match col_types[col] {
                     ColType::F64 => AggSlot::MaxF64(None),
-                    ColType::Utf8 => AggSlot::MaxStr(None),
+                    ColType::Utf8 => AggSlot::MaxStr(None, pg_oids.get(col).copied() == Some(1042)),
                     _ => AggSlot::MaxI64(None),
                 },
                 AggKind::CountDistinct(col) => {
                     if col_types[col] == ColType::Utf8 {
-                        AggSlot::DistinctUtf8(AHashSet::new())
+                        AggSlot::DistinctUtf8(
+                            AHashSet::new(),
+                            pg_oids.get(col).copied() == Some(1042),
+                        )
                     } else if col_types[col] == ColType::F64 {
                         AggSlot::DistinctF64(AHashSet::new())
                     } else {
@@ -138,11 +147,79 @@ impl GeneralAcc {
         Self {
             count_star: 0,
             slots,
+            key_reps: if num_key_reps > 0 {
+                vec![None; num_key_reps]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[inline]
+    fn capture_key_reps(
+        &mut self,
+        group_keys: &[GroupKeyExpr],
+        pg_oids: &[u32],
+        decoded: &[Option<RawGranule<'_>>],
+        row: usize,
+    ) {
+        if self.key_reps.is_empty() {
+            return;
+        }
+        for (ki, expr) in group_keys.iter().enumerate() {
+            match expr {
+                GroupKeyExpr::Col(c) if pg_oids.get(*c).copied() == Some(1042) => {
+                    let raw = decoded[*c].as_ref().unwrap();
+                    if let Some(b) = raw.get_str_bytes(row) {
+                        if self.key_reps[ki]
+                            .as_ref()
+                            .is_none_or(|cur| b.len() > cur.len())
+                        {
+                            self.key_reps[ki] = Some(b.to_vec());
+                        }
+                    }
+                }
+                GroupKeyExpr::CaseWhenZero {
+                    cond_cols,
+                    then_col,
+                    ..
+                } if pg_oids.get(*then_col).copied() == Some(1042) => {
+                    let all_zero = cond_cols.iter().all(|&cc| {
+                        decoded[cc]
+                            .as_ref()
+                            .unwrap()
+                            .get_i64(row)
+                            .is_some_and(|v| v == 0)
+                    });
+                    if all_zero {
+                        let raw = decoded[*then_col].as_ref().unwrap();
+                        if let Some(b) = raw.get_str_bytes(row) {
+                            if self.key_reps[ki]
+                                .as_ref()
+                                .is_none_or(|cur| b.len() > cur.len())
+                            {
+                                self.key_reps[ki] = Some(b.to_vec());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
     fn merge_from(&mut self, other: Self) {
         self.count_star += other.count_star;
+        if self.key_reps.len() < other.key_reps.len() {
+            self.key_reps.resize(other.key_reps.len(), None);
+        }
+        for (dst, src) in self.key_reps.iter_mut().zip(other.key_reps.into_iter()) {
+            if let Some(sb) = src {
+                if dst.as_ref().is_none_or(|cur| sb.len() > cur.len()) {
+                    *dst = Some(sb);
+                }
+            }
+        }
         for (dst, src) in self.slots.iter_mut().zip(other.slots.into_iter()) {
             match (dst, src) {
                 (AggSlot::Count(a), AggSlot::Count(b)) => *a += b,
@@ -185,13 +262,37 @@ impl GeneralAcc {
                 (AggSlot::MaxF64(a), AggSlot::MaxF64(Some(b))) => {
                     *a = Some(a.map_or(b, |c| pg_f64_max(c, b)));
                 }
-                (AggSlot::MinStr(a), AggSlot::MinStr(Some(b))) => {
-                    if a.as_ref().map_or(true, |c| &b < c) {
+                (AggSlot::MinStr(a, is_bp), AggSlot::MinStr(Some(b), _)) => {
+                    let bb = if *is_bp {
+                        trim_bpchar_bytes(&b)
+                    } else {
+                        b.as_slice()
+                    };
+                    if a.as_ref().map_or(true, |c| {
+                        let cb = if *is_bp {
+                            trim_bpchar_bytes(c)
+                        } else {
+                            c.as_slice()
+                        };
+                        bb < cb
+                    }) {
                         *a = Some(b);
                     }
                 }
-                (AggSlot::MaxStr(a), AggSlot::MaxStr(Some(b))) => {
-                    if a.as_ref().map_or(true, |c| &b > c) {
+                (AggSlot::MaxStr(a, is_bp), AggSlot::MaxStr(Some(b), _)) => {
+                    let bb = if *is_bp {
+                        trim_bpchar_bytes(&b)
+                    } else {
+                        b.as_slice()
+                    };
+                    if a.as_ref().map_or(true, |c| {
+                        let cb = if *is_bp {
+                            trim_bpchar_bytes(c)
+                        } else {
+                            c.as_slice()
+                        };
+                        bb > cb
+                    }) {
                         *a = Some(b);
                     }
                 }
@@ -213,7 +314,7 @@ impl GeneralAcc {
                         a.extend(b);
                     }
                 }
-                (AggSlot::DistinctUtf8(a), AggSlot::DistinctUtf8(b)) => {
+                (AggSlot::DistinctUtf8(a, _), AggSlot::DistinctUtf8(b, _)) => {
                     if a.len() < b.len() {
                         let mut big = b;
                         for x in a.drain() {
@@ -230,6 +331,18 @@ impl GeneralAcc {
             }
         }
     }
+}
+
+#[inline]
+fn validate_general_acc_overflow(acc: &GeneralAcc, aggs: &[AggItem]) -> Result<(), String> {
+    for (slot, agg) in acc.slots.iter().zip(aggs.iter()) {
+        if let (AggSlot::SumI128 { sum, count }, AggKind::SumCol { .. }) = (slot, &agg.kind) {
+            if *count > 0 && i64::try_from(*sum).is_err() {
+                return Err("SUM overflowed i64".to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Arena-backed open-addressing hash bucket (zero per-key heap allocations!).
@@ -519,6 +632,29 @@ fn encode_key_row(
     out: &mut Vec<u8>,
     rx_scratch: &mut Vec<u8>,
 ) -> Result<(), String> {
+    encode_key_row_typed(
+        group_keys,
+        col_types,
+        &[],
+        decoded,
+        regexes,
+        row,
+        out,
+        rx_scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_key_row_typed(
+    group_keys: &[GroupKeyExpr],
+    col_types: &[ColType],
+    pg_oids: &[u32],
+    decoded: &[Option<RawGranule<'_>>],
+    regexes: &[Option<CompiledRegexpReplace>],
+    row: usize,
+    out: &mut Vec<u8>,
+    rx_scratch: &mut Vec<u8>,
+) -> Result<(), String> {
     out.clear();
     for (ki, expr) in group_keys.iter().enumerate() {
         match expr {
@@ -531,7 +667,12 @@ fn encode_key_row(
                     out.push(1);
                     match col_types[*c] {
                         ColType::Utf8 => {
-                            let b = raw.get_str_bytes(row).unwrap();
+                            let raw_b = raw.get_str_bytes(row).unwrap();
+                            let b = if pg_oids.get(*c).copied() == Some(1042) {
+                                trim_bpchar_bytes(raw_b)
+                            } else {
+                                raw_b
+                            };
                             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
                             out.extend_from_slice(b);
                         }
@@ -586,7 +727,12 @@ fn encode_key_row(
                     out.push(0);
                 } else {
                     out.push(1);
-                    let b = raw.get_str_bytes(row).unwrap();
+                    let raw_b = raw.get_str_bytes(row).unwrap();
+                    let b = if pg_oids.get(*col).copied() == Some(1042) {
+                        trim_bpchar_bytes(raw_b)
+                    } else {
+                        raw_b
+                    };
                     let replaced = regexes[ki].as_ref().unwrap().apply(b, rx_scratch);
                     out.extend_from_slice(&(replaced.len() as u32).to_le_bytes());
                     out.extend_from_slice(replaced);
@@ -610,7 +756,12 @@ fn encode_key_row(
                         out.push(0);
                     } else {
                         out.push(1);
-                        let b = raw.get_str_bytes(row).unwrap();
+                        let raw_b = raw.get_str_bytes(row).unwrap();
+                        let b = if pg_oids.get(*then_col).copied() == Some(1042) {
+                            trim_bpchar_bytes(raw_b)
+                        } else {
+                            raw_b
+                        };
                         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
                         out.extend_from_slice(b);
                     }
@@ -748,6 +899,7 @@ fn update_general_acc(
     acc: &mut GeneralAcc,
     aggs: &[AggItem],
     col_types: &[ColType],
+    pg_oids: &[u32],
     decoded: &[Option<RawGranule<'_>>],
     row: usize,
 ) -> Result<(), String> {
@@ -791,7 +943,12 @@ fn update_general_acc(
             }
             (AggSlot::AvgLen { sum_bytes, count }, AggKind::AvgCharLength(col)) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
-                    *sum_bytes += crate::exec_v2::utf8_char_len(b) as u64;
+                    let tb = if pg_oids.get(*col).copied() == Some(1042) {
+                        trim_bpchar_bytes(b)
+                    } else {
+                        b
+                    };
+                    *sum_bytes += crate::exec_v2::utf8_char_len(tb) as u64;
                     *count += 1;
                 }
             }
@@ -815,16 +972,24 @@ fn update_general_acc(
                     *cur = Some(cur.map_or(v, |c| pg_f64_max(c, v)));
                 }
             }
-            (AggSlot::MinStr(cur), AggKind::MinCol(col)) => {
+            (AggSlot::MinStr(cur, is_bp), AggKind::MinCol(col)) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
-                    if cur.as_deref().map_or(true, |c| b < c) {
+                    let bb = if *is_bp { trim_bpchar_bytes(b) } else { b };
+                    if cur.as_deref().map_or(true, |c| {
+                        let cb = if *is_bp { trim_bpchar_bytes(c) } else { c };
+                        bb < cb
+                    }) {
                         *cur = Some(b.to_vec());
                     }
                 }
             }
-            (AggSlot::MaxStr(cur), AggKind::MaxCol(col)) => {
+            (AggSlot::MaxStr(cur, is_bp), AggKind::MaxCol(col)) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
-                    if cur.as_deref().map_or(true, |c| b > c) {
+                    let bb = if *is_bp { trim_bpchar_bytes(b) } else { b };
+                    if cur.as_deref().map_or(true, |c| {
+                        let cb = if *is_bp { trim_bpchar_bytes(c) } else { c };
+                        bb > cb
+                    }) {
                         *cur = Some(b.to_vec());
                     }
                 }
@@ -839,10 +1004,11 @@ fn update_general_acc(
                     set.insert(canonical_f64_bits(v));
                 }
             }
-            (AggSlot::DistinctUtf8(set), AggKind::CountDistinct(col)) => {
+            (AggSlot::DistinctUtf8(set, is_bp), AggKind::CountDistinct(col)) => {
                 if let Some(b) = decoded[*col].as_ref().unwrap().get_str_bytes(row) {
-                    if !set.contains(b) {
-                        set.insert(b.to_vec());
+                    let tb = if *is_bp { trim_bpchar_bytes(b) } else { b };
+                    if !set.contains(tb) {
+                        set.insert(tb.to_vec());
                     }
                 }
             }
@@ -914,13 +1080,13 @@ fn agg_slot_to_key_value(
         (AggSlot::MinF64(v), _) | (AggSlot::MaxF64(v), _) => {
             v.map_or(KeyValue::Null, KeyValue::F64)
         }
-        (AggSlot::MinStr(v), _) | (AggSlot::MaxStr(v), _) => match v {
+        (AggSlot::MinStr(v, _), _) | (AggSlot::MaxStr(v, _), _) => match v {
             None => KeyValue::Null,
             Some(b) => KeyValue::Utf8(unsafe { std::str::from_utf8_unchecked(b) }.to_string()),
         },
         (AggSlot::DistinctI64(s), _) => KeyValue::I64(s.len() as i64),
         (AggSlot::DistinctF64(s), _) => KeyValue::I64(s.len() as i64),
-        (AggSlot::DistinctUtf8(s), _) => KeyValue::I64(s.len() as i64),
+        (AggSlot::DistinctUtf8(s, _), _) => KeyValue::I64(s.len() as i64),
         _ => KeyValue::Null,
     })
 }
@@ -1108,9 +1274,17 @@ pub(crate) fn exec_group_by(
     }
     let needed_col_list: Vec<usize> = needed_cols.into_iter().collect();
     let num_schema_cols = col_types.len();
+    let pg_oids = desc.pg_oids_from_parts();
+    let has_bpchar_key = group_keys.iter().any(|gk| match gk {
+        GroupKeyExpr::Col(c) => desc.is_bpchar(*c),
+        GroupKeyExpr::CaseWhenZero { then_col, .. } => desc.is_bpchar(*then_col),
+        GroupKeyExpr::RegexpReplace { col, .. } => desc.is_bpchar(*col),
+        _ => false,
+    });
 
     let count_only = aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar));
-    let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, limit, offset);
+    let capped_limit = limit.map(|l| l.min(MAX_RESULT_ROWS + 1));
+    let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, capped_limit, offset);
     let chunks = build_pruned_chunks(&desc.parts, filter)?;
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
@@ -1249,6 +1423,7 @@ pub(crate) fn exec_group_by(
                     &needed_col_list,
                     num_schema_cols,
                     &col_types,
+                    &pg_oids,
                     outputs,
                     having,
                     topk_mode,
@@ -1258,6 +1433,7 @@ pub(crate) fn exec_group_by(
             }
         } else if let Some(avglen_plan) =
             super::group_by_fast::detect_i32_avg_len_count(group_keys, aggs, &col_types)
+                .filter(|p| !desc.is_bpchar(p.str_col))
         {
             match super::group_by_fast::run_i32_avg_len_count(
                 desc,
@@ -1282,6 +1458,7 @@ pub(crate) fn exec_group_by(
                     &needed_col_list,
                     num_schema_cols,
                     &col_types,
+                    &pg_oids,
                     outputs,
                     having,
                     topk_mode,
@@ -1301,6 +1478,7 @@ pub(crate) fn exec_group_by(
                 &needed_col_list,
                 num_schema_cols,
                 &col_types,
+                &pg_oids,
                 outputs,
                 having,
                 topk_mode,
@@ -1339,13 +1517,16 @@ pub(crate) fn exec_group_by(
                 &needed_col_list,
                 num_schema_cols,
                 &col_types,
+                &pg_oids,
                 outputs,
                 having,
                 topk_mode,
                 workers,
             )?
         }
-    } else if let Some((str_col, dist_col)) = detect_utf8_distinct_i64(group_keys, aggs, &col_types)
+    } else if let Some((str_col, dist_col)) = (!has_bpchar_key)
+        .then(|| detect_utf8_distinct_i64(group_keys, aggs, &col_types))
+        .flatten()
     {
         if having.is_none() {
             let distinct_top_k = if order_by.len() == 1
@@ -1354,7 +1535,7 @@ pub(crate) fn exec_group_by(
                     outputs[order_by[0].output_idx].item_ref,
                     GroupOutputRef::Agg(0)
                 ) {
-                limit.map(|l| l.saturating_add(offset))
+                capped_limit.map(|l| l.saturating_add(offset))
             } else {
                 None
             };
@@ -1380,6 +1561,8 @@ pub(crate) fn exec_group_by(
                 &needed_col_list,
                 num_schema_cols,
                 &col_types,
+                &pg_oids,
+                has_bpchar_key,
                 outputs,
                 having,
                 topk_mode,
@@ -1387,7 +1570,7 @@ pub(crate) fn exec_group_by(
                 &hasher_state,
             )?
         }
-    } else if count_only {
+    } else if count_only && !has_bpchar_key {
         if let Some(str_col) = detect_single_utf8_key(group_keys, &col_types) {
             if let BucketTopKMode::CountDescLimit(k) = topk_mode {
                 if k <= 1024 {
@@ -1510,7 +1693,10 @@ pub(crate) fn exec_group_by(
                 &hasher_state,
             )?
         }
-    } else if let Some(host_plan) = super::group_by_fast::detect_regexp_host_agg(group_keys, aggs) {
+    } else if let Some(host_plan) = (!has_bpchar_key)
+        .then(|| super::group_by_fast::detect_regexp_host_agg(group_keys, aggs))
+        .flatten()
+    {
         match super::group_by_fast::run_regexp_host_agg(
             desc,
             filter,
@@ -1533,6 +1719,8 @@ pub(crate) fn exec_group_by(
                 &needed_col_list,
                 num_schema_cols,
                 &col_types,
+                &pg_oids,
+                has_bpchar_key,
                 outputs,
                 having,
                 topk_mode,
@@ -1552,6 +1740,8 @@ pub(crate) fn exec_group_by(
             &needed_col_list,
             num_schema_cols,
             &col_types,
+            &pg_oids,
+            has_bpchar_key,
             outputs,
             having,
             topk_mode,
@@ -1561,19 +1751,34 @@ pub(crate) fn exec_group_by(
     };
 
     if !order_by.is_empty() {
-        final_rows.sort_unstable_by(|a, b| cmp_output_rows(a, b, order_by));
+        let output_is_bpchar: Vec<bool> = outputs
+            .iter()
+            .map(|o| match o.item_ref {
+                GroupOutputRef::Key(ki) => match &group_keys[ki] {
+                    GroupKeyExpr::Col(c) => desc.is_bpchar(*c),
+                    GroupKeyExpr::CaseWhenZero { then_col, .. } => desc.is_bpchar(*then_col),
+                    _ => false,
+                },
+                GroupOutputRef::Agg(ai) => match aggs[ai].kind {
+                    AggKind::MinCol(c) | AggKind::MaxCol(c) => desc.is_bpchar(c),
+                    _ => false,
+                },
+            })
+            .collect();
+        final_rows.sort_unstable_by(|a, b| cmp_output_rows(a, b, order_by, &output_is_bpchar));
     }
 
+    let avail = final_rows.len().saturating_sub(offset);
+    let out_len = match limit {
+        Some(l) => avail.min(l),
+        None => avail,
+    };
+    if out_len > MAX_RESULT_ROWS {
+        return Err("prototype output limit is 10000 rows; use aggregation or LIMIT".into());
+    }
     let sliced: Vec<Vec<KeyValue>> = match limit {
         Some(l) => final_rows.into_iter().skip(offset).take(l).collect(),
-        None => {
-            if final_rows.len().saturating_sub(offset) > MAX_RESULT_ROWS {
-                return Err(
-                    "prototype output limit is 10000 rows; use aggregation or LIMIT".into(),
-                );
-            }
-            final_rows.into_iter().skip(offset).collect()
-        }
+        None => final_rows.into_iter().skip(offset).collect(),
     };
 
     serialize_output_rows(&sliced, group_keys, aggs, outputs, &col_types)
@@ -1776,7 +1981,7 @@ fn run_utf8_count_only(
                     match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
                             let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
-                                BinaryHeap::with_capacity(k + 1);
+                                BinaryHeap::with_capacity(k.min(1024) + 1);
                             for (_, off, len, cnt) in merged.table {
                                 if !passes_having(having, cnt as u64) {
                                     continue;
@@ -2187,7 +2392,7 @@ fn run_utf8_distinct_i64(
                         distinct_counts[gid as usize] = distinct_cnt;
                     }
                     let mut top_heap: BinaryHeap<Reverse<(u64, u32)>> =
-                        BinaryHeap::with_capacity(top_k.unwrap_or(16) + 1);
+                        BinaryHeap::with_capacity(top_k.unwrap_or(16).min(1024) + 1);
                     for gid in 0..next_gid {
                         let distinct_cnt = distinct_counts[gid as usize];
                         if let Some(k) = top_k {
@@ -2613,7 +2818,12 @@ fn run_arena_count_unordered_limit(
     Ok(rows)
 }
 
-fn cmp_output_rows(a: &[KeyValue], b: &[KeyValue], order_by: &[GroupOrderSpec]) -> Ordering {
+fn cmp_output_rows(
+    a: &[KeyValue],
+    b: &[KeyValue],
+    order_by: &[GroupOrderSpec],
+    output_is_bpchar: &[bool],
+) -> Ordering {
     for spec in order_by {
         let ka = &a[spec.output_idx];
         let kb = &b[spec.output_idx];
@@ -2634,7 +2844,11 @@ fn cmp_output_rows(a: &[KeyValue], b: &[KeyValue], order_by: &[GroupOrderSpec]) 
                 }
             }
             _ => {
-                let base = ka.cmp_asc_nulls_last(kb);
+                let is_bp = output_is_bpchar
+                    .get(spec.output_idx)
+                    .copied()
+                    .unwrap_or(false);
+                let base = ka.cmp_asc_nulls_last_bpchar(kb, is_bp);
                 if spec.descending {
                     base.reverse()
                 } else {
@@ -3098,7 +3312,7 @@ fn run_i64_count_only(
                     match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
                             let mut heap: BinaryHeap<Reverse<(u64, i64)>> =
-                                BinaryHeap::with_capacity(k + 1);
+                                BinaryHeap::with_capacity(k.min(1024) + 1);
                             for (key, cnt) in merged {
                                 if !passes_having(having, cnt) {
                                     continue;
@@ -3210,6 +3424,7 @@ fn run_i64_general(
     needed_cols: &[usize],
     num_schema_cols: usize,
     col_types: &[ColType],
+    pg_oids: &[u32],
     outputs: &[GroupOutputItem],
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
@@ -3289,14 +3504,16 @@ fn run_i64_general(
                                 if !add_consts.is_empty() {
                                     validate_col_add_const(v, &add_consts)?;
                                 }
-                                let acc = buckets[hash_i64_bucket(v)]
-                                    .entry(v)
-                                    .or_insert_with(|| GeneralAcc::new_typed(aggs, col_types));
-                                update_general_acc(acc, aggs, col_types, &decoded, r)?;
+                                let acc =
+                                    buckets[hash_i64_bucket(v)].entry(v).or_insert_with(|| {
+                                        GeneralAcc::new_typed(aggs, col_types, pg_oids, 0)
+                                    });
+                                update_general_acc(acc, aggs, col_types, pg_oids, &decoded, r)?;
                             } else {
-                                let acc = null_acc
-                                    .get_or_insert_with(|| GeneralAcc::new_typed(aggs, col_types));
-                                update_general_acc(acc, aggs, col_types, &decoded, r)?;
+                                let acc = null_acc.get_or_insert_with(|| {
+                                    GeneralAcc::new_typed(aggs, col_types, pg_oids, 0)
+                                });
+                                update_general_acc(acc, aggs, col_types, pg_oids, &decoded, r)?;
                             }
                             Ok(())
                         };
@@ -3395,6 +3612,9 @@ fn run_i64_general(
                                 .filter(|(_, a)| passes_having(having, a.count_star))
                                 .collect();
                             if v.len() > k {
+                                for (_, acc) in &v {
+                                    validate_general_acc_overflow(acc, aggs)?;
+                                }
                                 v.select_nth_unstable_by(k, |a, b| {
                                     b.1.count_star.cmp(&a.1.count_star)
                                 });
@@ -3588,7 +3808,7 @@ fn run_u128_count_only(
                     let winners: Vec<((u128, u8), u64)> = match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
                             let mut heap: BinaryHeap<Reverse<(u64, u128, u8)>> =
-                                BinaryHeap::with_capacity(k + 1);
+                                BinaryHeap::with_capacity(k.min(1024) + 1);
                             for ((packed, nulls), cnt) in merged {
                                 if !passes_having(having, cnt) {
                                     continue;
@@ -3862,7 +4082,7 @@ fn run_u128_inline_num(
                     let winners: Vec<((u128, u8), InlineNumAcc)> = match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
                             let mut top: Vec<((u128, u8), InlineNumAcc)> =
-                                Vec::with_capacity(k + 1);
+                                Vec::with_capacity(k.min(1024) + 1);
                             let mut min_cnt = 0u32;
                             for (key, acc) in merged {
                                 if !passes_having(having, acc.count as u64) {
@@ -4080,7 +4300,8 @@ fn run_u128_inline_num_not_null(
                     }
                     let winners: Vec<(u128, InlineNumAcc)> = match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
-                            let mut top: Vec<(u128, InlineNumAcc)> = Vec::with_capacity(k + 1);
+                            let mut top: Vec<(u128, InlineNumAcc)> =
+                                Vec::with_capacity(k.min(1024) + 1);
                             let mut min_cnt = 0u32;
                             for (key, acc) in merged {
                                 if !passes_having(having, acc.count as u64) {
@@ -4179,6 +4400,7 @@ fn run_u128_general(
     needed_cols: &[usize],
     num_schema_cols: usize,
     col_types: &[ColType],
+    pg_oids: &[u32],
     outputs: &[GroupOutputItem],
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
@@ -4255,8 +4477,10 @@ fn run_u128_general(
                                     | (v1.unwrap_or(0) as u64 as u128);
                                 let acc = buckets[hash_u128_bucket(packed)]
                                     .entry((packed, nulls))
-                                    .or_insert_with(|| GeneralAcc::new_typed(aggs, col_types));
-                                update_general_acc(acc, aggs, col_types, &decoded, r)
+                                    .or_insert_with(|| {
+                                        GeneralAcc::new_typed(aggs, col_types, pg_oids, 0)
+                                    });
+                                update_general_acc(acc, aggs, col_types, pg_oids, &decoded, r)
                             };
                             match &sel {
                                 Selection::All => {
@@ -4342,6 +4566,9 @@ fn run_u128_general(
                                 .filter(|(_, a)| passes_having(having, a.count_star))
                                 .collect();
                             if v.len() > k {
+                                for (_, acc) in &v {
+                                    validate_general_acc_overflow(acc, aggs)?;
+                                }
                                 v.select_nth_unstable_by(k, |a, b| {
                                     b.1.count_star.cmp(&a.1.count_star)
                                 });
@@ -4561,7 +4788,7 @@ fn run_arena_count_only(
                     match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
                             let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
-                                BinaryHeap::with_capacity(k + 1);
+                                BinaryHeap::with_capacity(k.min(1024) + 1);
                             for (_, off, len, cnt) in merged.table {
                                 if !passes_having(having, cnt as u64) {
                                     continue;
@@ -4654,12 +4881,15 @@ fn run_arena_general(
     needed_cols: &[usize],
     num_schema_cols: usize,
     col_types: &[ColType],
+    pg_oids: &[u32],
+    has_bpchar_key: bool,
     outputs: &[GroupOutputItem],
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
+    let num_key_reps = if has_bpchar_key { group_keys.len() } else { 0 };
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -4723,9 +4953,10 @@ fn run_arena_general(
                                 num_schema_cols,
                             )?;
                             let mut step = |r: usize| -> Result<(), String> {
-                                encode_key_row(
+                                encode_key_row_typed(
                                     group_keys,
                                     col_types,
+                                    pg_oids,
                                     &decoded,
                                     regexes,
                                     r,
@@ -4735,9 +4966,12 @@ fn run_arena_general(
                                 let h = hs.hash_one(key_buf.as_slice());
                                 let b = (h >> 56) as usize;
                                 let acc = buckets[b].get_or_insert_with(h, &key_buf, || {
-                                    GeneralAcc::new_typed(aggs, col_types)
+                                    GeneralAcc::new_typed(aggs, col_types, pg_oids, num_key_reps)
                                 });
-                                update_general_acc(acc, aggs, col_types, &decoded, r)
+                                if num_key_reps > 0 {
+                                    acc.capture_key_reps(group_keys, pg_oids, &decoded, r);
+                                }
+                                update_general_acc(acc, aggs, col_types, pg_oids, &decoded, r)
                             };
                             match &sel {
                                 Selection::All => {
@@ -4807,7 +5041,7 @@ fn run_arena_general(
                         for (h, off, len, acc) in ab.table {
                             let key = &ab.arena[off as usize..(off + len) as usize];
                             let dst = merged.get_or_insert_with(h, key, || {
-                                GeneralAcc::new_typed(aggs, col_types)
+                                GeneralAcc::new_typed(aggs, col_types, pg_oids, num_key_reps)
                             });
                             dst.merge_from(acc);
                         }
@@ -4821,6 +5055,9 @@ fn run_arena_general(
                                 .map(|(_, o, l, a)| (o, l, a))
                                 .collect();
                             if v.len() > k {
+                                for (_, _, acc) in &v {
+                                    validate_general_acc_overflow(acc, aggs)?;
+                                }
                                 v.select_nth_unstable_by(k, |a, b| {
                                     b.2.count_star.cmp(&a.2.count_star)
                                 });
@@ -4864,7 +5101,15 @@ fn build_general_output_row(
     outputs
         .iter()
         .map(|o| match o.item_ref {
-            GroupOutputRef::Key(ki) => Ok(key_vals[ki].clone()),
+            GroupOutputRef::Key(ki) => {
+                if let Some(Some(rep)) = acc.key_reps.get(ki) {
+                    Ok(KeyValue::Utf8(
+                        unsafe { std::str::from_utf8_unchecked(rep) }.to_string(),
+                    ))
+                } else {
+                    Ok(key_vals[ki].clone())
+                }
+            }
             GroupOutputRef::Agg(ai) => agg_slot_to_key_value(&acc.slots[ai], &aggs[ai], col_types),
         })
         .collect()
@@ -5182,7 +5427,7 @@ mod tests {
             assert_eq!(rows[1]["c"], 1);
             assert_eq!(rows[2]["txt"], "only_null");
             assert_eq!(rows[2]["c"], 0);
-            assert!(rows[3].get("txt").is_none());
+            assert_eq!(rows[3].get("txt"), Some(&serde_json::Value::Null));
             assert_eq!(rows[3]["c"], 0);
 
             // Fused non-empty fast path: WHERE txt <> ''

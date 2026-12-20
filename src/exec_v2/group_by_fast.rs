@@ -377,7 +377,7 @@ fn run_u128_radix_inline_num_16(
                     let winners: Vec<((i64, i32), InlineNumAcc)> = match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
                             let mut heap: BinaryHeap<Reverse<(u64, i64, i32)>> =
-                                BinaryHeap::with_capacity(k + 1);
+                                BinaryHeap::with_capacity(k.min(1024) + 1);
                             for (&(k0, k1), acc) in &map {
                                 let cnt = acc.count as u64;
                                 if !passes_having(having, cnt) {
@@ -645,7 +645,8 @@ pub(super) fn run_u128_radix_inline_num(
 
                     let winners: Vec<(u128, InlineNumAcc)> = match topk_mode {
                         BucketTopKMode::CountDescLimit(k) => {
-                            let mut top: Vec<(u128, InlineNumAcc)> = Vec::with_capacity(k + 1);
+                            let mut top: Vec<(u128, InlineNumAcc)> =
+                                Vec::with_capacity(k.min(1024) + 1);
                             let mut min_cnt = 0u32;
                             for (key, acc) in map {
                                 if !passes_having(having, acc.count as u64) {
@@ -1173,7 +1174,7 @@ fn run_i64_plus_str_count(
                         match topk_mode {
                             BucketTopKMode::CountDescLimit(k) => {
                                 let mut heap: BinaryHeap<Reverse<(u32, i64)>> =
-                                    BinaryHeap::with_capacity(k + 1);
+                                    BinaryHeap::with_capacity(k.min(1024) + 1);
                                 for (v0, cnt) in merged {
                                     if !passes_having(having, cnt as u64) {
                                         continue;
@@ -1223,7 +1224,7 @@ fn run_i64_plus_str_count(
                         match topk_mode {
                             BucketTopKMode::CountDescLimit(k) => {
                                 let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
-                                    BinaryHeap::with_capacity(k + 1);
+                                    BinaryHeap::with_capacity(k.min(1024) + 1);
                                 for (_, off, len, cnt) in &merged.table {
                                     if !passes_having(having, *cnt as u64) {
                                         continue;
@@ -1614,7 +1615,7 @@ fn run_i64_i32_plus_str_count(
                         match topk_mode {
                             BucketTopKMode::CountDescLimit(k) => {
                                 let mut heap: BinaryHeap<Reverse<(u32, i64, i32)>> =
-                                    BinaryHeap::with_capacity(k + 1);
+                                    BinaryHeap::with_capacity(k.min(1024) + 1);
                                 for ((k0, k1), cnt) in merged {
                                     if !passes_having(having, cnt as u64) {
                                         continue;
@@ -1664,7 +1665,7 @@ fn run_i64_i32_plus_str_count(
                         match topk_mode {
                             BucketTopKMode::CountDescLimit(k) => {
                                 let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
-                                    BinaryHeap::with_capacity(k + 1);
+                                    BinaryHeap::with_capacity(k.min(1024) + 1);
                                 for (_, off, len, cnt) in &merged.table {
                                     if !passes_having(having, *cnt as u64) {
                                         continue;
@@ -2036,7 +2037,7 @@ pub(super) fn run_int_plus_str_count(
                         match topk_mode {
                             BucketTopKMode::CountDescLimit(k) => {
                                 let mut heap: BinaryHeap<Reverse<(u32, u128)>> =
-                                    BinaryHeap::with_capacity(k + 1);
+                                    BinaryHeap::with_capacity(k.min(1024) + 1);
                                 for (packed, cnt) in merged {
                                     if !passes_having(having, cnt as u64) {
                                         continue;
@@ -2088,7 +2089,7 @@ pub(super) fn run_int_plus_str_count(
                         match topk_mode {
                             BucketTopKMode::CountDescLimit(k) => {
                                 let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> =
-                                    BinaryHeap::with_capacity(k + 1);
+                                    BinaryHeap::with_capacity(k.min(1024) + 1);
                                 for (_, off, len, cnt) in merged.table {
                                     if !passes_having(having, cnt as u64) {
                                         continue;
@@ -2689,7 +2690,7 @@ pub(super) fn run_utf8_count_topk_radix(
             let nb_ref = &next_b;
             {
                 let mut local_top: BinaryHeap<Reverse<(u64, u64)>> =
-                    BinaryHeap::with_capacity(k + 1);
+                    BinaryHeap::with_capacity(k.min(1024) + 1);
                 loop {
                     let b = nb_ref.fetch_add(1, AtomOrd::Relaxed);
                     if b >= NUM_BUCKETS {
@@ -2733,7 +2734,8 @@ pub(super) fn run_utf8_count_topk_radix(
 
     // Global top-K merge (keep a small margin k + 4 for deterministic tie-breaking).
     let keep = k.saturating_add(4);
-    let mut global_top: BinaryHeap<Reverse<(u64, u64)>> = BinaryHeap::with_capacity(keep + 1);
+    let mut global_top: BinaryHeap<Reverse<(u64, u64)>> =
+        BinaryHeap::with_capacity(keep.min(1024) + 1);
     for bw in bucket_winners {
         for (cnt, row_ref) in bw {
             if global_top.len() < keep {
@@ -3382,7 +3384,7 @@ pub(super) fn run_i64_count_topk_radix(
                         }
                     }
                     let mut heap: BinaryHeap<Reverse<(u64, i64)>> =
-                        BinaryHeap::with_capacity(k + 1);
+                        BinaryHeap::with_capacity(k.min(1024) + 1);
                     for (key, cnt32) in map {
                         let cnt = cnt32 as u64;
                         if !passes_having(having, cnt) {

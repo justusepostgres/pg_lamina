@@ -15,7 +15,9 @@ use ahash::AHashMap;
 use crate::format_v2::{
     col_bf_name, col_bin_name, col_dict_name, col_lbin_name, col_lmrk_name, col_mm_name,
     col_mrk_name, compress_block,
-    index::{pg_f64_max, pg_f64_min, FixedZoneMap, PrimaryKeyIndex, StringZoneMap},
+    index::{
+        pg_f64_max, pg_f64_min, trim_bpchar_bytes, FixedZoneMap, PrimaryKeyIndex, StringZoneMap,
+    },
     ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, BLOOM_BYTES_PER_GRANULE,
     FORMAT_VERSION, GRANULE_ROWS, TARGET_BLOCK_BYTES,
 };
@@ -540,6 +542,20 @@ pub(crate) fn write_utf8_column<'a>(
     get: impl Fn(usize) -> Option<&'a str>,
     codec: CompressionCodec,
 ) -> Result<WrittenColumn, String> {
+    write_utf8_column_typed(dir, col_idx, row_count, get, codec, false)
+}
+
+/// Write a UTF-8 string column with optional `bpchar` (`char(N)`) zone-map trimming.
+/// Stored `.bin`/`.dict`/`.bf` bytes preserve trailing padding verbatim while `.mm`
+/// zone maps store trimmed bounds so blank-insensitive predicates never false-prune.
+pub(crate) fn write_utf8_column_typed<'a>(
+    dir: &Path,
+    col_idx: usize,
+    row_count: usize,
+    get: impl Fn(usize) -> Option<&'a str>,
+    codec: CompressionCodec,
+    is_bpchar: bool,
+) -> Result<WrittenColumn, String> {
     // Quick dictionary eligibility check on up to all rows (bails out as soon as NDV > 65,535).
     const MAX_DICT: usize = 65_535;
     let mut dict_map: AHashMap<&'a str, u16> = AHashMap::new();
@@ -633,17 +649,18 @@ pub(crate) fn write_utf8_column<'a>(
                     Some(s) => {
                         valid_buf.push(true);
                         let b = s.as_bytes();
-                        if b.is_empty() {
+                        let zm_b = if is_bpchar { trim_bpchar_bytes(b) } else { b };
+                        if zm_b.is_empty() {
                             has_empty = true;
                         } else {
                             min_ne = Some(match min_ne {
-                                Some(cur) if cur <= b => cur,
-                                _ => b,
+                                Some(cur) if cur <= zm_b => cur,
+                                _ => zm_b,
                             });
                         }
                         max_s = Some(match max_s {
-                            Some(cur) if cur >= b => cur,
-                            _ => b,
+                            Some(cur) if cur >= zm_b => cur,
+                            _ => zm_b,
                         });
                     }
                     None => {
@@ -740,23 +757,26 @@ pub(crate) fn write_utf8_column<'a>(
                 Some(s) => {
                     valid_buf.push(true);
                     let b = s.as_bytes();
-                    if b.is_empty() {
-                        has_empty = true;
-                    } else {
+                    let zm_b = if is_bpchar { trim_bpchar_bytes(b) } else { b };
+                    if !b.is_empty() {
                         if b.len() > max_str_len {
                             max_str_len = b.len();
                         }
                         if emit_len_subcol {
                             crate::format_v2::index::trigram_bloom_insert(&mut bf_granule, b);
                         }
+                    }
+                    if zm_b.is_empty() {
+                        has_empty = true;
+                    } else {
                         min_ne = Some(match min_ne {
-                            Some(cur) if cur <= b => cur,
-                            _ => b,
+                            Some(cur) if cur <= zm_b => cur,
+                            _ => zm_b,
                         });
                     }
                     max_s = Some(match max_s {
-                        Some(cur) if cur >= b => cur,
-                        _ => b,
+                        Some(cur) if cur >= zm_b => cur,
+                        _ => zm_b,
                     });
                     bytes_buf.extend_from_slice(b);
                     offsets_buf.push(bytes_buf.len() as u32);
@@ -932,19 +952,36 @@ pub(crate) fn finalize_part_dir(
     Ok(total_bytes)
 }
 
+#[inline]
+fn is_transient_rmdir_race(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+    )
+}
+
 /// Atomically publish a staged part directory `tmp_dir` to `final_dir` and fsync the parent.
 pub(crate) fn publish_part_dir(tmp_dir: &Path, final_dir: &Path) -> Result<(), String> {
-    if let Some(parent) = final_dir.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create parent dir {}: {e}", parent.display()))?;
+    for attempt in 0..4 {
+        if let Some(parent) = final_dir.parent() {
+            match fs::create_dir_all(parent) {
+                Ok(()) => {}
+                Err(e) if attempt < 3 && is_transient_rmdir_race(&e) => continue,
+                Err(e) => return Err(format!("create parent dir {}: {e}", parent.display())),
+            }
+        }
+        match fs::rename(tmp_dir, final_dir) {
+            Ok(()) => break,
+            Err(e) if attempt < 3 && is_transient_rmdir_race(&e) && tmp_dir.exists() => continue,
+            Err(e) => {
+                return Err(format!(
+                    "rename part dir {} -> {}: {e}",
+                    tmp_dir.display(),
+                    final_dir.display()
+                ));
+            }
+        }
     }
-    fs::rename(tmp_dir, final_dir).map_err(|e| {
-        format!(
-            "rename part dir {} -> {}: {e}",
-            tmp_dir.display(),
-            final_dir.display()
-        )
-    })?;
     if let Some(parent) = final_dir.parent() {
         fsync_dir(parent)?;
     }

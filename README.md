@@ -149,13 +149,13 @@ INSERT INTO public.events_batch VALUES (5, 'south', 50.0, '2026-01-04 12:00:00')
 -- Append batch as a new columnar part, then drop staging table
 SELECT lamina.append_table('public.events_batch', 'events', 'drop');
 
--- Rebuild linked heap table into clean sorted part(s)
+-- Merge/compact committed parts (preserving append_table and Parquet rows) into clean part(s)
 SELECT lamina.compact_table('events');
 ```
 
 ### 3. Query and profile
 
-Analytical tables live in the `lamina` catalog (not as PostgreSQL relations). Run DataFusion SQL through `lamina.query`, which returns `SETOF jsonb`:
+Analytical tables live in the `lamina` catalog (not as PostgreSQL relations). Run single read-only analytical `SELECT` queries through `lamina.query`, which returns `SETOF jsonb` (capped at 10,000 rows per call):
 
 ```sql
 SELECT * FROM lamina.query($$
@@ -166,16 +166,13 @@ SELECT * FROM lamina.query($$
 $$);
 ```
 
-Inspect catalog metadata, query plans, and execution/cache telemetry:
+Inspect catalog metadata and execution telemetry (`execution_mode` reports `"bgworker"` or `"in_process"`):
 
 ```sql
 -- List converted tables
 SELECT name, row_count, created_at FROM lamina.tables ORDER BY name;
 
--- Inspect the DataFusion execution plan
-SELECT * FROM lamina.query('EXPLAIN SELECT region, SUM(amount) FROM events GROUP BY region');
-
--- Profile timing, strategy selection, and cache usage
+-- Profile timing, execution_mode ('bgworker' or 'in_process'), and output rows
 SELECT lamina.profile_query('SELECT region, COUNT(*) FROM events GROUP BY region');
 ```
 
@@ -284,110 +281,41 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 
 ## Configuration & Tuning
 
-All settings are standard PostgreSQL session/transaction GUCs under the `lamina.*` prefix. Conversion settings are persisted on `lamina.tables` and reused automatically by `append_table`, `flush_table`, and `compact_table` (never rewriting existing segments until compacted); query and ingestion settings take effect immediately in the current session.
+`pg_lamina` v0.4.0 exposes four standard PostgreSQL GUC parameters under the `lamina.*` prefix:
 
-### Automatic Reconciliation
+| Setting | Default | Context | Description |
+| --- | --- | --- | --- |
+| `lamina.reconcile_interval_ms` | `1000` | `SIGHUP` | Background auto-reconcile polling interval in milliseconds (`0`–`3600000`). Requires `shared_preload_libraries = 'pg_lamina'`. Set `0` to pause background reconciliation (reload via `pg_reload_conf()`). |
+| `lamina.storage_compression` | `zstd` | `USERSET` | Compression codec for newly written Format v2 parts: `zstd` (compact storage) or `lz4` (fast decode). |
+| `lamina.storage_format` | `auto` | `USERSET` | Storage format for new tables (`auto` or `v2`; Format `v1` was removed in 0.4.0 and is rejected). |
+| `lamina.query_workers` | `0` | `USERSET` | Worker threads per analytical query (`0`–`256`; `0` auto-detects available CPU cores up to `32`). |
 
-| Setting | Default | Description |
-| --- | --- | --- |
-| `lamina.reconcile_interval_ms` | `1000` | Background auto-reconcile polling interval in milliseconds (`0`–`3600000`, `SIGHUP`). Requires `shared_preload_libraries = 'pg_lamina'`. Set `0` to disable background reconciliation and reconcile manually via `lamina.reconcile_table(...)` or `lamina.reconcile_all()`. |
-
-### Conversion: Storage & Encodings
-
-| Setting | Default | Description |
-| --- | --- | --- |
-| `lamina.storage_compression` | `zstd` | Segment compression codec: `zstd` (space) or `lz4` (decode speed). |
-| `lamina.column_compression` | `{}` | JSON map overriding codec per column, e.g. `'{"region":"lz4"}'`. |
-| `lamina.row_group_rows` | `131072` | Rows per Parquet row group (`1024`–`131072`). |
-| `lamina.dictionary_limit_kb` | `1024` | Default Parquet dictionary page size limit in KiB (`64`–`16384`). |
-| `lamina.column_dictionary_limit_kb` | `{}` | JSON map overriding dictionary limit in KiB per column. |
-| `lamina.integer_encodings` | `{}` | JSON map setting `plain` or `delta` encoding for signed integer columns. |
-| `lamina.bloom_columns` | *(unset)* | JSON array of columns with per-row-group Parquet Bloom filters for equality/`IN` lookups. |
-| `lamina.byte_length_columns` | *(unset)* | JSON map materializing UTF-8 byte lengths (e.g. `'{"url":"url_bytes"}'`) to accelerate `octet_length` and empty-string predicates. |
-| `lamina.regexp_replace_columns` | *(unset)* | JSON map deriving text columns during conversion via PostgreSQL `regexp_replace`, e.g. `'{"host":["referer","^https?://([^/]+)/.*$","\\1"]}'`. |
-
-### Conversion: Certified Segment Summaries
-
-Optional summaries are stored inside each WAL-logged Parquet segment. At query time, `pg_lamina` verifies exactness across all visible segments and automatically falls back to an ordinary scan whenever a filter, tie, or missing summary makes the bound inconclusive.
-
-| Setting | Default | Accelerates |
-| --- | --- | --- |
-| `lamina.distinct_column` | *(unset)* | Exact `COUNT(DISTINCT col)` on a text or signed integer column. *(Leading sort keys in `convert_table_sorted` are summarized automatically.)* |
-| `lamina.frequency_column` | *(unset)* | Exact top-K counts, top-K by distinct users, and lexical `ORDER BY col LIMIT N` on a text column. |
-| `lamina.frequency_distinct_column` | *(unset)* | Stores exact `bigint` distinct-ID sets for frequent values of `lamina.frequency_column`. |
-| `lamina.integer_frequency_column` / `lamina.integer_frequency_columns` | *(unset)* | Exact top-K counts, scalar filtered counts, and `COUNT`/`SUM`/`AVG` on up to 8 signed integer columns (JSON array for plural form). |
-| `lamina.ordered_prefix_columns` | *(unset)* | JSON `[timestamp_col, text_col]` pair for ascending chronological top-K without changing primary sort order. |
-| `lamina.grouped_byte_lengths` | *(unset)* | JSON `[int_key, text_col]` pair for grouped nonempty `octet_length` sums/averages. |
-| `lamina.frequent_text_lengths` | *(unset)* | JSON `[text_key, text_col]` pair for `HAVING count(*) > N` grouped length and `MIN` reports. |
-| `lamina.grouped_distinct_pairs` | *(unset)* | JSON `[int_key, bigint_val]` pair for grouped `COUNT(DISTINCT val)`. |
-
-**Example: Sorted conversion with Bloom filters and certified summaries**
+**Example: Session and reloadable configuration**
 
 ```sql
+-- Reload background reconciler interval without restarting PostgreSQL
+ALTER SYSTEM SET lamina.reconcile_interval_ms = 250;
+SELECT pg_reload_conf();
+
+-- Per-transaction or per-session storage codec and query parallelism
 BEGIN;
-SET LOCAL lamina.storage_compression = 'zstd';
-SET LOCAL lamina.bloom_columns = '["userid"]';
-SET LOCAL lamina.frequency_column = 'searchphrase';
-SET LOCAL lamina.integer_frequency_columns = '["userid","clientip"]';
-SET LOCAL lamina.grouped_distinct_pairs = '["regionid","userid"]';
-
-SELECT lamina.convert_table_sorted(
-    'public.page_views',
-    'views',
-    ARRAY['searchphrase', 'mobilephonemodel']
-);
+SET LOCAL lamina.storage_compression = 'lz4';
+SELECT lamina.convert_table('public.events_source', 'events_lz4');
 COMMIT;
-```
 
-### Query Execution & Caching
-
-| Setting | Default | Description |
-| --- | --- | --- |
-| `lamina.memory_limit_mb` | `256` | Tracked DataFusion execution memory pool per query in MiB (`1`–`65536`). |
-| `lamina.query_workers` | `4` | Worker threads and target partitions per analytical query (`1`–`256`). |
-| `lamina.batch_size` | `32768` | Arrow record batch size in rows (`1024`–`131072`). |
-| `lamina.fair_spill_pool` | `off` | Share execution memory fairly across spillable operators. |
-| `lamina.metadata_cache` / `lamina.metadata_cache_mb` | `on` / `32` | Per-backend decoded Parquet metadata cache (auto-invalidated on catalog changes). |
-| `lamina.statistics_cache_mb` | `8` | Per-backend file statistics cache in MiB. |
-| `lamina.plan_cache` | `on` | Reuse optimized logical plans for an unchanged visible catalog. |
-| `lamina.physical_plan_cache` / `lamina.physical_plan_cache_entries` | `off` / `1` | Reuse serialized physical plans (1–64 entries sharing a 64 MiB per-backend budget). |
-| `lamina.condition_cache` | `off` | Negative filter cache skipping file ranges proven empty for a predicate. |
-| `lamina.row_selection_cache` / `lamina.row_selection_cache_mb` | `off` / `32` | Retain completed predicate row-position selections per backend. |
-| `lamina.decoded_selection_cache` / `lamina.decoded_selection_cache_mb` | `off` / `64` | Cache compact decoded batches for repeated sparse selections (requires `row_selection_cache`). |
-| `lamina.encoded_counts` / `lamina.direct_statistics` | `off` / `off` | Compute supported integer `COUNT`/`SUM`/`MIN`/`MAX` directly from encoded pages and exact Parquet footers. |
-| `lamina.integer_prepass` / `lamina.integer_prepass_cache` | `off` / `off` | Exact integer-key admission and row-group-minima pruning for grouped top-K queries. |
-| `lamina.dictionary_filter` | `off` | Evaluate supported string filters directly on file-local dictionary codes. |
-| `lamina.grouped_distinct_lists` | `off` | Specialized in-memory grouped `COUNT(DISTINCT bigint)` operator on existing tables. |
-| `lamina.late_materialization` / `lamina.timestamp_window` | `off` / `off` | Two-pass late row fetching for selective wide `LIMIT` and chronological top-K queries. |
-| `lamina.profile_execution` | `off` | Include detailed physical operator metrics in `lamina.profile_query`. |
-
-Toggle summary paths with `lamina.sealed_distinct`, `lamina.frequency_summary`, `lamina.ordered_prefix`, `lamina.use_grouped_byte_lengths`, `lamina.use_grouped_distinct_pairs`, and `lamina.use_file_ordering` (all `on` by default) to compare against ordinary scans on the same table.
-
-**Example: Session tuning for an analytical workload (~2 GiB total budget)**
-
-```sql
-SET lamina.memory_limit_mb = 1536;
 SET lamina.query_workers = 4;
-SET lamina.physical_plan_cache = on;
-SET lamina.physical_plan_cache_entries = 16;
-SET lamina.condition_cache = on;
-SET lamina.row_selection_cache = on;
-SET lamina.row_selection_cache_mb = 128;
-SET lamina.decoded_selection_cache = on;
-SET lamina.decoded_selection_cache_mb = 256;
-SET lamina.encoded_counts = on;
-SET lamina.direct_statistics = on;
 ```
 
 ---
 
 ## Supported Types & Limitations
 
-- **Supported PostgreSQL types:** `boolean`, `smallint`, `integer`, `bigint`, `double precision`, `text`, `varchar`, `char`, `date`, and `timestamp without time zone`.
-- **Unsupported types:** `numeric`, `timestamptz`, arrays, domains, and infinite dates/timestamps (cast or transform prior to conversion).
+- **Supported PostgreSQL scalar types (10):** `boolean`, `smallint`, `integer`, `bigint`, `double precision`, `text`, `varchar`, `char(N)` (`bpchar`), `date`, and `timestamp without time zone`.
+- **Unsupported types:** `numeric`, `timestamptz`, `bytea`, arrays (e.g. `text[]`), `jsonb`, domains, and infinite dates/timestamps (cast or transform prior to conversion).
+- **OTLP scope:** Relational and Parquet-ingested OTLP telemetry tables using the 10 supported scalar types work natively; embedded OTLP gRPC/HTTP listeners (`4317`/`4318`) and OTLP-specific catalog tables/functions are out of scope.
 - **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, preserves the source heap table on commit with statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`), and does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog.
-- **Eventually consistent heap sync:** `INSERT`/`COPY` rows are flushed incrementally into new columnar parts; `UPDATE`, `DELETE`, and `TRUNCATE` trigger an atomic part rebuild on the next background reconciliation tick (or immediately via `lamina.reconcile_table`). Deleting a row from `lamina.tables` automatically drops the source triggers, delta table, and part files on commit.
-- **Query interface:** SQL inside `lamina.query` follows DataFusion SQL semantics, is read-only, returns at most 10,000 rows per call (use aggregation or `LIMIT`), and currently requires a PostgreSQL superuser.
+- **Eventually consistent heap sync:** `INSERT`/`COPY` rows are buffered in `lamina._delta_<id>` and flushed incrementally into new columnar parts; `UPDATE`, `DELETE`, and `TRUNCATE` trigger an atomic part rebuild on the next background reconciliation tick (or immediately via `lamina.reconcile_table`). Dropping the linked source heap table detaches `source_relid` and cleans up `_delta_<id>` while keeping committed parts queryable. Deleting a row from `lamina.tables` automatically drops source triggers, `_delta_<id>`, and part files on commit.
+- **Query interface & SQL limits:** `lamina.query` and `lamina.profile_query` accept only a single read-only `SELECT` statement over a single `lamina` table, return at most `10,000` rows per call (even with explicit `LIMIT`), and require a PostgreSQL superuser. Supported aggregates are `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM` (raising an error on `bigint` overflow), `AVG`, `MIN`, and `MAX`. Arithmetic expressions of the form `col + const` / `col - const` on `smallint` and `integer` columns widen to 64-bit `bigint` (`i64`) rather than overflowing 16-bit `smallint` or 32-bit `int4` (whereas `bigint` arithmetic raises `"integer out of range"` on `i64` overflow). Unsupported constructs (`JOIN`, CTE `WITH`, subqueries, `UNION`, `DISTINCT`, window functions, `ROLLUP`/`CUBE`/`GROUPING SETS`, ordered-set aggregates such as `percentile_cont(...) WITHIN GROUP`, `ILIKE`, `~`, `EXPLAIN`, and `LIKE` `_`/`ESCAPE`) fail with explicit errors.
 
 ---
 
@@ -395,17 +323,17 @@ SET lamina.direct_statistics = on;
 
 ### Extension upgrades
 
-To upgrade an existing `0.1.0` or `0.2.0` installation after installing the new library and SQL files:
+To upgrade an existing `0.3.1` installation after installing the new library and SQL files:
 
 ```sql
-ALTER EXTENSION pg_lamina UPDATE TO '0.3.0';
+ALTER EXTENSION pg_lamina UPDATE TO '0.4.0';
 ```
 
-Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Existing converted segments remain readable without rewriting, and `append_table`, `compact_table`, and `attach_staging_table` work on upgraded tables.
+Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Legacy `0.3.x` CSV/TSV and staging table APIs are removed in `0.4.0`.
 
 ### Backup & replication
 
-Because `lamina.tables` and `lamina.segments` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, and preserved heap tables plus `lamina._delta_<id>` delta tables are standard logged PostgreSQL tables, standard PostgreSQL tools (`pg_dump`/`pg_restore`, `pg_basebackup`, physical streaming replication, and Barman/CloudNativePG PITR) back up and replicate analytical and delta data natively. Install matching `pg_lamina` binaries on replicas and restore targets before restoring.
+`lamina.tables`, `lamina.parts`, and `lamina.sync_state` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, while preserved heap tables and `lamina._delta_<id>` buffers are standard logged PostgreSQL tables. Format v2 columnar part files live under `$PGDATA/pg_lamina/<db_oid>/<table_id>/` and are included in physical basebackups (`pg_basebackup`, streaming replication, Barman/CloudNativePG PITR). Install matching `pg_lamina` binaries on replicas before restoring.
 
 ---
 

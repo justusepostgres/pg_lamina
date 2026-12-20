@@ -51,6 +51,7 @@ pub(crate) enum LikePattern {
 
 #[derive(Debug, Clone)]
 pub(crate) enum NativePred {
+    Unknown,
     And(Box<NativePred>, Box<NativePred>),
     Or(Box<NativePred>, Box<NativePred>),
     Not(Box<NativePred>),
@@ -69,6 +70,7 @@ pub(crate) enum NativePred {
         col: usize,
         vals: Vec<KeyValue>,
         negated: bool,
+        has_null: bool,
     },
     IsNull {
         col: usize,
@@ -84,6 +86,7 @@ pub(crate) enum NativePred {
 impl NativePred {
     pub(crate) fn negated(self) -> Self {
         match self {
+            Self::Unknown => Self::Unknown,
             Self::And(l, r) => Self::Or(Box::new(l.negated()), Box::new(r.negated())),
             Self::Or(l, r) => Self::And(Box::new(l.negated()), Box::new(r.negated())),
             Self::Not(inner) => *inner,
@@ -103,10 +106,16 @@ impl NativePred {
                 hi,
                 negated: !negated,
             },
-            Self::InList { col, vals, negated } => Self::InList {
+            Self::InList {
+                col,
+                vals,
+                negated,
+                has_null,
+            } => Self::InList {
                 col,
                 vals,
                 negated: !negated,
+                has_null,
             },
             Self::IsNull { col, negated } => Self::IsNull {
                 col,
@@ -197,6 +206,7 @@ pub(crate) struct OrderKeySpec {
     pub(crate) col: usize,
     pub(crate) descending: bool,
     pub(crate) nulls_first: bool,
+    pub(crate) is_bpchar: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -309,13 +319,17 @@ fn parse_date32(s: &str) -> Option<i32> {
     i32::try_from(days).ok()
 }
 
-/// Parse `YYYY-MM-DD[ T]HH:MM:SS[.ffffff]` to microseconds since 1970-01-01.
+/// Parse `YYYY-MM-DD[ T]HH:MM:SS[.ffffff]` or date-only `YYYY-MM-DD` to microseconds since 1970-01-01.
 fn parse_ts_micro(s: &str) -> Option<i64> {
     let s = s.trim();
-    let (date_part, time_part) = s
+    let Some((date_part, time_part)) = s
         .split_once(' ')
         .or_else(|| s.split_once('T'))
-        .or_else(|| s.split_once('t'))?;
+        .or_else(|| s.split_once('t'))
+    else {
+        let days = parse_date32(s)? as i64;
+        return days.checked_mul(86_400_000_000);
+    };
     let days = parse_date32(date_part)? as i64;
     let time_part = time_part.trim_start();
     let (hms, frac) = match time_part.split_once('.') {
@@ -496,18 +510,138 @@ fn parse_signed_i64(expr: &SqlExpr) -> Option<i64> {
     }
 }
 
+fn parse_pg_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_int_literal_i64(expr: &SqlExpr) -> Option<i64> {
+    if let Some(v) = parse_signed_i64(expr) {
+        return Some(v);
+    }
+    if let SqlExpr::Value(v) = unwrap_nested(expr) {
+        if let SqlValue::SingleQuotedString(s) = &v.value {
+            return s.trim().parse::<i64>().ok();
+        }
+    }
+    None
+}
+
+fn parse_pg_int_cast_width(dt: &sqlparser::ast::DataType) -> Option<u8> {
+    use sqlparser::ast::DataType;
+    match dt {
+        DataType::SmallInt(None) | DataType::Int2(None) => Some(2),
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Some(4),
+        DataType::BigInt(None) | DataType::Int8(None) => Some(8),
+        _ => None,
+    }
+}
+
+/// Returns `Some((max_chars_opt, is_fixed_char))` for supported PostgreSQL string cast types.
+fn parse_pg_string_cast(dt: &sqlparser::ast::DataType) -> Option<(Option<usize>, bool)> {
+    use sqlparser::ast::{CharacterLength, DataType};
+    match dt {
+        DataType::Text
+        | DataType::Varchar(None)
+        | DataType::CharacterVarying(None)
+        | DataType::CharVarying(None) => Some((None, false)),
+        DataType::Custom(name, mods)
+            if mods.is_empty()
+                && object_name_last(name).is_some_and(|n| n.eq_ignore_ascii_case("bpchar")) =>
+        {
+            Some((None, true))
+        }
+        DataType::Char(None) | DataType::Character(None) => Some((Some(1), true)),
+        DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::CharacterVarying(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::CharVarying(Some(CharacterLength::IntegerLength { length, .. })) => {
+            if *length == 0 {
+                None
+            } else {
+                Some((Some(*length as usize), false))
+            }
+        }
+        DataType::Char(Some(CharacterLength::IntegerLength { length, .. }))
+        | DataType::Character(Some(CharacterLength::IntegerLength { length, .. })) => {
+            if *length == 0 {
+                None
+            } else {
+                Some((Some(*length as usize), true))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn validate_pg_string_cast_literal(
+    data_type: &sqlparser::ast::DataType,
+    s: String,
+    col_is_bpchar: bool,
+    col_is_varchar: bool,
+) -> Option<KeyValue> {
+    let (max_chars, is_fixed_char) = parse_pg_string_cast(data_type)?;
+    if let Some(max_c) = max_chars {
+        if s.chars().count() > max_c {
+            return None;
+        }
+    }
+    if (is_fixed_char || (col_is_bpchar && matches!(data_type, sqlparser::ast::DataType::Text)))
+        && s.ends_with(' ')
+    {
+        return None;
+    }
+    // PostgreSQL evaluates `varchar OP bpchar` as `bpchar OP bpchar` (trailing-space-insensitive),
+    // whereas our native executor evaluates `varchar` columns with bytewise `Utf8` semantics.
+    // Guard cleanly so `lamina.query` falls back / rejects rather than returning wrong rows.
+    if col_is_varchar && is_fixed_char {
+        return None;
+    }
+    Some(KeyValue::Utf8(s))
+}
+
+fn has_typed_cast_or_string(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Cast { .. } | SqlExpr::TypedString(_) => true,
+        SqlExpr::Nested(inner) => has_typed_cast_or_string(inner),
+        SqlExpr::UnaryOp { expr: inner, .. } => has_typed_cast_or_string(inner),
+        _ => false,
+    }
+}
+
 fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue> {
+    parse_literal_for_col(expr, col_type, false, false)
+}
+
+fn parse_literal_for_col(
+    expr: &SqlExpr,
+    col_type: ColType,
+    col_is_bpchar: bool,
+    col_is_varchar: bool,
+) -> Option<KeyValue> {
+    use sqlparser::ast::{DataType, TimezoneInfo};
     match expr {
         SqlExpr::Value(val) => match &val.value {
             SqlValue::Number(n, _) => match col_type {
-                ColType::I16 => n.parse::<i16>().ok().map(KeyValue::I16),
-                ColType::I32 => n.parse::<i32>().ok().map(KeyValue::I32),
+                ColType::I16 => n
+                    .parse::<i16>()
+                    .map(KeyValue::I16)
+                    .or_else(|_| n.parse::<i64>().map(KeyValue::I64))
+                    .ok(),
+                ColType::I32 => n
+                    .parse::<i32>()
+                    .map(KeyValue::I32)
+                    .or_else(|_| n.parse::<i64>().map(KeyValue::I64))
+                    .ok(),
                 ColType::I64 => n.parse::<i64>().ok().map(KeyValue::I64),
                 ColType::F64 => parse_finite_f64_checked(n).map(KeyValue::F64),
                 _ => None,
             },
             SqlValue::SingleQuotedString(s) => match col_type {
                 ColType::Utf8 => Some(KeyValue::Utf8(s.clone())),
+                ColType::Bool => parse_pg_bool(s).map(KeyValue::Bool),
                 ColType::Date32 => parse_date32(s).map(KeyValue::Date32),
                 ColType::TsMicro => parse_ts_micro(s).map(KeyValue::TsMicro),
                 ColType::F64 => parse_pg_f64(s).map(KeyValue::F64),
@@ -519,7 +653,22 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
         SqlExpr::UnaryOp {
             op: UnaryOperator::Plus,
             expr,
-        } => parse_literal_for_type(expr, col_type),
+        } => {
+            let inner = unwrap_nested(expr);
+            if matches!(
+                inner,
+                SqlExpr::Value(val) if matches!(val.value, SqlValue::SingleQuotedString(_))
+            ) {
+                return None;
+            }
+            match parse_literal_for_col(inner, col_type, col_is_bpchar, col_is_varchar)? {
+                kv
+                @ (KeyValue::I16(_) | KeyValue::I32(_) | KeyValue::I64(_) | KeyValue::F64(_)) => {
+                    Some(kv)
+                }
+                _ => None,
+            }
+        }
         SqlExpr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
@@ -529,17 +678,39 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
                 if let SqlValue::Number(n, _) = &val.value {
                     let neg_str = format!("-{n}");
                     return match col_type {
-                        ColType::I16 => neg_str.parse::<i16>().ok().map(KeyValue::I16),
-                        ColType::I32 => neg_str.parse::<i32>().ok().map(KeyValue::I32),
+                        ColType::I16 => neg_str
+                            .parse::<i16>()
+                            .map(KeyValue::I16)
+                            .or_else(|_| neg_str.parse::<i64>().map(KeyValue::I64))
+                            .ok(),
+                        ColType::I32 => neg_str
+                            .parse::<i32>()
+                            .map(KeyValue::I32)
+                            .or_else(|_| neg_str.parse::<i64>().map(KeyValue::I64))
+                            .ok(),
                         ColType::I64 => neg_str.parse::<i64>().ok().map(KeyValue::I64),
                         ColType::F64 => parse_finite_f64_checked(&neg_str).map(KeyValue::F64),
                         _ => None,
                     };
                 }
+                return None;
             }
-            match parse_literal_for_type(inner, col_type)? {
-                KeyValue::I16(v) => v.checked_neg().map(KeyValue::I16),
-                KeyValue::I32(v) => v.checked_neg().map(KeyValue::I32),
+            let allow_int_widen = !has_typed_cast_or_string(inner);
+            match parse_literal_for_col(inner, col_type, col_is_bpchar, col_is_varchar)? {
+                KeyValue::I16(v) => v.checked_neg().map(KeyValue::I16).or_else(|| {
+                    if allow_int_widen {
+                        (v as i64).checked_neg().map(KeyValue::I64)
+                    } else {
+                        None
+                    }
+                }),
+                KeyValue::I32(v) => v.checked_neg().map(KeyValue::I32).or_else(|| {
+                    if allow_int_widen {
+                        (v as i64).checked_neg().map(KeyValue::I64)
+                    } else {
+                        None
+                    }
+                }),
                 KeyValue::I64(v) => v.checked_neg().map(KeyValue::I64),
                 KeyValue::F64(v) => Some(KeyValue::F64(-v)),
                 _ => None,
@@ -551,9 +722,28 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
                 _ => return None,
             };
             match col_type {
-                ColType::Date32 => parse_date32(s).map(KeyValue::Date32),
-                ColType::TsMicro => parse_ts_micro(s).map(KeyValue::TsMicro),
-                ColType::Utf8 => Some(KeyValue::Utf8(s.to_string())),
+                ColType::Bool if matches!(ts.data_type, DataType::Bool | DataType::Boolean) => {
+                    parse_pg_bool(s).map(KeyValue::Bool)
+                }
+                ColType::Date32 if matches!(ts.data_type, DataType::Date) => {
+                    parse_date32(s).map(KeyValue::Date32)
+                }
+                ColType::TsMicro => match ts.data_type {
+                    DataType::Timestamp(
+                        None | Some(6),
+                        TimezoneInfo::None | TimezoneInfo::WithoutTimeZone,
+                    ) => parse_ts_micro(s).map(KeyValue::TsMicro),
+                    DataType::Date => (parse_date32(s)? as i64)
+                        .checked_mul(86_400_000_000)
+                        .map(KeyValue::TsMicro),
+                    _ => None,
+                },
+                ColType::Utf8 => validate_pg_string_cast_literal(
+                    &ts.data_type,
+                    s.to_string(),
+                    col_is_bpchar,
+                    col_is_varchar,
+                ),
                 ColType::F64 if is_pg_float_type(&ts.data_type) => {
                     let v = parse_pg_f64(s)?;
                     if is_pg_float4_type(&ts.data_type) {
@@ -575,9 +765,9 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
             data_type,
             array,
             format,
-        } if !*array && format.is_none() => {
-            if col_type == ColType::F64 && is_pg_float_type(data_type) {
-                let kv = parse_literal_for_type(expr, ColType::F64)?;
+        } if !*array && format.is_none() => match col_type {
+            ColType::F64 if is_pg_float_type(data_type) => {
+                let kv = parse_literal_for_col(expr, ColType::F64, false, false)?;
                 if is_pg_float4_type(data_type) {
                     if let KeyValue::F64(v) = kv {
                         let f32_v = v as f32;
@@ -588,11 +778,57 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
                     }
                 }
                 Some(kv)
-            } else {
-                None
             }
+            ColType::I16 | ColType::I32 | ColType::I64 => {
+                let width = parse_pg_int_cast_width(data_type)?;
+                let v = parse_int_literal_i64(expr)?;
+                match width {
+                    2 => i16::try_from(v).ok().map(KeyValue::I16),
+                    4 => i32::try_from(v).ok().map(KeyValue::I32),
+                    8 => Some(KeyValue::I64(v)),
+                    _ => None,
+                }
+            }
+            ColType::Date32 if matches!(data_type, DataType::Date) => {
+                parse_literal_for_col(expr, ColType::Date32, false, false)
+            }
+            ColType::TsMicro => match data_type {
+                DataType::Timestamp(
+                    None | Some(6),
+                    TimezoneInfo::None | TimezoneInfo::WithoutTimeZone,
+                ) => parse_literal_for_col(expr, ColType::TsMicro, false, false),
+                DataType::Date => {
+                    let KeyValue::Date32(days) =
+                        parse_literal_for_col(expr, ColType::Date32, false, false)?
+                    else {
+                        return None;
+                    };
+                    (days as i64)
+                        .checked_mul(86_400_000_000)
+                        .map(KeyValue::TsMicro)
+                }
+                _ => None,
+            },
+            ColType::Bool if matches!(data_type, DataType::Bool | DataType::Boolean) => {
+                parse_literal_for_col(expr, ColType::Bool, false, false).or_else(|| {
+                    parse_signed_i64(expr)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .map(|i| KeyValue::Bool(i != 0))
+                })
+            }
+            ColType::Utf8 => {
+                let KeyValue::Utf8(s) =
+                    parse_literal_for_col(expr, ColType::Utf8, col_is_bpchar, col_is_varchar)?
+                else {
+                    return None;
+                };
+                validate_pg_string_cast_literal(data_type, s, col_is_bpchar, col_is_varchar)
+            }
+            _ => None,
+        },
+        SqlExpr::Nested(inner) => {
+            parse_literal_for_col(inner, col_type, col_is_bpchar, col_is_varchar)
         }
-        SqlExpr::Nested(inner) => parse_literal_for_type(inner, col_type),
         _ => None,
     }
 }
@@ -630,21 +866,26 @@ fn parse_like_pattern(pat: &str) -> Option<LikePattern> {
     })
 }
 
-fn lower_pred(expr: &SqlExpr, schema: &Schema, col_types: &[ColType]) -> Option<NativePred> {
+fn lower_pred(
+    expr: &SqlExpr,
+    schema: &Schema,
+    col_types: &[ColType],
+    pg_oids: &[u32],
+) -> Option<NativePred> {
     match expr {
-        SqlExpr::Nested(inner) => lower_pred(inner, schema, col_types),
+        SqlExpr::Nested(inner) => lower_pred(inner, schema, col_types, pg_oids),
         SqlExpr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
-        } => Some(lower_pred(expr, schema, col_types)?.negated()),
+        } => Some(lower_pred(expr, schema, col_types, pg_oids)?.negated()),
         SqlExpr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => Some(NativePred::And(
-                Box::new(lower_pred(left, schema, col_types)?),
-                Box::new(lower_pred(right, schema, col_types)?),
+                Box::new(lower_pred(left, schema, col_types, pg_oids)?),
+                Box::new(lower_pred(right, schema, col_types, pg_oids)?),
             )),
             BinaryOperator::Or => Some(NativePred::Or(
-                Box::new(lower_pred(left, schema, col_types)?),
-                Box::new(lower_pred(right, schema, col_types)?),
+                Box::new(lower_pred(left, schema, col_types, pg_oids)?),
+                Box::new(lower_pred(right, schema, col_types, pg_oids)?),
             )),
             BinaryOperator::Eq
             | BinaryOperator::NotEq
@@ -659,7 +900,13 @@ fn lower_pred(expr: &SqlExpr, schema: &Schema, col_types: &[ColType]) -> Option<
                 } else {
                     return None;
                 };
-                let val = parse_literal_for_type(lit_expr, col_types[col])?;
+                if is_null_literal_expr(lit_expr) {
+                    return Some(NativePred::Unknown);
+                }
+                let oid = pg_oids.get(col).copied().unwrap_or(0);
+                let col_bpchar = oid == 1042;
+                let col_varchar = oid == 1043;
+                let val = parse_literal_for_col(lit_expr, col_types[col], col_bpchar, col_varchar)?;
                 let mut cmp_op = match op {
                     BinaryOperator::Eq => CmpOp::Eq,
                     BinaryOperator::NotEq => CmpOp::Neq,
@@ -693,8 +940,35 @@ fn lower_pred(expr: &SqlExpr, schema: &Schema, col_types: &[ColType]) -> Option<
             high,
         } => {
             let col = resolve_col(schema, expr)?;
-            let lo = parse_literal_for_type(low, col_types[col])?;
-            let hi = parse_literal_for_type(high, col_types[col])?;
+            let oid = pg_oids.get(col).copied().unwrap_or(0);
+            let col_bpchar = oid == 1042;
+            let col_varchar = oid == 1043;
+            let lo_null = is_null_literal_expr(low);
+            let hi_null = is_null_literal_expr(high);
+            if lo_null || hi_null {
+                let lo_pred = if lo_null {
+                    NativePred::Unknown
+                } else {
+                    NativePred::Cmp {
+                        col,
+                        op: CmpOp::GtEq,
+                        val: parse_literal_for_col(low, col_types[col], col_bpchar, col_varchar)?,
+                    }
+                };
+                let hi_pred = if hi_null {
+                    NativePred::Unknown
+                } else {
+                    NativePred::Cmp {
+                        col,
+                        op: CmpOp::LtEq,
+                        val: parse_literal_for_col(high, col_types[col], col_bpchar, col_varchar)?,
+                    }
+                };
+                let base = NativePred::And(Box::new(lo_pred), Box::new(hi_pred));
+                return Some(if *negated { base.negated() } else { base });
+            }
+            let lo = parse_literal_for_col(low, col_types[col], col_bpchar, col_varchar)?;
+            let hi = parse_literal_for_col(high, col_types[col], col_bpchar, col_varchar)?;
             Some(NativePred::Between {
                 col,
                 lo,
@@ -708,14 +982,28 @@ fn lower_pred(expr: &SqlExpr, schema: &Schema, col_types: &[ColType]) -> Option<
             negated,
         } => {
             let col = resolve_col(schema, expr)?;
+            let oid = pg_oids.get(col).copied().unwrap_or(0);
+            let col_bpchar = oid == 1042;
+            let col_varchar = oid == 1043;
             let mut vals = Vec::with_capacity(list.len());
+            let mut has_null = false;
             for item in list {
-                vals.push(parse_literal_for_type(item, col_types[col])?);
+                if is_null_literal_expr(item) {
+                    has_null = true;
+                } else {
+                    vals.push(parse_literal_for_col(
+                        item,
+                        col_types[col],
+                        col_bpchar,
+                        col_varchar,
+                    )?);
+                }
             }
             Some(NativePred::InList {
                 col,
                 vals,
                 negated: *negated,
+                has_null,
             })
         }
         SqlExpr::IsNull(inner) => {
@@ -951,9 +1239,10 @@ fn lower_group_key_expr(
     expr: &SqlExpr,
     schema: &Schema,
     col_types: &[ColType],
+    pg_oids: &[u32],
 ) -> Option<(GroupKeyExpr, String)> {
     if let SqlExpr::Nested(inner) = expr {
-        return lower_group_key_expr(inner, schema, col_types);
+        return lower_group_key_expr(inner, schema, col_types, pg_oids);
     }
     if let Some(col) = resolve_col(schema, expr) {
         return Some((GroupKeyExpr::Col(col), schema.field(col).name().clone()));
@@ -1083,11 +1372,14 @@ fn lower_group_key_expr(
                 && !cond_cols.is_empty()
             {
                 let then_col = resolve_col(schema, &conditions[0].result)?;
-                if col_types[then_col] != ColType::Utf8 {
+                let then_bpchar = pg_oids.get(then_col).copied() == Some(1042);
+                if col_types[then_col] != ColType::Utf8 || then_bpchar {
                     return None;
                 }
+                // Guard against fixed-width char(N)/bpchar ELSE literals on varchar/text `then_col`,
+                // since PG promotes `CASE ... THEN varchar/text ELSE char(N)` to `bpchar`.
                 let else_lit = match else_result {
-                    Some(e) => match parse_literal_for_type(e, ColType::Utf8)? {
+                    Some(e) => match parse_literal_for_col(e, ColType::Utf8, false, true)? {
                         KeyValue::Utf8(s) => s,
                         _ => return None,
                     },
@@ -1147,12 +1439,214 @@ fn parse_usize_expr(expr: &SqlExpr) -> Option<usize> {
     None
 }
 
+fn check_expr_ordered_set(expr: &SqlExpr) -> Result<(), String> {
+    match expr {
+        SqlExpr::Function(func) => {
+            let fname = object_name_last(&func.name)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !func.within_group.is_empty()
+                || matches!(fname.as_str(), "percentile_cont" | "percentile_disc")
+            {
+                return Err(format!(
+                    "ordered-set aggregate '{fname}(...) WITHIN GROUP' is unsupported in pg_lamina"
+                ));
+            }
+            if let FunctionArguments::List(arg_list) = &func.args {
+                for arg in &arg_list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        check_expr_ordered_set(e)?;
+                    }
+                }
+            }
+            if let Some(filter) = &func.filter {
+                check_expr_ordered_set(filter)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Nested(e) | SqlExpr::IsNull(e) | SqlExpr::IsNotNull(e) => {
+            check_expr_ordered_set(e)
+        }
+        SqlExpr::UnaryOp { expr, .. }
+        | SqlExpr::Cast { expr, .. }
+        | SqlExpr::Extract { expr, .. } => check_expr_ordered_set(expr),
+        SqlExpr::BinaryOp { left, right, .. } => {
+            check_expr_ordered_set(left)?;
+            check_expr_ordered_set(right)
+        }
+        SqlExpr::Like { expr, pattern, .. } | SqlExpr::ILike { expr, pattern, .. } => {
+            check_expr_ordered_set(expr)?;
+            check_expr_ordered_set(pattern)
+        }
+        SqlExpr::Between {
+            expr, low, high, ..
+        } => {
+            check_expr_ordered_set(expr)?;
+            check_expr_ordered_set(low)?;
+            check_expr_ordered_set(high)
+        }
+        SqlExpr::InList { expr, list, .. } => {
+            check_expr_ordered_set(expr)?;
+            for item in list {
+                check_expr_ordered_set(item)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                check_expr_ordered_set(op)?;
+            }
+            for cw in conditions {
+                check_expr_ordered_set(&cw.condition)?;
+                check_expr_ordered_set(&cw.result)?;
+            }
+            if let Some(el) = else_result {
+                check_expr_ordered_set(el)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Tuple(exprs) => {
+            for e in exprs {
+                check_expr_ordered_set(e)?;
+            }
+            Ok(())
+        }
+        SqlExpr::Subquery(q) | SqlExpr::Exists { subquery: q, .. } => check_query_ordered_set(q),
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            check_expr_ordered_set(expr)?;
+            check_query_ordered_set(subquery)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_table_factor_ordered_set(tf: &TableFactor) -> Result<(), String> {
+    match tf {
+        TableFactor::Derived { subquery, .. } => check_query_ordered_set(subquery),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            check_table_factor_ordered_set(&table_with_joins.relation)?;
+            for j in &table_with_joins.joins {
+                check_table_factor_ordered_set(&j.relation)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_set_expr_ordered_set(body: &SetExpr) -> Result<(), String> {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &select.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        check_expr_ordered_set(e)?;
+                    }
+                    _ => {}
+                }
+            }
+            for twj in &select.from {
+                check_table_factor_ordered_set(&twj.relation)?;
+                for j in &twj.joins {
+                    check_table_factor_ordered_set(&j.relation)?;
+                }
+            }
+            if let Some(sel) = &select.selection {
+                check_expr_ordered_set(sel)?;
+            }
+            if let Some(having) = &select.having {
+                check_expr_ordered_set(having)?;
+            }
+            if let sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &select.group_by {
+                for e in exprs {
+                    check_expr_ordered_set(e)?;
+                }
+            }
+            Ok(())
+        }
+        SetExpr::Query(q) => check_query_ordered_set(q),
+        SetExpr::SetOperation { left, right, .. } => {
+            check_set_expr_ordered_set(left)?;
+            check_set_expr_ordered_set(right)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_query_ordered_set(query: &Query) -> Result<(), String> {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            check_query_ordered_set(&cte.query)?;
+        }
+    }
+    check_set_expr_ordered_set(query.body.as_ref())?;
+    if let Some(ob) = &query.order_by {
+        if let sqlparser::ast::OrderByKind::Expressions(exprs) = &ob.kind {
+            for o in exprs {
+                check_expr_ordered_set(&o.expr)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Detect ordered-set aggregates (`WITHIN GROUP` / `percentile_cont` / `percentile_disc`)
+/// and return an explicit unsupported error instead of a generic fallback message.
+pub(crate) fn check_unsupported_ordered_set(sql: &str) -> std::result::Result<(), String> {
+    let dialect = PostgreSqlDialect {};
+    let Ok(stmts) = Parser::parse_sql(&dialect, sql) else {
+        return Ok(());
+    };
+    if stmts.len() != 1 {
+        return Ok(());
+    }
+    if let Statement::Query(query) = &stmts[0] {
+        check_query_ordered_set(query)?;
+    }
+    Ok(())
+}
+
 /// Try to lower `sql` into a `NativePlan` against `table_name` and `schema`.
 /// Returns `None` for any unsupported SQL (which cleanly falls back to DataFusion).
+#[cfg(test)]
 pub(crate) fn try_lower_sql(
     sql: &str,
     expected_table: &str,
     schema: &Schema,
+) -> Option<NativePlan> {
+    try_lower_sql_typed(sql, expected_table, schema, &[])
+}
+
+pub(crate) fn try_lower_sql_typed(
+    sql: &str,
+    expected_table: &str,
+    schema: &Schema,
+    is_bpchar: &[bool],
+) -> Option<NativePlan> {
+    let pg_oids: Vec<u32> = is_bpchar
+        .iter()
+        .map(|&bp| if bp { 1042 } else { 0 })
+        .collect();
+    try_lower_sql_with_oids(sql, expected_table, schema, &pg_oids)
+}
+
+pub(crate) fn try_lower_sql_with_oids(
+    sql: &str,
+    expected_table: &str,
+    schema: &Schema,
+    pg_oids: &[u32],
 ) -> Option<NativePlan> {
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, sql).ok()?;
@@ -1162,10 +1656,15 @@ pub(crate) fn try_lower_sql(
     let Statement::Query(query) = &stmts[0] else {
         return None;
     };
-    lower_query(query, expected_table, schema)
+    lower_query(query, expected_table, schema, pg_oids)
 }
 
-fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<NativePlan> {
+fn lower_query(
+    query: &Query,
+    expected_table: &str,
+    schema: &Schema,
+    pg_oids: &[u32],
+) -> Option<NativePlan> {
     if query.with.is_some() || query.fetch.is_some() || !query.locks.is_empty() {
         return None;
     }
@@ -1200,7 +1699,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
         .collect::<Option<Vec<_>>>()?;
 
     let filter = match &select.selection {
-        Some(sel) => Some(lower_pred(sel, schema, &col_types)?),
+        Some(sel) => Some(lower_pred(sel, schema, &col_types, pg_oids)?),
         None => None,
     };
 
@@ -1217,6 +1716,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
             expected_table,
             schema,
             &col_types,
+            pg_oids,
             filter,
             group_by_exprs,
         );
@@ -1327,6 +1827,7 @@ fn lower_query(query: &Query, expected_table: &str, schema: &Schema) -> Option<N
                     col,
                     descending,
                     nulls_first,
+                    is_bpchar: false,
                 });
             }
         } else {
@@ -1486,6 +1987,7 @@ fn lower_group_by_query(
     expected_table: &str,
     schema: &Schema,
     col_types: &[ColType],
+    pg_oids: &[u32],
     filter: Option<NativePred>,
     group_by_exprs: &[SqlExpr],
 ) -> Option<NativePlan> {
@@ -1540,7 +2042,9 @@ fn lower_group_by_query(
                     );
                 }
             }
-        } else if let Some((gk, default_name)) = lower_group_key_expr(expr, schema, col_types) {
+        } else if let Some((gk, default_name)) =
+            lower_group_key_expr(expr, schema, col_types, pg_oids)
+        {
             let out_name = match alias {
                 Some(a) => unquote_ident(a),
                 None => default_name,
@@ -1624,7 +2128,7 @@ fn lower_group_by_query(
             _ => {}
         }
         // Table columns & expressions take precedence over SELECT aliases!
-        if let Some((gk, _)) = lower_group_key_expr(gb_expr, schema, col_types) {
+        if let Some((gk, _)) = lower_group_key_expr(gb_expr, schema, col_types, pg_oids) {
             if let Some(ki) = group_keys.iter().position(|k| k == &gk) {
                 if ki < matched_keys.len() {
                     matched_keys[ki] = true;
@@ -1723,7 +2227,7 @@ fn lower_group_by_query(
             })
             .or_else(|| {
                 // Match group key expression like `ORDER BY DATE_TRUNC('minute', EventTime)`
-                let (gk, _) = lower_group_key_expr(&o.expr, schema, col_types)?;
+                let (gk, _) = lower_group_key_expr(&o.expr, schema, col_types, pg_oids)?;
                 let ki = group_keys.iter().position(|k| k == &gk)?;
                 outputs
                     .iter()
@@ -1950,14 +2454,37 @@ mod tests {
         )
         .is_some());
 
-        // Out-of-range integers must return None
-        assert!(try_lower_sql("SELECT count(*) FROM t WHERE s = -32769", "t", &schema).is_none());
-        assert!(
-            try_lower_sql("SELECT count(*) FROM t WHERE s = -(-32768)", "t", &schema).is_none()
-        );
-        assert!(
-            try_lower_sql("SELECT count(*) FROM t WHERE a = -2147483649", "t", &schema).is_none()
-        );
+        // Cross-width integer comparisons widen to i64 when within i64 range; outside i64 returns None
+        assert!(matches!(
+            try_lower_sql("SELECT count(*) FROM t WHERE s = -32769", "t", &schema)
+                .unwrap()
+                .filter
+                .unwrap(),
+            NativePred::Cmp {
+                val: KeyValue::I64(-32769),
+                ..
+            }
+        ));
+        assert!(matches!(
+            try_lower_sql("SELECT count(*) FROM t WHERE s = -(-32768)", "t", &schema)
+                .unwrap()
+                .filter
+                .unwrap(),
+            NativePred::Cmp {
+                val: KeyValue::I64(32768),
+                ..
+            }
+        ));
+        assert!(matches!(
+            try_lower_sql("SELECT count(*) FROM t WHERE a = -2147483649", "t", &schema)
+                .unwrap()
+                .filter
+                .unwrap(),
+            NativePred::Cmp {
+                val: KeyValue::I64(-2147483649),
+                ..
+            }
+        ));
         assert!(try_lower_sql(
             "SELECT count(*) FROM t WHERE bi = -9223372036854775809",
             "t",
@@ -2626,6 +3153,499 @@ mod tests {
             "2024-02-29 12:60:00",
         ] {
             assert!(parse_ts_micro(bad_ts).is_none(), "bad_ts={bad_ts}");
+        }
+
+        let err_pct = check_unsupported_ordered_set(
+            "SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY a) FROM t",
+        )
+        .unwrap_err()
+        .to_ascii_lowercase();
+        assert!(err_pct.contains("within group"));
+        assert!(err_pct.contains("percentile_cont"));
+        assert!(err_pct.contains("unsupported"));
+
+        let err_disc = check_unsupported_ordered_set(
+            "SELECT a, percentile_disc(0.5) WITHIN GROUP (ORDER BY b) FROM t GROUP BY a",
+        )
+        .unwrap_err()
+        .to_ascii_lowercase();
+        assert!(err_disc.contains("within group"));
+        assert!(err_disc.contains("percentile_disc"));
+        assert!(err_disc.contains("unsupported"));
+
+        let err_derived = check_unsupported_ordered_set(
+            "SELECT * FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) AS p FROM t) sub",
+        )
+        .unwrap_err()
+        .to_ascii_lowercase();
+        assert!(err_derived.contains("within group"));
+        assert!(err_derived.contains("percentile_cont"));
+        assert!(err_derived.contains("unsupported"));
+
+        let err_nested_join = check_unsupported_ordered_set(
+            "SELECT * FROM t JOIN (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id) AS p FROM t) sub ON true",
+        )
+        .unwrap_err()
+        .to_ascii_lowercase();
+        assert!(err_nested_join.contains("within group"));
+        assert!(err_nested_join.contains("percentile_disc"));
+        assert!(err_nested_join.contains("unsupported"));
+
+        assert!(check_unsupported_ordered_set("SELECT COUNT(*), SUM(a) FROM t").is_ok());
+    }
+
+    #[test]
+    fn iss006_null_literal_three_valued_logic_lowering() {
+        let schema = test_schema();
+        for sql in [
+            "SELECT count(*) FROM t WHERE a = NULL",
+            "SELECT count(*) FROM t WHERE a <> NULL",
+            "SELECT count(*) FROM t WHERE a < NULL",
+            "SELECT count(*) FROM t WHERE a <= NULL",
+            "SELECT count(*) FROM t WHERE a > NULL",
+            "SELECT count(*) FROM t WHERE a >= NULL",
+            "SELECT count(*) FROM t WHERE a BETWEEN NULL AND 5",
+            "SELECT count(*) FROM t WHERE a NOT BETWEEN NULL AND 5",
+            "SELECT count(*) FROM t WHERE a BETWEEN 1 AND NULL",
+            "SELECT count(*) FROM t WHERE a NOT BETWEEN 1 AND NULL",
+            "SELECT count(*) FROM t WHERE a IN (1, NULL)",
+            "SELECT count(*) FROM t WHERE a NOT IN (1, NULL)",
+            "SELECT count(*) FROM t WHERE NOT (a = NULL)",
+            "SELECT count(*) FROM t WHERE NOT (a IN (1, NULL))",
+            "SELECT count(*) FROM t WHERE NOT (a NOT IN (1, NULL))",
+        ] {
+            assert!(try_lower_sql(sql, "t", &schema).is_some(), "sql={sql}");
+        }
+    }
+
+    #[test]
+    fn t5_gap02_cross_width_ints_casts_date_ts_and_bool_strings() {
+        let mut fields = test_schema().fields().to_vec();
+        fields.push(std::sync::Arc::new(Field::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )));
+        let schema = Schema::new(fields);
+
+        // 1. Cross-width integer comparisons (smallint/int vs i64 literals)
+        for sql in [
+            "SELECT count(*) FROM t WHERE s = 40000",
+            "SELECT count(*) FROM t WHERE s < 40000",
+            "SELECT count(*) FROM t WHERE s = -40000",
+            "SELECT count(*) FROM t WHERE a = 3000000000",
+            "SELECT count(*) FROM t WHERE a > -3000000000",
+        ] {
+            assert!(try_lower_sql(sql, "t", &schema).is_some(), "sql={sql}");
+        }
+
+        // 2. Date-only timestamp strings
+        let ts_date_only = parse_ts_micro("2024-01-01").unwrap();
+        assert_eq!(ts_date_only, parse_ts_micro("2024-01-01 00:00:00").unwrap());
+        assert_eq!(parse_ts_micro("1969-12-31").unwrap(), -86_400_000_000_i64);
+        assert!(parse_ts_micro("2024-01-01 garbage").is_none());
+        assert!(try_lower_sql(
+            "SELECT count(*) FROM t WHERE ts = '2024-01-01'",
+            "t",
+            &schema
+        )
+        .is_some());
+
+        // 3. PG boolean string literals (case-insensitive trimmed)
+        for (lit, expected) in [
+            ("'t'", true),
+            ("'T'", true),
+            ("' true '", true),
+            ("'y'", true),
+            ("'yes'", true),
+            ("'ON'", true),
+            ("'1'", true),
+            ("'f'", false),
+            ("'FALSE'", false),
+            ("' n '", false),
+            ("'no'", false),
+            ("'off'", false),
+            ("'0'", false),
+        ] {
+            let sql = format!("SELECT count(*) FROM t WHERE flag = {lit}");
+            let plan = try_lower_sql(&sql, "t", &schema).unwrap_or_else(|| panic!("sql={sql}"));
+            assert!(
+                matches!(
+                    plan.filter,
+                    Some(NativePred::Cmp {
+                        val: KeyValue::Bool(v),
+                        ..
+                    }) if v == expected
+                ),
+                "sql={sql}"
+            );
+        }
+        assert!(
+            try_lower_sql("SELECT count(*) FROM t WHERE flag = 'maybe'", "t", &schema).is_none()
+        );
+
+        // 4. Matching typed casts
+        for sql in [
+            "SELECT count(*) FROM t WHERE d = '2024-01-01'::date",
+            "SELECT count(*) FROM t WHERE ts = '2024-01-01 00:00:00'::timestamp",
+            "SELECT count(*) FROM t WHERE ts = '2024-01-01'::timestamp without time zone",
+            "SELECT count(*) FROM t WHERE ts = '2024-01-01'::date",
+            "SELECT count(*) FROM t WHERE bi = 9223372036854775807::bigint",
+            "SELECT count(*) FROM t WHERE bi = (-9223372036854775808)::int8",
+            "SELECT count(*) FROM t WHERE s = 100::smallint",
+            "SELECT count(*) FROM t WHERE s = 40000::integer",
+            "SELECT count(*) FROM t WHERE a = 3000000000::bigint",
+            "SELECT count(*) FROM t WHERE flag = 'true'::boolean",
+            "SELECT count(*) FROM t WHERE flag = 'f'::bool",
+            "SELECT count(*) FROM t WHERE flag = 1::boolean",
+            "SELECT count(*) FROM t WHERE txt = 'abc'::text",
+            "SELECT count(*) FROM t WHERE txt = 'abc'::varchar(10)",
+            "SELECT count(*) FROM t WHERE txt = 'abc'::bpchar",
+            "SELECT count(*) FROM t WHERE txt = 'abc'::char(4)",
+        ] {
+            assert!(try_lower_sql(sql, "t", &schema).is_some(), "sql={sql}");
+        }
+
+        // Rejected mismatched or overflowing casts
+        for bad_sql in [
+            "SELECT count(*) FROM t WHERE s = 40000::smallint",
+            "SELECT count(*) FROM t WHERE a = 3000000000::integer",
+            "SELECT count(*) FROM t WHERE a = '2024-01-01'::date",
+            "SELECT count(*) FROM t WHERE txt = '2024-01-01'::date",
+            "SELECT count(*) FROM t WHERE d = '123'::integer",
+            "SELECT count(*) FROM t WHERE d = '2024-01-01 00:00:00'::timestamp",
+            "SELECT count(*) FROM t WHERE ts = '2024-01-01 00:00:00'::timestamptz",
+            "SELECT count(*) FROM t WHERE flag = 'true'::text",
+            "SELECT count(*) FROM t WHERE txt = 'true'::boolean",
+            "SELECT count(*) FROM t WHERE txt = 'abcde'::char(4)",
+            "SELECT count(*) FROM t WHERE txt = 'ab'::char",
+        ] {
+            assert!(
+                try_lower_sql(bad_sql, "t", &schema).is_none(),
+                "expected None for mismatched/overflow cast: {bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn t5_r2_gap01_02_03_typed_string_bool_cast_and_unary_neg_guards() {
+        let mut fields = test_schema().fields().to_vec();
+        fields.push(std::sync::Arc::new(Field::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )));
+        let schema = Schema::new(fields);
+
+        // T5-R2-GAP-01: TypedString valid cases
+        for good_sql in [
+            "SELECT count(*) FROM t WHERE d = date '2024-01-01'",
+            "SELECT count(*) FROM t WHERE ts = date '2024-01-01'",
+            "SELECT count(*) FROM t WHERE ts = timestamp '2024-01-01 00:00:00'",
+            "SELECT count(*) FROM t WHERE ts = timestamp without time zone '2024-01-01 00:00:00'",
+            "SELECT count(*) FROM t WHERE txt = text 'abc'",
+            "SELECT count(*) FROM t WHERE txt = varchar 'abc'",
+            "SELECT count(*) FROM t WHERE txt = varchar(10) 'abc'",
+            "SELECT count(*) FROM t WHERE txt = char(4) 'ab'",
+            "SELECT count(*) FROM t WHERE txt = 'ab'::bpchar",
+            "SELECT count(*) FROM t WHERE flag = bool 'true'",
+            "SELECT count(*) FROM t WHERE flag = boolean 'f'",
+        ] {
+            assert!(
+                try_lower_sql(good_sql, "t", &schema).is_some(),
+                "expected Some for valid TypedString: {good_sql}"
+            );
+        }
+
+        // T5-R2-GAP-01: TypedString cross-type / invalid cases must reject (None)
+        for bad_sql in [
+            "SELECT count(*) FROM t WHERE d = text '2020-01-02'",
+            "SELECT count(*) FROM t WHERE d = varchar '2020-01-02'",
+            "SELECT count(*) FROM t WHERE d = timestamp '2024-01-01 00:00:00'",
+            "SELECT count(*) FROM t WHERE d = timestamp '2024-01-01'",
+            "SELECT count(*) FROM t WHERE ts = text '2024-01-01 00:00:00'",
+            "SELECT count(*) FROM t WHERE ts = timestamptz '2024-01-01 00:00:00Z'",
+            "SELECT count(*) FROM t WHERE ts = timestamp with time zone '2024-01-01 00:00:00Z'",
+            "SELECT count(*) FROM t WHERE ts = date '2024-01-01 12:00:00'",
+            "SELECT count(*) FROM t WHERE txt = date '2024-01-01'",
+            "SELECT count(*) FROM t WHERE txt = int '42'",
+            "SELECT count(*) FROM t WHERE txt = timestamp '2024-01-01 00:00:00'",
+            "SELECT count(*) FROM t WHERE txt = timestamptz '2024-01-01 00:00:00Z'",
+            "SELECT count(*) FROM t WHERE txt = char(4) 'abcde'",
+            "SELECT count(*) FROM t WHERE txt = char(4) 'ab  '",
+            "SELECT count(*) FROM t WHERE txt = 'ab '::bpchar",
+            "SELECT count(*) FROM t WHERE txt = char 'ab'",
+            "SELECT count(*) FROM t WHERE txt = varchar(2) 'abc'",
+            "SELECT count(*) FROM t WHERE txt = ''::char(0)",
+            "SELECT count(*) FROM t WHERE txt = ''::varchar(0)",
+        ] {
+            assert!(
+                try_lower_sql(bad_sql, "t", &schema).is_none(),
+                "expected None for invalid TypedString/Cast: {bad_sql}"
+            );
+        }
+
+        // T5-R2-GAP-02: int4 -> boolean cast bounds
+        for (sql, expected) in [
+            ("SELECT count(*) FROM t WHERE flag = 0::boolean", false),
+            ("SELECT count(*) FROM t WHERE flag = 1::boolean", true),
+            ("SELECT count(*) FROM t WHERE flag = 2::boolean", true),
+            (
+                "SELECT count(*) FROM t WHERE flag = (-2147483648)::boolean",
+                true,
+            ),
+            (
+                "SELECT count(*) FROM t WHERE flag = 2147483647::boolean",
+                true,
+            ),
+        ] {
+            let plan = try_lower_sql(sql, "t", &schema).unwrap_or_else(|| panic!("sql={sql}"));
+            assert!(
+                matches!(
+                    plan.filter,
+                    Some(NativePred::Cmp {
+                        val: KeyValue::Bool(v),
+                        ..
+                    }) if v == expected
+                ),
+                "sql={sql}"
+            );
+        }
+        for bad_sql in [
+            "SELECT count(*) FROM t WHERE flag = 9999999999::boolean",
+            "SELECT count(*) FROM t WHERE flag = 2147483648::boolean",
+            "SELECT count(*) FROM t WHERE flag = (-2147483649)::boolean",
+            "SELECT count(*) FROM t WHERE flag = (-(-2147483648))::boolean",
+            "SELECT count(*) FROM t WHERE flag = -2147483648::boolean",
+            "SELECT count(*) FROM t WHERE flag = (1::bigint)::boolean",
+        ] {
+            assert!(
+                try_lower_sql(bad_sql, "t", &schema).is_none(),
+                "expected None for out-of-range/bigint->bool cast: {bad_sql}"
+            );
+        }
+
+        // T5-R2-GAP-03: UnaryOp(Minus/Plus) with typed Cast vs untyped literals
+        let p_s_untyped = try_lower_sql("SELECT count(*) FROM t WHERE s = -(-32768)", "t", &schema)
+            .unwrap()
+            .filter
+            .unwrap();
+        assert!(matches!(
+            p_s_untyped,
+            NativePred::Cmp {
+                val: KeyValue::I64(32768),
+                ..
+            }
+        ));
+        let p_a_untyped = try_lower_sql(
+            "SELECT count(*) FROM t WHERE a = -(-2147483648)",
+            "t",
+            &schema,
+        )
+        .unwrap()
+        .filter
+        .unwrap();
+        assert!(matches!(
+            p_a_untyped,
+            NativePred::Cmp {
+                val: KeyValue::I64(2_147_483_648),
+                ..
+            }
+        ));
+        for good_sql in [
+            "SELECT count(*) FROM t WHERE s = -(10)::smallint",
+            "SELECT count(*) FROM t WHERE a = -(10)::integer",
+            "SELECT count(*) FROM t WHERE s = +(-32768)::smallint",
+            "SELECT count(*) FROM t WHERE a = +(-2147483648)::integer",
+            "SELECT count(*) FROM t WHERE f = +'1.5'::float8",
+            "SELECT count(*) FROM t WHERE f = +'Infinity'::float8",
+        ] {
+            assert!(
+                try_lower_sql(good_sql, "t", &schema).is_some(),
+                "expected Some for valid unary op: {good_sql}"
+            );
+        }
+        for bad_sql in [
+            "SELECT count(*) FROM t WHERE s = -(-32768)::smallint",
+            "SELECT count(*) FROM t WHERE a = -(-2147483648)::integer",
+            "SELECT count(*) FROM t WHERE bi = -(-9223372036854775808)::bigint",
+            "SELECT count(*) FROM t WHERE s = -(+(-32768)::smallint)",
+            "SELECT count(*) FROM t WHERE s = -((-32768)::smallint)",
+            "SELECT count(*) FROM t WHERE s = +40000::smallint",
+            "SELECT count(*) FROM t WHERE txt = +'abc'",
+            "SELECT count(*) FROM t WHERE txt = +'abc'::text",
+            "SELECT count(*) FROM t WHERE txt = +varchar 'abc'",
+            "SELECT count(*) FROM t WHERE flag = +true",
+            "SELECT count(*) FROM t WHERE flag = +1::boolean",
+            "SELECT count(*) FROM t WHERE d = +date '2024-01-01'",
+            "SELECT count(*) FROM t WHERE f = +'1.5'",
+            "SELECT count(*) FROM t WHERE f = -'1.5'",
+        ] {
+            assert!(
+                try_lower_sql(bad_sql, "t", &schema).is_none(),
+                "expected None for overflowing/invalid unary op: {bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn t5_r3_bpchar_vs_text_trailing_space_guards() {
+        let mut fields = test_schema().fields().to_vec();
+        fields.push(std::sync::Arc::new(Field::new("c", DataType::Utf8, true)));
+        let schema = Schema::new(fields);
+        // Column `c` is at the end and has pg_oid == 1042 (bpchar); `txt` is not bpchar.
+        let mut is_bpchar = vec![false; schema.fields().len()];
+        let c_idx = schema.index_of("c").unwrap();
+        is_bpchar[c_idx] = true;
+
+        // Valid bpchar comparisons: untyped, varchar, and text without trailing spaces
+        for good_sql in [
+            "SELECT count(*) FROM t WHERE c = 'ab '",
+            "SELECT count(*) FROM t WHERE c = varchar 'ab '",
+            "SELECT count(*) FROM t WHERE c = 'ab '::varchar(4)",
+            "SELECT count(*) FROM t WHERE c = 'ab '::character varying",
+            "SELECT count(*) FROM t WHERE c = text 'ab'",
+            "SELECT count(*) FROM t WHERE c = 'ab'::text",
+            "SELECT count(*) FROM t WHERE c = text ''",
+            "SELECT count(*) FROM t WHERE c IN ('ab ', varchar 'xy ')",
+            "SELECT count(*) FROM t WHERE c BETWEEN varchar 'ab ' AND 'xy '",
+            "SELECT count(*) FROM t WHERE c LIKE text 'ab '",
+            // Non-bpchar `txt` still permits `text 'ab '`
+            "SELECT count(*) FROM t WHERE txt = text 'ab '",
+            "SELECT count(*) FROM t WHERE txt = 'ab '::text",
+        ] {
+            assert!(
+                try_lower_sql_typed(good_sql, "t", &schema, &is_bpchar).is_some(),
+                "expected Some for valid bpchar/text comparison: {good_sql}"
+            );
+        }
+
+        // bpchar vs text TypedString/Cast with trailing spaces must reject cleanly (None)
+        for bad_sql in [
+            "SELECT count(*) FROM t WHERE c = text 'ab '",
+            "SELECT count(*) FROM t WHERE text 'ab ' = c",
+            "SELECT count(*) FROM t WHERE c != text 'ab '",
+            "SELECT count(*) FROM t WHERE NOT (c = text 'ab ')",
+            "SELECT count(*) FROM t WHERE c < text 'ab '",
+            "SELECT count(*) FROM t WHERE c = 'ab '::text",
+            "SELECT count(*) FROM t WHERE c = CAST('ab ' AS TEXT)",
+            "SELECT count(*) FROM t WHERE c = ('ab '::text)",
+            "SELECT count(*) FROM t WHERE c = (('ab ')::text)",
+            "SELECT count(*) FROM t WHERE c = ('ab '::varchar)::text",
+            "SELECT count(*) FROM t WHERE c = ('ab '::text)::varchar",
+            "SELECT count(*) FROM t WHERE c = text ' '",
+            "SELECT count(*) FROM t WHERE c IN (text 'ab ')",
+            "SELECT count(*) FROM t WHERE c IN ('xy', 'ab '::text)",
+            "SELECT count(*) FROM t WHERE c NOT IN (text 'ab ')",
+            "SELECT count(*) FROM t WHERE c BETWEEN text 'ab ' AND text 'xy'",
+            "SELECT count(*) FROM t WHERE c BETWEEN 'aa' AND text 'ab '",
+            "SELECT count(*) FROM t WHERE c BETWEEN text 'ab ' AND NULL",
+            "SELECT count(*) FROM t WHERE c = char(4) 'ab '",
+            "SELECT count(*) FROM t WHERE c = 'ab '::bpchar",
+        ] {
+            assert!(
+                try_lower_sql_typed(bad_sql, "t", &schema, &is_bpchar).is_none(),
+                "expected None for bpchar vs trailing-space text literal: {bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn t5_r4_case_when_zero_bpchar_rejects_cleanly() {
+        let mut fields = test_schema().fields().to_vec();
+        fields.push(std::sync::Arc::new(Field::new("c", DataType::Utf8, true)));
+        let schema = Schema::new(fields);
+        let mut is_bpchar = vec![false; schema.fields().len()];
+        let c_idx = schema.index_of("c").unwrap();
+        is_bpchar[c_idx] = true;
+
+        for bad_sql in [
+            "SELECT CASE WHEN a = 0 THEN c ELSE 'ab ' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN c ELSE 'ab  ' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN c ELSE 'ab' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN c ELSE varchar 'ab ' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN c ELSE text 'ab ' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN c ELSE 'zz' END AS k, count(*) FROM t GROUP BY k",
+        ] {
+            assert!(
+                try_lower_sql_typed(bad_sql, "t", &schema, &is_bpchar).is_none(),
+                "expected None for CaseWhenZero with bpchar then_col: {bad_sql}"
+            );
+        }
+
+        for good_sql in [
+            "SELECT CASE WHEN a = 0 THEN txt ELSE varchar 'ab ' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN txt ELSE 'ab ' END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN txt ELSE text 'ab ' END AS k, count(*) FROM t GROUP BY k",
+        ] {
+            assert!(
+                try_lower_sql_typed(good_sql, "t", &schema, &is_bpchar).is_some(),
+                "expected Some for CaseWhenZero with text/varchar then_col: {good_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn t5_r3_gap02_varchar_vs_fixed_char_guards() {
+        let mut fields = test_schema().fields().to_vec();
+        fields.push(std::sync::Arc::new(Field::new("vc", DataType::Utf8, true)));
+        fields.push(std::sync::Arc::new(Field::new("c", DataType::Utf8, true)));
+        let schema = Schema::new(fields);
+        let mut pg_oids = vec![0u32; schema.fields().len()];
+        pg_oids[schema.index_of("txt").unwrap()] = 25;
+        pg_oids[schema.index_of("vc").unwrap()] = 1043;
+        pg_oids[schema.index_of("c").unwrap()] = 1042;
+
+        // varchar (1043) vs fixed-width char(N)/bpchar must reject cleanly (None) across all shapes.
+        for bad_sql in [
+            "SELECT count(*) FROM t WHERE vc = 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE vc = 'ab'::bpchar",
+            "SELECT count(*) FROM t WHERE vc = 'ab'::char",
+            "SELECT count(*) FROM t WHERE vc = 'ab '::char(4)",
+            "SELECT count(*) FROM t WHERE vc = char(4) 'ab'",
+            "SELECT count(*) FROM t WHERE vc = (('ab'::char(4)))",
+            "SELECT count(*) FROM t WHERE vc = ('ab'::varchar)::char(4)",
+            "SELECT count(*) FROM t WHERE vc = ('ab'::char(4))::varchar",
+            "SELECT count(*) FROM t WHERE 'ab'::char(4) = vc",
+            "SELECT count(*) FROM t WHERE vc != 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE NOT (vc = 'ab'::char(4))",
+            "SELECT count(*) FROM t WHERE vc > 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE vc <= 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE vc IN ('ab'::char(4))",
+            "SELECT count(*) FROM t WHERE vc IN ('xy', 'ab'::char(4))",
+            "SELECT count(*) FROM t WHERE vc NOT IN ('ab'::bpchar)",
+            "SELECT count(*) FROM t WHERE vc BETWEEN 'aa' AND 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE vc BETWEEN 'ab'::char(4) AND 'ac'",
+            "SELECT count(*) FROM t WHERE vc BETWEEN NULL AND 'ab'::char(4)",
+            "SELECT CASE WHEN a = 0 THEN vc ELSE 'ab'::char(4) END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN vc ELSE 'ab'::bpchar END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN txt ELSE 'ab'::char(4) END AS k, count(*) FROM t GROUP BY k",
+        ] {
+            assert!(
+                try_lower_sql_with_oids(bad_sql, "t", &schema, &pg_oids).is_none(),
+                "expected None for varchar vs char(N)/bpchar: {bad_sql}"
+            );
+        }
+
+        // Valid varchar vs varchar/text/untyped/LIKE AND text (25) vs char(4) still lower cleanly.
+        for good_sql in [
+            "SELECT count(*) FROM t WHERE vc = 'ab '",
+            "SELECT count(*) FROM t WHERE vc = 'ab '::varchar(4)",
+            "SELECT count(*) FROM t WHERE vc = 'ab '::varchar",
+            "SELECT count(*) FROM t WHERE vc = 'ab '::text",
+            "SELECT count(*) FROM t WHERE vc LIKE 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE vc LIKE 'ab'::bpchar",
+            "SELECT count(*) FROM t WHERE txt = 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE txt = 'ab'::bpchar",
+            "SELECT count(*) FROM t WHERE c = 'ab'::char(4)",
+            "SELECT count(*) FROM t WHERE c = 'ab'::bpchar",
+            "SELECT CASE WHEN a = 0 THEN vc ELSE 'ab '::varchar(4) END AS k, count(*) FROM t GROUP BY k",
+            "SELECT CASE WHEN a = 0 THEN vc ELSE 'ab '::text END AS k, count(*) FROM t GROUP BY k",
+        ] {
+            assert!(
+                try_lower_sql_with_oids(good_sql, "t", &schema, &pg_oids).is_some(),
+                "expected Some for valid varchar/text/bpchar query: {good_sql}"
+            );
         }
     }
 }

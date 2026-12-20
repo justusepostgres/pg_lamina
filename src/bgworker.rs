@@ -16,8 +16,11 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use pgrx::{bgworkers::*, pg_sys, prelude::*};
@@ -34,12 +37,24 @@ use crate::{
 const MAX_CACHED_PARTS: usize = 256;
 const MAX_DIRECT_SOCKET_BYTES: usize = 96;
 
+static IS_NATIVE_ENGINE_BGWORKER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_native_engine_process() -> bool {
+    IS_NATIVE_ENGINE_BGWORKER.load(Ordering::Relaxed)
+}
+
 #[derive(Serialize, Deserialize)]
-struct WorkerRequest {
-    sql: String,
-    table_name: String,
-    part_dirs: Vec<String>,
-    workers: usize,
+#[serde(untagged)]
+enum WorkerRequest {
+    Evict {
+        evict_prefixes: Vec<String>,
+    },
+    Query {
+        sql: String,
+        table_name: String,
+        part_dirs: Vec<String>,
+        workers: usize,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +206,88 @@ pub(crate) fn is_available() -> bool {
         .unwrap_or(false)
 }
 
+fn wait_socket_or_interrupt(set: *mut pg_sys::WaitEventSet) -> std::io::Result<()> {
+    let mut occurred = [pg_sys::WaitEvent::default(); 3];
+    unsafe {
+        pg_sys::ResetLatch(pg_sys::MyLatch);
+        pg_sys::CHECK_FOR_INTERRUPTS!();
+        let n = pg_sys::WaitEventSetWait(
+            set,
+            -1,
+            occurred.as_mut_ptr(),
+            occurred.len() as std::ffi::c_int,
+            pg_sys::PG_WAIT_EXTENSION,
+        );
+        pg_sys::ResetLatch(pg_sys::MyLatch);
+        pg_sys::CHECK_FOR_INTERRUPTS!();
+        if n > 0
+            && occurred[..n as usize]
+                .iter()
+                .any(|ev| (ev.events & pg_sys::WL_POSTMASTER_DEATH) != 0)
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "postmaster died during worker IPC",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_all_interruptible(
+    stream: &mut UnixStream,
+    mut buf: &[u8],
+    set: *mut pg_sys::WaitEventSet,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        unsafe {
+            pg_sys::CHECK_FOR_INTERRUPTS!();
+        }
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write to bgworker socket",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                wait_socket_or_interrupt(set)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_interruptible(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    set: *mut pg_sys::WaitEventSet,
+) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        unsafe {
+            pg_sys::CHECK_FOR_INTERRUPTS!();
+        }
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading from bgworker socket",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                wait_socket_or_interrupt(set)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Dispatch directly to the persistent background worker using resolved part directory paths,
 /// avoiding `PartReader::open()` in the backend process. Returns `Ok(None)` if the worker
 /// is unavailable or declines the query (caller should fall back).
@@ -206,10 +303,7 @@ pub(crate) fn try_dispatch_native_paths(
     let Ok(sock) = socket_path() else {
         return Ok(None);
     };
-    let Ok(mut stream) = UnixStream::connect(&sock) else {
-        return Ok(None);
-    };
-    let req = WorkerRequest {
+    let req = WorkerRequest::Query {
         sql: sql.to_string(),
         table_name: table_name.to_string(),
         part_dirs,
@@ -219,18 +313,86 @@ pub(crate) fn try_dispatch_native_paths(
         return Ok(None);
     };
     let len_bytes = (payload.len() as u32).to_le_bytes();
-    if stream.write_all(&len_bytes).is_err() || stream.write_all(&payload).is_err() {
-        return Ok(None);
-    }
-    let mut resp_len_buf = [0u8; 4];
-    if stream.read_exact(&mut resp_len_buf).is_err() {
-        return Ok(None);
-    }
-    let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
-    let mut resp_buf = vec![0u8; resp_len];
-    if stream.read_exact(&mut resp_buf).is_err() {
-        return Ok(None);
-    }
+
+    let resp_buf = if unsafe { pg_sys::MyProc.is_null() || pg_sys::MyLatch.is_null() } {
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return Ok(None);
+        };
+        if stream.write_all(&len_bytes).is_err() || stream.write_all(&payload).is_err() {
+            return Ok(None);
+        }
+        let mut resp_len_buf = [0u8; 4];
+        if stream.read_exact(&mut resp_len_buf).is_err() {
+            return Ok(None);
+        }
+        let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+        if resp_len > 256 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mut resp_buf = vec![0u8; resp_len];
+        if stream.read_exact(&mut resp_buf).is_err() {
+            return Ok(None);
+        }
+        resp_buf
+    } else {
+        unsafe {
+            pg_sys::CHECK_FOR_INTERRUPTS!();
+        }
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return Ok(None);
+        };
+        if stream.set_nonblocking(true).is_err() {
+            return Ok(None);
+        }
+        let (wes, sock_pos) = unsafe {
+            let set = pg_sys::CreateWaitEventSet(ptr::null_mut(), 3);
+            let guard = WaitEventSetGuard(set);
+            pg_sys::AddWaitEventToSet(
+                guard.0,
+                pg_sys::WL_LATCH_SET,
+                -1,
+                pg_sys::MyLatch,
+                ptr::null_mut(),
+            );
+            pg_sys::AddWaitEventToSet(
+                guard.0,
+                pg_sys::WL_POSTMASTER_DEATH,
+                -1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let pos = pg_sys::AddWaitEventToSet(
+                guard.0,
+                pg_sys::WL_SOCKET_WRITEABLE,
+                stream.as_raw_fd() as pg_sys::pgsocket,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            (guard, pos)
+        };
+        if write_all_interruptible(&mut stream, &len_bytes, wes.0).is_err()
+            || write_all_interruptible(&mut stream, &payload, wes.0).is_err()
+        {
+            return Ok(None);
+        }
+        unsafe {
+            pg_sys::ModifyWaitEvent(wes.0, sock_pos, pg_sys::WL_SOCKET_READABLE, ptr::null_mut());
+        }
+        let mut resp_len_buf = [0u8; 4];
+        if read_exact_interruptible(&mut stream, &mut resp_len_buf, wes.0).is_err() {
+            return Ok(None);
+        }
+        let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+        if resp_len > 256 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mut resp_buf = vec![0u8; resp_len];
+        if read_exact_interruptible(&mut stream, &mut resp_buf, wes.0).is_err() {
+            return Ok(None);
+        }
+        resp_buf
+    };
+
     let Ok(resp) = serde_json::from_slice::<WorkerResponse>(&resp_buf) else {
         return Ok(None);
     };
@@ -239,6 +401,46 @@ pub(crate) fn try_dispatch_native_paths(
         WorkerResponse::Fallback => Ok(None),
         WorkerResponse::Err(e) => Err(e),
     }
+}
+
+/// Synchronously ask the persistent native engine background worker (if running) to evict
+/// any cached `PartReader` and `.bin` file descriptors matching `prefixes`.
+/// Best-effort: silently returns if the worker socket is unavailable.
+pub(crate) fn try_evict_prefixes(prefixes: &[PathBuf]) {
+    if prefixes.is_empty() || !is_available() {
+        return;
+    }
+    let Ok(sock) = socket_path() else {
+        return;
+    };
+    let Ok(mut stream) = UnixStream::connect(&sock) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = WorkerRequest::Evict {
+        evict_prefixes: prefixes
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+    };
+    let Ok(payload) = serde_json::to_vec(&req) else {
+        return;
+    };
+    let len_bytes = (payload.len() as u32).to_le_bytes();
+    if stream.write_all(&len_bytes).is_err() || stream.write_all(&payload).is_err() {
+        return;
+    }
+    let mut resp_len_buf = [0u8; 4];
+    if stream.read_exact(&mut resp_len_buf).is_err() {
+        return;
+    }
+    let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+    if resp_len > 1024 * 1024 {
+        return;
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    let _ = stream.read_exact(&mut resp_buf);
 }
 
 /// Try executing `sql` against a single v2 table via the persistent background worker.
@@ -325,7 +527,10 @@ fn get_or_open_part(
                 }
                 if opened_stamp == fresh_stamp {
                     if g.len() >= MAX_CACHED_PARTS && !g.contains_key(&path) {
-                        g.clear();
+                        g.retain(|p, _| p.join("part.meta").exists());
+                        if g.len() >= MAX_CACHED_PARTS {
+                            g.clear();
+                        }
                     }
                     g.insert(
                         path,
@@ -341,8 +546,11 @@ fn get_or_open_part(
             return Ok(opened);
         }
 
-        if g.len() >= MAX_CACHED_PARTS {
-            g.clear();
+        if g.len() >= MAX_CACHED_PARTS && !g.contains_key(&path) {
+            g.retain(|p, _| p.join("part.meta").exists());
+            if g.len() >= MAX_CACHED_PARTS {
+                g.clear();
+            }
         }
         g.insert(
             path,
@@ -355,6 +563,24 @@ fn get_or_open_part(
     }
 
     PartReader::open_stamped(&path).map(|(r, _)| Arc::new(r))
+}
+
+fn evict_part_cache_for_prefixes(
+    cache: &Mutex<HashMap<PathBuf, CachedPart>>,
+    prefixes: &[PathBuf],
+) {
+    let mut g = cache.lock().unwrap();
+    g.retain(|p, _| {
+        let hit = prefixes
+            .iter()
+            .any(|pref| p == pref || p.starts_with(pref as &Path));
+        !hit && p.join("part.meta").exists()
+    });
+}
+
+fn prune_missing_parts(cache: &Mutex<HashMap<PathBuf, CachedPart>>) {
+    let mut g = cache.lock().unwrap();
+    g.retain(|p, _| p.join("part.meta").exists());
 }
 
 fn handle_client(mut stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>>) {
@@ -372,9 +598,20 @@ fn handle_client(mut stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, 
     }
     let resp = match serde_json::from_slice::<WorkerRequest>(&buf) {
         Err(e) => WorkerResponse::Err(format!("decode worker request: {e}")),
-        Ok(req) => {
-            let parts_res: Result<Vec<Arc<PartReader>>, String> = req
-                .part_dirs
+        Ok(WorkerRequest::Evict { evict_prefixes }) => {
+            let prefix_paths: Vec<PathBuf> =
+                evict_prefixes.into_iter().map(PathBuf::from).collect();
+            evict_part_cache_for_prefixes(&part_cache, &prefix_paths);
+            crate::format_v2::raw::evict_cached_bin_files_for_prefixes(&prefix_paths);
+            WorkerResponse::Ok(Vec::new())
+        }
+        Ok(WorkerRequest::Query {
+            sql,
+            table_name,
+            part_dirs,
+            workers,
+        }) => {
+            let parts_res: Result<Vec<Arc<PartReader>>, String> = part_dirs
                 .into_iter()
                 .map(|p| get_or_open_part(&part_cache, PathBuf::from(p)))
                 .collect();
@@ -384,13 +621,13 @@ fn handle_client(mut stream: UnixStream, part_cache: Arc<Mutex<HashMap<PathBuf, 
                     if let Some(first) = parts.first() {
                         let desc = V2TableDesc {
                             table_id: 0,
-                            name: req.table_name,
+                            name: table_name,
                             schema: first.meta().arrow_schema(),
                             sort_keys: first.meta().sort_keys.clone(),
                             row_count: parts.iter().map(|p| p.meta().row_count).sum(),
                             parts,
                         };
-                        match exec_v2::try_execute_native(&req.sql, &desc, req.workers) {
+                        match exec_v2::try_execute_native(&sql, &desc, workers) {
                             Ok(Some(rows)) => WorkerResponse::Ok(rows),
                             Ok(None) => WorkerResponse::Fallback,
                             Err(e) => WorkerResponse::Err(e),
@@ -468,9 +705,20 @@ unsafe fn service_bgworker_interrupts() {
     pg_sys::CHECK_FOR_INTERRUPTS!();
 }
 
+#[inline]
+unsafe fn process_sighup_if_pending() {
+    let got_sighup = BackgroundWorker::sighup_received();
+    let reload_pending = (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0;
+    if got_sighup || reload_pending {
+        (&raw mut pg_sys::ConfigReloadPending).write_volatile(0);
+        pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP);
+    }
+}
+
 #[pg_guard]
 #[no_mangle]
 pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
+    IS_NATIVE_ENGINE_BGWORKER.store(true, Ordering::Relaxed);
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     BackgroundWorker::connect_worker_to_spi(None, None);
     exec_v2::pool::warm_up();
@@ -537,6 +785,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
         unsafe {
             pg_sys::ResetLatch(pg_sys::MyLatch);
             service_bgworker_interrupts();
+            process_sighup_if_pending();
         }
         if BackgroundWorker::sigterm_received() {
             break;
@@ -564,9 +813,18 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
         }
         unsafe {
             service_bgworker_interrupts();
+            process_sighup_if_pending();
         }
 
-        let timeout_ms: std::ffi::c_long = if accept_err_backoff { 10 } else { -1 };
+        let has_cached =
+            !part_cache.lock().unwrap().is_empty() || crate::format_v2::raw::bin_cache_len() > 0;
+        let timeout_ms: std::ffi::c_long = if accept_err_backoff {
+            10
+        } else if has_cached {
+            2000
+        } else {
+            -1
+        };
         let n = unsafe {
             pg_sys::WaitEventSetWait(
                 wes.0,
@@ -583,6 +841,10 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
         {
             break;
         }
+        if n == 0 {
+            prune_missing_parts(&part_cache);
+            crate::format_v2::raw::prune_unlinked_bin_files();
+        }
     }
 
     drop(wes);
@@ -590,16 +852,298 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
     drop(listener);
 }
 
-/// Persistent reconciler launcher: polls `$PGDATA/pg_lamina/_dirty/` every
-/// `lamina.reconcile_interval_ms` and spawns a short-lived dynamic SPI worker
-/// for each database with pending heap changes.
+struct CatalogScanGuard {
+    rel: pg_sys::Relation,
+    scan: pg_sys::TableScanDesc,
+}
+
+impl Drop for CatalogScanGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.scan.is_null() {
+                pg_sys::table_endscan(self.scan);
+            }
+            if !self.rel.is_null() {
+                pg_sys::table_close(self.rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            }
+        }
+    }
+}
+
+/// Inspect `pg_database` without requiring a database connection (`MyDatabaseId == InvalidOid`).
+/// Returns `db_oid -> datallowconn`.
+fn inspect_cluster_databases() -> HashMap<u32, bool> {
+    let mut dbs = HashMap::new();
+    let rel = unsafe {
+        pg_sys::table_open(
+            pg_sys::DatabaseRelationId,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        )
+    };
+    if rel.is_null() {
+        return dbs;
+    }
+    let scan = unsafe { pg_sys::table_beginscan_catalog(rel, 0, ptr::null_mut()) };
+    let _guard = CatalogScanGuard { rel, scan };
+    if scan.is_null() {
+        return dbs;
+    }
+    loop {
+        let tup =
+            unsafe { pg_sys::heap_getnext(scan, pg_sys::ScanDirection::ForwardScanDirection) };
+        if tup.is_null() {
+            break;
+        }
+        unsafe {
+            let hdr = (*tup).t_data;
+            let form = (hdr as *const u8).add((*hdr).t_hoff as usize)
+                as *const pg_sys::FormData_pg_database;
+            dbs.insert((*form).oid.to_u32(), (*form).datallowconn);
+        }
+    }
+    dbs
+}
+
+struct DatabaseSharedSessionLockGuard {
+    db_oid: u32,
+    lockmode: pg_sys::LOCKMODE,
+}
+
+impl DatabaseSharedSessionLockGuard {
+    fn try_acquire(db_oid: u32) -> Option<Self> {
+        Self::try_acquire_mode(db_oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE)
+    }
+
+    fn try_acquire_mode(db_oid: u32, lockmode: pg_sys::LOCKMODE) -> Option<Self> {
+        if db_oid == 0 || unsafe { pg_sys::MyProc.is_null() } {
+            return None;
+        }
+        let tag = pg_sys::LOCKTAG {
+            locktag_field1: 0,
+            locktag_field2: pg_sys::DatabaseRelationId.to_u32(),
+            locktag_field3: db_oid,
+            locktag_field4: 0,
+            locktag_type: pg_sys::LockTagType::LOCKTAG_OBJECT as u8,
+            locktag_lockmethodid: pg_sys::DEFAULT_LOCKMETHOD as u8,
+        };
+        let res = unsafe {
+            pg_sys::LockAcquireExtended(&tag, lockmode, true, true, false, ptr::null_mut(), false)
+        };
+        if matches!(
+            res,
+            pg_sys::LockAcquireResult::LOCKACQUIRE_OK
+                | pg_sys::LockAcquireResult::LOCKACQUIRE_ALREADY_HELD
+        ) {
+            Some(Self { db_oid, lockmode })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for DatabaseSharedSessionLockGuard {
+    fn drop(&mut self) {
+        if !unsafe { pg_sys::MyProc.is_null() } {
+            unsafe {
+                pg_sys::UnlockSharedObjectForSession(
+                    pg_sys::DatabaseRelationId,
+                    pg_sys::Oid::from(self.db_oid),
+                    0,
+                    self.lockmode,
+                );
+            }
+        }
+    }
+}
+
+fn has_numeric_table_dir(db_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(db_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.path().is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.parse::<i64>().is_ok())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cleanup_dropped_db_dirs(live_dbs: &HashMap<u32, bool>) {
+    let Ok(pgdata) = native_store::pg_data_dir() else {
+        return;
+    };
+    let root = pgdata.join("pg_lamina");
+    let mut evicted = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(db_oid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if !live_dbs.contains_key(&db_oid) {
+                let _ = fs::remove_dir_all(&path);
+                evicted.push(path);
+            }
+        }
+    }
+    if let Ok(dirty_dir) = native_store::dirty_dir() {
+        native_store::cleanup_dropped_dirty_dir_in(&dirty_dir, live_dbs);
+    }
+    if let Ok(detach_dir) = native_store::detach_dir() {
+        if let Ok(entries) = fs::read_dir(&detach_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(db_oid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.split('_').next())
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    if !live_dbs.contains_key(&db_oid) {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        try_evict_prefixes(&evicted);
+    }
+}
+
+fn run_startup_crash_recovery() {
+    let pg_start = native_store::pg_start_system_time();
+    let Ok(pgdata) = native_store::pg_data_dir() else {
+        return;
+    };
+    let root = pgdata.join("pg_lamina");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    let mut db_oids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+        })
+        .collect();
+    db_oids.sort_unstable();
+
+    let mut guards: HashMap<u32, DatabaseSharedSessionLockGuard> = HashMap::new();
+    for &db_oid in &db_oids {
+        if let Some(guard) = DatabaseSharedSessionLockGuard::try_acquire(db_oid) {
+            guards.insert(db_oid, guard);
+        }
+    }
+
+    let live_dbs = BackgroundWorker::transaction(inspect_cluster_databases);
+    guards.retain(|db_oid, _| live_dbs.get(db_oid).copied().unwrap_or(false));
+    cleanup_dropped_db_dirs(&live_dbs);
+    if let Ok(dirty_dir) = native_store::dirty_dir() {
+        native_store::sweep_stale_inflight_markers_in(&dirty_dir);
+    }
+
+    for db_oid in db_oids {
+        if BackgroundWorker::sigterm_received() {
+            break;
+        }
+        let Some(guard) = guards.remove(&db_oid) else {
+            continue;
+        };
+        if !live_dbs.get(&db_oid).copied().unwrap_or(false) {
+            drop(guard);
+            continue;
+        }
+
+        let db_dir = root.join(db_oid.to_string());
+        let _ = native_store::sweep_stale_tmp_dir(&db_dir, pg_start);
+        BackgroundWorker::transaction(|| {
+            native_store::try_reap_trash_for_db(db_oid);
+        });
+        if !has_numeric_table_dir(&db_dir) {
+            let _ = fs::remove_dir(db_dir.join("_tmp"));
+            let _ = fs::remove_dir(&db_dir);
+            drop(guard);
+            continue;
+        }
+
+        let worker_name = format!("pg_lamina recover db {db_oid}");
+        let mut spawned = None;
+        for attempt in 0..5 {
+            if BackgroundWorker::sigterm_received() {
+                break;
+            }
+            match BackgroundWorkerBuilder::new(&worker_name)
+                .set_type("pg_lamina crash recovery worker")
+                .set_library("pg_lamina")
+                .set_function("pg_lamina_recover_db_main")
+                .enable_spi_access()
+                .set_restart_time(None)
+                .set_notify_pid(unsafe { pg_sys::MyProcPid })
+                .set_argument(Some(pg_sys::Datum::from(db_oid as usize)))
+                .load_dynamic()
+            {
+                Ok(handle) => {
+                    spawned = Some(handle);
+                    break;
+                }
+                Err(_) if attempt < 4 => {
+                    if !BackgroundWorker::wait_latch(Some(Duration::from_millis(100))) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    pgrx::warning!(
+                        "pg_lamina startup crash recovery failed to spawn worker for db {db_oid}: {e:?}"
+                    );
+                }
+            }
+        }
+        if let Some(handle) = spawned {
+            // Sequential/bounded recovery respects `max_worker_processes`.
+            let _ = handle.wait_for_shutdown();
+        }
+        drop(guard);
+    }
+}
+
+/// Persistent reconciler launcher: performs startup crash recovery (even when
+/// `lamina.reconcile_interval_ms == 0`), reaps deferred `_trash`, cleans dropped DBs,
+/// and polls `$PGDATA/pg_lamina/_dirty/` to spawn short-lived SPI workers.
 #[pg_guard]
 #[no_mangle]
 pub extern "C-unwind" fn pg_lamina_reconcile_launcher_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     BackgroundWorker::connect_worker_to_spi(None, None);
 
+    run_startup_crash_recovery();
+    unsafe {
+        process_sighup_if_pending();
+    }
+    let mut last_db_sweep = Instant::now();
+
     loop {
+        unsafe {
+            process_sighup_if_pending();
+        }
         let interval_ms = crate::reconcile_interval_ms();
         let sleep_ms = if interval_ms <= 0 {
             1000u64
@@ -609,51 +1153,196 @@ pub extern "C-unwind" fn pg_lamina_reconcile_launcher_main(_arg: pg_sys::Datum) 
         if !BackgroundWorker::wait_latch(Some(Duration::from_millis(sleep_ms))) {
             break;
         }
-        if interval_ms <= 0 {
-            continue;
+        unsafe {
+            process_sighup_if_pending();
         }
+        let interval_ms = crate::reconcile_interval_ms();
 
-        let Ok(dirty_dir) = native_store::dirty_dir() else {
-            continue;
-        };
-        let Ok(entries) = fs::read_dir(&dirty_dir) else {
-            continue;
-        };
+        BackgroundWorker::transaction(|| {
+            native_store::try_reap_all_dbs_trash();
+        });
 
-        let mut dirty_dbs: Vec<(u32, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if let Ok(db_oid) = name.parse::<u32>() {
-                    dirty_dbs.push((db_oid, path));
+        let mut dirty_markers: HashMap<u32, PathBuf> = HashMap::new();
+        if interval_ms > 0 {
+            if let Ok(dirty_dir) = native_store::dirty_dir() {
+                if let Ok(entries) = fs::read_dir(&dirty_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                            if let Ok(db_oid) = name.parse::<u32>() {
+                                dirty_markers.insert(db_oid, path);
+                            }
+                        }
+                    }
                 }
             }
         }
-        dirty_dbs.sort_by_key(|(oid, _)| *oid);
 
-        for (db_oid, marker_path) in dirty_dbs {
+        let mut detach_dbs: Vec<u32> = Vec::new();
+        if let Ok(detach_dir) = native_store::detach_dir() {
+            if let Ok(entries) = fs::read_dir(&detach_dir) {
+                for entry in entries.flatten() {
+                    if let Some(db_oid) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.split('_').next())
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        detach_dbs.push(db_oid);
+                    }
+                }
+            }
+        }
+
+        let mut candidate_dbs: Vec<u32> = dirty_markers.keys().copied().collect();
+        candidate_dbs.extend(detach_dbs);
+        candidate_dbs.sort_unstable();
+        candidate_dbs.dedup();
+
+        if candidate_dbs.is_empty() {
+            if last_db_sweep.elapsed() >= Duration::from_secs(5) {
+                let live_dbs = BackgroundWorker::transaction(inspect_cluster_databases);
+                cleanup_dropped_db_dirs(&live_dbs);
+                last_db_sweep = Instant::now();
+            }
+            continue;
+        }
+
+        let mut guards: HashMap<u32, DatabaseSharedSessionLockGuard> = HashMap::new();
+        for &db_oid in &candidate_dbs {
+            if let Some(guard) = DatabaseSharedSessionLockGuard::try_acquire(db_oid) {
+                guards.insert(db_oid, guard);
+            }
+        }
+
+        let live_dbs = BackgroundWorker::transaction(inspect_cluster_databases);
+        guards.retain(|db_oid, _| live_dbs.get(db_oid).copied().unwrap_or(false));
+        cleanup_dropped_db_dirs(&live_dbs);
+        last_db_sweep = Instant::now();
+
+        let mut active_workers: Vec<(
+            u32,
+            DynamicBackgroundWorker,
+            DatabaseSharedSessionLockGuard,
+            bool,
+        )> = Vec::new();
+        for db_oid in candidate_dbs {
             if BackgroundWorker::sigterm_received() {
                 break;
             }
-            // Remove marker BEFORE spawning worker: any commit occurring while the worker
-            // runs will recreate the marker so no update is ever missed.
-            let _ = fs::remove_file(&marker_path);
+            let marker_path = dirty_markers.remove(&db_oid);
+            let Some(&allow_conn) = live_dbs.get(&db_oid) else {
+                if let Some(path) = marker_path {
+                    let _ = fs::remove_file(&path);
+                }
+                native_store::remove_inflight_marker(db_oid);
+                guards.remove(&db_oid);
+                continue;
+            };
+            if !allow_conn {
+                if let Some(path) = marker_path {
+                    let _ = fs::remove_file(&path);
+                }
+                native_store::remove_inflight_marker(db_oid);
+                guards.remove(&db_oid);
+                continue;
+            }
+            let Some(guard) = guards.remove(&db_oid) else {
+                // `DROP DATABASE` holds AccessExclusiveLock; retry on next tick.
+                continue;
+            };
+
+            // Create `.inflight_<db_oid>` BEFORE removing `_dirty/<db_oid>` and spawning
+            // `pg_lamina_reconcile_db_main`: `WaitForBackgroundWorkerShutdown` returns
+            // `BGWH_STOPPED` (`Ok(())`) on abnormal worker exits (`ERROR`/`FATAL`/`proc_exit(1)`),
+            // so the launcher relies on `.inflight_<db_oid>` still being present after shutdown
+            // to detect incomplete runs and restore `_dirty/<db_oid>`. Any backend commit during
+            // the run recreates `_dirty/<db_oid>`, and holding `guard` prevents `DROP DATABASE`
+            // TOCTOU `FATAL`s.
+            let (had_dirty_marker, inflight_path) = if let Some(path) = marker_path {
+                match native_store::create_inflight_marker(db_oid) {
+                    Ok(inflight) => {
+                        let _ = fs::remove_file(&path);
+                        (true, Some(inflight))
+                    }
+                    Err(err_msg) => {
+                        pgrx::warning!(
+                            "pg_lamina failed to create inflight marker for db {db_oid}: {err_msg}"
+                        );
+                        drop(guard);
+                        continue;
+                    }
+                }
+            } else {
+                (false, None)
+            };
 
             let worker_name = format!("pg_lamina reconcile db {db_oid}");
-            let handle = BackgroundWorkerBuilder::new(&worker_name)
+            match BackgroundWorkerBuilder::new(&worker_name)
                 .set_type("pg_lamina reconciler worker")
                 .set_library("pg_lamina")
                 .set_function("pg_lamina_reconcile_db_main")
                 .enable_spi_access()
                 .set_restart_time(None)
+                .set_notify_pid(unsafe { pg_sys::MyProcPid })
                 .set_argument(Some(pg_sys::Datum::from(db_oid as usize)))
-                .load_dynamic();
-
-            if handle.is_err() {
-                // Worker slots temporarily exhausted; re-mark dirty to retry next tick.
+                .load_dynamic()
+            {
+                Ok(handle) => active_workers.push((db_oid, handle, guard, had_dirty_marker)),
+                Err(_) => {
+                    drop(guard);
+                    if let Some(inflight) = inflight_path {
+                        let _ = fs::remove_file(&inflight);
+                    }
+                    if had_dirty_marker {
+                        let _ = native_store::mark_db_dirty_now(db_oid);
+                    }
+                }
+            }
+        }
+        drop(guards);
+        for (db_oid, handle, guard, had_dirty_marker) in active_workers {
+            let wait_res = handle.wait_for_shutdown();
+            drop(guard);
+            if let Ok(dirty_dir) = native_store::dirty_dir() {
+                native_store::finalize_inflight_marker_in(
+                    &dirty_dir,
+                    db_oid,
+                    had_dirty_marker,
+                    wait_res.is_err(),
+                );
+            } else if wait_res.is_err() && had_dirty_marker {
                 let _ = native_store::mark_db_dirty_now(db_oid);
             }
         }
+    }
+}
+
+/// Short-lived dynamic SPI worker that cleans up post-crash uncommitted artifacts in one database.
+#[pg_guard]
+#[no_mangle]
+pub extern "C-unwind" fn pg_lamina_recover_db_main(arg: pg_sys::Datum) {
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
+
+    let db_oid_u32 = arg.value() as u32;
+    if db_oid_u32 == 0 {
+        return;
+    }
+    let Some(_db_guard) = DatabaseSharedSessionLockGuard::try_acquire_mode(
+        db_oid_u32,
+        pg_sys::RowExclusiveLock as pg_sys::LOCKMODE,
+    ) else {
+        return;
+    };
+    let db_oid = pg_sys::Oid::from(db_oid_u32);
+    BackgroundWorker::connect_worker_to_spi_by_oid(Some(db_oid), None);
+
+    let pg_start = native_store::pg_start_system_time();
+    let res = BackgroundWorker::transaction(|| {
+        crate::reconcile::recover_db_crash_artifacts(pg_start).map_err(|e| e.to_string())
+    });
+    if let Err(err_msg) = res {
+        pgrx::warning!("pg_lamina crash recovery failed for db {db_oid_u32}: {err_msg}");
     }
 }
 
@@ -667,20 +1356,39 @@ pub extern "C-unwind" fn pg_lamina_reconcile_db_main(arg: pg_sys::Datum) {
     if db_oid_u32 == 0 {
         return;
     }
+    let Some(_db_guard) = DatabaseSharedSessionLockGuard::try_acquire_mode(
+        db_oid_u32,
+        pg_sys::RowExclusiveLock as pg_sys::LOCKMODE,
+    ) else {
+        return;
+    };
     let db_oid = pg_sys::Oid::from(db_oid_u32);
     BackgroundWorker::connect_worker_to_spi_by_oid(Some(db_oid), None);
 
-    let dirty_ids: Vec<i64> = BackgroundWorker::transaction(|| {
+    if let Ok(pgdata) = native_store::pg_data_dir() {
+        let db_dir = pgdata.join("pg_lamina").join(db_oid_u32.to_string());
+        let _ = native_store::sweep_stale_tmp_dir(&db_dir, native_store::pg_start_system_time());
+    }
+
+    let dirty_ids_res: Result<Vec<i64>, String> = BackgroundWorker::transaction(|| {
         let has_sync =
             Spi::get_one::<bool>("SELECT pg_catalog.to_regclass('lamina.sync_state') IS NOT NULL")
-                .ok()
-                .flatten()
+                .map_err(|e| format!("check lamina.sync_state: {e}"))?
                 .unwrap_or(false);
         if !has_sync {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        crate::reconcile::list_dirty_table_ids().unwrap_or_default()
+        crate::reconcile::list_dirty_table_ids().map_err(|e| format!("list dirty tables: {e}"))
     });
+    let dirty_ids = match dirty_ids_res {
+        Ok(ids) => ids,
+        Err(err_msg) => {
+            pgrx::warning!(
+                "pg_lamina auto-reconcile failed listing dirty tables in db {db_oid_u32}: {err_msg}"
+            );
+            return;
+        }
+    };
 
     let mut needs_retry = false;
     for table_id in dirty_ids {
@@ -689,8 +1397,12 @@ pub extern "C-unwind" fn pg_lamina_reconcile_db_main(arg: pg_sys::Datum) {
             break;
         }
         let outcome = BackgroundWorker::transaction(|| {
-            crate::reconcile::reconcile_table_by_id(table_id, false, true)
-                .map_err(|e| e.to_string())
+            crate::reconcile::reconcile_table_by_id(
+                table_id,
+                crate::reconcile::ReconcileMode::Reconcile,
+                crate::reconcile::LockWaitPolicy::SkipImmediate,
+            )
+            .map_err(|e| e.to_string())
         });
         match outcome {
             Ok(crate::reconcile::ReconcileOutcome::SkippedLocked) => {
@@ -708,8 +1420,15 @@ pub extern "C-unwind" fn pg_lamina_reconcile_db_main(arg: pg_sys::Datum) {
         }
     }
 
-    if needs_retry {
+    BackgroundWorker::transaction(|| {
+        native_store::try_reap_trash_for_db(db_oid_u32);
+        crate::reconcile::reap_pending_detaches_for_current_db();
+    });
+
+    if needs_retry || BackgroundWorker::sigterm_received() {
         let _ = native_store::mark_db_dirty_now(db_oid_u32);
+    } else {
+        native_store::remove_inflight_marker(db_oid_u32);
     }
 }
 
@@ -946,6 +1665,69 @@ mod tests {
             .collect();
         for h in handles {
             assert_eq!(h.join().unwrap(), vec![7, 8, 9]);
+        }
+    }
+
+    #[test]
+    fn worker_request_preserves_untagged_query_json_and_supports_evict() {
+        let raw_query = r#"{"sql":"SELECT count(*) FROM t","table_name":"t","part_dirs":["/tmp/p0"],"workers":4}"#;
+        match serde_json::from_str::<WorkerRequest>(raw_query).unwrap() {
+            WorkerRequest::Query {
+                sql,
+                table_name,
+                part_dirs,
+                workers,
+            } => {
+                assert_eq!(sql, "SELECT count(*) FROM t");
+                assert_eq!(table_name, "t");
+                assert_eq!(part_dirs, vec!["/tmp/p0".to_string()]);
+                assert_eq!(workers, 4);
+            }
+            WorkerRequest::Evict { .. } => panic!("expected Query variant"),
+        }
+
+        let raw_evict = r#"{"evict_prefixes":["/tmp/pg_lamina/1/10"]}"#;
+        match serde_json::from_str::<WorkerRequest>(raw_evict).unwrap() {
+            WorkerRequest::Evict { evict_prefixes } => {
+                assert_eq!(evict_prefixes, vec!["/tmp/pg_lamina/1/10".to_string()]);
+            }
+            WorkerRequest::Query { .. } => panic!("expected Evict variant"),
+        }
+    }
+
+    #[test]
+    fn part_cache_evict_prefixes_and_prune_missing_parts() {
+        let tr = TestRoot::new("part_evict");
+        let cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>> = Arc::new(Mutex::new(HashMap::new()));
+        let t1_p0 = tr.root.join("1/0");
+        let t10_p0 = tr.root.join("10/0");
+        let t2_p0 = tr.root.join("2/0");
+
+        write_i32_part(&t1_p0, &[1, 2]);
+        write_i32_part(&t10_p0, &[3, 4]);
+        write_i32_part(&t2_p0, &[5, 6]);
+
+        let _ = get_or_open_part(&cache, t1_p0.clone()).unwrap();
+        let _ = get_or_open_part(&cache, t10_p0.clone()).unwrap();
+        let _ = get_or_open_part(&cache, t2_p0.clone()).unwrap();
+        assert_eq!(cache.lock().unwrap().len(), 3);
+
+        // Evicting table 1 prefix must remove 1/0 without touching 10/0 or 2/0.
+        evict_part_cache_for_prefixes(&cache, &[tr.root.join("1")]);
+        {
+            let g = cache.lock().unwrap();
+            assert!(!g.contains_key(&t1_p0));
+            assert!(g.contains_key(&t10_p0));
+            assert!(g.contains_key(&t2_p0));
+        }
+
+        // Removing 2/0 on disk and pruning drops 2/0 while keeping 10/0.
+        fs::remove_dir_all(&t2_p0).unwrap();
+        prune_missing_parts(&cache);
+        {
+            let g = cache.lock().unwrap();
+            assert!(!g.contains_key(&t2_p0));
+            assert!(g.contains_key(&t10_p0));
         }
     }
 }

@@ -29,8 +29,9 @@ pub(crate) const BATCH_ROWS: i64 = 65_536;
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Build a `SELECT` statement over `qualified_table` projecting all `columns` (casting
-/// `char`/`varchar` to `text` for `fetch::next`) and optionally ordering by `sort_keys`
-/// in `ASC NULLS LAST` (with `COLLATE "C"` for text columns to match Format v2 bytewise order).
+/// `varchar` to `text` for `fetch::next` while keeping `bpchar` untrimmed) and optionally
+/// ordering by `sort_keys` in `ASC NULLS LAST` (with `COLLATE "C"` for text columns to
+/// match Format v2 bytewise order).
 pub(crate) fn build_select_sql(
     qualified_table: &str,
     columns: &[SourceColumn],
@@ -40,7 +41,7 @@ pub(crate) fn build_select_sql(
         .iter()
         .map(|c| {
             let ident = identifier(&c.name);
-            if matches!(c.type_oid, 1042 | 1043) {
+            if c.type_oid == 1043 {
                 format!("{ident}::text")
             } else {
                 ident
@@ -53,15 +54,12 @@ pub(crate) fn build_select_sql(
         let order_exprs: Vec<String> = sort_keys
             .iter()
             .map(|k| {
-                let is_text = columns
-                    .iter()
-                    .find(|c| c.name == *k)
-                    .is_some_and(|c| matches!(c.type_oid, 25 | 1042 | 1043));
+                let col_oid = columns.iter().find(|c| c.name == *k).map(|c| c.type_oid);
                 let ident = identifier(k);
-                if is_text {
-                    format!("{ident}::text COLLATE \"C\" ASC NULLS LAST")
-                } else {
-                    format!("{ident} ASC NULLS LAST")
+                match col_oid {
+                    Some(1042) => format!("{ident} COLLATE \"C\" ASC NULLS LAST"),
+                    Some(25 | 1043) => format!("{ident}::text COLLATE \"C\" ASC NULLS LAST"),
+                    _ => format!("{ident} ASC NULLS LAST"),
                 }
             })
             .collect();
@@ -69,6 +67,46 @@ pub(crate) fn build_select_sql(
         sql.push_str(&order_exprs.join(", "));
     }
     sql
+}
+
+pub(crate) struct TransactionSnapshotGuard(bool);
+
+impl TransactionSnapshotGuard {
+    pub(crate) fn push() -> Self {
+        unsafe {
+            if pg_sys::ActiveSnapshotSet() {
+                let snap = pg_sys::GetTransactionSnapshot();
+                if !snap.is_null() {
+                    pg_sys::PushActiveSnapshot(snap);
+                    return Self(true);
+                }
+            }
+            Self(false)
+        }
+    }
+
+    pub(crate) fn ensure_active() -> Self {
+        unsafe {
+            if !pg_sys::ActiveSnapshotSet() {
+                let snap = pg_sys::GetTransactionSnapshot();
+                if !snap.is_null() {
+                    pg_sys::PushActiveSnapshot(snap);
+                    return Self(true);
+                }
+            }
+            Self(false)
+        }
+    }
+}
+
+impl Drop for TransactionSnapshotGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                pg_sys::PopActiveSnapshot();
+            }
+        }
+    }
 }
 
 /// Stream rows from `query` via an SPI cursor into one or more Format v2 parts.
@@ -82,6 +120,7 @@ pub(crate) fn stream_query_to_parts(
     sort_key_ordinals: &[usize],
     already_sorted: bool,
 ) -> Result<(i64, Vec<WrittenPartRecord>, i64)> {
+    let codec = crate::configured_storage_compression();
     let col_types: Vec<ColType> = arrow_schema
         .fields()
         .iter()
@@ -97,41 +136,45 @@ pub(crate) fn stream_query_to_parts(
     let mut next_part_id = start_part_id;
     let mut parts: Vec<WrittenPartRecord> = Vec::new();
 
-    Spi::connect(|client| -> Result<()> {
-        let mut cursor = client.open_cursor(query, &[]);
-        while let Some(batch) = fetch::next(&mut cursor, arrow_schema)? {
-            let n = batch.num_rows();
-            if n == 0 {
-                continue;
-            }
-            for (c, arr) in batch.columns().iter().enumerate() {
-                flat_cols[c].push_array(arr)?;
-            }
-            part_rows += n;
-            total_rows += n as i64;
+    {
+        let _snap_guard = TransactionSnapshotGuard::push();
+        Spi::connect(|client| -> Result<()> {
+            let mut cursor = client.open_cursor(query, &[]);
+            while let Some(batch) = fetch::next(&mut cursor, arrow_schema)? {
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                for (c, arr) in batch.columns().iter().enumerate() {
+                    flat_cols[c].push_array(arr)?;
+                }
+                part_rows += n;
+                total_rows += n as i64;
 
-            if part_rows >= TARGET_PART_ROWS {
-                let rec = ingest_v2::write_flat_columns_as_part(
-                    table_id,
-                    next_part_id,
-                    columns,
-                    &col_types,
-                    sort_key_ordinals,
-                    &flat_cols,
-                    part_rows,
-                    already_sorted,
-                )?;
-                parts.push(rec);
-                next_part_id += 1;
-                part_rows = 0;
-                flat_cols = col_types
-                    .iter()
-                    .map(|&ct| FlatColumn::new(ct, BATCH_ROWS as usize))
-                    .collect();
+                if part_rows >= TARGET_PART_ROWS {
+                    let rec = ingest_v2::write_flat_columns_as_part(
+                        table_id,
+                        next_part_id,
+                        columns,
+                        &col_types,
+                        sort_key_ordinals,
+                        &flat_cols,
+                        part_rows,
+                        already_sorted,
+                        codec,
+                    )?;
+                    parts.push(rec);
+                    next_part_id += 1;
+                    part_rows = 0;
+                    flat_cols = col_types
+                        .iter()
+                        .map(|&ct| FlatColumn::new(ct, BATCH_ROWS as usize))
+                        .collect();
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
 
     if part_rows > 0 {
         let rec = ingest_v2::write_flat_columns_as_part(
@@ -143,6 +186,7 @@ pub(crate) fn stream_query_to_parts(
             &flat_cols,
             part_rows,
             already_sorted,
+            codec,
         )?;
         parts.push(rec);
         next_part_id += 1;
@@ -248,6 +292,13 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
     )?;
 
     insert_part_records(table_id, &parts)?;
+    if parts.is_empty() {
+        let tdir = crate::native_store::table_dir(table_id)?;
+        if !tdir.exists() {
+            std::fs::create_dir_all(&tdir)?;
+            crate::native_store::schedule_remove_on_abort(tdir);
+        }
+    }
     Spi::connect_mut(|client| -> Result<()> {
         client.update(
             "UPDATE lamina.tables SET row_count = $1 WHERE id = $2",
