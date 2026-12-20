@@ -13,7 +13,10 @@ if [[ -z "${PG_BIN:-}" ]]; then
 fi
 export PG_BIN
 DATA="$ROOT/.local/pgdata"
-SOCKET="$ROOT/.local/socket"
+SOCKET="${PG_LAMINA_SOCKET_DIR:-$ROOT/.local/socket}"
+if [[ -z "${PG_LAMINA_SOCKET_DIR:-}" && ${#SOCKET} -ge 85 ]]; then
+  SOCKET="/tmp/pgl_dev_$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+fi
 mkdir -p "$SOCKET"
 chmod 700 "$SOCKET"
 case "${1:-start}" in
@@ -39,6 +42,9 @@ EOF
       taskpolicy -B -p "$local_postmaster_pid"
     fi
     ;;
-  stop) "$PG_BIN/pg_ctl" -D "$DATA" -m fast -w stop ;;
+  stop)
+    "$PG_BIN/pg_ctl" -D "$DATA" -m fast -w stop
+    if [[ "$SOCKET" == /tmp/pgl_dev_* ]]; then rmdir "$SOCKET" 2>/dev/null || true; fi
+    ;;
   *) echo 'usage: dev-cluster.sh start|stop' >&2; exit 2 ;;
 esac

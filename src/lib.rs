@@ -1,6 +1,7 @@
 mod allocator;
 mod bgworker;
 mod convert;
+mod dialect;
 mod direct_ingest;
 mod engine;
 mod exec_v2;
@@ -122,6 +123,23 @@ pub(crate) fn block_cache_budget_bytes() -> u64 {
     format_v2::block_cache::resolve_budget_bytes(BLOCK_CACHE_MB.get())
 }
 
+#[derive(pgrx::PostgresGucEnum, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum GucSqlDialect {
+    #[name = c"clickhouse"]
+    Clickhouse,
+    #[name = c"postgres"]
+    Postgres,
+}
+static SQL_DIALECT: GucSetting<GucSqlDialect> =
+    GucSetting::<GucSqlDialect>::new(GucSqlDialect::Clickhouse);
+
+pub(crate) fn effective_sql_dialect() -> dialect::SqlDialect {
+    match SQL_DIALECT.get() {
+        GucSqlDialect::Clickhouse => dialect::SqlDialect::ClickHouse,
+        GucSqlDialect::Postgres => dialect::SqlDialect::Postgres,
+    }
+}
+
 pub(crate) fn reconcile_interval_ms() -> i32 {
     RECONCILE_INTERVAL_MS.get()
 }
@@ -235,6 +253,14 @@ pub extern "C-unwind" fn _PG_init() {
         0,
         3_600_000,
         GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_enum_guc(
+        c"lamina.sql_dialect",
+        c"SQL dialect for lamina.query (clickhouse or postgres)",
+        c"Controls SQL parsing and function/NULL-ordering semantics in lamina.query.",
+        &SQL_DIALECT,
+        GucContext::Userset,
         GucFlags::default(),
     );
     bgworker::register_bgworker_if_preloaded();

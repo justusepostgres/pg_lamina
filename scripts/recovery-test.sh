@@ -12,7 +12,11 @@ if [[ -z "${PG_BIN:-}" ]]; then
   fi
 fi
 export PG_BIN
-export PGHOST="$ROOT/.local/socket" PGPORT=55437 PGUSER=postgres
+SOCKET="${PG_LAMINA_SOCKET_DIR:-$ROOT/.local/socket}"
+if [[ -z "${PG_LAMINA_SOCKET_DIR:-}" && ${#SOCKET} -ge 85 ]]; then
+  SOCKET="/tmp/pgl_dev_$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+fi
+export PGHOST="${PGHOST:-$SOCKET}" PGPORT=55437 PGUSER=postgres
 PSQL=("$PG_BIN/psql" -XAtq -v ON_ERROR_STOP=1 -d pg_lamina_test)
 
 expect_four() {

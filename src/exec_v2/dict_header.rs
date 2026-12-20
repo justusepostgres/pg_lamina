@@ -1297,7 +1297,7 @@ mod tests {
         assert!(t.desc.parts[0].int_dict(0).unwrap().is_some());
         let sql = "SELECT u, u + 1 AS m, COUNT(*) AS c FROM t GROUP BY u, u + 1 \
                    ORDER BY c DESC LIMIT 5";
-        assert!(try_execute_native(sql, &t.desc, 4).is_err());
+        assert!(try_execute_native(sql, &t.desc, 4, crate::dialect::SqlDialect::Postgres).is_err());
         // No overflow below the maximum: answered.
         let sql = "SELECT u, u - 1 AS m, COUNT(*) AS c FROM t GROUP BY u, u - 1 \
                    ORDER BY c DESC LIMIT 5";

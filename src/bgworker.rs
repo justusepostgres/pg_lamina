@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    dialect::SqlDialect,
     exec_v2,
     format_v2::{block_cache, raw::FileStamp, reader::PartReader, PartMetaExt},
     native_store,
@@ -255,6 +256,8 @@ enum WorkerRequest {
         table_name: String,
         part_dirs: Vec<String>,
         workers: usize,
+        #[serde(default)]
+        dialect: SqlDialect,
     },
 }
 
@@ -415,6 +418,7 @@ pub(crate) fn try_dispatch_native_paths(
     table_name: &str,
     part_dirs: Vec<String>,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
     if part_dirs.is_empty() {
         return Ok(None);
@@ -427,6 +431,7 @@ pub(crate) fn try_dispatch_native_paths(
         table_name: table_name.to_string(),
         part_dirs,
         workers,
+        dialect,
     };
     let Ok(payload) = serde_json::to_vec(&req) else {
         return Ok(None);
@@ -499,9 +504,10 @@ pub(crate) fn try_dispatch_native(
     sql: &str,
     desc: &V2TableDesc,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
     if desc.parts.is_empty() {
-        return exec_v2::try_execute_native(sql, desc, workers);
+        return exec_v2::try_execute_native(sql, desc, workers, dialect);
     }
 
     let part_dirs: Vec<String> = desc
@@ -509,13 +515,13 @@ pub(crate) fn try_dispatch_native(
         .iter()
         .map(|p| p.dir().to_string_lossy().into_owned())
         .collect();
-    if let Some(rows) = try_dispatch_native_paths(sql, &desc.name, part_dirs, workers)? {
+    if let Some(rows) = try_dispatch_native_paths(sql, &desc.name, part_dirs, workers, dialect)? {
         return Ok(Some(rows));
     }
 
     // Fallback: execute natively in-process (only if worker was unreachable; if worker
     // returned Fallback, in-process exec_v2 will also return None quickly).
-    exec_v2::try_execute_native(sql, desc, workers)
+    exec_v2::try_execute_native(sql, desc, workers, dialect)
 }
 
 struct CachedPart {
@@ -727,6 +733,7 @@ fn execute_request(
             table_name,
             part_dirs,
             workers,
+            dialect,
         }) => {
             let parts_res: Result<Vec<Arc<PartReader>>, String> = part_dirs
                 .into_iter()
@@ -744,7 +751,7 @@ fn execute_request(
                             row_count: parts.iter().map(|p| p.meta().row_count).sum(),
                             parts,
                         };
-                        match exec_v2::try_execute_native(&sql, &desc, workers) {
+                        match exec_v2::try_execute_native(&sql, &desc, workers, dialect) {
                             Ok(Some(rows)) => WorkerResponse::Ok(rows),
                             Ok(None) => WorkerResponse::Fallback,
                             Err(e) => WorkerResponse::Err(e),
@@ -1662,7 +1669,7 @@ mod tests {
             row_count: part.meta().row_count,
             parts: vec![part],
         };
-        let rows = exec_v2::try_execute_native("SELECT id FROM t", &desc, 2)
+        let rows = exec_v2::try_execute_native("SELECT id FROM t", &desc, 2, SqlDialect::Postgres)
             .unwrap()
             .unwrap();
         rows.iter()
@@ -2125,11 +2132,13 @@ mod tests {
                 table_name,
                 part_dirs,
                 workers,
+                dialect,
             } => {
                 assert_eq!(sql, "SELECT count(*) FROM t");
                 assert_eq!(table_name, "t");
                 assert_eq!(part_dirs, vec!["/tmp/p0".to_string()]);
                 assert_eq!(workers, 4);
+                assert_eq!(dialect, SqlDialect::ClickHouse);
             }
             WorkerRequest::Evict { .. } => panic!("expected Query variant"),
         }

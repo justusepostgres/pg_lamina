@@ -1490,9 +1490,14 @@ mod tests {
             row_count: values.len() as u64,
             parts: vec![part],
         };
-        let rows = try_execute_native("SELECT id FROM t", &desc, 2)
-            .unwrap()
-            .unwrap();
+        let rows = try_execute_native(
+            "SELECT id FROM t",
+            &desc,
+            2,
+            crate::dialect::SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         rows.iter()
             .map(|v| v["id"].as_i64().unwrap() as i32)
             .collect()

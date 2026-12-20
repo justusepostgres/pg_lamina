@@ -13,7 +13,11 @@ if [[ -z "${PG_BIN:-}" ]]; then
 fi
 export PG_BIN
 export PGRX_PG_CONFIG_PATH="${PGRX_PG_CONFIG_PATH:-$PG_BIN/pg_config}"
-export PGHOST="$ROOT/.local/socket" PGPORT=55437 PGUSER=postgres
+SOCKET="${PG_LAMINA_SOCKET_DIR:-$ROOT/.local/socket}"
+if [[ -z "${PG_LAMINA_SOCKET_DIR:-}" && ${#SOCKET} -ge 85 ]]; then
+  SOCKET="/tmp/pgl_dev_$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+fi
+export PGHOST="${PGHOST:-$SOCKET}" PGPORT=55437 PGUSER=postgres
 
 # Pure-native v0.4 unit tests + SQL integration tests
 cargo test -p lamina_core --locked

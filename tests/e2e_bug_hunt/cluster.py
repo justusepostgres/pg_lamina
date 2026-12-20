@@ -255,6 +255,7 @@ class EphemeralCluster:
                 [
                     "shared_preload_libraries = 'pg_lamina'",
                     f"lamina.reconcile_interval_ms = {self.reconcile_interval_ms}",
+                    "lamina.sql_dialect = 'postgres'",
                 ]
             )
         conf_path = self.paths.pgdata / "postgresql.conf"

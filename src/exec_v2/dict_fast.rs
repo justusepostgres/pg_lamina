@@ -915,7 +915,7 @@ mod tests {
     }
 
     fn run(t: &Table, sql: &str) -> Vec<serde_json::Value> {
-        try_execute_native(sql, &t.desc, 4)
+        try_execute_native(sql, &t.desc, 4, crate::dialect::SqlDialect::Postgres)
             .unwrap()
             .unwrap_or_else(|| panic!("not native: {sql}"))
     }

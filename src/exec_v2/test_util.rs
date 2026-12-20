@@ -233,9 +233,14 @@ impl TestTable {
     }
 
     pub(super) fn run(&self, sql: &str, workers: usize) -> Vec<Value> {
-        try_execute_native(sql, &self.desc, workers)
-            .unwrap()
-            .unwrap_or_else(|| panic!("not native: {sql}"))
+        try_execute_native(
+            sql,
+            &self.desc,
+            workers,
+            crate::dialect::SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("not native: {sql}"))
     }
 }
 

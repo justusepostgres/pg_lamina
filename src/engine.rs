@@ -8,14 +8,14 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use pgrx::prelude::*;
 use serde_json::{json, Value};
-use sqlparser::{
-    ast::{Query, SetExpr, Statement, TableFactor},
-    dialect::PostgreSqlDialect,
-    parser::Parser,
+use sqlparser::ast::{
+    Distinct, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, JoinConstraint, JoinOperator,
+    LimitClause, OrderByKind, Query, SelectItem, SetExpr, TableFactor,
 };
 
 use crate::{
     convert::Result,
+    dialect::{parse_query, SqlDialect},
     exec_v2,
     format_v2::{reader::PartReader, PartMetaExt},
     provider_v2::V2TableDesc,
@@ -45,79 +45,227 @@ impl Output {
     }
 }
 
-fn collect_tables_from_query(query: &Query, out: &mut BTreeSet<String>) {
-    if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
-            collect_tables_from_query(&cte.query, out);
+fn collect_tables_from_expr(expr: &Expr, ctes: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    crate::dialect::visit_expr(expr, &mut |node| {
+        for sq in crate::dialect::expr_queries(node) {
+            collect_tables_from_query(sq, ctes, out);
         }
+        true
+    });
+}
+
+fn collect_tables_from_join_op(
+    op: &JoinOperator,
+    ctes: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let constraint = match op {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::CrossJoin(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::StraightJoin(c) => Some(c),
+        JoinOperator::AsOf {
+            match_condition,
+            constraint,
+        } => {
+            collect_tables_from_expr(match_condition, ctes, out);
+            Some(constraint)
+        }
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    };
+    if let Some(JoinConstraint::On(e)) = constraint {
+        collect_tables_from_expr(e, ctes, out);
     }
-    match query.body.as_ref() {
+}
+
+fn collect_tables_from_set_expr(
+    body: &SetExpr,
+    ctes: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match body {
         SetExpr::Select(select) => {
+            for item in &select.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e)
+                    | SelectItem::ExprWithAlias { expr: e, .. }
+                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                        collect_tables_from_expr(e, ctes, out);
+                    }
+                    _ => {}
+                }
+            }
             for twj in &select.from {
-                collect_table_factor(&twj.relation, out);
+                collect_table_factor(&twj.relation, ctes, out);
                 for j in &twj.joins {
-                    collect_table_factor(&j.relation, out);
+                    collect_table_factor(&j.relation, ctes, out);
+                    collect_tables_from_join_op(&j.join_operator, ctes, out);
+                }
+            }
+            if let Some(e) = &select.prewhere {
+                collect_tables_from_expr(e, ctes, out);
+            }
+            if let Some(e) = &select.selection {
+                collect_tables_from_expr(e, ctes, out);
+            }
+            if let GroupByExpr::Expressions(v, _) = &select.group_by {
+                for e in v {
+                    collect_tables_from_expr(e, ctes, out);
+                }
+            }
+            if let Some(e) = &select.having {
+                collect_tables_from_expr(e, ctes, out);
+            }
+            if let Some(e) = &select.qualify {
+                collect_tables_from_expr(e, ctes, out);
+            }
+            if let Some(Distinct::On(v)) = &select.distinct {
+                for e in v {
+                    collect_tables_from_expr(e, ctes, out);
                 }
             }
         }
-        SetExpr::Query(q) => collect_tables_from_query(q, out),
+        SetExpr::Query(q) => collect_tables_from_query(q, ctes, out),
         SetExpr::SetOperation { left, right, .. } => {
-            let mut lq = Query {
-                with: None,
-                body: left.clone(),
-                order_by: None,
-                limit_clause: None,
-                fetch: None,
-                locks: vec![],
-                for_clause: None,
-                settings: None,
-                format_clause: None,
-                pipe_operators: vec![],
-            };
-            collect_tables_from_query(&lq, out);
-            lq.body = right.clone();
-            collect_tables_from_query(&lq, out);
+            collect_tables_from_set_expr(left, ctes, out);
+            collect_tables_from_set_expr(right, ctes, out);
+        }
+        SetExpr::Values(v) => {
+            for row in &v.rows {
+                for e in row.iter() {
+                    collect_tables_from_expr(e, ctes, out);
+                }
+            }
+        }
+        SetExpr::Table(t) => {
+            if let Some(name) = &t.table_name {
+                let lc = name.to_ascii_lowercase();
+                if !ctes.contains(&lc) {
+                    out.insert(lc);
+                }
+            }
         }
         _ => {}
     }
 }
 
-fn collect_table_factor(tf: &TableFactor, out: &mut BTreeSet<String>) {
+fn collect_tables_from_query(query: &Query, ctes: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    let mut local_ctes = ctes.clone();
+    if let Some(with) = &query.with {
+        if with.recursive {
+            for cte in &with.cte_tables {
+                local_ctes.insert(cte.alias.name.value.to_ascii_lowercase());
+            }
+            for cte in &with.cte_tables {
+                collect_tables_from_query(&cte.query, &local_ctes, out);
+            }
+        } else {
+            for cte in &with.cte_tables {
+                collect_tables_from_query(&cte.query, &local_ctes, out);
+                local_ctes.insert(cte.alias.name.value.to_ascii_lowercase());
+            }
+        }
+    }
+    collect_tables_from_set_expr(&query.body, &local_ctes, out);
+    if let Some(ob) = &query.order_by {
+        if let OrderByKind::Expressions(exprs) = &ob.kind {
+            for o in exprs {
+                collect_tables_from_expr(&o.expr, &local_ctes, out);
+            }
+        }
+    }
+    if let Some(lc) = &query.limit_clause {
+        match lc {
+            LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            } => {
+                if let Some(e) = limit {
+                    collect_tables_from_expr(e, &local_ctes, out);
+                }
+                if let Some(o) = offset {
+                    collect_tables_from_expr(&o.value, &local_ctes, out);
+                }
+                for e in limit_by {
+                    collect_tables_from_expr(e, &local_ctes, out);
+                }
+            }
+            LimitClause::OffsetCommaLimit { offset, limit } => {
+                collect_tables_from_expr(offset, &local_ctes, out);
+                collect_tables_from_expr(limit, &local_ctes, out);
+            }
+        }
+    }
+}
+
+fn collect_table_factor(tf: &TableFactor, ctes: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     match tf {
-        TableFactor::Table { name, .. } => {
+        TableFactor::Table { name, args, .. } => {
             if let Some(last) = name.0.last() {
                 if let Some(ident) = last.as_ident() {
-                    out.insert(ident.value.to_ascii_lowercase());
+                    let lc = ident.value.to_ascii_lowercase();
+                    if !ctes.contains(&lc) {
+                        out.insert(lc);
+                    }
+                }
+            }
+            if let Some(targs) = args {
+                for a in &targs.args {
+                    match a {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        }
+                        | FunctionArg::ExprNamed {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => collect_tables_from_expr(e, ctes, out),
+                        _ => {}
+                    }
                 }
             }
         }
-        TableFactor::Derived { subquery, .. } => collect_tables_from_query(subquery, out),
+        TableFactor::Derived { subquery, .. } => collect_tables_from_query(subquery, ctes, out),
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            collect_table_factor(&table_with_joins.relation, out);
+            collect_table_factor(&table_with_joins.relation, ctes, out);
             for j in &table_with_joins.joins {
-                collect_table_factor(&j.relation, out);
+                collect_table_factor(&j.relation, ctes, out);
+                collect_tables_from_join_op(&j.join_operator, ctes, out);
             }
+        }
+        TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
+            collect_table_factor(table, ctes, out);
         }
         _ => {}
     }
 }
 
-fn referenced_names(sql: &str) -> Result<Vec<String>> {
-    let stmts =
-        Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| format!("parse SQL: {e}"))?;
-    if stmts.len() != 1 {
-        return Err("lamina.query only supports single read-only SELECT statements".into());
-    }
-    let Statement::Query(q) = &stmts[0] else {
-        return Err("lamina.query only supports single read-only SELECT statements".into());
-    };
+fn referenced_names(sql: &str, dialect: SqlDialect) -> Result<Vec<String>> {
+    let q = parse_query(sql, dialect).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if !q.locks.is_empty() || matches!(q.body.as_ref(), SetExpr::Select(s) if s.into.is_some()) {
         return Err("lamina.query only supports single read-only SELECT statements".into());
     }
     let mut names = BTreeSet::new();
-    collect_tables_from_query(q, &mut names);
+    collect_tables_from_query(&q, &BTreeSet::new(), &mut names);
     Ok(names.into_iter().collect())
 }
 
@@ -427,12 +575,33 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
     let _bin_cache_guard = BackendBinCacheGuard;
 
     let started = Instant::now();
+    let dialect = crate::effective_sql_dialect();
     let names = match fast_single_table_name(sql) {
         Some(name) => vec![name],
-        None => referenced_names(sql)?,
+        None => referenced_names(sql, dialect)?,
     };
-    exec_v2::plan::check_unsupported_ordered_set(sql)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if names.is_empty() {
+        let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let desc = V2TableDesc {
+            table_id: 0,
+            name: String::new(),
+            schema: Arc::new(arrow::datatypes::Schema::empty()),
+            sort_keys: vec![],
+            row_count: 0,
+            parts: vec![],
+        };
+        let exec_started = Instant::now();
+        let rows = exec_v2::try_execute_native(sql, &desc, 1, dialect)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            .ok_or("query shape is not supported")?;
+        return Ok(Output {
+            rows,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            catalog_ms,
+            exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
+            execution_mode: "in_process",
+        });
+    }
     if names.len() != 1 {
         return Err(format!(
             "native v2 engine requires a single table reference, found {}",
@@ -472,9 +641,14 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
                 part_dirs.push(dir.to_string_lossy().into_owned());
             }
             let exec_started = Instant::now();
-            if let Some(rows) =
-                crate::bgworker::try_dispatch_native_paths(sql, &table_name, part_dirs, workers)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            if let Some(rows) = crate::bgworker::try_dispatch_native_paths(
+                sql,
+                &table_name,
+                part_dirs,
+                workers,
+                dialect,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
             {
                 return Ok(Output {
                     rows,
@@ -516,11 +690,11 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
             parts,
         };
         let exec_started = Instant::now();
-        let Some(rows) = exec_v2::try_execute_native(sql, &desc, workers)
+        let Some(rows) = exec_v2::try_execute_native(sql, &desc, workers, dialect)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
         else {
             // The fast table scan does not validate the SQL: report a parse error first.
-            referenced_names(sql)?;
+            referenced_names(sql, dialect)?;
             return Err("query shape is not yet supported by the native v2 executor".into());
         };
         Ok(Output {
@@ -540,12 +714,13 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::{fast_single_table_name, referenced_names};
+    use crate::dialect::SqlDialect;
 
     /// The fast scan agrees with the parser on `sql`.
     fn agrees(sql: &str, table: &str) {
         assert_eq!(fast_single_table_name(sql).as_deref(), Some(table), "{sql}");
         assert_eq!(
-            referenced_names(sql).unwrap(),
+            referenced_names(sql, SqlDialect::Postgres).unwrap(),
             vec![table.to_string()],
             "{sql}"
         );
@@ -583,7 +758,27 @@ mod tests {
         let cases: &[(&str, &[&str])] = &[
             (
                 "WITH c AS (SELECT a FROM events) SELECT a FROM c",
-                &["c", "events"],
+                &["events"],
+            ),
+            (
+                "WITH c AS (SELECT a FROM events) SELECT a FROM events WHERE a IN (SELECT a FROM c)",
+                &["events"],
+            ),
+            (
+                "SELECT id FROM (WITH inner_c AS (SELECT id FROM events) SELECT id FROM inner_c WHERE id IN (SELECT id FROM inner_c)) s ORDER BY id",
+                &["events"],
+            ),
+            (
+                "WITH c AS (SELECT id FROM events) SELECT id FROM missing_tbl WHERE id IN (SELECT id FROM c)",
+                &["events", "missing_tbl"],
+            ),
+            (
+                "SELECT id FROM (WITH c AS (SELECT id FROM events) SELECT id FROM c) s UNION ALL SELECT id FROM (WITH c2 AS (SELECT id FROM events) SELECT id FROM c2 WHERE id IN (SELECT id FROM c2)) s2",
+                &["events"],
+            ),
+            (
+                "SELECT a FROM events h JOIN other o ON h.a = o.a AND o.b IN (SELECT b FROM third)",
+                &["events", "other", "third"],
             ),
             (
                 "SELECT a FROM events h JOIN other o ON h.a = o.a",
@@ -593,7 +788,7 @@ mod tests {
             ("SELECT a FROM (SELECT a FROM events) s", &["events"]),
             (
                 "SELECT a FROM events WHERE a IN (SELECT a FROM other)",
-                &["events"],
+                &["events", "other"],
             ),
             ("SELECT (SELECT 1) FROM events", &["events"]),
             ("SELECT a FROM \"Events\"", &["events"]),
@@ -625,7 +820,11 @@ mod tests {
         for &(sql, tables) in cases {
             assert_eq!(fast_single_table_name(sql), None, "{sql}");
             let want: Vec<String> = tables.iter().map(|t| t.to_string()).collect();
-            assert_eq!(referenced_names(sql).unwrap(), want, "{sql}");
+            assert_eq!(
+                referenced_names(sql, SqlDialect::Postgres).unwrap(),
+                want,
+                "{sql}"
+            );
         }
         // Several statements: the parser rejects them, the fast scan declines.
         for sql in [
@@ -633,7 +832,10 @@ mod tests {
             "SELECT a FROM events; DROP TABLE events",
         ] {
             assert_eq!(fast_single_table_name(sql), None, "{sql}");
-            assert!(referenced_names(sql).is_err(), "{sql}");
+            assert!(
+                referenced_names(sql, SqlDialect::Postgres).is_err(),
+                "{sql}"
+            );
         }
         // Shapes the parser may reject or read differently: the fast scan declines.
         for sql in [

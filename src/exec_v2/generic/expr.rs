@@ -1,0 +1,2983 @@
+//! Vectorized scalar expression evaluator over Arrow `RecordBatch`es.
+//!
+//! Implements SQL operators plus a broad ClickHouse-flavoured function library
+//! (`toStartOf*`, `toYYYYMM`, `dateDiff`, `if`/`multiIf`, `positionCaseInsensitive`,
+//! `replaceRegexpAll`, `domain`, ...). Expressions evaluate to [`CV`] values which are
+//! either full columns or single-row scalars (constant-folded once per batch).
+
+use std::{collections::HashMap, sync::Arc};
+
+use arrow::{
+    array::{
+        Array, ArrayRef, AsArray, BooleanArray, BooleanBuilder, Date32Array, Float64Array,
+        Int64Array, NullArray, PrimitiveArray, Scalar, StringArray, TimestampMicrosecondArray,
+        UInt64Array,
+    },
+    compute::kernels::{self, cmp, numeric},
+    datatypes::{
+        DataType, Date32Type, Field, Float64Type, Int64Type, Schema, TimeUnit,
+        TimestampMicrosecondType,
+    },
+    error::ArrowError,
+    record_batch::RecordBatch,
+    row::{RowConverter, SortField},
+};
+use sqlparser::ast::{
+    BinaryOperator, CharacterLength, Expr, Function, Interval, TrimWhereField, UnaryOperator, Value,
+};
+
+use super::time::{self, Unit, US_PER_DAY, US_PER_SEC};
+use crate::{
+    dialect::{func_name_lower, plain_args, SqlDialect},
+    format_v2::index::{canonical_f64_bits, trim_bpchar_bytes},
+};
+
+pub(crate) type R<T> = Result<T, String>;
+
+pub(crate) fn ae(e: ArrowError) -> String {
+    e.to_string()
+}
+
+pub(crate) const STR_KIND_META_KEY: &str = "lamina.str_kind";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrKind {
+    Text,
+    Varchar,
+    Bpchar,
+    UnknownLit,
+}
+
+impl StrKind {
+    pub(crate) fn from_pg_oid(oid: u32) -> Self {
+        match oid {
+            1042 => StrKind::Bpchar,
+            1043 => StrKind::Varchar,
+            _ => StrKind::Text,
+        }
+    }
+
+    pub(crate) fn to_meta(self) -> Option<&'static str> {
+        match self {
+            StrKind::Bpchar => Some("bpchar"),
+            StrKind::Varchar => Some("varchar"),
+            StrKind::Text | StrKind::UnknownLit => None,
+        }
+    }
+
+    pub(crate) fn from_meta(s: &str) -> Self {
+        match s {
+            "bpchar" => StrKind::Bpchar,
+            "varchar" => StrKind::Varchar,
+            _ => StrKind::Text,
+        }
+    }
+}
+
+pub(crate) fn common_str_kind(a: StrKind, b: StrKind) -> StrKind {
+    use StrKind::*;
+    match (a, b) {
+        (Bpchar, Bpchar | Varchar | UnknownLit) | (Varchar | UnknownLit, Bpchar) => Bpchar,
+        (Bpchar, Text) | (Text, Bpchar) => Text,
+        (Varchar, Varchar | UnknownLit) | (UnknownLit, Varchar) => Varchar,
+        (UnknownLit, UnknownLit) => UnknownLit,
+        _ => Text,
+    }
+}
+
+fn resolve_in_list_str_kind(v: &CV, items: &[CV]) -> StrKind {
+    if is_str(v.dt()) {
+        match v.str_kind() {
+            StrKind::Bpchar => return StrKind::Bpchar,
+            StrKind::Varchar | StrKind::Text => return StrKind::Text,
+            StrKind::UnknownLit => {}
+        }
+    }
+    for i in items {
+        if is_str(i.dt()) {
+            match i.str_kind() {
+                StrKind::Bpchar => return StrKind::Bpchar,
+                StrKind::Varchar | StrKind::Text => return StrKind::Text,
+                StrKind::UnknownLit => {}
+            }
+        }
+    }
+    StrKind::UnknownLit
+}
+
+pub(crate) fn field_with_str_kind(name: impl Into<String>, dt: DataType, sk: StrKind) -> Field {
+    let mut f = Field::new(name, dt.clone(), true);
+    if is_str(&dt) {
+        if let Some(val) = sk.to_meta() {
+            let mut meta = HashMap::new();
+            meta.insert(STR_KIND_META_KEY.to_string(), val.to_string());
+            f = f.with_metadata(meta);
+        }
+    }
+    f
+}
+
+pub(crate) fn schema_str_kind(schema: &Schema, idx: usize) -> StrKind {
+    let f = schema.field(idx);
+    if !is_str(f.data_type()) {
+        return StrKind::Text;
+    }
+    f.metadata()
+        .get(STR_KIND_META_KEY)
+        .map(|s| StrKind::from_meta(s))
+        .unwrap_or(StrKind::Text)
+}
+
+pub(crate) fn trim_bpchar_array(arr: &ArrayRef) -> R<ArrayRef> {
+    if *arr.data_type() == DataType::Null {
+        return Ok(arr.clone());
+    }
+    let utf8 = if *arr.data_type() == DataType::Utf8 {
+        arr.clone()
+    } else {
+        cast_arr(arr, &DataType::Utf8)?
+    };
+    let s = utf8.as_string::<i32>();
+    let out: StringArray = s
+        .iter()
+        .map(|opt| {
+            opt.map(|v| unsafe {
+                // Trimming trailing ASCII 0x20 preserves valid UTF-8 boundaries.
+                std::str::from_utf8_unchecked(trim_bpchar_bytes(v.as_bytes()))
+            })
+        })
+        .collect();
+    Ok(Arc::new(out))
+}
+
+pub(crate) fn canonicalize_float_array(arr: &ArrayRef) -> R<ArrayRef> {
+    match arr.data_type() {
+        DataType::Float64 => {
+            let a = arr.as_primitive::<Float64Type>();
+            if !a
+                .values()
+                .iter()
+                .any(|&v| canonical_f64_bits(v) != v.to_bits())
+            {
+                return Ok(arr.clone());
+            }
+            let out: Float64Array = a.unary(|v| f64::from_bits(canonical_f64_bits(v)));
+            Ok(Arc::new(out))
+        }
+        DataType::Float32 => {
+            let a = arr.as_primitive::<arrow::datatypes::Float32Type>();
+            if !a.values().iter().any(|&v| {
+                (v == 0.0 && v.is_sign_negative()) || (v.is_nan() && v.to_bits() != 0x7FC0_0000u32)
+            }) {
+                return Ok(arr.clone());
+            }
+            let out: arrow::array::Float32Array = a.unary(|v| {
+                if v.is_nan() {
+                    f32::from_bits(0x7FC0_0000u32)
+                } else if v == 0.0 {
+                    0.0_f32
+                } else {
+                    v
+                }
+            });
+            Ok(Arc::new(out))
+        }
+        _ => Ok(arr.clone()),
+    }
+}
+
+/// Columnar value: a full array (one value per row) or a one-row scalar.
+#[derive(Clone, Debug)]
+pub(crate) enum CV {
+    Array(ArrayRef, StrKind),
+    Scalar(ArrayRef, StrKind),
+}
+
+impl CV {
+    pub(crate) fn dt(&self) -> &DataType {
+        match self {
+            CV::Array(a, _) | CV::Scalar(a, _) => a.data_type(),
+        }
+    }
+    pub(crate) fn str_kind(&self) -> StrKind {
+        match self {
+            CV::Array(_, sk) | CV::Scalar(_, sk) => *sk,
+        }
+    }
+    pub(crate) fn is_scalar(&self) -> bool {
+        matches!(self, CV::Scalar(_, _))
+    }
+    pub(crate) fn inner(&self) -> &ArrayRef {
+        match self {
+            CV::Array(a, _) | CV::Scalar(a, _) => a,
+        }
+    }
+    pub(crate) fn to_array(&self, n: usize) -> R<ArrayRef> {
+        match self {
+            CV::Array(a, _) => Ok(a.clone()),
+            CV::Scalar(s, _) => repeat(s, n),
+        }
+    }
+    fn wrap(&self, a: ArrayRef) -> CV {
+        self.wrap_with_kind(a, StrKind::Text)
+    }
+    fn wrap_with_kind(&self, a: ArrayRef, sk: StrKind) -> CV {
+        let kind = if is_str(a.data_type()) || *a.data_type() == DataType::Null {
+            sk
+        } else {
+            StrKind::Text
+        };
+        if self.is_scalar() {
+            CV::Scalar(a, kind)
+        } else {
+            CV::Array(a, kind)
+        }
+    }
+}
+
+pub(crate) fn repeat(s: &ArrayRef, n: usize) -> R<ArrayRef> {
+    if n == s.len() {
+        return Ok(s.clone());
+    }
+    let idx = arrow::array::UInt32Array::from(vec![0u32; n]);
+    kernels::take::take(s.as_ref(), &idx, None).map_err(ae)
+}
+
+/// Pre-computed uncorrelated subquery results (keyed by the subquery SQL text).
+#[derive(Clone)]
+pub(crate) enum SubqVal {
+    Scalar(ArrayRef, StrKind),
+    Set(Arc<InSet>),
+}
+
+pub(crate) struct InSet {
+    pub(crate) dt: DataType,
+    pub(crate) str_kind: StrKind,
+    pub(crate) keys: hashbrown::HashSet<Vec<u8>>,
+    pub(crate) trimmed_keys: Option<hashbrown::HashSet<Vec<u8>>>,
+    pub(crate) has_null: bool,
+}
+
+impl InSet {
+    pub(crate) fn from_array(arr: &ArrayRef) -> R<Self> {
+        Self::from_array_with_kind(arr, StrKind::Text)
+    }
+
+    pub(crate) fn from_array_with_kind(arr: &ArrayRef, str_kind: StrKind) -> R<Self> {
+        let dt = match arr.data_type() {
+            DataType::Null => DataType::Int64,
+            d => d.clone(),
+        };
+        let arr = canonicalize_float_array(&cast_arr(arr, &dt)?)?;
+        let conv = RowConverter::new(vec![SortField::new(dt.clone())]).map_err(ae)?;
+        let rows = conv.convert_columns(&[arr.clone()]).map_err(ae)?;
+        let mut keys = hashbrown::HashSet::with_capacity(arr.len());
+        let mut has_null = false;
+        for i in 0..arr.len() {
+            if arr.is_null(i) {
+                has_null = true;
+            } else {
+                keys.insert(rows.row(i).as_ref().to_vec());
+            }
+        }
+        let trimmed_keys = if is_str(&dt) {
+            let trimmed = trim_bpchar_array(&arr)?;
+            let trows = conv.convert_columns(&[trimmed]).map_err(ae)?;
+            let mut tkeys = hashbrown::HashSet::with_capacity(arr.len());
+            for i in 0..arr.len() {
+                if !arr.is_null(i) {
+                    tkeys.insert(trows.row(i).as_ref().to_vec());
+                }
+            }
+            Some(tkeys)
+        } else {
+            None
+        };
+        Ok(InSet {
+            dt,
+            str_kind,
+            keys,
+            trimmed_keys,
+            has_null,
+        })
+    }
+}
+
+pub(crate) struct Ctx {
+    pub(crate) dialect: SqlDialect,
+    pub(crate) now_us: i64,
+    pub(crate) subq: HashMap<String, SubqVal>,
+}
+
+impl Ctx {
+    fn ch(&self) -> bool {
+        self.dialect.is_clickhouse()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Type helpers
+// ---------------------------------------------------------------------------------------
+
+pub(crate) fn is_int(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+    )
+}
+pub(crate) fn is_uint(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+    )
+}
+pub(crate) fn is_float(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _)
+    )
+}
+pub(crate) fn is_numeric(dt: &DataType) -> bool {
+    is_int(dt) || is_uint(dt) || is_float(dt) || *dt == DataType::Boolean
+}
+pub(crate) fn is_temporal(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
+}
+pub(crate) fn is_str(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+const TS: DataType = DataType::Timestamp(TimeUnit::Microsecond, None);
+
+pub(crate) fn common_type(a: &DataType, b: &DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (DataType::Null, x) | (x, DataType::Null) => Some(x.clone()),
+        (x, y) if is_numeric(x) && is_numeric(y) => Some(if is_float(x) || is_float(y) {
+            DataType::Float64
+        } else if is_uint(x) && is_uint(y) {
+            DataType::UInt64
+        } else {
+            DataType::Int64
+        }),
+        (x, y) if is_str(x) && is_str(y) => Some(DataType::Utf8),
+        (s, t) | (t, s) if is_str(s) && is_temporal(t) => Some(match t {
+            DataType::Date32 => DataType::Date32,
+            _ => TS,
+        }),
+        (DataType::Date32, t) | (t, DataType::Date32) if is_temporal(t) => Some(TS),
+        (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => Some(TS),
+        (s, n) | (n, s) if is_str(s) && is_numeric(n) => Some(if is_float(n) {
+            DataType::Float64
+        } else if *n == DataType::Boolean {
+            DataType::Boolean
+        } else {
+            DataType::Int64
+        }),
+        _ => None,
+    }
+}
+
+/// Cast with lamina semantics (lenient date/time string parsing -> NULL on failure).
+pub(crate) fn cast_arr(a: &ArrayRef, dt: &DataType) -> R<ArrayRef> {
+    cast_arr_mode(a, dt, false)
+}
+
+/// Cast with optional strict date/time string parsing (error on invalid non-null temporal strings).
+pub(crate) fn cast_arr_mode(a: &ArrayRef, dt: &DataType, strict_temporal: bool) -> R<ArrayRef> {
+    if a.data_type() == dt {
+        return Ok(a.clone());
+    }
+    let src = a.data_type();
+    if is_str(src) && matches!(dt, DataType::Date32 | DataType::Timestamp(_, _)) {
+        let s = kernels::cast::cast(a, &DataType::Utf8).map_err(ae)?;
+        let s = s.as_string::<i32>();
+        return Ok(match dt {
+            DataType::Date32 => {
+                let mut vals = Vec::with_capacity(s.len());
+                for v in s.iter() {
+                    match v {
+                        None => vals.push(None),
+                        Some(raw) => {
+                            let parsed = time::parse_date(raw)
+                                .or_else(|| {
+                                    time::parse_timestamp(raw)
+                                        .map(|us| time::floor_div(us, US_PER_DAY))
+                                })
+                                .map(|d| d as i32);
+                            if strict_temporal && parsed.is_none() {
+                                return Err(format!(
+                                    "invalid input syntax for type date: \"{raw}\""
+                                ));
+                            }
+                            vals.push(parsed);
+                        }
+                    }
+                }
+                Arc::new(Date32Array::from(vals))
+            }
+            _ => {
+                let mut vals = Vec::with_capacity(s.len());
+                for v in s.iter() {
+                    match v {
+                        None => vals.push(None),
+                        Some(raw) => {
+                            let parsed = time::parse_timestamp(raw);
+                            if strict_temporal && parsed.is_none() {
+                                return Err(format!(
+                                    "invalid input syntax for type timestamp: \"{raw}\""
+                                ));
+                            }
+                            vals.push(parsed);
+                        }
+                    }
+                }
+                let ts = TimestampMicrosecondArray::from(vals);
+                kernels::cast::cast(&(Arc::new(ts) as ArrayRef), dt).map_err(ae)?
+            }
+        });
+    }
+    if *src == DataType::Date32 && matches!(dt, DataType::Timestamp(TimeUnit::Microsecond, _)) {
+        let d = a.as_primitive::<Date32Type>();
+        let ts: TimestampMicrosecondArray = d.unary(|v| v as i64 * US_PER_DAY);
+        return Ok(Arc::new(ts.with_timezone_opt(tz_of(dt))));
+    }
+    if matches!(src, DataType::Timestamp(TimeUnit::Microsecond, _)) && *dt == DataType::Date32 {
+        let t = a.as_primitive::<TimestampMicrosecondType>();
+        let d: Date32Array = t.unary(|v| time::floor_div(v, US_PER_DAY) as i32);
+        return Ok(Arc::new(d));
+    }
+    if is_temporal(src) && is_numeric(dt) {
+        // Days for Date, seconds for DateTime (ClickHouse semantics).
+        let v = match src {
+            DataType::Date32 => {
+                let d = a.as_primitive::<Date32Type>();
+                Arc::new(d.unary::<_, Int64Type>(|v| v as i64)) as ArrayRef
+            }
+            _ => {
+                let us = us_of_array(a)?;
+                Arc::new(us.unary::<_, Int64Type>(|v| time::floor_div(v, US_PER_SEC))) as ArrayRef
+            }
+        };
+        return kernels::cast::cast(&v, dt).map_err(ae);
+    }
+    if is_numeric(src) && matches!(dt, DataType::Timestamp(_, _)) && *src != DataType::Boolean {
+        let secs = kernels::cast::cast(a, &DataType::Int64).map_err(ae)?;
+        let ts: TimestampMicrosecondArray = secs
+            .as_primitive::<Int64Type>()
+            .unary(|v| v.saturating_mul(US_PER_SEC));
+        return Ok(Arc::new(ts));
+    }
+    if is_numeric(src) && *dt == DataType::Date32 && *src != DataType::Boolean {
+        let days = kernels::cast::cast(a, &DataType::Int64).map_err(ae)?;
+        let d: Date32Array = days.as_primitive::<Int64Type>().unary(|v| v as i32);
+        return Ok(Arc::new(d));
+    }
+    kernels::cast::cast(a, dt).map_err(ae)
+}
+
+fn tz_of(dt: &DataType) -> Option<Arc<str>> {
+    match dt {
+        DataType::Timestamp(_, tz) => tz.clone(),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StrCastSpec {
+    pub(crate) kind: StrKind,
+    pub(crate) width: Option<usize>,
+}
+
+fn parse_width_len(cl: &CharacterLength, ty: &str) -> R<usize> {
+    match cl {
+        CharacterLength::IntegerLength { length, .. } => {
+            if *length == 0 {
+                Err(format!("length for type {ty} must be at least 1"))
+            } else {
+                Ok(*length as usize)
+            }
+        }
+        CharacterLength::Max => Err(format!("unsupported {ty}(max) length")),
+    }
+}
+
+pub(crate) fn parse_str_cast_ast(dt: &sqlparser::ast::DataType) -> R<Option<StrCastSpec>> {
+    use sqlparser::ast::DataType as DT;
+    match dt {
+        DT::Text => Ok(Some(StrCastSpec {
+            kind: StrKind::Text,
+            width: None,
+        })),
+        DT::String(None) => Ok(Some(StrCastSpec {
+            kind: StrKind::Text,
+            width: None,
+        })),
+        DT::Custom(name, mods)
+            if name
+                .0
+                .last()
+                .and_then(|p| p.as_ident())
+                .is_some_and(|i| i.value.eq_ignore_ascii_case("bpchar")) =>
+        {
+            if mods.is_empty() {
+                Ok(Some(StrCastSpec {
+                    kind: StrKind::Bpchar,
+                    width: None,
+                }))
+            } else if mods.len() == 1 {
+                let w: usize = mods[0]
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid bpchar length {}", mods[0]))?;
+                if w == 0 {
+                    return Err("length for type bpchar must be at least 1".into());
+                }
+                Ok(Some(StrCastSpec {
+                    kind: StrKind::Bpchar,
+                    width: Some(w),
+                }))
+            } else {
+                Err("invalid bpchar type modifier".into())
+            }
+        }
+        DT::Char(None) | DT::Character(None) => Ok(Some(StrCastSpec {
+            kind: StrKind::Bpchar,
+            width: Some(1),
+        })),
+        DT::Char(Some(cl)) | DT::Character(Some(cl)) => Ok(Some(StrCastSpec {
+            kind: StrKind::Bpchar,
+            width: Some(parse_width_len(cl, "char")?),
+        })),
+        DT::Varchar(None) | DT::CharacterVarying(None) | DT::CharVarying(None) => {
+            Ok(Some(StrCastSpec {
+                kind: StrKind::Varchar,
+                width: None,
+            }))
+        }
+        DT::Varchar(Some(cl)) | DT::CharacterVarying(Some(cl)) | DT::CharVarying(Some(cl)) => {
+            Ok(Some(StrCastSpec {
+                kind: StrKind::Varchar,
+                width: Some(parse_width_len(cl, "varchar")?),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn parse_str_cast_name(name: &str) -> R<Option<StrCastSpec>> {
+    let s = name.trim().to_ascii_lowercase();
+    if let Some(inner) = s
+        .strip_prefix("nullable(")
+        .or_else(|| s.strip_prefix("lowcardinality("))
+    {
+        return parse_str_cast_name(inner.strip_suffix(')').unwrap_or(inner));
+    }
+    let (base, width) = if let Some((b, rest)) = s.split_once('(') {
+        let num = rest
+            .strip_suffix(')')
+            .ok_or_else(|| format!("invalid type modifier in {name}"))?
+            .trim();
+        let w: usize = num
+            .parse()
+            .map_err(|_| format!("invalid type length in {name}"))?;
+        if w == 0 {
+            return Err(format!("length for type {b} must be at least 1"));
+        }
+        (b.trim(), Some(w))
+    } else {
+        (s.as_str(), None)
+    };
+    Ok(match base {
+        "text" | "string" => Some(StrCastSpec {
+            kind: StrKind::Text,
+            width: None,
+        }),
+        "bpchar" => Some(StrCastSpec {
+            kind: StrKind::Bpchar,
+            width,
+        }),
+        "char" | "character" => Some(StrCastSpec {
+            kind: StrKind::Bpchar,
+            width: Some(width.unwrap_or(1)),
+        }),
+        "varchar" | "character varying" | "char varying" => Some(StrCastSpec {
+            kind: StrKind::Varchar,
+            width,
+        }),
+        _ => None,
+    })
+}
+
+pub(crate) fn apply_str_cast(
+    arr: &ArrayRef,
+    src_kind: StrKind,
+    dst_kind: StrKind,
+    width: Option<usize>,
+) -> R<ArrayRef> {
+    let utf8 = if *arr.data_type() == DataType::Utf8 {
+        arr.clone()
+    } else {
+        cast_arr_mode(arr, &DataType::Utf8, false)?
+    };
+    let needs_trim =
+        src_kind == StrKind::Bpchar && matches!(dst_kind, StrKind::Text | StrKind::Varchar);
+    if !needs_trim && width.is_none() {
+        return Ok(utf8);
+    }
+    let s = utf8.as_string::<i32>();
+    let out: StringArray = s
+        .iter()
+        .map(|opt| {
+            opt.map(|raw| {
+                let base = if needs_trim {
+                    unsafe { std::str::from_utf8_unchecked(trim_bpchar_bytes(raw.as_bytes())) }
+                } else {
+                    raw
+                };
+                match width {
+                    None => base.to_string(),
+                    Some(w) => {
+                        let mut out = String::new();
+                        let mut count = 0usize;
+                        for ch in base.chars() {
+                            if count == w {
+                                break;
+                            }
+                            out.push(ch);
+                            count += 1;
+                        }
+                        if dst_kind == StrKind::Bpchar && count < w {
+                            for _ in count..w {
+                                out.push(' ');
+                            }
+                        }
+                        out
+                    }
+                }
+            })
+        })
+        .collect();
+    Ok(Arc::new(out))
+}
+
+fn cast_to_str_kind(v: &CV, target: StrKind, strict_temporal: bool) -> R<CV> {
+    let utf8 = if *v.dt() == DataType::Utf8 {
+        v.inner().clone()
+    } else {
+        cast_arr_mode(v.inner(), &DataType::Utf8, strict_temporal)?
+    };
+    let out = apply_str_cast(&utf8, v.str_kind(), target, None)?;
+    Ok(v.wrap_with_kind(out, target))
+}
+
+pub(crate) fn cast_cv(v: &CV, dt: &DataType) -> R<CV> {
+    cast_cv_mode(v, dt, false)
+}
+
+pub(crate) fn cast_cv_mode(v: &CV, dt: &DataType, strict_temporal: bool) -> R<CV> {
+    if v.dt() == dt {
+        return Ok(v.clone());
+    }
+    let out = cast_arr_mode(v.inner(), dt, strict_temporal)?;
+    Ok(v.wrap_with_kind(out, StrKind::Text))
+}
+
+fn coerce_pair(l: &CV, r: &CV, strict_temporal: bool) -> R<(CV, CV)> {
+    if strict_temporal {
+        let bad_str_coerce = (is_str(l.dt())
+            && l.str_kind() != StrKind::UnknownLit
+            && !is_str(r.dt())
+            && *r.dt() != DataType::Null)
+            || (is_str(r.dt())
+                && r.str_kind() != StrKind::UnknownLit
+                && !is_str(l.dt())
+                && *l.dt() != DataType::Null);
+        if bad_str_coerce {
+            return Err(format!(
+                "incompatible types {} and {}",
+                type_name(l.dt()),
+                type_name(r.dt())
+            ));
+        }
+    }
+    let t = common_type(l.dt(), r.dt()).ok_or_else(|| {
+        format!(
+            "incompatible types {} and {}",
+            type_name(l.dt()),
+            type_name(r.dt())
+        )
+    })?;
+    if is_str(&t) {
+        let sk = match (is_str(l.dt()), is_str(r.dt())) {
+            (true, true) => common_str_kind(l.str_kind(), r.str_kind()),
+            (true, false) => l.str_kind(),
+            (false, true) => r.str_kind(),
+            (false, false) => StrKind::UnknownLit,
+        };
+        return Ok((
+            cast_to_str_kind(l, sk, strict_temporal)?,
+            cast_to_str_kind(r, sk, strict_temporal)?,
+        ));
+    }
+    Ok((
+        cast_cv_mode(l, &t, strict_temporal)?,
+        cast_cv_mode(r, &t, strict_temporal)?,
+    ))
+}
+
+pub(crate) fn type_name(dt: &DataType) -> String {
+    match dt {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "String".into(),
+        DataType::Date32 => "Date".into(),
+        DataType::Timestamp(_, _) => "DateTime".into(),
+        DataType::Boolean => "Bool".into(),
+        other => format!("{other}"),
+    }
+}
+
+/// Microseconds since epoch from Date / DateTime / String / integer seconds.
+pub(crate) fn us_of_array(a: &ArrayRef) -> R<Int64Array> {
+    let ts = match a.data_type() {
+        DataType::Timestamp(TimeUnit::Microsecond, _) => a.clone(),
+        DataType::Timestamp(_, _) => kernels::cast::cast(a, &TS).map_err(ae)?,
+        _ => cast_arr(a, &TS)?,
+    };
+    let p = ts.as_primitive::<TimestampMicrosecondType>();
+    Ok(p.reinterpret_cast::<Int64Type>())
+}
+
+fn days_of_array(a: &ArrayRef) -> R<Int64Array> {
+    match a.data_type() {
+        DataType::Date32 => Ok(a.as_primitive::<Date32Type>().unary(|v| v as i64)),
+        _ => Ok(us_of_array(a)?.unary(|us| time::floor_div(us, US_PER_DAY))),
+    }
+}
+
+fn mk_ts(a: Int64Array) -> ArrayRef {
+    Arc::new(a.reinterpret_cast::<TimestampMicrosecondType>())
+}
+
+fn mk_date(a: Int64Array) -> ArrayRef {
+    Arc::new(a.unary::<_, Date32Type>(|d| d as i32))
+}
+
+fn f64_of(v: &CV, n: usize) -> R<Float64Array> {
+    let a = cast_arr(&v.to_array(n)?, &DataType::Float64)?;
+    Ok(a.as_primitive::<Float64Type>().clone())
+}
+
+fn i64_of(v: &CV, n: usize) -> R<Int64Array> {
+    let a = cast_arr(&v.to_array(n)?, &DataType::Int64)?;
+    Ok(a.as_primitive::<Int64Type>().clone())
+}
+
+fn raw_str_of(v: &CV, n: usize) -> R<StringArray> {
+    let a = v.to_array(n)?;
+    let a = if *a.data_type() == DataType::Utf8 {
+        a
+    } else {
+        cast_arr(&a, &DataType::Utf8)?
+    };
+    Ok(a.as_string::<i32>().clone())
+}
+
+fn str_of(v: &CV, n: usize) -> R<StringArray> {
+    let a = v.to_array(n)?;
+    let a = if v.str_kind() == StrKind::Bpchar {
+        trim_bpchar_array(&a)?
+    } else if *a.data_type() == DataType::Utf8 {
+        a
+    } else {
+        cast_arr(&a, &DataType::Utf8)?
+    };
+    Ok(a.as_string::<i32>().clone())
+}
+
+fn scalar_str(v: &CV) -> Option<String> {
+    if !v.is_scalar() {
+        return None;
+    }
+    let a = v.inner();
+    if a.is_null(0) {
+        return None;
+    }
+    if is_str(a.data_type()) {
+        let s = kernels::cast::cast(a, &DataType::Utf8).ok()?;
+        let raw = s.as_string::<i32>().value(0);
+        if v.str_kind() == StrKind::Bpchar {
+            return Some(
+                unsafe { std::str::from_utf8_unchecked(trim_bpchar_bytes(raw.as_bytes())) }
+                    .to_string(),
+            );
+        }
+        return Some(raw.to_string());
+    }
+    None
+}
+
+fn scalar_i64(v: &CV) -> Option<i64> {
+    if !v.is_scalar() || v.inner().is_null(0) {
+        return None;
+    }
+    cast_arr(v.inner(), &DataType::Int64)
+        .ok()
+        .map(|a| a.as_primitive::<Int64Type>().value(0))
+}
+
+fn map_str(a: &StringArray, f: impl Fn(&str) -> Option<String>) -> ArrayRef {
+    Arc::new(StringArray::from_iter(a.iter().map(|v| v.and_then(&f))))
+}
+
+fn map_str_i64(a: &StringArray, f: impl Fn(&str) -> i64) -> ArrayRef {
+    Arc::new(Int64Array::from_iter(a.iter().map(|v| v.map(&f))))
+}
+
+fn map_str_bool(a: &StringArray, f: impl Fn(&str) -> bool) -> ArrayRef {
+    Arc::new(BooleanArray::from_iter(a.iter().map(|v| v.map(&f))))
+}
+
+fn map_f64(a: &Float64Array, f: impl Fn(f64) -> f64) -> ArrayRef {
+    Arc::new(a.unary::<_, Float64Type>(f))
+}
+
+/// Materialize a boolean column (NULL -> false) of length `n`.
+pub(crate) fn bool_mask(v: &CV, n: usize) -> R<BooleanArray> {
+    let b = to_bool(v)?.to_array(n)?;
+    let b = b.as_boolean();
+    Ok(if b.null_count() > 0 {
+        kernels::filter::prep_null_mask_filter(b)
+    } else {
+        b.clone()
+    })
+}
+
+fn to_bool(v: &CV) -> R<CV> {
+    match v.dt() {
+        DataType::Boolean => Ok(v.clone()),
+        dt if is_numeric(dt) || *dt == DataType::Null => cast_cv(v, &DataType::Boolean),
+        dt => Err(format!(
+            "expected a boolean condition, got {}",
+            type_name(dt)
+        )),
+    }
+}
+
+fn datum_op(
+    l: &CV,
+    r: &CV,
+    f: impl Fn(&dyn arrow::array::Datum, &dyn arrow::array::Datum) -> Result<ArrayRef, ArrowError>,
+) -> R<CV> {
+    let ls;
+    let rs;
+    let ld: &dyn arrow::array::Datum = match l {
+        CV::Array(a, _) => a,
+        CV::Scalar(a, _) => {
+            ls = Scalar::new(a.clone());
+            &ls
+        }
+    };
+    let rd: &dyn arrow::array::Datum = match r {
+        CV::Array(a, _) => a,
+        CV::Scalar(a, _) => {
+            rs = Scalar::new(a.clone());
+            &rs
+        }
+    };
+    let out = f(ld, rd).map_err(ae)?;
+    Ok(if l.is_scalar() && r.is_scalar() {
+        CV::Scalar(out, StrKind::Text)
+    } else {
+        CV::Array(out, StrKind::Text)
+    })
+}
+
+fn rows_for(args: &[&CV], n: usize) -> usize {
+    if args.iter().all(|a| a.is_scalar()) {
+        1
+    } else {
+        n
+    }
+}
+
+fn wrap_out(args: &[&CV], a: ArrayRef) -> CV {
+    wrap_out_kind(args, a, StrKind::Text)
+}
+
+fn wrap_out_kind(args: &[&CV], a: ArrayRef, sk: StrKind) -> CV {
+    let kind = if is_str(a.data_type()) || *a.data_type() == DataType::Null {
+        sk
+    } else {
+        StrKind::Text
+    };
+    if args.iter().all(|a| a.is_scalar()) {
+        CV::Scalar(a, kind)
+    } else {
+        CV::Array(a, kind)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Column resolution
+// ---------------------------------------------------------------------------------------
+
+pub(crate) fn find_col(schema: &arrow::datatypes::Schema, name: &str) -> Option<usize> {
+    schema.index_of(name).ok().or_else(|| {
+        schema
+            .fields()
+            .iter()
+            .position(|f| f.name().eq_ignore_ascii_case(name))
+    })
+}
+
+pub(crate) fn ident_name(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Identifier(i) => Some(i.value.as_str()),
+        Expr::CompoundIdentifier(v) => v.last().map(|i| i.value.as_str()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------------------
+
+pub(crate) fn eval(e: &Expr, b: &RecordBatch, cx: &Ctx) -> R<CV> {
+    let n = b.num_rows();
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let name = ident_name(e).unwrap_or_default();
+            let idx =
+                find_col(b.schema_ref(), name).ok_or_else(|| format!("unknown column '{name}'"))?;
+            let sk = schema_str_kind(b.schema_ref(), idx);
+            Ok(CV::Array(b.column(idx).clone(), sk))
+        }
+        Expr::Nested(x) => eval(x, b, cx),
+        Expr::Value(v) => literal(&v.value),
+        Expr::TypedString(ts) => {
+            let s = ts
+                .value
+                .value
+                .clone()
+                .into_string()
+                .ok_or("typed literal must be a string")?;
+            if let Some(spec) = parse_str_cast_ast(&ts.data_type)? {
+                let a: ArrayRef = Arc::new(StringArray::from(vec![s]));
+                let out = apply_str_cast(&a, StrKind::UnknownLit, spec.kind, spec.width)?;
+                return Ok(CV::Scalar(out, spec.kind));
+            }
+            let dt = sql_type_to_arrow(&ts.data_type.to_string(), cx)?;
+            let a: ArrayRef = Arc::new(StringArray::from(vec![s]));
+            let out = cast_arr(&a, &dt)?;
+            if out.is_null(0) {
+                return Err(format!(
+                    "cannot parse '{}' as {}",
+                    ts.value.value, ts.data_type
+                ));
+            }
+            Ok(CV::Scalar(out, StrKind::Text))
+        }
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) {
+                if let Expr::Interval(iv) = right.as_ref() {
+                    let l = eval(left, b, cx)?;
+                    let sign = if *op == BinaryOperator::Minus { -1 } else { 1 };
+                    return apply_interval(&l, iv, sign, n, cx);
+                }
+                if let (Expr::Interval(iv), BinaryOperator::Plus) = (left.as_ref(), op) {
+                    let r = eval(right, b, cx)?;
+                    return apply_interval(&r, iv, 1, n, cx);
+                }
+            }
+            let l = eval(left, b, cx)?;
+            let r = eval(right, b, cx)?;
+            binop(&l, op, &r, n, cx)
+        }
+        Expr::UnaryOp { op, expr } => {
+            let v = eval(expr, b, cx)?;
+            match op {
+                UnaryOperator::Not => {
+                    let bv = to_bool(&v)?;
+                    let m = rows_for(&[&bv], n);
+                    let arr = bv.to_array(m)?;
+                    let out = kernels::boolean::not(arr.as_boolean()).map_err(ae)?;
+                    Ok(bv.wrap(Arc::new(out)))
+                }
+                UnaryOperator::Minus => {
+                    if !is_numeric(v.dt()) {
+                        return Err(format!("cannot negate {}", type_name(v.dt())));
+                    }
+                    let a = if is_uint(v.dt()) || *v.dt() == DataType::Boolean {
+                        cast_arr(v.inner(), &DataType::Int64)?
+                    } else {
+                        v.inner().clone()
+                    };
+                    Ok(v.wrap(numeric::neg_wrapping(&a).map_err(ae)?))
+                }
+                UnaryOperator::Plus => Ok(v),
+                other => Err(format!("unsupported unary operator {other}")),
+            }
+        }
+        Expr::IsNull(x) | Expr::IsNotNull(x) => {
+            let v = eval(x, b, cx)?;
+            let out = if matches!(e, Expr::IsNull(_)) {
+                kernels::boolean::is_null(v.inner().as_ref())
+            } else {
+                kernels::boolean::is_not_null(v.inner().as_ref())
+            }
+            .map_err(ae)?;
+            Ok(v.wrap(Arc::new(out)))
+        }
+        Expr::IsTrue(x) | Expr::IsFalse(x) | Expr::IsNotTrue(x) | Expr::IsNotFalse(x) => {
+            let v = to_bool(&eval(x, b, cx)?)?;
+            let m = rows_for(&[&v], n);
+            let arr = v.to_array(m)?;
+            let arr = arr.as_boolean();
+            let want = matches!(e, Expr::IsTrue(_) | Expr::IsNotTrue(_));
+            let neg = matches!(e, Expr::IsNotTrue(_) | Expr::IsNotFalse(_));
+            let out = BooleanArray::from_iter(
+                (0..arr.len()).map(|i| Some((arr.is_valid(i) && arr.value(i) == want) != neg)),
+            );
+            Ok(v.wrap(Arc::new(out)))
+        }
+        Expr::IsDistinctFrom(a, c) | Expr::IsNotDistinctFrom(a, c) => {
+            let (l, r) = coerce_pair(&eval(a, b, cx)?, &eval(c, b, cx)?, !cx.ch())?;
+            let (l, r) = if l.str_kind() == StrKind::Bpchar && is_str(l.dt()) {
+                (
+                    l.wrap_with_kind(trim_bpchar_array(l.inner())?, StrKind::Bpchar),
+                    r.wrap_with_kind(trim_bpchar_array(r.inner())?, StrKind::Bpchar),
+                )
+            } else if matches!(l.dt(), DataType::Float64 | DataType::Float32) {
+                (
+                    l.wrap(canonicalize_float_array(l.inner())?),
+                    r.wrap(canonicalize_float_array(r.inner())?),
+                )
+            } else {
+                (l, r)
+            };
+            let distinct = matches!(e, Expr::IsDistinctFrom(_, _));
+            datum_op(&l, &r, |x, y| {
+                if distinct {
+                    cmp::distinct(x, y)
+                } else {
+                    cmp::not_distinct(x, y)
+                }
+                .map(|v| Arc::new(v) as ArrayRef)
+            })
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let v = eval(expr, b, cx)?;
+            let lo = binop(&v, &BinaryOperator::GtEq, &eval(low, b, cx)?, n, cx)?;
+            let hi = binop(&v, &BinaryOperator::LtEq, &eval(high, b, cx)?, n, cx)?;
+            let both = binop(&lo, &BinaryOperator::And, &hi, n, cx)?;
+            if *negated {
+                not_cv(&both, n)
+            } else {
+                Ok(both)
+            }
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let v = eval(expr, b, cx)?;
+            let out = if list.is_empty() {
+                CV::Scalar(Arc::new(BooleanArray::from(vec![false])), StrKind::Text)
+            } else if list.len() == 1 {
+                let items: Vec<CV> = list.iter().map(|x| eval(x, b, cx)).collect::<R<_>>()?;
+                in_list_or(&v, &items, n, cx)?
+            } else {
+                let items: Vec<CV> = list.iter().map(|x| eval(x, b, cx)).collect::<R<_>>()?;
+                if items.iter().all(|i| i.is_scalar()) {
+                    let mut t = items[0].dt().clone();
+                    for i in &items[1..] {
+                        t = common_type(&t, i.dt()).ok_or("incompatible IN list types")?;
+                    }
+                    if let Some(ct) = common_type(&t, v.dt()) {
+                        t = ct;
+                    }
+                    if is_str(&t) {
+                        let list_sk = resolve_in_list_str_kind(&v, &items);
+                        let v_cast = cast_to_str_kind(&v, list_sk, !cx.ch())?;
+                        let cast_items: Vec<CV> = items
+                            .iter()
+                            .map(|i| cast_to_str_kind(i, list_sk, !cx.ch()))
+                            .collect::<R<_>>()?;
+                        if list.len() > 8 {
+                            let arrays: Vec<ArrayRef> =
+                                cast_items.iter().map(|i| i.inner().clone()).collect();
+                            let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+                            let all = kernels::concat::concat(&refs).map_err(ae)?;
+                            probe_set(&v_cast, &InSet::from_array_with_kind(&all, list_sk)?, n)?
+                        } else {
+                            in_list_or(&v_cast, &cast_items, n, cx)?
+                        }
+                    } else if list.len() > 8 {
+                        if !cx.ch() {
+                            if (is_str(v.dt())
+                                && v.str_kind() != StrKind::UnknownLit
+                                && *v.dt() != t)
+                                || items.iter().any(|i| {
+                                    is_str(i.dt())
+                                        && i.str_kind() != StrKind::UnknownLit
+                                        && *i.dt() != t
+                                })
+                            {
+                                return Err(format!(
+                                    "incompatible IN list types for {}",
+                                    type_name(&t)
+                                ));
+                            }
+                        }
+                        let arrays: Vec<ArrayRef> = items
+                            .iter()
+                            .map(|i| cast_arr_mode(i.inner(), &t, !cx.ch()))
+                            .collect::<R<_>>()?;
+                        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+                        let all = kernels::concat::concat(&refs).map_err(ae)?;
+                        probe_set(&v, &InSet::from_array(&all)?, n)?
+                    } else {
+                        in_list_or(&v, &items, n, cx)?
+                    }
+                } else {
+                    in_list_or(&v, &items, n, cx)?
+                }
+            };
+            if *negated {
+                not_cv(&out, n)
+            } else {
+                Ok(out)
+            }
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => {
+            let v = eval(expr, b, cx)?;
+            let key = subquery.to_string();
+            let Some(SubqVal::Set(set)) = cx.subq.get(&key) else {
+                return Err("IN subquery was not pre-computed".into());
+            };
+            let out = probe_set(&v, set, n)?;
+            if *negated {
+                not_cv(&out, n)
+            } else {
+                Ok(out)
+            }
+        }
+        Expr::Subquery(q) => match cx.subq.get(&q.to_string()) {
+            Some(SubqVal::Scalar(a, sk)) => Ok(CV::Scalar(a.clone(), *sk)),
+            _ => Err("scalar subquery was not pre-computed".into()),
+        },
+        Expr::Like {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+            any,
+        }
+        | Expr::ILike {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+            any,
+        } => {
+            if *any {
+                return Err("LIKE ANY is not supported".into());
+            }
+            if let Some(esc) = escape_char {
+                let s = esc.value.clone().into_string().unwrap_or_default();
+                if s != "\\" {
+                    return Err("only the default '\\' LIKE escape character is supported".into());
+                }
+            }
+            let pat = eval(pattern, b, cx)?;
+            if escape_char.is_none()
+                && !cx.ch()
+                && scalar_str(&pat).is_some_and(|s| s.contains('\\'))
+            {
+                return Err(
+                    "escaped LIKE patterns without ESCAPE clause are unsupported in postgres dialect"
+                        .into(),
+                );
+            }
+            let ci = matches!(e, Expr::ILike { .. });
+            like_cv(&eval(expr, b, cx)?, &pat, ci, *negated, n)
+        }
+        Expr::RLike {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => {
+            let out = regex_match(&eval(expr, b, cx)?, &eval(pattern, b, cx)?, false, n)?;
+            if *negated {
+                not_cv(&out, n)
+            } else {
+                Ok(out)
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let op = match operand {
+                Some(o) => Some(eval(o, b, cx)?),
+                None => None,
+            };
+            let mut conds = Vec::with_capacity(conditions.len());
+            let mut results = Vec::with_capacity(conditions.len() + 1);
+            for c in conditions {
+                let cv = eval(&c.condition, b, cx)?;
+                let cv = match &op {
+                    Some(o) => binop(o, &BinaryOperator::Eq, &cv, n, cx)?,
+                    None => cv,
+                };
+                conds.push(cv);
+                results.push(eval(&c.result, b, cx)?);
+            }
+            let els = match else_result {
+                Some(x) => eval(x, b, cx)?,
+                None => CV::Scalar(Arc::new(NullArray::new(1)), StrKind::UnknownLit),
+            };
+            case_select(&conds, &results, els, n)
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let v = eval(expr, b, cx)?;
+            if let Some(spec) = parse_str_cast_ast(data_type)? {
+                let out = apply_str_cast(v.inner(), v.str_kind(), spec.kind, spec.width)?;
+                return Ok(v.wrap_with_kind(out, spec.kind));
+            }
+            let dt = sql_type_to_arrow(&data_type.to_string(), cx)?;
+            cast_cv_mode(&v, &dt, !cx.ch())
+        }
+        Expr::Extract { field, expr, .. } => {
+            let v = eval(expr, b, cx)?;
+            let f = field.to_string().to_ascii_lowercase();
+            extract_part(&v, &f, n, cx)
+        }
+        Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
+            let v = eval(expr, b, cx)?;
+            if is_int(v.dt()) || is_uint(v.dt()) {
+                return Ok(v);
+            }
+            let m = rows_for(&[&v], n);
+            let a = f64_of(&v, m)?;
+            let up = matches!(e, Expr::Ceil { .. });
+            Ok(v.wrap(map_f64(&a, |x| if up { x.ceil() } else { x.floor() })))
+        }
+        Expr::Position { expr, r#in } => {
+            let needle = eval(expr, b, cx)?;
+            let hay = eval(r#in, b, cx)?;
+            string_position(&hay, &needle, false, true, n)
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let s = eval(expr, b, cx)?;
+            let from = match substring_from {
+                Some(x) => eval(x, b, cx)?,
+                None => CV::Scalar(Arc::new(Int64Array::from(vec![1i64])), StrKind::Text),
+            };
+            let len = match substring_for {
+                Some(x) => Some(eval(x, b, cx)?),
+                None => None,
+            };
+            substring(&s, &from, len.as_ref(), n)
+        }
+        Expr::Trim {
+            expr,
+            trim_where,
+            trim_what,
+            ..
+        } => {
+            let s = eval(expr, b, cx)?;
+            let what = match trim_what {
+                Some(w) => {
+                    Some(scalar_str(&eval(w, b, cx)?).ok_or("TRIM characters must be a constant")?)
+                }
+                None => None,
+            };
+            let side = match trim_where {
+                Some(TrimWhereField::Leading) => 1,
+                Some(TrimWhereField::Trailing) => 2,
+                _ => 0,
+            };
+            trim(&s, side, what.as_deref(), n)
+        }
+        Expr::Function(f) => call_function(f, b, cx),
+        Expr::Interval(_) => Err("INTERVAL is only supported in date/time arithmetic".into()),
+        other => Err(format!("unsupported expression: {other}")),
+    }
+}
+
+fn literal(v: &Value) -> R<CV> {
+    let mut sk = StrKind::Text;
+    let a: ArrayRef = match v {
+        Value::Number(s, _) => {
+            if let Ok(i) = s.parse::<i64>() {
+                Arc::new(Int64Array::from(vec![i]))
+            } else if let Ok(u) = s.parse::<u64>() {
+                Arc::new(UInt64Array::from(vec![u]))
+            } else {
+                let f = s
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid numeric literal {s}"))?;
+                Arc::new(Float64Array::from(vec![f]))
+            }
+        }
+        Value::Boolean(b) => Arc::new(BooleanArray::from(vec![*b])),
+        Value::Null => {
+            sk = StrKind::UnknownLit;
+            Arc::new(NullArray::new(1))
+        }
+        other => match other.clone().into_string() {
+            Some(s) => {
+                sk = StrKind::UnknownLit;
+                Arc::new(StringArray::from(vec![s]))
+            }
+            None => return Err(format!("unsupported literal {other}")),
+        },
+    };
+    Ok(CV::Scalar(a, sk))
+}
+
+fn not_cv(v: &CV, n: usize) -> R<CV> {
+    let bv = to_bool(v)?;
+    let m = rows_for(&[&bv], n);
+    let arr = bv.to_array(m)?;
+    Ok(bv.wrap(Arc::new(
+        kernels::boolean::not(arr.as_boolean()).map_err(ae)?,
+    )))
+}
+
+fn in_list_or(v: &CV, items: &[CV], n: usize, cx: &Ctx) -> R<CV> {
+    let mut acc: Option<CV> = None;
+    for it in items {
+        let c = binop(v, &BinaryOperator::Eq, it, n, cx)?;
+        acc = Some(match acc {
+            None => c,
+            Some(a) => binop(&a, &BinaryOperator::Or, &c, n, cx)?,
+        });
+    }
+    Ok(acc.unwrap())
+}
+
+fn probe_set(v: &CV, set: &InSet, n: usize) -> R<CV> {
+    let m = rows_for(&[v], n);
+    let arr = cast_arr(&v.to_array(m)?, &set.dt)?;
+    let (probe_arr, probe_keys) = if is_str(&set.dt) {
+        let eff = if is_str(v.dt()) {
+            common_str_kind(v.str_kind(), set.str_kind)
+        } else {
+            set.str_kind
+        };
+        let pa = if eff == StrKind::Bpchar || v.str_kind() == StrKind::Bpchar {
+            trim_bpchar_array(&arr)?
+        } else {
+            arr.clone()
+        };
+        let pk = if eff == StrKind::Bpchar || set.str_kind == StrKind::Bpchar {
+            set.trimmed_keys.as_ref().unwrap_or(&set.keys)
+        } else {
+            &set.keys
+        };
+        (pa, pk)
+    } else {
+        (canonicalize_float_array(&arr)?, &set.keys)
+    };
+    let conv = RowConverter::new(vec![SortField::new(set.dt.clone())]).map_err(ae)?;
+    let rows = conv.convert_columns(&[probe_arr]).map_err(ae)?;
+    let mut out = BooleanBuilder::with_capacity(arr.len());
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            out.append_null();
+        } else if probe_keys.contains(rows.row(i).as_ref()) {
+            out.append_value(true);
+        } else if set.has_null {
+            out.append_null();
+        } else {
+            out.append_value(false);
+        }
+    }
+    Ok(v.wrap(Arc::new(out.finish())))
+}
+
+pub(crate) fn binop(l: &CV, op: &BinaryOperator, r: &CV, n: usize, cx: &Ctx) -> R<CV> {
+    use BinaryOperator as B;
+    match op {
+        B::And | B::Or => {
+            let (lb, rb) = (to_bool(l)?, to_bool(r)?);
+            let m = rows_for(&[&lb, &rb], n);
+            let (la, ra) = (lb.to_array(m)?, rb.to_array(m)?);
+            let out = if *op == B::And {
+                kernels::boolean::and_kleene(la.as_boolean(), ra.as_boolean())
+            } else {
+                kernels::boolean::or_kleene(la.as_boolean(), ra.as_boolean())
+            }
+            .map_err(ae)?;
+            Ok(wrap_out(&[&lb, &rb], Arc::new(out)))
+        }
+        B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship => {
+            let (l, r) = coerce_pair(l, r, !cx.ch())?;
+            if *l.dt() == DataType::Null {
+                return Ok(CV::Scalar(
+                    Arc::new(BooleanArray::from(vec![None::<bool>])),
+                    StrKind::Text,
+                ));
+            }
+            let (l, r) = if l.str_kind() == StrKind::Bpchar && is_str(l.dt()) {
+                (
+                    l.wrap_with_kind(trim_bpchar_array(l.inner())?, StrKind::Bpchar),
+                    r.wrap_with_kind(trim_bpchar_array(r.inner())?, StrKind::Bpchar),
+                )
+            } else if matches!(l.dt(), DataType::Float64 | DataType::Float32) {
+                (
+                    l.wrap(canonicalize_float_array(l.inner())?),
+                    r.wrap(canonicalize_float_array(r.inner())?),
+                )
+            } else {
+                (l, r)
+            };
+            datum_op(&l, &r, |a, b| {
+                match op {
+                    B::Eq => cmp::eq(a, b),
+                    B::NotEq => cmp::neq(a, b),
+                    B::Lt => cmp::lt(a, b),
+                    B::LtEq => cmp::lt_eq(a, b),
+                    B::Gt => cmp::gt(a, b),
+                    B::GtEq => cmp::gt_eq(a, b),
+                    _ => cmp::not_distinct(a, b),
+                }
+                .map(|x| Arc::new(x) as ArrayRef)
+            })
+        }
+        B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => arith(l, op, r, n, cx),
+        B::DuckIntegerDivide | B::MyIntegerDivide => int_div(l, r, n, false),
+        B::StringConcat => concat_cvs(&[l.clone(), r.clone()], n, true, false),
+        B::PGRegexMatch | B::PGRegexIMatch | B::PGRegexNotMatch | B::PGRegexNotIMatch => {
+            let ci = matches!(op, B::PGRegexIMatch | B::PGRegexNotIMatch);
+            let out = regex_match(l, r, ci, n)?;
+            if matches!(op, B::PGRegexNotMatch | B::PGRegexNotIMatch) {
+                not_cv(&out, n)
+            } else {
+                Ok(out)
+            }
+        }
+        B::PGLikeMatch | B::PGILikeMatch | B::PGNotLikeMatch | B::PGNotILikeMatch => {
+            let ci = matches!(op, B::PGILikeMatch | B::PGNotILikeMatch);
+            let neg = matches!(op, B::PGNotLikeMatch | B::PGNotILikeMatch);
+            like_cv(l, r, ci, neg, n)
+        }
+        B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor => {
+            let m = rows_for(&[l, r], n);
+            let (a, c) = (i64_of(l, m)?, i64_of(r, m)?);
+            let out: Int64Array = kernels::arity::binary(&a, &c, |x, y| match op {
+                B::BitwiseAnd => x & y,
+                B::BitwiseOr => x | y,
+                _ => x ^ y,
+            })
+            .map_err(ae)?;
+            Ok(wrap_out(&[l, r], Arc::new(out)))
+        }
+        other => Err(format!("unsupported operator {other}")),
+    }
+}
+
+fn arith(l: &CV, op: &BinaryOperator, r: &CV, n: usize, cx: &Ctx) -> R<CV> {
+    use BinaryOperator as B;
+    let (ldt, rdt) = (l.dt().clone(), r.dt().clone());
+    if ldt == DataType::Null || rdt == DataType::Null {
+        return Ok(CV::Scalar(Arc::new(NullArray::new(1)), StrKind::UnknownLit));
+    }
+    if is_temporal(&ldt) || is_temporal(&rdt) {
+        return temporal_arith(l, op, r, n);
+    }
+    if !is_numeric(&ldt) || !is_numeric(&rdt) {
+        return Err(format!(
+            "cannot apply operator {op} to {} and {}",
+            type_name(&ldt),
+            type_name(&rdt)
+        ));
+    }
+    let float_div = *op == B::Divide && (cx.ch() || is_float(&ldt) || is_float(&rdt));
+    let target = if float_div || is_float(&ldt) || is_float(&rdt) {
+        DataType::Float64
+    } else if is_uint(&ldt) && is_uint(&rdt) && !matches!(op, B::Minus) {
+        DataType::UInt64
+    } else {
+        DataType::Int64
+    };
+    let (l, r) = (cast_cv(l, &target)?, cast_cv(r, &target)?);
+    let res = datum_op(&l, &r, |a, b| match op {
+        B::Plus => numeric::add_wrapping(a, b),
+        B::Minus => numeric::sub_wrapping(a, b),
+        B::Multiply => numeric::mul_wrapping(a, b),
+        B::Divide => numeric::div(a, b),
+        _ => numeric::rem(a, b),
+    });
+    res.map_err(|e| {
+        if e.contains("Divide by zero") || e.contains("divide by zero") {
+            "division by zero".to_string()
+        } else {
+            e
+        }
+    })
+}
+
+fn int_div(l: &CV, r: &CV, n: usize, or_zero: bool) -> R<CV> {
+    let m = rows_for(&[l, r], n);
+    let (a, c) = (f64_or_i64(l, m)?, f64_or_i64(r, m)?);
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        match (a[i], c[i]) {
+            (Some(x), Some(y)) => {
+                if y == 0 {
+                    if or_zero {
+                        out.push(Some(0));
+                    } else {
+                        return Err("division by zero".into());
+                    }
+                } else {
+                    out.push(Some(x.wrapping_div(y)));
+                }
+            }
+            _ => out.push(None),
+        }
+    }
+    Ok(wrap_out(&[l, r], Arc::new(Int64Array::from(out))))
+}
+
+fn f64_or_i64(v: &CV, n: usize) -> R<Vec<Option<i64>>> {
+    if is_float(v.dt()) {
+        Ok(f64_of(v, n)?
+            .iter()
+            .map(|x| x.map(|f| f.trunc() as i64))
+            .collect())
+    } else {
+        Ok(i64_of(v, n)?.iter().collect())
+    }
+}
+
+fn temporal_arith(l: &CV, op: &BinaryOperator, r: &CV, n: usize) -> R<CV> {
+    use BinaryOperator as B;
+    let m = rows_for(&[l, r], n);
+    let (ldt, rdt) = (l.dt().clone(), r.dt().clone());
+    let out: ArrayRef = match (&ldt, &rdt, op) {
+        (a, b, B::Minus) if is_temporal(a) && is_temporal(b) => {
+            if *a == DataType::Date32 && *b == DataType::Date32 {
+                let (x, y) = (
+                    days_of_array(&l.to_array(m)?)?,
+                    days_of_array(&r.to_array(m)?)?,
+                );
+                Arc::new(
+                    kernels::arity::binary::<_, _, _, Int64Type>(&x, &y, |p, q| p - q)
+                        .map_err(ae)?,
+                )
+            } else {
+                let (x, y) = (us_of_array(&l.to_array(m)?)?, us_of_array(&r.to_array(m)?)?);
+                Arc::new(
+                    kernels::arity::binary::<_, _, _, Int64Type>(&x, &y, |p, q| {
+                        time::floor_div(p - q, US_PER_SEC)
+                    })
+                    .map_err(ae)?,
+                )
+            }
+        }
+        (t, k, B::Plus | B::Minus) | (k, t, B::Plus)
+            if is_temporal(t) && (is_numeric(k) || is_str(k)) =>
+        {
+            let (tv, kv) = if is_temporal(&ldt) { (l, r) } else { (r, l) };
+            let sign = if *op == B::Minus { -1 } else { 1 };
+            let k = f64_or_i64(kv, m)?;
+            let tarr = tv.to_array(m)?;
+            if *t == DataType::Date32 {
+                let d = days_of_array(&tarr)?;
+                let vals: Int64Array = d
+                    .iter()
+                    .zip(k.iter())
+                    .map(|(d, k)| match (d, k) {
+                        (Some(d), Some(k)) => Some(d + sign * k),
+                        _ => None,
+                    })
+                    .collect();
+                mk_date(vals)
+            } else {
+                let us = us_of_array(&tarr)?;
+                let vals: Int64Array = us
+                    .iter()
+                    .zip(k.iter())
+                    .map(|(u, k)| match (u, k) {
+                        (Some(u), Some(k)) => Some(u + sign * k * US_PER_SEC),
+                        _ => None,
+                    })
+                    .collect();
+                mk_ts(vals)
+            }
+        }
+        _ => {
+            return Err(format!(
+                "cannot apply operator {op} to {} and {}",
+                type_name(&ldt),
+                type_name(&rdt)
+            ))
+        }
+    };
+    Ok(wrap_out(&[l, r], out))
+}
+
+/// `(months, microseconds)` represented by an `INTERVAL` literal.
+pub(crate) fn interval_parts(iv: &Interval, cx: &Ctx) -> R<(i64, i64)> {
+    let empty = RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty()));
+    let v = eval(&iv.value, &empty, cx)?;
+    let (qty, unit_txt): (f64, String) = match (&iv.leading_field, scalar_str(&v)) {
+        (Some(f), Some(s)) => (
+            s.trim()
+                .parse::<f64>()
+                .map_err(|_| format!("invalid INTERVAL '{s}'"))?,
+            f.to_string(),
+        ),
+        (Some(f), None) => (
+            f64_of(&v, 1)?
+                .iter()
+                .next()
+                .flatten()
+                .ok_or("invalid INTERVAL")?,
+            f.to_string(),
+        ),
+        (None, Some(s)) => {
+            let mut it = s.split_whitespace();
+            let q = it
+                .next()
+                .and_then(|x| x.parse::<f64>().ok())
+                .ok_or_else(|| format!("invalid INTERVAL '{s}'"))?;
+            (q, it.next().unwrap_or("second").to_string())
+        }
+        (None, None) => return Err("INTERVAL requires a unit".into()),
+    };
+    let unit =
+        Unit::parse(&unit_txt).ok_or_else(|| format!("unsupported INTERVAL unit {unit_txt}"))?;
+    Ok(match unit.months() {
+        Some(mo) => ((qty as i64) * mo, 0),
+        None => (0, (qty * unit.fixed_us().unwrap() as f64) as i64),
+    })
+}
+
+fn apply_interval(v: &CV, iv: &Interval, sign: i64, n: usize, cx: &Ctx) -> R<CV> {
+    let (months, us) = interval_parts(iv, cx)?;
+    let (months, us) = (months * sign, us * sign);
+    let m = rows_for(&[v], n);
+    let arr = v.to_array(m)?;
+    let out = if *arr.data_type() == DataType::Date32 && us % US_PER_DAY == 0 {
+        let d = days_of_array(&arr)?;
+        mk_date(d.unary(|d| time::add_months_days(d, months) + us / US_PER_DAY))
+    } else if is_temporal(arr.data_type()) || is_str(arr.data_type()) {
+        let t = us_of_array(&arr)?;
+        mk_ts(t.unary(|t| time::add_months_us(t, months) + us))
+    } else {
+        return Err(format!(
+            "cannot add INTERVAL to {}",
+            type_name(arr.data_type())
+        ));
+    };
+    Ok(v.wrap(out))
+}
+
+fn like_cv(v: &CV, p: &CV, ci: bool, negated: bool, n: usize) -> R<CV> {
+    let v = if *v.dt() == DataType::Utf8 {
+        v.clone()
+    } else {
+        cast_cv(v, &DataType::Utf8)?
+    };
+    let p = cast_to_str_kind(p, StrKind::Text, false)?;
+    let _ = n;
+    use kernels::comparison as c;
+    datum_op(&v, &p, |a, b| {
+        match (ci, negated) {
+            (false, false) => c::like(a, b),
+            (true, false) => c::ilike(a, b),
+            (false, true) => c::nlike(a, b),
+            (true, true) => c::nilike(a, b),
+        }
+        .map(|x| Arc::new(x) as ArrayRef)
+    })
+}
+
+fn compile_regex(pat: &str, ci: bool) -> R<regex::Regex> {
+    regex::RegexBuilder::new(pat)
+        .case_insensitive(ci)
+        .build()
+        .map_err(|e| format!("invalid regular expression '{pat}': {e}"))
+}
+
+fn regex_match(v: &CV, p: &CV, ci: bool, n: usize) -> R<CV> {
+    let m = rows_for(&[v, p], n);
+    let s = str_of(v, m)?;
+    if let Some(pat) = scalar_str(p) {
+        let re = compile_regex(&pat, ci)?;
+        return Ok(wrap_out(&[v, p], map_str_bool(&s, |x| re.is_match(x))));
+    }
+    let pats = str_of(p, m)?;
+    let mut out = BooleanBuilder::with_capacity(m);
+    for i in 0..m {
+        if s.is_null(i) || pats.is_null(i) {
+            out.append_null();
+        } else {
+            out.append_value(compile_regex(pats.value(i), ci)?.is_match(s.value(i)));
+        }
+    }
+    Ok(wrap_out(&[v, p], Arc::new(out.finish())))
+}
+
+fn case_select(conds: &[CV], results: &[CV], els: CV, n: usize) -> R<CV> {
+    let mut t = els.dt().clone();
+    for r in results {
+        t = common_type(&t, r.dt()).ok_or_else(|| {
+            format!(
+                "CASE/if branches have incompatible types {} and {}",
+                type_name(&t),
+                type_name(r.dt())
+            )
+        })?;
+    }
+    if t == DataType::Null {
+        return Ok(CV::Scalar(Arc::new(NullArray::new(1)), StrKind::UnknownLit));
+    }
+    let all: Vec<&CV> = conds.iter().chain(results.iter()).chain([&els]).collect();
+    let m = rows_for(&all, n);
+    if is_str(&t) {
+        let mut out_sk: Option<StrKind> = is_str(els.dt()).then_some(els.str_kind());
+        for r in results {
+            if is_str(r.dt()) {
+                out_sk = Some(match out_sk {
+                    None => r.str_kind(),
+                    Some(k) => common_str_kind(k, r.str_kind()),
+                });
+            }
+        }
+        let sk = out_sk.unwrap_or(StrKind::UnknownLit);
+        let mut acc = apply_str_cast(&els.to_array(m)?, els.str_kind(), sk, None)?;
+        for (c, r) in conds.iter().zip(results).rev() {
+            let mask = bool_mask(c, m)?;
+            let rv = apply_str_cast(&r.to_array(m)?, r.str_kind(), sk, None)?;
+            acc = kernels::zip::zip(&mask, &rv, &acc).map_err(ae)?;
+        }
+        return Ok(wrap_out_kind(&all, acc, sk));
+    }
+    let mut acc = cast_arr(&els.to_array(m)?, &t)?;
+    for (c, r) in conds.iter().zip(results).rev() {
+        let mask = bool_mask(c, m)?;
+        let rv = cast_arr(&r.to_array(m)?, &t)?;
+        acc = kernels::zip::zip(&mask, &rv, &acc).map_err(ae)?;
+    }
+    Ok(wrap_out(&all, acc))
+}
+
+/// Map a SQL / ClickHouse type name to an Arrow type.
+pub(crate) fn sql_type_to_arrow(name: &str, cx: &Ctx) -> R<DataType> {
+    let s = name.trim().to_ascii_lowercase();
+    if let Some(inner) = s
+        .strip_prefix("nullable(")
+        .or_else(|| s.strip_prefix("lowcardinality("))
+    {
+        return sql_type_to_arrow(inner.strip_suffix(')').unwrap_or(inner), cx);
+    }
+    let base = s.split('(').next().unwrap_or("").trim();
+    Ok(match base {
+        "bool" | "boolean" => DataType::Boolean,
+        "int8" if cx.ch() => DataType::Int8,
+        "tinyint" => DataType::Int8,
+        "int16" | "smallint" | "int2" => DataType::Int16,
+        "int32" | "int" | "integer" | "int4" | "mediumint" => DataType::Int32,
+        "int64" | "bigint" | "int8" | "long" => DataType::Int64,
+        "uint8" => DataType::UInt8,
+        "uint16" => DataType::UInt16,
+        "uint32" => DataType::UInt32,
+        "uint64" => DataType::UInt64,
+        "float32" | "real" | "float4" => DataType::Float32,
+        "float" | "float64" | "double" | "double precision" | "float8" | "numeric" | "decimal"
+        | "decimal32" | "decimal64" | "decimal128" => DataType::Float64,
+        "text" | "string" | "varchar" | "char" | "bpchar" | "character" | "character varying"
+        | "char varying" | "fixedstring" | "nvarchar" | "uuid" => DataType::Utf8,
+        "date" | "date32" => DataType::Date32,
+        "datetime"
+        | "datetime64"
+        | "timestamp"
+        | "timestamp without time zone"
+        | "timestamptz"
+        | "timestamp with time zone" => TS,
+        _ => return Err(format!("unsupported type {name}")),
+    })
+}
+
+fn extract_part(v: &CV, field: &str, n: usize, cx: &Ctx) -> R<CV> {
+    let m = rows_for(&[v], n);
+    let arr = v.to_array(m)?;
+    let us = us_of_array(&arr)?;
+    let f: Box<dyn Fn(i64) -> i64> = match field {
+        "year" | "years" => Box::new(|u| time::civil_from_days(time::floor_div(u, US_PER_DAY)).0),
+        "month" | "months" => {
+            Box::new(|u| time::civil_from_days(time::floor_div(u, US_PER_DAY)).1 as i64)
+        }
+        "day" | "days" => {
+            Box::new(|u| time::civil_from_days(time::floor_div(u, US_PER_DAY)).2 as i64)
+        }
+        "hour" | "hours" => Box::new(|u| u.rem_euclid(US_PER_DAY) / time::US_PER_HOUR),
+        "minute" | "minutes" => Box::new(|u| u.rem_euclid(time::US_PER_HOUR) / time::US_PER_MIN),
+        "second" | "seconds" => Box::new(|u| u.rem_euclid(time::US_PER_MIN) / US_PER_SEC),
+        "millisecond" | "milliseconds" => Box::new(|u| u.rem_euclid(time::US_PER_MIN) / 1000),
+        "microsecond" | "microseconds" => Box::new(|u| u.rem_euclid(time::US_PER_MIN)),
+        "quarter" => Box::new(|u| {
+            (time::civil_from_days(time::floor_div(u, US_PER_DAY)).1 as i64 - 1) / 3 + 1
+        }),
+        "dow" | "dayofweek" => {
+            if cx.ch() {
+                Box::new(|u| time::iso_weekday(time::floor_div(u, US_PER_DAY)))
+            } else {
+                Box::new(|u| time::iso_weekday(time::floor_div(u, US_PER_DAY)) % 7)
+            }
+        }
+        "isodow" => Box::new(|u| time::iso_weekday(time::floor_div(u, US_PER_DAY))),
+        "doy" | "dayofyear" => Box::new(|u| time::day_of_year(time::floor_div(u, US_PER_DAY))),
+        "epoch" => Box::new(|u| time::floor_div(u, US_PER_SEC)),
+        "week" | "weeks" => Box::new(|u| iso_week(time::floor_div(u, US_PER_DAY))),
+        other => return Err(format!("unsupported EXTRACT field {other}")),
+    };
+    Ok(v.wrap(Arc::new(us.unary::<_, Int64Type>(f))))
+}
+
+fn iso_week(days: i64) -> i64 {
+    // ISO-8601 week number: week with the year's first Thursday is week 1.
+    let thursday = days - time::iso_weekday(days) + 4;
+    let (y, _, _) = time::civil_from_days(thursday);
+    (thursday - time::days_from_civil(y, 1, 1)) / 7 + 1
+}
+
+fn char_len(s: &str) -> i64 {
+    s.chars().count() as i64
+}
+
+fn substring(s: &CV, from: &CV, len: Option<&CV>, n: usize) -> R<CV> {
+    let mut all = vec![s, from];
+    if let Some(l) = len {
+        all.push(l);
+    }
+    let m = rows_for(&all, n);
+    let sa = str_of(s, m)?;
+    let fa = i64_of(from, m)?;
+    let la = match len {
+        Some(l) => Some(i64_of(l, m)?),
+        None => None,
+    };
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        if sa.is_null(i) || fa.is_null(i) || la.as_ref().is_some_and(|l| l.is_null(i)) {
+            out.push(None);
+            continue;
+        }
+        let chars: Vec<char> = sa.value(i).chars().collect();
+        let total = chars.len() as i64;
+        let off = fa.value(i);
+        // 1-based; negative offsets count from the end (ClickHouse); 0 behaves like 1 - 1.
+        let start = if off > 0 {
+            off - 1
+        } else if off < 0 {
+            (total + off).max(0)
+        } else {
+            -1
+        };
+        let mut end = match &la {
+            Some(l) => start + l.value(i),
+            None => total,
+        };
+        end = end.min(total);
+        let start_c = start.max(0);
+        if end <= start_c {
+            out.push(Some(String::new()));
+        } else {
+            out.push(Some(chars[start_c as usize..end as usize].iter().collect()));
+        }
+    }
+    Ok(wrap_out(&all, Arc::new(StringArray::from(out))))
+}
+
+fn trim(s: &CV, side: u8, what: Option<&str>, n: usize) -> R<CV> {
+    let m = rows_for(&[s], n);
+    let a = str_of(s, m)?;
+    let set: Vec<char> = what
+        .map(|w| w.chars().collect())
+        .unwrap_or_else(|| vec![' ']);
+    let f = |x: &str| -> Option<String> {
+        let p = |c: char| set.contains(&c);
+        Some(match side {
+            1 => x.trim_start_matches(p).to_string(),
+            2 => x.trim_end_matches(p).to_string(),
+            _ => x.trim_matches(p).to_string(),
+        })
+    };
+    Ok(s.wrap(map_str(&a, f)))
+}
+
+/// 1-based position of `needle` in `hay` (0 when absent).
+fn string_position(hay: &CV, needle: &CV, ci: bool, chars: bool, n: usize) -> R<CV> {
+    let m = rows_for(&[hay, needle], n);
+    let h = str_of(hay, m)?;
+    let nd = str_of(needle, m)?;
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        if h.is_null(i) || nd.is_null(i) {
+            out.push(None);
+            continue;
+        }
+        let (hs, ns) = if ci {
+            (h.value(i).to_lowercase(), nd.value(i).to_lowercase())
+        } else {
+            (h.value(i).to_string(), nd.value(i).to_string())
+        };
+        let pos = match hs.find(&ns) {
+            Some(bytepos) => {
+                if chars {
+                    hs[..bytepos].chars().count() as i64 + 1
+                } else {
+                    bytepos as i64 + 1
+                }
+            }
+            None => 0,
+        };
+        out.push(Some(pos));
+    }
+    Ok(wrap_out(&[hay, needle], Arc::new(Int64Array::from(out))))
+}
+
+fn concat_cvs(args: &[CV], n: usize, null_propagates: bool, preserve_bpchar: bool) -> R<CV> {
+    let refs: Vec<&CV> = args.iter().collect();
+    let m = rows_for(&refs, n);
+    let arrays: Vec<StringArray> = args
+        .iter()
+        .map(|a| {
+            if preserve_bpchar {
+                raw_str_of(a, m)
+            } else {
+                str_of(a, m)
+            }
+        })
+        .collect::<R<_>>()?;
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        let mut s = String::new();
+        let mut null = false;
+        for a in &arrays {
+            if a.is_null(i) {
+                if null_propagates {
+                    null = true;
+                    break;
+                }
+            } else {
+                s.push_str(a.value(i));
+            }
+        }
+        out.push((!null).then_some(s));
+    }
+    Ok(wrap_out(&refs, Arc::new(StringArray::from(out))))
+}
+
+/// Convert `\1`-style back-references (ClickHouse / PostgreSQL) to Rust `${1}` syntax.
+fn convert_replacement(rep: &str) -> String {
+    let mut out = String::with_capacity(rep.len() + 4);
+    let mut chars = rep.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek() {
+                Some(d) if d.is_ascii_digit() => {
+                    out.push_str(&format!("${{{d}}}"));
+                    chars.next();
+                }
+                Some('\\') => {
+                    out.push('\\');
+                    chars.next();
+                }
+                _ => out.push('\\'),
+            },
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn regex_replace(s: &CV, pat: &CV, rep: &CV, all: bool, n: usize) -> R<CV> {
+    let m = rows_for(&[s], n);
+    let pat = scalar_str(pat).ok_or("regular expression pattern must be a constant")?;
+    let rep = scalar_str(rep).ok_or("replacement must be a constant")?;
+    let re = compile_regex(&pat, false)?;
+    let rep = convert_replacement(&rep);
+    let a = str_of(s, m)?;
+    Ok(s.wrap(map_str(&a, |x| {
+        Some(if all {
+            re.replace_all(x, rep.as_str()).into_owned()
+        } else {
+            re.replace(x, rep.as_str()).into_owned()
+        })
+    })))
+}
+
+fn url_parts(u: &str) -> (Option<&str>, &str) {
+    // (protocol, rest-after-"//")
+    match u.find("://") {
+        Some(p) => (Some(&u[..p]), &u[p + 3..]),
+        None => match u.strip_prefix("//") {
+            Some(r) => (None, r),
+            None => (None, u),
+        },
+    }
+}
+
+fn url_host(u: &str) -> String {
+    let (proto, rest) = url_parts(u);
+    if proto.is_none() && !u.starts_with("//") {
+        // ClickHouse returns '' for strings that do not look like URLs with a scheme,
+        // but accepts bare hosts like 'example.com/path'.
+        if rest.contains(' ') {
+            return String::new();
+        }
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host_port = &rest[..end];
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
+    host_port.split(':').next().unwrap_or("").to_string()
+}
+
+fn url_path(u: &str) -> String {
+    let (_, rest) = url_parts(u);
+    match rest.find('/') {
+        Some(p) => {
+            let path = &rest[p..];
+            let end = path.find(['?', '#']).unwrap_or(path.len());
+            path[..end].to_string()
+        }
+        None => String::new(),
+    }
+}
+
+fn round_half_even(x: f64, digits: i64) -> f64 {
+    if digits == 0 {
+        return x.round_ties_even();
+    }
+    let p = 10f64.powi(digits as i32);
+    (x * p).round_ties_even() / p
+}
+
+fn time_trunc_fn(v: &CV, unit: Unit, step: i64, n: usize, as_date: bool) -> R<CV> {
+    let m = rows_for(&[v], n);
+    let arr = v.to_array(m)?;
+    let out = if as_date {
+        let d = days_of_array(&arr)?;
+        mk_date(d.unary(|d| time::trunc_days(d, unit, step)))
+    } else {
+        let us = us_of_array(&arr)?;
+        mk_ts(us.unary(|u| time::trunc_us(u, unit, step)))
+    };
+    Ok(v.wrap(out))
+}
+
+fn time_part_fn(v: &CV, n: usize, f: impl Fn(i64) -> i64) -> R<CV> {
+    let m = rows_for(&[v], n);
+    let us = us_of_array(&v.to_array(m)?)?;
+    Ok(v.wrap(Arc::new(us.unary::<_, Int64Type>(f))))
+}
+
+fn add_time(v: &CV, k: &CV, unit: Unit, sign: i64, n: usize) -> R<CV> {
+    let m = rows_for(&[v, k], n);
+    let arr = v.to_array(m)?;
+    let ks = f64_or_i64(k, m)?;
+    let keep_date =
+        *arr.data_type() == DataType::Date32 && unit.fixed_us().is_none_or(|u| u % US_PER_DAY == 0);
+    let out = if keep_date {
+        let d = days_of_array(&arr)?;
+        let vals: Int64Array = d
+            .iter()
+            .zip(ks.iter())
+            .map(|(d, k)| match (d, k) {
+                (Some(d), Some(k)) => Some(match unit.months() {
+                    Some(mo) => time::add_months_days(d, sign * k * mo),
+                    None => d + sign * k * unit.fixed_us().unwrap() / US_PER_DAY,
+                }),
+                _ => None,
+            })
+            .collect();
+        mk_date(vals)
+    } else {
+        let us = us_of_array(&arr)?;
+        let vals: Int64Array = us
+            .iter()
+            .zip(ks.iter())
+            .map(|(u, k)| match (u, k) {
+                (Some(u), Some(k)) => Some(match unit.months() {
+                    Some(mo) => time::add_months_us(u, sign * k * mo),
+                    None => u + sign * k * unit.fixed_us().unwrap(),
+                }),
+                _ => None,
+            })
+            .collect();
+        mk_ts(vals)
+    };
+    Ok(wrap_out(&[v, k], out))
+}
+
+fn null_scalar() -> CV {
+    CV::Scalar(Arc::new(NullArray::new(1)), StrKind::UnknownLit)
+}
+
+fn coalesce(args: &[CV], n: usize) -> R<CV> {
+    if args.is_empty() {
+        return Ok(null_scalar());
+    }
+    let mut conds = Vec::new();
+    for a in &args[..args.len() - 1] {
+        let nn = kernels::boolean::is_not_null(a.inner().as_ref()).map_err(ae)?;
+        conds.push(a.wrap(Arc::new(nn)));
+    }
+    case_select(
+        &conds,
+        &args[..args.len() - 1],
+        args[args.len() - 1].clone(),
+        n,
+    )
+}
+
+fn greatest_least(args: &[CV], greatest: bool, n: usize, cx: &Ctx) -> R<CV> {
+    let mut acc = args
+        .first()
+        .cloned()
+        .ok_or("greatest/least need arguments")?;
+    for a in &args[1..] {
+        let (x, y) = coerce_pair(&acc, a, !cx.ch())?;
+        let op = if greatest {
+            BinaryOperator::Gt
+        } else {
+            BinaryOperator::Lt
+        };
+        let c = binop(&x, &op, &y, n, cx)?;
+        // NULL handling: ClickHouse propagates NULL; PostgreSQL ignores NULL arguments.
+        let pick_x = if cx.ch() {
+            c
+        } else {
+            let xn = kernels::boolean::is_not_null(x.inner().as_ref()).map_err(ae)?;
+            let yn = kernels::boolean::is_null(y.inner().as_ref()).map_err(ae)?;
+            let either = binop(
+                &x.wrap(Arc::new(xn)),
+                &BinaryOperator::And,
+                &y.wrap(Arc::new(yn)),
+                n,
+                cx,
+            )?;
+            binop(&c, &BinaryOperator::Or, &either, n, cx)?
+        };
+        acc = case_select(&[pick_x], &[x], y, n)?;
+    }
+    Ok(acc)
+}
+
+/// Names of functions handled by the aggregate engine (`agg.rs`).
+pub(crate) fn is_aggregate_call(f: &Function) -> bool {
+    super::agg::parse_agg_name(&func_name_lower(f)).is_some()
+}
+
+fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
+    let name = func_name_lower(f);
+    if f.over.is_some() {
+        return Err(format!(
+            "window function {name}() OVER (...) is not supported yet"
+        ));
+    }
+    if is_aggregate_call(f) {
+        return Err(format!(
+            "aggregate function {name}() is not allowed in this context"
+        ));
+    }
+    let raw = plain_args(f).ok_or_else(|| format!("unsupported argument syntax in {f}"))?;
+    let n = b.num_rows();
+
+    // Forms that need the raw AST.
+    if name == "tostartofinterval" && raw.len() >= 2 {
+        let v = eval(raw[0], b, cx)?;
+        let Expr::Interval(iv) = raw[1] else {
+            return Err("toStartOfInterval expects INTERVAL n unit as second argument".into());
+        };
+        let unit_txt = iv
+            .leading_field
+            .as_ref()
+            .map(|f| f.to_string())
+            .ok_or("toStartOfInterval requires an INTERVAL unit")?;
+        let unit = Unit::parse(&unit_txt).ok_or_else(|| format!("unsupported unit {unit_txt}"))?;
+        let empty = RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty()));
+        let step = scalar_i64(&eval(&iv.value, &empty, cx)?)
+            .or_else(|| {
+                scalar_str(&eval(&iv.value, &empty, cx).ok()?)
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+            })
+            .ok_or("toStartOfInterval step must be a constant integer")?;
+        let as_date = matches!(
+            unit,
+            Unit::Day | Unit::Week | Unit::Month | Unit::Quarter | Unit::Year
+        );
+        return time_trunc_fn(&v, unit, step, n, as_date);
+    }
+
+    let args: Vec<CV> = raw.iter().map(|a| eval(a, b, cx)).collect::<R<_>>()?;
+    let refs: Vec<&CV> = args.iter().collect();
+    let m = rows_for(&refs, n);
+    let argc = args.len();
+    let need = |k: usize| -> R<()> {
+        if argc == k {
+            Ok(())
+        } else {
+            Err(format!("{name}() expects {k} argument(s), got {argc}"))
+        }
+    };
+    let a0 = || {
+        args.first()
+            .ok_or_else(|| format!("{name}() requires arguments"))
+    };
+    let ts_scalar = |us: i64| CV::Scalar(mk_ts(Int64Array::from(vec![us])), StrKind::Text);
+    let date_scalar = |d: i64| CV::Scalar(mk_date(Int64Array::from(vec![d])), StrKind::Text);
+
+    // Strip ClickHouse conversion suffixes (`toInt64OrZero`, `toDateOrNull`, ...).
+    let mut or_null = false;
+    let (base, or_zero) = if let Some(b) = name.strip_suffix("orzero") {
+        (b.to_string(), true)
+    } else if let Some(b) = name.strip_suffix("ornull") {
+        or_null = true;
+        (b.to_string(), false)
+    } else if let Some(b) = name.strip_suffix("ordefault") {
+        (b.to_string(), true)
+    } else {
+        (name.clone(), false)
+    };
+    let strict_temporal = !cx.ch() && !or_zero && !or_null;
+
+    let out: CV = match base.as_str() {
+        // ---- date / time ------------------------------------------------------------
+        "now" | "current_timestamp" | "localtimestamp" | "now64" => ts_scalar(cx.now_us),
+        "today" | "current_date" => date_scalar(time::floor_div(cx.now_us, US_PER_DAY)),
+        "yesterday" => date_scalar(time::floor_div(cx.now_us, US_PER_DAY) - 1),
+        "todate" | "todate32" | "date" => {
+            let v = a0()?;
+            let arr = v.to_array(rows_for(&[v], n))?;
+            v.wrap(cast_arr_mode(&arr, &DataType::Date32, strict_temporal)?)
+        }
+        "todatetime" | "todatetime64" | "to_timestamp" | "fromunixtimestamp" | "timestamp" => {
+            let v = a0()?;
+            let arr = v.to_array(rows_for(&[v], n))?;
+            v.wrap(cast_arr_mode(&arr, &TS, strict_temporal)?)
+        }
+        "tostartofsecond" => time_trunc_fn(a0()?, Unit::Second, 1, n, false)?,
+        "tostartofminute" => time_trunc_fn(a0()?, Unit::Minute, 1, n, false)?,
+        "tostartoffiveminute" | "tostartoffiveminutes" => {
+            time_trunc_fn(a0()?, Unit::Minute, 5, n, false)?
+        }
+        "tostartoftenminutes" => time_trunc_fn(a0()?, Unit::Minute, 10, n, false)?,
+        "tostartoffifteenminutes" => time_trunc_fn(a0()?, Unit::Minute, 15, n, false)?,
+        "tostartofhour" => time_trunc_fn(a0()?, Unit::Hour, 1, n, false)?,
+        "tostartofday" => time_trunc_fn(a0()?, Unit::Day, 1, n, false)?,
+        "tomonday" => time_trunc_fn(a0()?, Unit::Week, 1, n, true)?,
+        "tostartofweek" => {
+            let mode = args.get(1).and_then(scalar_i64).unwrap_or(0);
+            if mode % 2 == 1 {
+                time_trunc_fn(a0()?, Unit::Week, 1, n, true)?
+            } else {
+                // Mode 0: weeks start on Sunday.
+                let v = a0()?;
+                let d = days_of_array(&v.to_array(rows_for(&[v], n))?)?;
+                v.wrap(mk_date(d.unary(|d| d - (time::iso_weekday(d) % 7))))
+            }
+        }
+        "tostartofmonth" => time_trunc_fn(a0()?, Unit::Month, 1, n, true)?,
+        "tostartofquarter" => time_trunc_fn(a0()?, Unit::Quarter, 1, n, true)?,
+        "tostartofyear" => time_trunc_fn(a0()?, Unit::Year, 1, n, true)?,
+        "date_trunc" | "datetrunc" => {
+            need(2)?;
+            let unit_s = scalar_str(&args[0]).ok_or("date_trunc unit must be a constant string")?;
+            let unit = Unit::parse(&unit_s)
+                .ok_or_else(|| format!("unsupported date_trunc unit '{unit_s}'"))?;
+            let as_date = cx.ch()
+                && *args[1].dt() == DataType::Date32
+                && matches!(
+                    unit,
+                    Unit::Day | Unit::Week | Unit::Month | Unit::Quarter | Unit::Year
+                );
+            time_trunc_fn(&args[1], unit, 1, n, as_date)?
+        }
+        "date_part" | "datepart" => {
+            need(2)?;
+            let f = scalar_str(&args[0]).ok_or("date_part field must be a constant string")?;
+            extract_part(&args[1], &f.to_ascii_lowercase(), n, cx)?
+        }
+        "toyear" => time_part_fn(a0()?, n, |u| {
+            time::civil_from_days(time::floor_div(u, US_PER_DAY)).0
+        })?,
+        "toquarter" => time_part_fn(a0()?, n, |u| {
+            (time::civil_from_days(time::floor_div(u, US_PER_DAY)).1 as i64 - 1) / 3 + 1
+        })?,
+        "tomonth" => time_part_fn(a0()?, n, |u| {
+            time::civil_from_days(time::floor_div(u, US_PER_DAY)).1 as i64
+        })?,
+        "todayofmonth" | "dayofmonth" => time_part_fn(a0()?, n, |u| {
+            time::civil_from_days(time::floor_div(u, US_PER_DAY)).2 as i64
+        })?,
+        "todayofweek" | "dayofweek" => time_part_fn(a0()?, n, |u| {
+            time::iso_weekday(time::floor_div(u, US_PER_DAY))
+        })?,
+        "todayofyear" | "dayofyear" => time_part_fn(a0()?, n, |u| {
+            time::day_of_year(time::floor_div(u, US_PER_DAY))
+        })?,
+        "toisoweek" | "toweek" | "week" => {
+            time_part_fn(a0()?, n, |u| iso_week(time::floor_div(u, US_PER_DAY)))?
+        }
+        "tohour" | "hour" => {
+            time_part_fn(a0()?, n, |u| u.rem_euclid(US_PER_DAY) / time::US_PER_HOUR)?
+        }
+        "tominute" | "minute" => time_part_fn(a0()?, n, |u| {
+            u.rem_euclid(time::US_PER_HOUR) / time::US_PER_MIN
+        })?,
+        "tosecond" | "second" => {
+            time_part_fn(a0()?, n, |u| u.rem_euclid(time::US_PER_MIN) / US_PER_SEC)?
+        }
+        "toyyyymm" => time_part_fn(a0()?, n, |u| {
+            let (y, mo, _) = time::civil_from_days(time::floor_div(u, US_PER_DAY));
+            y * 100 + mo as i64
+        })?,
+        "toyyyymmdd" => time_part_fn(a0()?, n, |u| {
+            let (y, mo, d) = time::civil_from_days(time::floor_div(u, US_PER_DAY));
+            y * 10_000 + mo as i64 * 100 + d as i64
+        })?,
+        "toyyyymmddhhmmss" => time_part_fn(a0()?, n, |u| {
+            let (y, mo, d) = time::civil_from_days(time::floor_div(u, US_PER_DAY));
+            let s = u.rem_euclid(US_PER_DAY) / US_PER_SEC;
+            ((y * 10_000 + mo as i64 * 100 + d as i64) * 1_000_000)
+                + (s / 3600) * 10_000
+                + ((s / 60) % 60) * 100
+                + s % 60
+        })?,
+        "tounixtimestamp" | "unix_timestamp" => {
+            time_part_fn(a0()?, n, |u| time::floor_div(u, US_PER_SEC))?
+        }
+        "torelativedaynum" => time_part_fn(a0()?, n, |u| time::floor_div(u, US_PER_DAY))?,
+        "torelativehournum" => time_part_fn(a0()?, n, |u| time::floor_div(u, time::US_PER_HOUR))?,
+        "torelativeminutenum" => time_part_fn(a0()?, n, |u| time::floor_div(u, time::US_PER_MIN))?,
+        "datediff" | "date_diff" | "timestampdiff" | "age" => {
+            if argc < 3 {
+                return Err(format!("{name}() expects (unit, start, end)"));
+            }
+            let unit_s = scalar_str(&args[0]).ok_or("dateDiff unit must be a constant string")?;
+            let unit = Unit::parse(&unit_s)
+                .ok_or_else(|| format!("unsupported dateDiff unit '{unit_s}'"))?;
+            let (x, y) = (
+                us_of_array(&args[1].to_array(m)?)?,
+                us_of_array(&args[2].to_array(m)?)?,
+            );
+            let out: Int64Array = kernels::arity::binary(&x, &y, |s, e| {
+                if base == "age" {
+                    // Full units elapsed.
+                    match unit.fixed_us() {
+                        Some(u) => (e - s) / u,
+                        None => {
+                            let mo = time::relative_num(e, Unit::Month)
+                                - time::relative_num(s, Unit::Month);
+                            let adj = if time::add_months_us(s, mo) > e {
+                                mo - 1
+                            } else {
+                                mo
+                            };
+                            adj / unit.months().unwrap()
+                        }
+                    }
+                } else {
+                    time::relative_num(e, unit) - time::relative_num(s, unit)
+                }
+            })
+            .map_err(ae)?;
+            wrap_out(&refs[1..3], Arc::new(out))
+        }
+        "date_add" | "dateadd" | "timestamp_add" | "date_sub" | "datesub" | "timestamp_sub" => {
+            need(3)?;
+            let unit_s = scalar_str(&args[0]).ok_or("date_add unit must be a constant string")?;
+            let unit =
+                Unit::parse(&unit_s).ok_or_else(|| format!("unsupported unit '{unit_s}'"))?;
+            let sign = if base.contains("sub") { -1 } else { 1 };
+            add_time(&args[2], &args[1], unit, sign, n)?
+        }
+        x if (x.starts_with("add") || x.starts_with("subtract"))
+            && Unit::parse(x.trim_start_matches("add").trim_start_matches("subtract"))
+                .is_some() =>
+        {
+            need(2)?;
+            let sign = if x.starts_with("subtract") { -1 } else { 1 };
+            let unit =
+                Unit::parse(x.trim_start_matches("add").trim_start_matches("subtract")).unwrap();
+            add_time(&args[0], &args[1], unit, sign, n)?
+        }
+
+        // ---- strings ----------------------------------------------------------------
+        "length" | "octet_length" | "lengthbytes" | "char_length" | "character_length"
+        | "lengthutf8" => {
+            let v = a0()?;
+            let chars = match base.as_str() {
+                "length" => !cx.ch(),
+                "octet_length" | "lengthbytes" => false,
+                _ => true,
+            };
+            let rows = rows_for(&[v], n);
+            v.wrap(if chars {
+                map_str_i64(&str_of(v, rows)?, char_len)
+            } else {
+                map_str_i64(&raw_str_of(v, rows)?, |x| x.len() as i64)
+            })
+        }
+        "empty" | "notempty" => {
+            let v = a0()?;
+            let s = str_of(v, rows_for(&[v], n))?;
+            let want_empty = base == "empty";
+            v.wrap(map_str_bool(&s, |x| x.is_empty() == want_empty))
+        }
+        "lower" | "lcase" | "lowerutf8" => {
+            let v = a0()?;
+            v.wrap(map_str(&str_of(v, rows_for(&[v], n))?, |x| {
+                Some(x.to_lowercase())
+            }))
+        }
+        "upper" | "ucase" | "upperutf8" => {
+            let v = a0()?;
+            v.wrap(map_str(&str_of(v, rows_for(&[v], n))?, |x| {
+                Some(x.to_uppercase())
+            }))
+        }
+        "reverse" | "reverseutf8" => {
+            let v = a0()?;
+            v.wrap(map_str(&str_of(v, rows_for(&[v], n))?, |x| {
+                Some(x.chars().rev().collect())
+            }))
+        }
+        "substring" | "substr" | "substringutf8" | "mid" => {
+            if !(2..=3).contains(&argc) {
+                return Err(format!("{name}() expects 2 or 3 arguments"));
+            }
+            substring(&args[0], &args[1], args.get(2), n)?
+        }
+        "left" | "leftutf8" => {
+            need(2)?;
+            let one = CV::Scalar(Arc::new(Int64Array::from(vec![1i64])), StrKind::Text);
+            substring(&args[0], &one, Some(&args[1]), n)?
+        }
+        "right" | "rightutf8" => {
+            need(2)?;
+            let s = str_of(&args[0], m)?;
+            let k = i64_of(&args[1], m)?;
+            let out: StringArray = (0..m)
+                .map(|i| {
+                    if s.is_null(i) || k.is_null(i) {
+                        return None;
+                    }
+                    let chars: Vec<char> = s.value(i).chars().collect();
+                    let k = (k.value(i).max(0) as usize).min(chars.len());
+                    Some(chars[chars.len() - k..].iter().collect::<String>())
+                })
+                .collect();
+            wrap_out(&refs, Arc::new(out))
+        }
+        "concat" => concat_cvs(&args, n, cx.ch(), !cx.ch())?,
+        "concat_ws" | "concatwithseparator" => {
+            if argc < 1 {
+                return Err("concat_ws expects a separator".into());
+            }
+            if !cx.ch()
+                && args[0].is_scalar()
+                && (*args[0].dt() == DataType::Null || args[0].inner().is_null(0))
+            {
+                return Ok(wrap_out(
+                    &refs,
+                    Arc::new(StringArray::from(vec![None::<&str>; m])),
+                ));
+            }
+            let sep = scalar_str(&args[0]).ok_or("concat_ws separator must be a constant")?;
+            let parts: Vec<StringArray> = args[1..]
+                .iter()
+                .map(|a| {
+                    if !cx.ch() {
+                        raw_str_of(a, m)
+                    } else {
+                        str_of(a, m)
+                    }
+                })
+                .collect::<R<_>>()?;
+            let out: StringArray = (0..m)
+                .map(|i| {
+                    let vals: Vec<&str> = parts
+                        .iter()
+                        .filter(|p| !p.is_null(i))
+                        .map(|p| p.value(i))
+                        .collect();
+                    Some(vals.join(&sep))
+                })
+                .collect();
+            wrap_out(&refs, Arc::new(out))
+        }
+        "position" | "locate" | "positionutf8" | "strpos" | "instr" => {
+            need(2)?;
+            let chars = base == "positionutf8" || base == "strpos" || !cx.ch();
+            string_position(&args[0], &args[1], false, chars, n)?
+        }
+        "positioncaseinsensitive" | "positioncaseinsensitiveutf8" => {
+            need(2)?;
+            string_position(&args[0], &args[1], true, base.ends_with("utf8"), n)?
+        }
+        "startswith" | "starts_with" | "endswith" | "ends_with" => {
+            need(2)?;
+            let (s, p) = (str_of(&args[0], m)?, str_of(&args[1], m)?);
+            let starts = base.starts_with("start");
+            let out: BooleanArray = (0..m)
+                .map(|i| {
+                    if s.is_null(i) || p.is_null(i) {
+                        None
+                    } else if starts {
+                        Some(s.value(i).starts_with(p.value(i)))
+                    } else {
+                        Some(s.value(i).ends_with(p.value(i)))
+                    }
+                })
+                .collect();
+            wrap_out(&refs, Arc::new(out))
+        }
+        "trim" | "trimboth" | "btrim" => {
+            trim(a0()?, 0, args.get(1).and_then(scalar_str).as_deref(), n)?
+        }
+        "ltrim" | "trimleft" => trim(a0()?, 1, args.get(1).and_then(scalar_str).as_deref(), n)?,
+        "rtrim" | "trimright" => trim(a0()?, 2, args.get(1).and_then(scalar_str).as_deref(), n)?,
+        "replace" | "replaceall" | "replaceone" => {
+            need(3)?;
+            let (s, from, to) = (
+                str_of(&args[0], m)?,
+                str_of(&args[1], m)?,
+                str_of(&args[2], m)?,
+            );
+            let once = base == "replaceone";
+            let out: StringArray = (0..m)
+                .map(|i| {
+                    if s.is_null(i) || from.is_null(i) || to.is_null(i) {
+                        return None;
+                    }
+                    let (x, f, t) = (s.value(i), from.value(i), to.value(i));
+                    if f.is_empty() {
+                        return Some(x.to_string());
+                    }
+                    Some(if once {
+                        x.replacen(f, t, 1)
+                    } else {
+                        x.replace(f, t)
+                    })
+                })
+                .collect();
+            wrap_out(&refs, Arc::new(out))
+        }
+        "replaceregexpall" | "regexp_replace" | "replaceregexpone" => {
+            if !(3..=4).contains(&argc) {
+                return Err(format!("{name}() expects (string, pattern, replacement)"));
+            }
+            let all = match base.as_str() {
+                "replaceregexpall" => true,
+                "replaceregexpone" => false,
+                _ => {
+                    cx.ch()
+                        || args
+                            .get(3)
+                            .and_then(scalar_str)
+                            .is_some_and(|f| f.contains('g'))
+                }
+            };
+            regex_replace(&args[0], &args[1], &args[2], all, n)?
+        }
+        "match" | "regexp_like" | "rlike" => {
+            need(2)?;
+            regex_match(&args[0], &args[1], false, n)?
+        }
+        "extract" | "regexp_extract" | "regexp_substr" => {
+            if !(2..=3).contains(&argc) {
+                return Err(format!("{name}() expects (string, pattern)"));
+            }
+            let pat = scalar_str(&args[1]).ok_or("regular expression must be a constant")?;
+            let re = compile_regex(&pat, false)?;
+            let group = args.get(2).and_then(scalar_i64).map(|g| g as usize);
+            let s = str_of(&args[0], rows_for(&refs[..1], n))?;
+            args[0].wrap(map_str(&s, |x| {
+                Some(match re.captures(x) {
+                    Some(c) => {
+                        let g = group.unwrap_or(if c.len() > 1 { 1 } else { 0 });
+                        c.get(g).map(|m| m.as_str().to_string()).unwrap_or_default()
+                    }
+                    None => String::new(),
+                })
+            }))
+        }
+        "like" | "notlike" | "ilike" | "notilike" => {
+            need(2)?;
+            like_cv(
+                &args[0],
+                &args[1],
+                base.ends_with("ilike"),
+                base.starts_with("not"),
+                n,
+            )?
+        }
+        "repeat" => {
+            need(2)?;
+            let (s, k) = (str_of(&args[0], m)?, i64_of(&args[1], m)?);
+            let out: StringArray = (0..m)
+                .map(|i| {
+                    (!s.is_null(i) && !k.is_null(i))
+                        .then(|| s.value(i).repeat(k.value(i).clamp(0, 1 << 20) as usize))
+                })
+                .collect();
+            wrap_out(&refs, Arc::new(out))
+        }
+        "lpad" | "leftpad" | "leftpadutf8" | "rpad" | "rightpad" | "rightpadutf8" => {
+            if !(2..=3).contains(&argc) {
+                return Err(format!("{name}() expects (string, length[, pad])"));
+            }
+            let left = base.starts_with('l');
+            let (s, k) = (str_of(&args[0], m)?, i64_of(&args[1], m)?);
+            let pad = args
+                .get(2)
+                .and_then(scalar_str)
+                .unwrap_or_else(|| " ".into());
+            let out: StringArray = (0..m)
+                .map(|i| {
+                    if s.is_null(i) || k.is_null(i) {
+                        return None;
+                    }
+                    let chars: Vec<char> = s.value(i).chars().collect();
+                    let target = k.value(i).max(0) as usize;
+                    if chars.len() >= target {
+                        return Some(chars[..target].iter().collect::<String>());
+                    }
+                    if pad.is_empty() {
+                        return Some(s.value(i).to_string());
+                    }
+                    let fill: String = pad.chars().cycle().take(target - chars.len()).collect();
+                    Some(if left {
+                        format!("{fill}{}", s.value(i))
+                    } else {
+                        format!("{}{fill}", s.value(i))
+                    })
+                })
+                .collect();
+            wrap_out(&refs, Arc::new(out))
+        }
+        "tostring" | "to_char" | "string" => {
+            let v = a0()?;
+            let out = apply_str_cast(v.inner(), v.str_kind(), StrKind::Text, None)?;
+            v.wrap_with_kind(out, StrKind::Text)
+        }
+        "domain" | "domainwithoutwww" | "protocol" | "path" | "querystring" | "topleveldomain"
+        | "cutwww" | "cutquerystring" => {
+            let v = a0()?;
+            let s = str_of(v, rows_for(&[v], n))?;
+            let kind = base.clone();
+            v.wrap(map_str(&s, move |u| {
+                Some(match kind.as_str() {
+                    "domain" => url_host(u),
+                    "domainwithoutwww" => {
+                        let h = url_host(u);
+                        h.strip_prefix("www.").map(str::to_string).unwrap_or(h)
+                    }
+                    "protocol" => url_parts(u).0.unwrap_or("").to_string(),
+                    "path" => url_path(u),
+                    "querystring" => match u.find('?') {
+                        Some(p) => {
+                            let q = &u[p + 1..];
+                            q[..q.find('#').unwrap_or(q.len())].to_string()
+                        }
+                        None => String::new(),
+                    },
+                    "cutquerystring" => u[..u.find('?').unwrap_or(u.len())].to_string(),
+                    "cutwww" => u.replacen("://www.", "://", 1),
+                    _ => {
+                        let h = url_host(u);
+                        h.rsplit('.').next().unwrap_or("").to_string()
+                    }
+                })
+            }))
+        }
+
+        // ---- math -------------------------------------------------------------------
+        "abs" => {
+            let v = a0()?;
+            if is_uint(v.dt()) {
+                v.clone()
+            } else if is_int(v.dt()) {
+                let a = i64_of(v, rows_for(&[v], n))?;
+                v.wrap(Arc::new(a.unary::<_, Int64Type>(|x| x.wrapping_abs())))
+            } else {
+                v.wrap(map_f64(&f64_of(v, rows_for(&[v], n))?, f64::abs))
+            }
+        }
+        "sign" => {
+            let v = a0()?;
+            let a = f64_of(v, rows_for(&[v], n))?;
+            v.wrap(Arc::new(a.unary::<_, Int64Type>(|x| {
+                if x > 0.0 {
+                    1
+                } else if x < 0.0 {
+                    -1
+                } else {
+                    0
+                }
+            })))
+        }
+        "sqrt" | "cbrt" | "exp" | "ln" | "log" | "log2" | "log10" | "exp2" | "exp10" | "sin"
+        | "cos" | "tan" | "asin" | "acos" | "atan" | "degrees" | "radians" => {
+            if base == "log" && argc == 2 {
+                // PostgreSQL log(base, x).
+                let (bs, x) = (f64_of(&args[0], m)?, f64_of(&args[1], m)?);
+                let out: Float64Array =
+                    kernels::arity::binary(&bs, &x, |b, v| v.ln() / b.ln()).map_err(ae)?;
+                wrap_out(&refs, Arc::new(out))
+            } else {
+                let v = a0()?;
+                let a = f64_of(v, rows_for(&[v], n))?;
+                let f: fn(f64) -> f64 = match base.as_str() {
+                    "sqrt" => f64::sqrt,
+                    "cbrt" => f64::cbrt,
+                    "exp" => f64::exp,
+                    "ln" => f64::ln,
+                    "log" => {
+                        if cx.ch() {
+                            f64::ln
+                        } else {
+                            f64::log10
+                        }
+                    }
+                    "log2" => f64::log2,
+                    "log10" => f64::log10,
+                    "exp2" => f64::exp2,
+                    "exp10" => |x: f64| 10f64.powf(x),
+                    "sin" => f64::sin,
+                    "cos" => f64::cos,
+                    "tan" => f64::tan,
+                    "asin" => f64::asin,
+                    "acos" => f64::acos,
+                    "atan" => f64::atan,
+                    "degrees" => f64::to_degrees,
+                    _ => f64::to_radians,
+                };
+                v.wrap(map_f64(&a, f))
+            }
+        }
+        "pow" | "power" => {
+            need(2)?;
+            let (x, y) = (f64_of(&args[0], m)?, f64_of(&args[1], m)?);
+            let out: Float64Array = kernels::arity::binary(&x, &y, f64::powf).map_err(ae)?;
+            wrap_out(&refs, Arc::new(out))
+        }
+        "floor" | "ceil" | "ceiling" | "trunc" | "truncate" | "round" | "roundbankers" => {
+            let v = a0()?;
+            let digits = args.get(1).and_then(scalar_i64).unwrap_or(0);
+            if (is_int(v.dt()) || is_uint(v.dt())) && digits >= 0 {
+                v.clone()
+            } else {
+                let a = f64_of(v, rows_for(&[v], n))?;
+                let p = 10f64.powi(digits as i32);
+                let f = |x: f64| -> f64 {
+                    match base.as_str() {
+                        "floor" => (x * p).floor() / p,
+                        "ceil" | "ceiling" => (x * p).ceil() / p,
+                        "trunc" | "truncate" => (x * p).trunc() / p,
+                        _ => round_half_even(x, digits),
+                    }
+                };
+                v.wrap(map_f64(&a, f))
+            }
+        }
+        "intdiv" => {
+            need(2)?;
+            int_div(&args[0], &args[1], n, or_zero)?
+        }
+        "modulo" | "mod" => {
+            need(2)?;
+            arith(&args[0], &BinaryOperator::Modulo, &args[1], n, cx)?
+        }
+        "divide" => {
+            need(2)?;
+            let (x, y) = (
+                cast_cv(&args[0], &DataType::Float64)?,
+                cast_cv(&args[1], &DataType::Float64)?,
+            );
+            datum_op(&x, &y, numeric::div)?
+        }
+        "negate" => {
+            let v = a0()?;
+            let a = if is_float(v.dt()) {
+                cast_arr(v.inner(), &DataType::Float64)?
+            } else {
+                cast_arr(v.inner(), &DataType::Int64)?
+            };
+            v.wrap(numeric::neg_wrapping(&a).map_err(ae)?)
+        }
+        "greatest" => greatest_least(&args, true, n, cx)?,
+        "least" => greatest_least(&args, false, n, cx)?,
+        "pi" => CV::Scalar(
+            Arc::new(Float64Array::from(vec![std::f64::consts::PI])),
+            StrKind::Text,
+        ),
+        "e" => CV::Scalar(
+            Arc::new(Float64Array::from(vec![std::f64::consts::E])),
+            StrKind::Text,
+        ),
+        "isnan" | "isinfinite" | "isfinite" => {
+            let v = a0()?;
+            let a = f64_of(v, rows_for(&[v], n))?;
+            let out: BooleanArray = a
+                .iter()
+                .map(|x| {
+                    x.map(|x| match base.as_str() {
+                        "isnan" => x.is_nan(),
+                        "isinfinite" => x.is_infinite(),
+                        _ => x.is_finite(),
+                    })
+                })
+                .collect();
+            v.wrap(Arc::new(out))
+        }
+
+        // ---- conditional / null handling -------------------------------------------------
+        "if" => {
+            need(3)?;
+            case_select(&args[0..1], &args[1..2], args[2].clone(), n)?
+        }
+        "multiif" => {
+            if argc < 3 || argc % 2 == 0 {
+                return Err("multiIf expects (cond1, then1, ..., else)".into());
+            }
+            let conds: Vec<CV> = args[..argc - 1].iter().step_by(2).cloned().collect();
+            let results: Vec<CV> = args[1..argc - 1].iter().step_by(2).cloned().collect();
+            case_select(&conds, &results, args[argc - 1].clone(), n)?
+        }
+        "coalesce" | "ifnull" | "nvl" => coalesce(&args, n)?,
+        "nullif" => {
+            need(2)?;
+            let eq = binop(&args[0], &BinaryOperator::Eq, &args[1], n, cx)?;
+            let mask = bool_mask(&eq, m)?;
+            let v = args[0].to_array(m)?;
+            wrap_out_kind(
+                &refs,
+                kernels::nullif::nullif(&v, &mask).map_err(ae)?,
+                args[0].str_kind(),
+            )
+        }
+        "isnull" | "isnotnull" => {
+            let v = a0()?;
+            let out = if base == "isnull" {
+                kernels::boolean::is_null(v.inner().as_ref())
+            } else {
+                kernels::boolean::is_not_null(v.inner().as_ref())
+            }
+            .map_err(ae)?;
+            v.wrap(Arc::new(out))
+        }
+        "assumenotnull" | "tonullable" | "identity" | "materialize" => a0()?.clone(),
+
+        // ---- conversions ----------------------------------------------------------------
+        "cast" if argc == 2 => {
+            let t = scalar_str(&args[1]).ok_or("CAST type must be a constant string")?;
+            if let Some(spec) = parse_str_cast_name(&t)? {
+                let out =
+                    apply_str_cast(args[0].inner(), args[0].str_kind(), spec.kind, spec.width)?;
+                args[0].wrap_with_kind(out, spec.kind)
+            } else {
+                cast_cv_mode(&args[0], &sql_type_to_arrow(&t, cx)?, strict_temporal)?
+            }
+        }
+        x if x.starts_with("to")
+            && matches!(
+                &x[2..],
+                "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "float32"
+                    | "float64"
+                    | "bool"
+                    | "decimal32"
+                    | "decimal64"
+            ) =>
+        {
+            let dt = sql_type_to_arrow(&x[2..], cx)?;
+            let v = a0()?;
+            // ClickHouse parses numbers out of strings; floats truncate toward zero.
+            let src = if is_str(v.dt()) && !is_float(&dt) && dt != DataType::Boolean {
+                cast_cv(v, &DataType::Float64)?
+            } else {
+                v.clone()
+            };
+            let src = if is_float(src.dt()) && !is_float(&dt) && dt != DataType::Boolean {
+                let a = f64_of(&src, rows_for(&[&src], n))?;
+                src.wrap(map_f64(&a, f64::trunc))
+            } else {
+                src
+            };
+            cast_cv(&src, &dt)?
+        }
+        other => return Err(format!("unknown function {other}()")),
+    };
+
+    // `...OrZero` / `...OrDefault`: replace conversion failures with zero values.
+    if or_zero && name != base {
+        let arr = out.to_array(rows_for(&[&out], m))?;
+        let zero: ArrayRef = match arr.data_type() {
+            DataType::Date32 => mk_date(Int64Array::from(vec![0i64])),
+            DataType::Timestamp(_, _) => mk_ts(Int64Array::from(vec![0i64])),
+            DataType::Utf8 => Arc::new(StringArray::from(vec![""])),
+            dt => cast_arr(&(Arc::new(Int64Array::from(vec![0i64])) as ArrayRef), dt)?,
+        };
+        let filled = coalesce(
+            &[
+                out.wrap_with_kind(arr, out.str_kind()),
+                CV::Scalar(zero, StrKind::Text),
+            ],
+            n,
+        )?;
+        return Ok(filled);
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+fn _assert_types() {
+    let _: Option<PrimitiveArray<Int64Type>> = None;
+}

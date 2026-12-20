@@ -6043,6 +6043,7 @@ mod tests {
                 "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist GROUP BY txt ORDER BY txt ASC NULLS LAST",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -6061,6 +6062,7 @@ mod tests {
                 "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist WHERE txt <> '' GROUP BY txt ORDER BY txt ASC",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -6075,6 +6077,7 @@ mod tests {
                 "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist GROUP BY txt ORDER BY c DESC, txt ASC NULLS LAST LIMIT 4",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();

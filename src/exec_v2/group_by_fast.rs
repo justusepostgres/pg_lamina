@@ -4416,6 +4416,7 @@ mod tests {
                 "SELECT s, count(DISTINCT bi) AS c FROM t_dist GROUP BY s ORDER BY s",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4431,6 +4432,7 @@ mod tests {
                 "SELECT i, count(DISTINCT bi) AS c FROM t_dist GROUP BY i ORDER BY i",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4442,6 +4444,7 @@ mod tests {
                 "SELECT d, count(DISTINCT bi) AS c FROM t_dist GROUP BY d ORDER BY d",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();

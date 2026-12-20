@@ -10,6 +10,7 @@ mod dict_fast;
 mod dict_header;
 pub(crate) mod filter;
 pub(crate) mod flat_map;
+pub(crate) mod generic;
 pub(crate) mod group_by;
 mod group_by_fast;
 #[cfg(test)]
@@ -32,8 +33,8 @@ use std::{
 use ahash::RandomState;
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array,
-        Int64Array, StringArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
+        Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
     },
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
@@ -41,13 +42,14 @@ use arrow::{
 use serde_json::Value;
 
 use crate::{
+    dialect::{parse_query, SqlDialect},
     exec_v2::{
         filter::{
             decode_col, eval_pred_on_granule, pred_cost, prune_granules_native, split_conjuncts,
             Selection,
         },
         plan::{
-            try_lower_sql_with_oids, AggItem, AggKind, NativePlanKind, NativePred, OrderKeySpec,
+            try_lower_query_with_oids, AggItem, AggKind, NativePlanKind, NativePred, OrderKeySpec,
         },
     },
     format_v2::{
@@ -69,19 +71,24 @@ const POINT_LOOKUP_MAX_ROWS: usize = 64;
 const GRANULE_CHUNK: usize = 16;
 const DISTINCT_BUCKETS: usize = 256;
 
-/// Entrypoint called by `engine.rs` (or `bgworker.rs`) when a query references a single
-/// Format v2 table with no staging deltas. Returns `Ok(Some(rows))` if executed natively,
-/// or `Ok(None)` to fall back to DataFusion.
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for a Format v2 table.
+/// Parses `sql` with `dialect`, runs the specialized SIMD fast-path when `try_lower_query`
+/// matches, and transparently falls back to the general vectorized evaluator (`generic`)
+/// for arbitrary ClickHouse / SQL queries.
 pub(crate) fn try_execute_native(
     sql: &str,
     desc: &V2TableDesc,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
-    let pg_oids = desc.pg_oids_from_parts();
-    let Some(mut plan) = try_lower_sql_with_oids(sql, &desc.name, &desc.schema, &pg_oids) else {
-        return Ok(None);
-    };
+    let query = parse_query(sql, dialect)?;
     let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    let pg_oids = desc.pg_oids_from_parts();
+    let Some(mut plan) = try_lower_query_with_oids(&query, &desc.name, &desc.schema, &pg_oids)
+    else {
+        let rows = generic::execute_query(&query, desc, dialect, workers)?;
+        return Ok(Some(rows));
+    };
     // A bounded ordered scan visits few granules: `LIKE` then resolves only their rows'
     // dictionary entries instead of prebuilding masks over every dictionary, unless a
     // token index answers without reading the dictionary.
@@ -144,7 +151,29 @@ pub(crate) fn try_execute_native(
     Ok(Some(rows))
 }
 
-fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
+fn patch_non_finite_json<I>(rows: &mut [Value], col_name: &str, values: I)
+where
+    I: Iterator<Item = Option<f64>>,
+{
+    for (row_val, opt_v) in rows.iter_mut().zip(values) {
+        if let Some(v) = opt_v {
+            if !v.is_finite() {
+                let label = if v.is_nan() {
+                    "NaN"
+                } else if v.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                };
+                if let Some(obj) = row_val.as_object_mut() {
+                    obj.insert(col_name.to_string(), Value::String(label.to_string()));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
@@ -160,29 +189,28 @@ fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     let mut rows: Vec<Value> =
         serde_json::from_slice(&writer.into_inner()).map_err(|e| format!("json parse: {e}"))?;
     for (col_idx, field) in batch.schema().fields().iter().enumerate() {
-        if *field.data_type() == DataType::Float64 {
-            let arr = batch
-                .column(col_idx)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64Array");
-            for (row_idx, row_val) in rows.iter_mut().enumerate() {
-                if arr.is_valid(row_idx) {
-                    let v = arr.value(row_idx);
-                    if !v.is_finite() {
-                        let label = if v.is_nan() {
-                            "NaN"
-                        } else if v.is_sign_negative() {
-                            "-Infinity"
-                        } else {
-                            "Infinity"
-                        };
-                        if let Some(obj) = row_val.as_object_mut() {
-                            obj.insert(field.name().clone(), Value::String(label.to_string()));
-                        }
-                    }
-                }
+        match field.data_type() {
+            DataType::Float64 => {
+                let arr = batch
+                    .column(col_idx)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("Float64Array");
+                patch_non_finite_json(&mut rows, field.name(), arr.iter());
             }
+            DataType::Float32 => {
+                let arr = batch
+                    .column(col_idx)
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .expect("Float32Array");
+                patch_non_finite_json(
+                    &mut rows,
+                    field.name(),
+                    arr.iter().map(|v| v.map(f64::from)),
+                );
+            }
+            _ => {}
         }
     }
     Ok(rows)
@@ -2448,10 +2476,15 @@ mod tests {
             parts: vec![part],
         };
 
-        // COUNT(*)
-        let r0 = try_execute_native("SELECT COUNT(*) AS c FROM hits", &desc, 4)
-            .unwrap()
-            .unwrap();
+        // Q0: COUNT(*)
+        let r0 = try_execute_native(
+            "SELECT COUNT(*) AS c FROM hits",
+            &desc,
+            4,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r0, vec![serde_json::json!({"c": n})]);
 
         // COUNT(*) WHERE AdvEngineID <> 0
@@ -2460,15 +2493,21 @@ mod tests {
             "SELECT COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(r1, vec![serde_json::json!({"c": expected_q1})]);
 
-        // COUNT(DISTINCT UserID)
-        let r4 = try_execute_native("SELECT COUNT(DISTINCT UserID) AS d FROM hits", &desc, 4)
-            .unwrap()
-            .unwrap();
+        // Q4: COUNT(DISTINCT UserID)
+        let r4 = try_execute_native(
+            "SELECT COUNT(DISTINCT UserID) AS d FROM hits",
+            &desc,
+            4,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r4, vec![serde_json::json!({"d": 1000})]);
 
         // MIN(EventDate), MAX(EventDate)
@@ -2476,6 +2515,7 @@ mod tests {
             "SELECT MIN(EventDate) AS lo, MAX(EventDate) AS hi FROM hits",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2493,6 +2533,7 @@ mod tests {
             "SELECT COUNT(*) AS c FROM hits WHERE URL LIKE '%google%'",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2503,6 +2544,7 @@ mod tests {
             "SELECT userid, url FROM hits WHERE URL LIKE '%google%' ORDER BY userid DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2516,6 +2558,7 @@ mod tests {
             "SELECT SUM(AdvEngineID) AS s0, SUM(AdvEngineID + 5) AS s5 FROM hits",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2529,6 +2572,7 @@ mod tests {
             "SELECT AdvEngineID, COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY c DESC",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2541,6 +2585,7 @@ mod tests {
             "SELECT REGEXP_REPLACE(URL, '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY k HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2554,6 +2599,7 @@ mod tests {
             "SELECT AdvEngineID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY AdvEngineID ORDER BY u DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2563,6 +2609,7 @@ mod tests {
             "SELECT AdvEngineID, SUM(AdvEngineID) AS s, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY AdvEngineID ORDER BY c DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2576,6 +2623,7 @@ mod tests {
             "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2587,6 +2635,7 @@ mod tests {
             "SELECT AdvEngineID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY AdvEngineID HAVING COUNT(*) > 100 ORDER BY l DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2598,6 +2647,7 @@ mod tests {
             "SELECT UserID, URL FROM hits WHERE URL <> '' ORDER BY UserID ASC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2609,6 +2659,7 @@ mod tests {
             "SELECT UserID FROM hits ORDER BY UserID DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2619,6 +2670,7 @@ mod tests {
             "SELECT URL FROM hits WHERE URL <> '' ORDER BY URL ASC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2630,6 +2682,7 @@ mod tests {
             "SELECT url, COUNT(DISTINCT userid) AS u FROM hits WHERE url <> '' GROUP BY url ORDER BY u DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2641,6 +2694,7 @@ mod tests {
             "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2652,20 +2706,21 @@ mod tests {
             "SELECT userid, url, COUNT(*) AS c FROM hits GROUP BY userid, url LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(r_q17.len(), 5);
         assert_eq!(r_q17[0]["c"], 1);
 
-        // Unsupported SQL (window function) returns Ok(None) for DataFusion fallback.
+        // Unsupported SQL (window function) returns an explicit error.
         let r_win = try_execute_native(
             "SELECT AdvEngineID, ROW_NUMBER() OVER () FROM hits LIMIT 5",
             &desc,
             4,
-        )
-        .unwrap();
-        assert!(r_win.is_none());
+            SqlDialect::Postgres,
+        );
+        assert!(r_win.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2759,6 +2814,7 @@ mod tests {
                 "SELECT min(f) AS mn, max(f) AS mx, sum(f) AS sm, avg(f) AS av, count(DISTINCT f) AS cd FROM m3_f64",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2772,6 +2828,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f = 0.0",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2781,6 +2838,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f = -0.0",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2790,6 +2848,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f = 'NaN'::double precision",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2799,6 +2858,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f IN ('Infinity'::float8, '-Infinity'::float8)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2808,6 +2868,7 @@ mod tests {
                 "SELECT f, count(*) AS c FROM m3_f64 GROUP BY f ORDER BY f ASC NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2823,6 +2884,7 @@ mod tests {
                 "SELECT id, f FROM m3_f64 ORDER BY f DESC NULLS FIRST, id ASC LIMIT 3",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2914,6 +2976,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE NOT (s = 0)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2924,6 +2987,7 @@ mod tests {
                 "SELECT count(NULL) AS cn, count((NULL)) AS cnp, count(DISTINCT NULL) AS cdn, count(*) AS ca FROM m3_mix",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2937,6 +3001,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE s = -32768 AND i = -2147483648 AND bi = -9223372036854775808",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2947,6 +3012,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE txt LIKE '%'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2956,6 +3022,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE txt NOT LIKE '%'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3086,6 +3153,7 @@ mod tests {
                 "SELECT k1, sum(bi) AS sm FROM m4_int WHERE k1 = 4 GROUP BY k1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3100,7 +3168,7 @@ mod tests {
                 // i32 + DISTINCT + SUM(bi) (used to hit detect_i32_distinct_num)
                 "SELECT k1, count(DISTINCT d), sum(bi) FROM m4_int WHERE k1 = 2 GROUP BY k1",
             ] {
-                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                let err = try_execute_native(q, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 assert!(err.contains("overflow"), "q={q}, err={err}");
             }
 
@@ -3115,7 +3183,7 @@ mod tests {
                 "SELECT sum(bi + 1) FROM m4_int",
                 "SELECT avg(bi + 1) FROM m4_int",
             ] {
-                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                let err = try_execute_native(q, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 assert!(err.contains("out of range"), "q={q}, err={err}");
             }
 
@@ -3124,6 +3192,7 @@ mod tests {
                 "SELECT k1, k2, avg(bi) AS av FROM m4_int WHERE k1 = 2 GROUP BY k1, k2",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3133,6 +3202,7 @@ mod tests {
                 "SELECT k1, count(DISTINCT d) AS cd, avg(bi) AS av FROM m4_int WHERE k1 = 2 GROUP BY k1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3144,6 +3214,7 @@ mod tests {
                 "SELECT k1, k2, sum(s) AS ss, avg(i) AS ai FROM m4_int WHERE k1 = 4 GROUP BY k1, k2",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3156,7 +3227,9 @@ mod tests {
                 "SELECT s + 1 AS k, count(*) AS c FROM m4_int GROUP BY s + 1 LIMIT 5",
                 "SELECT s + 1 AS k, sum(i) AS si FROM m4_int GROUP BY s + 1 ORDER BY k",
             ] {
-                let res = try_execute_native(q, &desc, workers).unwrap().unwrap();
+                let res = try_execute_native(q, &desc, workers, SqlDialect::Postgres)
+                    .unwrap()
+                    .unwrap();
                 let keys: Vec<Option<i64>> = res.iter().map(|r| r["k"].as_i64()).collect();
                 assert!(keys.contains(&Some(32768)), "q={q}, res={res:?}");
                 assert!(keys.contains(&Some(-32767)), "q={q}, res={res:?}");
@@ -3170,6 +3243,7 @@ mod tests {
                 "SELECT s - 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 2 GROUP BY s - 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3181,7 +3255,9 @@ mod tests {
                 "SELECT s, s + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1 ORDER BY c DESC LIMIT 2",
                 "SELECT s, s + 1 AS k, sum(i) AS si FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1",
             ] {
-                let res = try_execute_native(q, &desc, workers).unwrap().unwrap();
+                let res = try_execute_native(q, &desc, workers, SqlDialect::Postgres)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(res[0]["s"], 32767);
                 assert_eq!(res[0]["k"], 32768);
             }
@@ -3191,6 +3267,7 @@ mod tests {
                 "SELECT i + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY i + 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3200,6 +3277,7 @@ mod tests {
                 "SELECT i - 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 2 GROUP BY i - 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3213,7 +3291,7 @@ mod tests {
                 "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 2",
                 "SELECT bi, bi + 1 AS k, sum(i) FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1",
             ] {
-                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                let err = try_execute_native(q, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 assert!(err.contains("out of range"), "q={q}, err={err}");
             }
         }
@@ -3344,14 +3422,17 @@ mod tests {
         for (_, desc) in &tables {
             for workers in [1, 4] {
                 for q in overflow_queries {
-                    let err = try_execute_native(q, desc, workers).unwrap_err();
+                    let err =
+                        try_execute_native(q, desc, workers, SqlDialect::Postgres).unwrap_err();
                     assert!(
                         err.contains("out of range"),
                         "q={q}, workers={workers}, err={err}"
                     );
                 }
                 for q in filtered_ok_queries {
-                    let rows = try_execute_native(q, desc, workers).unwrap().unwrap();
+                    let rows = try_execute_native(q, desc, workers, SqlDialect::Postgres)
+                        .unwrap()
+                        .unwrap();
                     assert!(!rows.is_empty(), "q={q}, workers={workers}");
                 }
             }
@@ -3412,6 +3493,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3435,6 +3517,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c, min(url) AS mn FROM m4_rx WHERE url <> '' GROUP BY host ORDER BY host",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3448,6 +3531,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3460,6 +3544,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '$1') AS host, count(*) AS c FROM m4_rx WHERE url = 'https://example.com/foo\nbar' GROUP BY host",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3471,6 +3556,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, 'foo', '\\\\&') AS host, count(*) AS c FROM m4_rx WHERE url = 'foo_mid_bar' GROUP BY host",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3577,6 +3663,7 @@ mod tests {
                 "SELECT regexp_replace(c, 'a$', 'X') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3599,6 +3686,7 @@ mod tests {
                 "SELECT regexp_replace(c, '^a', 'X') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3612,6 +3700,7 @@ mod tests {
                 "SELECT regexp_replace(c, '   ', 'Z') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3626,7 +3715,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s = 40000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3636,7 +3726,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s = 40000 AND i = 42",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3646,7 +3737,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s < 40000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3656,7 +3748,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s > -40000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3666,7 +3759,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE i = 3000000000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3676,7 +3770,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE b = 't'",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3686,7 +3781,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE b = 'false'::boolean",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3767,41 +3863,64 @@ mod tests {
             parts: vec![part],
         };
 
-        assert!(try_execute_native("SELECT id FROM cap_t", &desc, 2)
-            .unwrap_err()
-            .contains("10000"));
         assert!(
-            try_execute_native("SELECT id FROM cap_t LIMIT 10001", &desc, 2)
-                .unwrap_err()
-                .contains("10000")
-        );
-        assert!(
-            try_execute_native("SELECT id FROM cap_t LIMIT 1000000000", &desc, 2)
+            try_execute_native("SELECT id FROM cap_t", &desc, 2, SqlDialect::Postgres)
                 .unwrap_err()
                 .contains("10000")
         );
         assert!(try_execute_native(
+            "SELECT id FROM cap_t LIMIT 10001",
+            &desc,
+            2,
+            SqlDialect::Postgres
+        )
+        .unwrap_err()
+        .contains("10000"));
+        assert!(try_execute_native(
+            "SELECT id FROM cap_t LIMIT 1000000000",
+            &desc,
+            2,
+            SqlDialect::Postgres
+        )
+        .unwrap_err()
+        .contains("10000"));
+        assert!(try_execute_native(
             "SELECT id FROM cap_t ORDER BY id LIMIT 1000000000",
             &desc,
-            2
+            2,
+            SqlDialect::Postgres,
         )
         .unwrap_err()
         .contains("10000"));
 
-        let exact_limit = try_execute_native("SELECT id FROM cap_t LIMIT 10000", &desc, 2)
-            .unwrap()
-            .unwrap();
+        let exact_limit = try_execute_native(
+            "SELECT id FROM cap_t LIMIT 10000",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(exact_limit.len(), 10_000);
 
-        let offset_nolim = try_execute_native("SELECT id FROM cap_t OFFSET 1", &desc, 2)
-            .unwrap()
-            .unwrap();
+        let offset_nolim = try_execute_native(
+            "SELECT id FROM cap_t OFFSET 1",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(offset_nolim.len(), 10_000);
 
-        let ordered_offset_nolim =
-            try_execute_native("SELECT id FROM cap_t ORDER BY id OFFSET 1", &desc, 2)
-                .unwrap()
-                .unwrap();
+        let ordered_offset_nolim = try_execute_native(
+            "SELECT id FROM cap_t ORDER BY id OFFSET 1",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(ordered_offset_nolim.len(), 10_000);
         assert_eq!(ordered_offset_nolim[0]["id"], 2);
         assert_eq!(ordered_offset_nolim[9_999]["id"], 10_001);
@@ -3810,20 +3929,25 @@ mod tests {
             "SELECT id FROM cap_t WHERE id <= 5000 LIMIT 10001",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(filtered_big_lim.len(), 5_000);
 
-        assert!(
-            try_execute_native("SELECT id, count(*) AS c FROM cap_t GROUP BY id", &desc, 2)
-                .unwrap_err()
-                .contains("10000")
-        );
+        assert!(try_execute_native(
+            "SELECT id, count(*) AS c FROM cap_t GROUP BY id",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap_err()
+        .contains("10000"));
         assert!(try_execute_native(
             "SELECT id, count(*) AS c FROM cap_t GROUP BY id ORDER BY c DESC LIMIT 1000000000",
             &desc,
-            2
+            2,
+            SqlDialect::Postgres,
         )
         .unwrap_err()
         .contains("10000"));
@@ -3831,12 +3955,51 @@ mod tests {
             "SELECT id, count(*) AS c FROM cap_t GROUP BY id LIMIT 10000",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(gb_lim.len(), 10_000);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialize_batch_to_json_float32_non_finite() {
+        use arrow::array::{Float32Array, Int64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f4", DataType::Float32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8])),
+                Arc::new(Float32Array::from(vec![
+                    Some(0.0_f32),
+                    Some(-0.0_f32),
+                    Some(-f32::NAN),
+                    Some(f32::NAN),
+                    None,
+                    Some(1.5_f32),
+                    Some(f32::NEG_INFINITY),
+                    Some(f32::INFINITY),
+                ])),
+            ],
+        )
+        .unwrap();
+        let rows = serialize_batch_to_json(&batch).unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["f4"].as_f64(), Some(0.0));
+        assert!(rows[1]["f4"].is_number() && rows[1]["f4"].as_f64() == Some(0.0));
+        assert_eq!(rows[2]["f4"], "NaN");
+        assert_eq!(rows[3]["f4"], "NaN");
+        assert!(rows[4].as_object().unwrap().contains_key("f4") && rows[4]["f4"].is_null());
+        assert_eq!(rows[5]["f4"].as_f64(), Some(1.5));
+        assert_eq!(rows[6]["f4"], "-Infinity");
+        assert_eq!(rows[7]["f4"], "Infinity");
     }
 
     #[test]
@@ -3928,7 +4091,7 @@ mod tests {
                 "SELECT k1, k2, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY k1, k2 ORDER BY c DESC LIMIT 1",
                 "SELECT ks, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY ks ORDER BY c DESC LIMIT 1",
             ] {
-                let err = try_execute_native(sql, &desc, workers).unwrap_err();
+                let err = try_execute_native(sql, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 let err_l = err.to_ascii_lowercase();
                 assert!(
                     err_l.contains("overflow") || err_l.contains("out of range"),
@@ -4017,7 +4180,9 @@ mod tests {
                 0i64,
             ),
         ] {
-            let res = try_execute_native(sql, &desc, 2).unwrap().unwrap();
+            let res = try_execute_native(sql, &desc, 2, SqlDialect::Postgres)
+                .unwrap()
+                .unwrap();
             assert_eq!(res, vec![serde_json::json!({"c": expected})], "sql={sql}");
         }
 
@@ -4103,6 +4268,7 @@ mod tests {
                 "SELECT code FROM tbp WHERE code = 'a' ORDER BY code",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4116,6 +4282,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = 'a      '",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4126,6 +4293,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code <> ''",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4135,6 +4303,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = ''",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4144,6 +4313,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code IN ('a', 'c  ', NULL)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4154,6 +4324,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code LIKE 'a'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4163,13 +4334,15 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code LIKE 'a   '",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
             assert_eq!(like_exact[0]["c"], 1);
 
-            // bpchar vs text TypedString/Cast with trailing spaces must reject cleanly (Ok(None)),
+            // bpchar vs text TypedString/Cast with trailing spaces must not lower to fast-path,
             // whereas varchar / text without trailing spaces execute accurately.
+            let pg_oids = desc.pg_oids_from_parts();
             for bad_sql in [
                 "SELECT count(*) AS c FROM tbp WHERE code = text 'a '",
                 "SELECT count(*) AS c FROM tbp WHERE code != text 'a '",
@@ -4180,17 +4353,18 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code IN (text 'a ')",
                 "SELECT count(*) AS c FROM tbp WHERE code BETWEEN text 'a ' AND text 'c'",
             ] {
+                let q = parse_query(bad_sql, SqlDialect::Postgres).unwrap();
                 assert!(
-                    try_execute_native(bad_sql, &desc, workers)
-                        .unwrap()
+                    plan::try_lower_query_with_oids(&q, &desc.name, &desc.schema, &pg_oids)
                         .is_none(),
-                    "expected Ok(None) for bpchar vs trailing-space text: {bad_sql}"
+                    "expected fast-path None for bpchar vs trailing-space text: {bad_sql}"
                 );
             }
             let eq_varchar = try_execute_native(
                 "SELECT count(*) AS c FROM tbp WHERE code = varchar 'a '",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4199,6 +4373,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = 'a '::varchar(4)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4207,6 +4382,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = text ''",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4217,6 +4393,7 @@ mod tests {
                 "SELECT min(code) AS mn, max(code) AS mx, count(distinct code) AS d, avg(length(code)) AS alen, avg(octet_length(code)) AS aoc FROM tbp",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4234,6 +4411,7 @@ mod tests {
                 "SELECT code, sum(v) AS sv, count(*) AS c FROM tbp GROUP BY code ORDER BY code NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4253,6 +4431,7 @@ mod tests {
                 "SELECT code FROM tbp WHERE code IS NOT NULL ORDER BY code ASC LIMIT 4",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4261,7 +4440,7 @@ mod tests {
             assert_eq!(ord[2]["code"].as_str().unwrap().trim_end_matches(' '), "a");
             assert_eq!(ord[3]["code"].as_str().unwrap().trim_end_matches(' '), "a");
 
-            // CaseWhenZero with bpchar then_col must reject cleanly (Ok(None))
+            // CaseWhenZero with bpchar then_col must not lower to fast-path
             for bad_case_sql in [
                 "SELECT CASE WHEN v = 0 THEN code ELSE 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
                 "SELECT CASE WHEN v = 0 THEN code ELSE 'a   ' END AS k, count(*) AS c FROM tbp GROUP BY k",
@@ -4269,11 +4448,11 @@ mod tests {
                 "SELECT CASE WHEN v = 0 THEN code ELSE varchar 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
                 "SELECT CASE WHEN v = 0 THEN code ELSE text 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
             ] {
+                let q = parse_query(bad_case_sql, SqlDialect::Postgres).unwrap();
                 assert!(
-                    try_execute_native(bad_case_sql, &desc, workers)
-                        .unwrap()
+                    plan::try_lower_query_with_oids(&q, &desc.name, &desc.schema, &pg_oids)
                         .is_none(),
-                    "expected Ok(None) for CaseWhenZero with bpchar then_col: {bad_case_sql}"
+                    "expected fast-path None for CaseWhenZero with bpchar then_col: {bad_case_sql}"
                 );
             }
         }
@@ -4363,6 +4542,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c = 'aaaaaaaaaaaaaaa\x1fa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4372,6 +4552,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c > 'aaaaaaaaaaaaaaa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4381,6 +4562,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c > 'aaaaaaaaaaaaaaa\x10'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4390,6 +4572,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c >= 'aaaaaaaaaaaaaaa\x10'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4399,6 +4582,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c >= 'aaaaaaaaaaaaaaa\x1fa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4408,6 +4592,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c != 'aaaaaaaaaaaaaaa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4417,6 +4602,7 @@ mod tests {
                 "SELECT id FROM t_1f ORDER BY c DESC LIMIT 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4496,6 +4682,7 @@ mod tests {
             parts: vec![part],
         };
 
+        let pg_oids = desc.pg_oids_from_parts();
         for bad_sql in [
             "SELECT id FROM t_vc WHERE vc = 'ab'::char(4) ORDER BY id",
             "SELECT id FROM t_vc WHERE 'ab'::char(4) = vc ORDER BY id",
@@ -4508,9 +4695,10 @@ mod tests {
             "SELECT id FROM t_vc WHERE vc BETWEEN 'aa' AND 'ab'::char(4) ORDER BY id",
             "SELECT CASE WHEN id = 0 THEN vc ELSE 'ab'::char(4) END AS k, count(*) AS cnt FROM t_vc GROUP BY k",
         ] {
+            let q = parse_query(bad_sql, SqlDialect::Postgres).unwrap();
             assert!(
-                try_execute_native(bad_sql, &desc, 2).unwrap().is_none(),
-                "expected Ok(None) for guarded varchar vs char(4)/bpchar: {bad_sql}"
+                plan::try_lower_query_with_oids(&q, &desc.name, &desc.schema, &pg_oids).is_none(),
+                "expected fast-path None for guarded varchar vs char(4)/bpchar: {bad_sql}"
             );
         }
 
@@ -4519,6 +4707,7 @@ mod tests {
             "SELECT id FROM t_vc WHERE txt = 'ab'::char(4) ORDER BY id",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -4528,6 +4717,7 @@ mod tests {
             "SELECT id FROM t_vc WHERE vc LIKE 'ab'::char(4) ORDER BY id",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -4537,6 +4727,7 @@ mod tests {
             "SELECT id FROM t_vc WHERE vc = 'ab '::varchar(4) ORDER BY id",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
