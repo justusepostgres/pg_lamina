@@ -549,7 +549,7 @@ def t3_f12_f11_f05_f04_pg_empty_run16_multiblock_varint(ctx: VerusTestContext) -
     parts = helpers.get_parts(ctx.cfg, lname)
     assert len(parts) == 1, parts
     pdir = helpers.resolve_part_dir(ctx.cfg, parts[0]["rel_path"])
-    mrk_bytes = (pdir / "col_2.mrk").read_bytes()
+    mrk_bytes = helpers.read_part_member(pdir, "col_2.mrk")
     marks = _parse_mark_entries(mrk_bytes)
     assert len(marks) == 4, marks
     distinct_blocks = {m["block_offset"] for m in marks}
@@ -641,7 +641,7 @@ def t3_f13_f02_f06_f07_f08_pg_parquet_sorted_pk_zm_profile(ctx: VerusTestContext
 
     for col_idx, ct in ((0, "i64"), (1, "utf8"), (3, "f64")):
         mm_path = pdir / f"col_{col_idx}.mm"
-        assert mm_path.is_file(), f"Missing {mm_path}"
+        assert len(helpers.read_part_member(pdir, mm_path.name)) > 0, f"Missing {mm_path}"
         entries = helpers.read_zone_map_entries(mm_path, ct)
         assert len(entries) == gcount, (col_idx, len(entries), gcount)
 
@@ -746,7 +746,7 @@ def t3_f10_f05_f11_f02_pg_f64_nan_null_zero_filtered_unfiltered(ctx: VerusTestCo
     # G2: 100% NULL
     assert entries[2]["null_count"] == 8192, entries[2]
 
-    marks = _parse_mark_entries((pdir / "col_1.mrk").read_bytes())
+    marks = _parse_mark_entries(helpers.read_part_member(pdir, "col_1.mrk"))
     assert len(marks) == 4, marks
     for m in marks:
         assert m["offset_in_block"] + m["granule_len"] <= m["uncompressed_len"], m
@@ -1369,9 +1369,14 @@ def t3_f13_f06_f08_f07_pg_tx_protocol_reconcile_pruning(ctx: VerusTestContext) -
     assert sync_state["next_part_id"] > part2_id, sync_state
 
     pdir = helpers.resolve_part_dir(ctx.cfg, parts_after[0]["rel_path"])
-    pk_path = pdir / "primary.idx"
-    mm_path = pdir / "col_1.mm"
-    assert pk_path.is_file() and mm_path.is_file()
+    pk_raw = helpers.read_part_member(pdir, "primary.idx")
+    mm_raw = helpers.read_part_member(pdir, "col_1.mm")
+    assert len(pk_raw) > 0 and len(mm_raw) > 0
+    tmp_idx = ctx.make_tmp_dir("t3_f13_idx")
+    pk_path = tmp_idx / "primary.idx"
+    mm_path = tmp_idx / "col_1.mm"
+    pk_path.write_bytes(pk_raw)
+    mm_path.write_bytes(mm_raw)
     gcount = parts_after[0]["granule_count"]
     row_count = parts_after[0]["row_count"]
 

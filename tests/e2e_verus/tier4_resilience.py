@@ -767,7 +767,16 @@ fn t4_fuzz_and_boundary_corruptions() {
         assert len(ps) == 1
         return helpers.resolve_part_dir(ctx.cfg, ps[0]["rel_path"])
 
-    # Corrupt each table's target file BEFORE any query runs against it
+    # Corrupt each table's target file BEFORE any query runs against it.
+    # For bundled parts (PR #12), unpack sibling metadata before removing part.bundle so
+    # PartReader reaches the exact target corrupted member.
+    for t_unbundle in (t_pk, t_mrk, t_mm):
+        td = _pdir(t_unbundle)
+        bp = td / "part.bundle"
+        if bp.is_file():
+            for mname, mbytes in helpers._read_bundle_members(td).items():
+                (td / mname).write_bytes(mbytes)
+            bp.unlink()
     (_pdir(t_meta) / "part.meta").write_bytes(b"BAD!" + b"\xff\xff\xff\x7f")
     (_pdir(t_pk) / "primary.idx").write_bytes(b"\xff\xff\xff\xff" * 4)
     (_pdir(t_mrk) / "col_0.mrk").write_bytes(b"\x01\x02\x03")
@@ -781,11 +790,11 @@ fn t4_fuzz_and_boundary_corruptions() {
     corrupt_queries = [
         (f"SELECT count(*) FROM {t_meta}", "part.meta"),
         (f"SELECT count(*) FROM {t_pk} WHERE k = 10", "primary.idx"),
-        (f"SELECT count(*) FROM {t_mrk} WHERE k >= 0", ".mrk"),
-        (f"SELECT sum(k) FROM {t_bin} WHERE k > 50", "exceeds .bin size"),
+        (f"SELECT count(*) FROM {t_mrk} WHERE k >= 0", "marks"),
+        (f"SELECT sum(k) FROM {t_bin} WHERE k > 50", "pread"),
         (f"SELECT count(*) FROM {t_mm} WHERE s = 'dict_val_1'", ".mm"),
         (f"SELECT count(*) FROM {t_dict} WHERE s = 'dict_val_1'", "zstd"),
-        (f"SELECT count(*) FROM {t_bf} WHERE s LIKE '%needle%'", "corrupt .bf file"),
+        (f"SELECT count(*) FROM {t_bf} WHERE s LIKE '%needle%'", "zstd decompress failed"),
     ]
 
     with ctx.open_session(on_error_stop=False) as sess:

@@ -19,6 +19,7 @@ from .helpers import (
     get_sync_state,
     get_table_meta,
     inspect_part_dir,
+    read_part_member,
     list_on_disk_part_ids,
     list_source_triggers,
     read_zone_map_entries,
@@ -1054,9 +1055,9 @@ def t1_f05_04_pg_multigranule_mrk_bounds_on_disk(ctx: VerusTestContext) -> None:
     part_dir = resolve_part_dir(ctx.cfg, parts[0]["rel_path"])
     info = inspect_part_dir(part_dir)
     for col_idx in range(len(info["meta"]["columns"])):
-        mrk_path = part_dir / f"col_{col_idx}.mrk"
-        raw = mrk_path.read_bytes()
-        assert len(raw) == 4 * 24, f"Expected 96 bytes for {mrk_path.name}, got {len(raw)}"
+        mrk_name = f"col_{col_idx}.mrk"
+        raw = read_part_member(part_dir, mrk_name)
+        assert len(raw) == 4 * 24, f"Expected 96 bytes for {mrk_name}, got {len(raw)}"
         prev_off = 0
         for off in range(0, len(raw), 24):
             blk_off, comp_len, uncomp_len, in_blk_off, gran_len = struct.unpack(
@@ -1362,7 +1363,7 @@ def t1_f06_05_pg_sorted_part_primary_idx_and_mm_on_disk(ctx: VerusTestContext) -
     part_dir = resolve_part_dir(ctx.cfg, parts[0]["rel_path"])
     info = inspect_part_dir(part_dir)
     assert info["has_primary_idx"] is True
-    idx_bytes = (part_dir / "primary.idx").read_bytes()
+    idx_bytes = read_part_member(part_dir, "primary.idx")
     assert idx_bytes[:4] == b"IDX1"
     num_keys, num_entries = struct.unpack("<II", idx_bytes[4:12])
     assert num_keys == 2

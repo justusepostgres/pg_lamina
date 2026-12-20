@@ -707,6 +707,46 @@ def list_on_disk_part_ids(conn: PgConfig | PostgresSession, table_id: int) -> li
     return sorted(ids)
 
 
+def _read_bundle_members(part_dir: Path) -> dict[str, bytes]:
+    """Parse PR #12 `part.bundle` (LPB1) into `{member_filename: raw_bytes}` if present."""
+    bundle_path = part_dir / "part.bundle"
+    if not bundle_path.is_file():
+        return {}
+    raw = bundle_path.read_bytes()
+    if len(raw) < 8 or raw[:4] != b"LPB1":
+        return {}
+    (num_entries,) = struct.unpack("<I", raw[4:8])
+    kind_fmt = {
+        0: lambda _c: "primary.idx",
+        1: lambda c: f"col_{c}.mm",
+        2: lambda c: f"col_{c}.mrk",
+        3: lambda c: f"col_{c}.lmrk",
+        4: lambda c: f"col_{c}.lmm",
+    }
+    members: dict[str, bytes] = {}
+    pos = 8
+    for _ in range(num_entries):
+        if pos + 21 > len(raw):
+            break
+        kind, col, off, length = struct.unpack("<BIQQ", raw[pos : pos + 21])
+        pos += 21
+        fmt = kind_fmt.get(kind)
+        if fmt is not None and off + length <= len(raw):
+            members[fmt(col)] = raw[off : off + length]
+    return members
+
+
+def read_part_member(part_dir: Path, name: str) -> bytes:
+    """Read a metadata member from either a standalone file or `part.bundle`."""
+    p = part_dir / name
+    if p.is_file():
+        return p.read_bytes()
+    members = _read_bundle_members(part_dir)
+    if name in members:
+        return members[name]
+    raise FileNotFoundError(f"Missing {p} (and not in part.bundle)")
+
+
 def inspect_part_dir(part_dir: Path) -> dict[str, Any]:
     """Inspect a Format v2 part directory, parsing LMN2 part.meta and file sizes."""
     meta_path = part_dir / "part.meta"
@@ -726,17 +766,20 @@ def inspect_part_dir(part_dir: Path) -> dict[str, Any]:
         for p in sorted(part_dir.iterdir(), key=lambda x: x.name)
         if p.is_file()
     }
+    bundle_members = _read_bundle_members(part_dir)
+    for k, v in bundle_members.items():
+        file_sizes.setdefault(k, len(v))
     return {
         "part_dir": str(part_dir),
         "meta": meta,
-        "has_primary_idx": (part_dir / "primary.idx").is_file(),
+        "has_primary_idx": (part_dir / "primary.idx").is_file() or "primary.idx" in bundle_members,
         "file_sizes": file_sizes,
     }
 
 
 def read_zone_map_entries(mm_path: Path, col_type: str) -> list[dict[str, Any]]:
     """Decode per-granule .mm zone map entries for white-box diagnostics."""
-    raw = mm_path.read_bytes()
+    raw = read_part_member(mm_path.parent, mm_path.name)
     t = col_type.strip().lower()
     entries: list[dict[str, Any]] = []
     if t in ("utf8", "text", "string"):

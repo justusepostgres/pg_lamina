@@ -3260,8 +3260,10 @@ def t2_f5_pg_corrupt_mrk_graceful(ctx: VerusTestContext) -> None:
     parts = helpers.get_parts(ctx.cfg, lname)
     assert len(parts) >= 1, parts
     part_dir = helpers.resolve_part_dir(ctx.cfg, parts[0]["rel_path"])
+    bundle_path = part_dir / "part.bundle"
+    if bundle_path.is_file():
+        bundle_path.unlink()
     mrk_path = part_dir / "col_0.mrk"
-    assert mrk_path.is_file(), f"Missing {mrk_path}"
     mrk_path.write_bytes(b"\x00\x01\x02\x03\x04")
 
     with ctx.open_session(on_error_stop=False) as sess:

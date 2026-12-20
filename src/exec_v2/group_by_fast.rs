@@ -1584,6 +1584,9 @@ fn run_i64_i32_plus_str_count(
                     break;
                 }
             }
+            if let Err(e) = dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets) {
+                err_ref.lock().unwrap().get_or_insert(e);
+            }
             ThreadSplit16 {
                 empty_buckets,
                 nonempty_buckets,
@@ -1988,6 +1991,9 @@ pub(super) fn run_int_plus_str_count(
                     }
                     break;
                 }
+            }
+            if let Err(e) = dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets) {
+                err_ref.lock().unwrap().get_or_insert(e);
             }
             ThreadSplit {
                 empty_buckets,
