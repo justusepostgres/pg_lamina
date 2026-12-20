@@ -30,7 +30,8 @@ use crate::format_v2::{
     int_dict::IntDictionary,
     raw::{decode_for_granule, open_cached_bin_file, FileStamp},
     token_index::TokenIndex,
-    ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
+    ColEncoding, ColType, ColTypeExt, CompressionCodec, MarkEntry, PartMeta, PartMetaExt,
+    MARK_ENTRY_BYTES,
 };
 
 pub(crate) use crate::format_v2::dict::StringDictionary;
@@ -270,7 +271,7 @@ impl PartReader {
         if !rest.is_empty() {
             return Err(format!("corrupt marks file {what}"));
         }
-        Ok(entries.iter().map(|e| MarkEntry::read_from(e)).collect())
+        entries.iter().map(|e| MarkEntry::read_from(e)).collect()
     }
 
     pub(crate) fn marks(&self, col_idx: usize) -> Result<&[MarkEntry], String> {
@@ -387,9 +388,7 @@ impl PartReader {
     ) -> Result<Option<Vec<bool>>, String> {
         let n = self.meta.granule_count as usize;
         Ok(self
-            .with_code_stats(col_idx, |v| {
-                code_stats::codes_to_granule_mask(v, codes, n)
-            })?
+            .with_code_stats(col_idx, |v| code_stats::codes_to_granule_mask(v, codes, n))?
             .flatten())
     }
 
@@ -721,54 +720,32 @@ impl PartReader {
                         let (slice, rows) = cache.read_granule(g)?;
                         let is_varint = (slice[0] & 2) != 0;
                         let payload = parse_nulls(slice, rows, &mut null_builder, row_cursor)?;
-                        let base = bytes.len() as i32;
+                        let base = i32::try_from(bytes.len())
+                            .map_err(|_| "utf8 byte buffer overflows i32".to_string())?;
                         if is_varint {
-                            let mut pos = 0usize;
-                            let mut acc = base;
-                            const TRUNC: &str = "truncated utf8 varint lengths";
-                            for _ in 0..rows {
-                                let b0 = *payload.get(pos).ok_or(TRUNC)?;
-                                pos += 1;
-                                let len = if b0 < 0x80 {
-                                    b0 as u32
-                                } else {
-                                    let mut v = (b0 & 0x7F) as u32;
-                                    let mut shift = 7u32;
-                                    loop {
-                                        let bx = *payload.get(pos).ok_or(TRUNC)?;
-                                        pos += 1;
-                                        v |= ((bx & 0x7F) as u32) << shift;
-                                        if bx < 0x80 {
-                                            break;
-                                        }
-                                        shift += 7;
-                                        if shift >= 32 {
-                                            return Err("overlong utf8 varint length".into());
-                                        }
-                                    }
-                                    v
-                                };
-                                acc += len as i32;
-                                offsets.push(acc);
-                            }
-                            bytes.extend_from_slice(&payload[pos..]);
+                            let consumed = lamina_core::codec::decode_utf8_varint_offsets_i32_into(
+                                payload,
+                                rows,
+                                base,
+                                &mut offsets,
+                            )?;
+                            bytes.extend_from_slice(&payload[consumed..]);
                         } else {
-                            let off_bytes_len = (rows + 1) * 4;
-                            let off_slice = &payload[..off_bytes_len];
-                            let data_slice = &payload[off_bytes_len..];
-                            // Skip offset[0] (always 0) and rebase subsequent offsets.
-                            for chunk in off_slice[4..].chunks_exact(4) {
-                                let rel = u32::from_le_bytes(chunk.try_into().unwrap()) as i32;
-                                offsets.push(base + rel);
-                            }
-                            bytes.extend_from_slice(data_slice);
+                            let consumed = lamina_core::codec::decode_utf8_legacy_offsets_i32_into(
+                                payload,
+                                rows,
+                                base,
+                                &mut offsets,
+                            )?;
+                            bytes.extend_from_slice(&payload[consumed..]);
                         }
                         row_cursor += rows;
                     }
                 }
 
-                // SAFETY: UTF-8 was validated at ingest time and offsets are monotonic
-                // within `bytes.len()`.
+                lamina_core::codec::validate_utf8_segments_i32(&offsets, 0, 0, &bytes)?;
+                // SAFETY: Verified by `lamina_core::codec::validate_utf8_segments_i32` above:
+                // offsets start at 0, are monotonic within `bytes.len()`, and every segment is valid UTF-8.
                 let array = unsafe {
                     StringArray::new_unchecked(
                         OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)),
@@ -1157,7 +1134,7 @@ mod tests {
         assert!(entries[1].sum_f64().is_nan());
         assert_eq!(entries[1].null_count, 0);
         assert_eq!(entries[2].min_f64(), 1.0);
-        assert!(entries[2].max_f64().is_nan());
+        assert!(entries[2].f64_has_nan());
         assert!(entries[2].sum_f64().is_nan());
         assert_eq!(pg_f64_cmp(entries[3].min_f64(), 0.0), Ordering::Equal);
         assert_eq!(pg_f64_cmp(entries[3].max_f64(), 0.0), Ordering::Equal);
@@ -1175,14 +1152,14 @@ mod tests {
             None,
             GRANULE_ROWS
         ));
-        // G3 ([-0.0, 0.0]) must match = 0.0 and = -0.0, and prune < 0.0
+        // G3 ([-0.0, 0.0]) must match = 0.0 and = -0.0, and prune < -0.0
         assert!(zm.may_match_eq(ColType::F64, 3, &KeyValue::F64(0.0), GRANULE_ROWS));
         assert!(zm.may_match_eq(ColType::F64, 3, &KeyValue::F64(-0.0), GRANULE_ROWS));
         assert!(!zm.may_match_range(
             ColType::F64,
             3,
             None,
-            Some((&KeyValue::F64(0.0), false)),
+            Some((&KeyValue::F64(-0.0), false)),
             GRANULE_ROWS
         ));
         // G3 must prune = NaN, while G1 and G2 match = NaN
@@ -1190,10 +1167,17 @@ mod tests {
         assert!(zm.may_match_eq(ColType::F64, 1, &KeyValue::F64(pos_nan), GRANULE_ROWS));
         assert!(zm.may_match_eq(ColType::F64, 2, &KeyValue::F64(pos_nan), GRANULE_ROWS));
 
-        // PrimaryKeyIndex range_for_prefix with -0.0 / 0.0 and NaN
+        // PrimaryKeyIndex range_for_prefix_typed with -0.0 / 0.0 and NaN (PG float8 total order)
+        use crate::format_v2::index::PrimaryKeyIndexBpcharExt;
         let idx = reader.primary_index().unwrap().unwrap();
-        assert_eq!(idx.range_for_prefix(&[KeyValue::F64(0.0)]), (0, 2));
-        assert_eq!(idx.range_for_prefix(&[KeyValue::F64(neg_nan)]), (2, 4));
+        assert_eq!(
+            idx.range_for_prefix_typed(&[KeyValue::F64(0.0)], &[false]),
+            (0, 2)
+        );
+        assert_eq!(
+            idx.range_for_prefix_typed(&[KeyValue::F64(neg_nan)], &[false]),
+            (2, 4)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

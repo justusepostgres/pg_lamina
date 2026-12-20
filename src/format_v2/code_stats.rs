@@ -407,7 +407,6 @@ pub(crate) fn codes_to_granule_mask(
     Ok(Some(mask))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +475,4 @@ mod tests {
         assert!(decode_counts(&raw, 3, 10).is_ok());
         assert!(decode_counts(&raw, 3, 11).is_err());
     }
-
 }

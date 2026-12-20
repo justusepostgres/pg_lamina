@@ -148,6 +148,18 @@ fn try_acquire_table_exclusive(db_oid: u32, table_id: i64) -> bool {
         return false;
     }
     let tag = unsafe { table_lock_tag(db_oid, table_id) };
+    #[cfg(feature = "pg17")]
+    let res = unsafe {
+        pg_sys::LockAcquireExtended(
+            &tag,
+            pg_sys::ExclusiveLock as pg_sys::LOCKMODE,
+            true,
+            true,
+            false,
+            std::ptr::null_mut(),
+        )
+    };
+    #[cfg(not(feature = "pg17"))]
     let res = unsafe {
         pg_sys::LockAcquireExtended(
             &tag,

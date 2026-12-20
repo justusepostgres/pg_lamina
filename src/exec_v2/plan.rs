@@ -16,20 +16,16 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::format_v2::{index::KeyValue, ColType};
+use crate::format_v2::{index::KeyValue, ColType, ColTypeExt};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CmpOp {
-    Eq,
-    Neq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
+pub(crate) use lamina_core::filter_zm::CmpOp;
+
+pub(crate) trait CmpOpExt {
+    fn negate(self) -> Self;
 }
 
-impl CmpOp {
-    pub(crate) fn negate(self) -> Self {
+impl CmpOpExt for CmpOp {
+    fn negate(self) -> Self {
         match self {
             Self::Eq => Self::Neq,
             Self::Neq => Self::Eq,

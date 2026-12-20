@@ -30,7 +30,7 @@ use crate::{
             finalize_part_dir, write_i16_column, write_i32_column, write_i64_column,
             write_ts_micro_column, write_utf8_column, WrittenColumn, LBIN_HAS_BYTE_LENS,
         },
-        ColEncoding, ColType, ColumnMeta, CompressionCodec, GRANULE_ROWS,
+        ColEncoding, ColType, ColumnMeta, CompressionCodec, PartMetaExt, GRANULE_ROWS,
     },
     provider_v2::V2TableDesc,
 };

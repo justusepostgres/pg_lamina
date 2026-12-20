@@ -53,11 +53,11 @@ use crate::{
     format_v2::{
         index::{
             canonical_f64_bits, pg_f64_cmp, pg_f64_max, pg_f64_min, trim_bpchar_bytes,
-            ColumnZoneMaps, KeyValue,
+            ColumnZoneMaps, KeyValue, KeyValueBpcharExt,
         },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColType,
+        ColType, ColTypeExt, PartMetaExt,
     },
     provider_v2::V2TableDesc,
 };
@@ -253,14 +253,7 @@ fn eval_conjuncts_from(
 }
 
 /// Per-column accumulator state for ungrouped aggregates.
-#[inline]
-pub(crate) fn utf8_char_len(b: &[u8]) -> usize {
-    if b.is_ascii() {
-        b.len()
-    } else {
-        b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
-    }
-}
+pub(crate) use lamina_core::agg::utf8_char_len;
 
 struct ColAggState {
     is_bpchar: bool,
@@ -435,7 +428,11 @@ fn exec_ungrouped_agg(
                             st.count += (g_rows - e.null_count as usize) as u64;
                             if ct == ColType::F64 {
                                 let lo = e.min_f64();
-                                let hi = e.max_f64();
+                                let hi = if e.f64_has_nan() {
+                                    f64::NAN
+                                } else {
+                                    e.max_f64()
+                                };
                                 st.min_f64 = Some(st.min_f64.map_or(lo, |cur| pg_f64_min(cur, lo)));
                                 st.max_f64 = Some(st.max_f64.map_or(hi, |cur| pg_f64_max(cur, hi)));
                                 st.sum_f64 += e.sum_f64();
@@ -1584,9 +1581,14 @@ fn exec_scan_select(
     let filter_bpchar = filter.is_some_and(|f| pred_has_bpchar(desc, f));
     let order_bpchar = order_by.iter().any(|s| s.is_bpchar);
     if !filter_bpchar {
-        if let Some(rows) =
-            dict_header::scan_eq_from_code_counts(desc, filter, projections, order_by, limit, offset)?
-        {
+        if let Some(rows) = dict_header::scan_eq_from_code_counts(
+            desc,
+            filter,
+            projections,
+            order_by,
+            limit,
+            offset,
+        )? {
             return Ok(rows);
         }
     }

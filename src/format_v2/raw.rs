@@ -541,29 +541,7 @@ impl RawBlockCursor {
         out: &mut Vec<u16>,
     ) -> bool {
         let slice = &self.block()[start..end];
-        if slice.is_empty() {
-            return false;
-        }
-        let flags = slice[0];
-        if (flags & 1) != 0 || (flags & 2) == 0 {
-            return false;
-        }
-        let payload = &slice[1..];
-        let mut pos = 0usize;
-        for r in 0..rows {
-            let b0 = payload[pos];
-            pos += 1;
-            if b0 != 0 {
-                out.push(r as u16);
-                if b0 >= 0x80 {
-                    while payload[pos] >= 0x80 {
-                        pos += 1;
-                    }
-                    pos += 1;
-                }
-            }
-        }
-        true
+        lamina_core::codec::scan_nonempty_varint(slice, rows, out)
     }
 
     /// Populate `self.utf8_offsets` for a `Utf8Plain` granule at `raw[start..end]`,
@@ -599,21 +577,19 @@ impl RawBlockCursor {
         }
         let payload = &slice[payload_off..];
         if is_varint {
-            self.utf8_offsets.resize(rows + 1, 0);
-            let consumed = decode_varint_lengths(payload, &mut self.utf8_offsets)?;
+            let consumed = lamina_core::codec::decode_utf8_varint_offsets_u32_into(
+                payload,
+                rows,
+                &mut self.utf8_offsets,
+            )?;
             self.utf8_data_rel = payload_off + consumed;
         } else {
-            let off_len = (rows + 1) * 4;
-            let raw_offsets = payload
-                .get(..off_len)
-                .ok_or("truncated utf8 plain granule offsets")?;
-            self.utf8_offsets.clear();
-            self.utf8_offsets.extend(
-                raw_offsets
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
-            );
-            self.utf8_data_rel = payload_off + off_len;
+            let consumed = lamina_core::codec::decode_utf8_legacy_offsets_u32_into(
+                payload,
+                rows,
+                &mut self.utf8_offsets,
+            )?;
+            self.utf8_data_rel = payload_off + consumed;
         }
         self.cached_utf8_key = cache_key;
         Ok(())

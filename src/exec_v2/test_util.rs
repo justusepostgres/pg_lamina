@@ -28,7 +28,7 @@ use crate::{
             finalize_part_dir, write_i16_column, write_i32_column, write_i64_column,
             write_ts_micro_column, write_utf8_column, WrittenColumn,
         },
-        ColEncoding, ColType, ColumnMeta, CompressionCodec,
+        ColEncoding, ColType, ColumnMeta, CompressionCodec, PartMetaExt,
     },
     provider_v2::V2TableDesc,
 };

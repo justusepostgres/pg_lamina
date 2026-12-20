@@ -31,6 +31,7 @@ use crate::{
     },
     format_v2::{
         dict::DictBlockCursor, index::KeyValue, raw::RawGranule, reader::StringDictionary, ColType,
+        PartMetaExt,
     },
     provider_v2::V2TableDesc,
 };
@@ -4321,7 +4322,7 @@ mod tests {
         format_v2::{
             reader::PartReader,
             writer::{finalize_part_dir, write_i16_column, write_i32_column, write_i64_column},
-            ColType, ColumnMeta, CompressionCodec,
+            ColType, ColumnMeta, CompressionCodec, PartMetaExt,
         },
         provider_v2::V2TableDesc,
     };

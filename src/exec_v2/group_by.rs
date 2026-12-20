@@ -45,10 +45,13 @@ use crate::{
         serialize_batch_to_json, MAX_RESULT_ROWS,
     },
     format_v2::{
-        index::{canonical_f64_bits, pg_f64_max, pg_f64_min, trim_bpchar_bytes, KeyValue},
+        index::{
+            canonical_f64_bits, pg_f64_max, pg_f64_min, trim_bpchar_bytes, KeyValue,
+            KeyValueBpcharExt,
+        },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColEncoding, ColType,
+        ColEncoding, ColType, ColTypeExt, PartMetaExt,
     },
     provider_v2::V2TableDesc,
 };
@@ -5664,7 +5667,7 @@ mod tests {
             format_v2::{
                 reader::PartReader,
                 writer::{finalize_part_dir, write_i64_column, write_utf8_column},
-                ColType, ColumnMeta, CompressionCodec,
+                ColType, ColumnMeta, CompressionCodec, PartMetaExt,
             },
             provider_v2::V2TableDesc,
         };

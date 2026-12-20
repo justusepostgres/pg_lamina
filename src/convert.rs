@@ -18,7 +18,7 @@ use pgrx::{pg_sys, prelude::*};
 
 use crate::{
     direct_ingest,
-    format_v2::ColType,
+    format_v2::{ColType, ColTypeExt},
     ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     reconcile,
 };

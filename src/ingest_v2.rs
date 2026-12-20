@@ -33,13 +33,13 @@ use crate::{
     convert::{schema, Result},
     direct_ingest,
     format_v2::{
-        index::{KeyValue, PrimaryKeyIndex},
+        index::{KeyValue, KeyValueBpcharExt, PrimaryKeyIndex},
         writer::{
             finalize_part_dir, publish_part_dir, write_bool_column, write_f64_column,
             write_i16_column, write_i32_column, write_i64_column, write_ts_micro_column,
             write_utf8_column_typed, WrittenColumn,
         },
-        ColType, ColumnMeta, CompressionCodec, GRANULE_ROWS,
+        ColType, ColTypeExt, ColumnMeta, CompressionCodec, GRANULE_ROWS,
     },
     native_store,
 };

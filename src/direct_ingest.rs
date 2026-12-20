@@ -1235,4 +1235,22 @@ mod tests {
         assert_eq!(ok_sliced_sa.value(0), "clean");
         assert_eq!(ok_sliced_sa.value(1), "ok");
     }
+
+    #[test]
+    fn coerce_column_rejects_out_of_range_integer_cast() {
+        let arr: ArrayRef = Arc::new(Int64Array::from(vec![Some(100), Some(40_000)]));
+        let err = coerce_column(&arr, &DataType::Int16).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("cast")
+                || err.to_string().to_lowercase().contains("overflow")
+                || err.to_string().to_lowercase().contains("range"),
+            "unexpected strict cast error: {err}"
+        );
+
+        let ok_arr: ArrayRef = Arc::new(Int64Array::from(vec![Some(-32_768), Some(32_767)]));
+        let coerced = coerce_column(&ok_arr, &DataType::Int16).unwrap();
+        let out = coerced.as_any().downcast_ref::<Int16Array>().unwrap();
+        assert_eq!(out.value(0), -32_768);
+        assert_eq!(out.value(1), 32_767);
+    }
 }

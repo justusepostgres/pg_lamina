@@ -87,16 +87,6 @@ RETURNS bigint AS 'MODULE_PATHNAME', 'compact_table_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.compact_table(text) FROM PUBLIC;
 
-CREATE FUNCTION lamina.attach_staging_table(source regclass, destination text)
-RETURNS void AS 'MODULE_PATHNAME', 'attach_staging_table_wrapper'
-LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
-REVOKE ALL ON FUNCTION lamina.attach_staging_table(regclass, text) FROM PUBLIC;
-
-CREATE FUNCTION lamina.detach_staging_table(source regclass, destination text)
-RETURNS void AS 'MODULE_PATHNAME', 'detach_staging_table_wrapper'
-LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
-REVOKE ALL ON FUNCTION lamina.detach_staging_table(regclass, text) FROM PUBLIC;
-
 CREATE FUNCTION lamina.flush_table(destination text)
 RETURNS bigint AS 'MODULE_PATHNAME', 'flush_table_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
@@ -118,6 +108,34 @@ LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
 SET search_path = pg_catalog, lamina;
 REVOKE ALL ON FUNCTION lamina._ingest_trigger() FROM PUBLIC;
 
+CREATE FUNCTION lamina._before_delete_table_trigger()
+RETURNS trigger AS $$
+DECLARE
+    qsrc text;
+BEGIN
+    IF OLD.source_relid IS NOT NULL THEN
+        SELECT format('%I.%I', n.nspname, c.relname) INTO qsrc
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = OLD.source_relid;
+        IF qsrc IS NOT NULL THEN
+            BEGIN
+                EXECUTE format('DROP TRIGGER IF EXISTS _lamina_insert_%s ON %s', OLD.id, qsrc);
+                EXECUTE format('DROP TRIGGER IF EXISTS _lamina_mutate_%s ON %s', OLD.id, qsrc);
+            EXCEPTION
+                WHEN undefined_table THEN NULL;
+            END;
+        END IF;
+    END IF;
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._before_delete_table_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_before_cleanup
+BEFORE DELETE ON lamina.tables
+FOR EACH ROW EXECUTE FUNCTION lamina._before_delete_table_trigger();
+
 CREATE FUNCTION lamina._cleanup_table_trigger()
 RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_table_trigger_wrapper'
 LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
@@ -127,6 +145,26 @@ REVOKE ALL ON FUNCTION lamina._cleanup_table_trigger() FROM PUBLIC;
 CREATE TRIGGER _lamina_tables_cleanup
 AFTER DELETE ON lamina.tables
 FOR EACH ROW EXECUTE FUNCTION lamina._cleanup_table_trigger();
+
+CREATE FUNCTION lamina._cleanup_tables_truncate_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_tables_truncate_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._cleanup_tables_truncate_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_truncate_cleanup
+BEFORE TRUNCATE ON lamina.tables
+FOR EACH STATEMENT EXECUTE FUNCTION lamina._cleanup_tables_truncate_trigger();
+
+CREATE FUNCTION lamina._ensure_loaded()
+RETURNS event_trigger AS 'MODULE_PATHNAME', '_ensure_loaded_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina._ensure_loaded() FROM PUBLIC;
+
+CREATE EVENT TRIGGER _lamina_ensure_loaded
+ON ddl_command_start
+WHEN TAG IN ('DROP EXTENSION', 'DROP SCHEMA', 'DROP TABLE', 'DROP OWNED')
+EXECUTE FUNCTION lamina._ensure_loaded();
 
 CREATE FUNCTION lamina._invalidate_segment_meta_trigger()
 RETURNS trigger AS $$
@@ -159,26 +197,3 @@ CREATE FUNCTION lamina.ingest_parquet(
 RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_parquet_wrapper'
 LANGUAGE c VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.ingest_parquet(text, text, text[], regclass) FROM PUBLIC;
-
-CREATE FUNCTION lamina.ingest_csv(
-    path text,
-    destination text,
-    sort_keys text[] DEFAULT NULL,
-    schema_table regclass DEFAULT NULL,
-    has_header boolean DEFAULT true,
-    delimiter text DEFAULT ','
-)
-RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_csv_wrapper'
-LANGUAGE c VOLATILE PARALLEL UNSAFE;
-REVOKE ALL ON FUNCTION lamina.ingest_csv(text, text, text[], regclass, boolean, text) FROM PUBLIC;
-
-CREATE FUNCTION lamina.ingest_tsv(
-    path text,
-    destination text,
-    sort_keys text[] DEFAULT NULL,
-    schema_table regclass DEFAULT NULL,
-    has_header boolean DEFAULT false
-)
-RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_tsv_wrapper'
-LANGUAGE c VOLATILE PARALLEL UNSAFE;
-REVOKE ALL ON FUNCTION lamina.ingest_tsv(text, text, text[], regclass, boolean) FROM PUBLIC;

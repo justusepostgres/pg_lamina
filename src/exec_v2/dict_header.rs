@@ -56,7 +56,7 @@ use crate::{
         index::KeyValue,
         int_dict::IntDictionary,
         reader::StringDictionary,
-        ColType,
+        ColType, ColTypeExt,
     },
     provider_v2::V2TableDesc,
 };

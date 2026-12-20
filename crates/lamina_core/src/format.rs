@@ -42,6 +42,16 @@ impl ColType {
         }
     }
 
+    /// Byte width of an integer-family column's native values (`None` for `Bool`, `F64`, `Utf8`).
+    pub fn native_int_width(self) -> Option<usize> {
+        match self {
+            Self::I16 => Some(2),
+            Self::I32 | Self::Date32 => Some(4),
+            Self::I64 | Self::TsMicro => Some(8),
+            _ => None,
+        }
+    }
+
     pub fn is_fixed_width(self) -> bool {
         !matches!(self, Self::Utf8)
     }
@@ -55,8 +65,24 @@ impl ColType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColEncoding {
-    Plain,
-    DictU16,
+    Plain = 0,
+    DictU16 = 1,
+    DictU32 = 2,
+    FrameOfRef = 3,
+    IntDictU16 = 4,
+    IntDictU32 = 5,
+}
+
+impl ColEncoding {
+    /// Code width in bytes of an integer dictionary encoding.
+    #[inline]
+    pub fn int_dict_width(self) -> Option<usize> {
+        match self {
+            Self::IntDictU16 => Some(2),
+            Self::IntDictU32 => Some(4),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

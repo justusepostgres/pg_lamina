@@ -37,30 +37,15 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const FORMAT_MAGIC: &[u8; 4] = b"LMN2";
-pub(crate) const FORMAT_VERSION: u32 = 1;
-pub(crate) const GRANULE_ROWS: usize = 8_192;
-pub(crate) const TARGET_BLOCK_BYTES: usize = 256 * 1024;
-pub(crate) const MARK_ENTRY_BYTES: usize = 24;
-pub(crate) const FIXED_ZM_ENTRY_BYTES: usize = 36;
-pub(crate) const STRING_ZM_PREFIX_LEN: usize = 16;
-pub(crate) const STRING_ZM_ENTRY_BYTES: usize = 4 + 2 + 2 + STRING_ZM_PREFIX_LEN * 2; // 40 bytes
-pub(crate) const BLOOM_BYTES_PER_GRANULE: usize = 8192; // 65,536 bits (8 KiB) per 8,192-row granule
+pub(crate) use lamina_core::format::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ColType {
-    Bool,
-    I16,
-    I32,
-    I64,
-    F64,
-    Date32,
-    TsMicro,
-    Utf8,
+pub(crate) trait ColTypeExt: Sized {
+    fn from_arrow(dt: &DataType) -> Result<Self, String>;
+    fn to_arrow(self) -> DataType;
 }
 
-impl ColType {
-    pub(crate) fn from_arrow(dt: &DataType) -> Result<Self, String> {
+impl ColTypeExt for ColType {
+    fn from_arrow(dt: &DataType) -> Result<Self, String> {
         match dt {
             DataType::Boolean => Ok(Self::Bool),
             DataType::Int16 => Ok(Self::I16),
@@ -74,7 +59,7 @@ impl ColType {
         }
     }
 
-    pub(crate) fn to_arrow(self) -> DataType {
+    fn to_arrow(self) -> DataType {
         match self {
             Self::Bool => DataType::Boolean,
             Self::I16 => DataType::Int16,
@@ -86,101 +71,170 @@ impl ColType {
             Self::Utf8 => DataType::Utf8,
         }
     }
-
-    pub(crate) fn default_pg_oid(self) -> u32 {
-        match self {
-            Self::Bool => 16,
-            Self::I16 => 21,
-            Self::I32 => 23,
-            Self::I64 => 20,
-            Self::F64 => 701,
-            Self::Date32 => 1082,
-            Self::TsMicro => 1114,
-            Self::Utf8 => 25,
-        }
-    }
-
-    /// Byte width of an integer-family column's native values (`None` for `Bool`, `F64`,
-    /// `Utf8`).
-    pub(crate) fn native_int_width(self) -> Option<usize> {
-        match self {
-            Self::I16 => Some(2),
-            Self::I32 | Self::Date32 => Some(4),
-            Self::I64 | Self::TsMicro => Some(8),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn is_fixed_width(self) -> bool {
-        !matches!(self, Self::Utf8)
-    }
-
-    /// Default codec: Zstd gives compact disk footprint (~10 GB on ClickBench, beating
-    /// ClickHouse on Cold EBS I/O); sparse/dict UTF-8 columns auto-switch to LZ4 in writer.rs.
-    pub(crate) fn default_codec(self) -> CompressionCodec {
-        CompressionCodec::Zstd
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ColEncoding {
-    Plain = 0,
-    /// String column: `u16` LE codes into `col_<n>.dict`.
-    DictU16 = 1,
-    /// String column: `u32` LE codes into `col_<n>.dict` (high-cardinality dictionaries).
-    DictU32 = 2,
-    /// Integer column (`I16`/`I32`/`I64`/`Date32`/`TsMicro`): per-granule frame of reference.
-    /// Each value is stored as `(v - base) / scale` in 0, 1, 2, 4 or 8 bytes; see
-    /// [`raw::decode_for_granule`] for the exact granule layout.
-    FrameOfRef = 3,
-    /// Integer-family column: `u16` LE codes into the sorted `col_<n>.idict` (`IDK1`).
-    IntDictU16 = 4,
-    /// Integer-family column: `u32` LE codes into the sorted `col_<n>.idict` (`IDK1`).
-    IntDictU32 = 5,
+#[derive(Serialize, Deserialize)]
+enum ColTypeJson {
+    Bool,
+    I16,
+    I32,
+    I64,
+    F64,
+    Date32,
+    TsMicro,
+    Utf8,
 }
 
-impl ColEncoding {
-    /// Code width in bytes of an integer dictionary encoding.
-    #[inline]
-    pub(crate) fn int_dict_width(self) -> Option<usize> {
-        match self {
-            Self::IntDictU16 => Some(2),
-            Self::IntDictU32 => Some(4),
-            _ => None,
+impl From<ColType> for ColTypeJson {
+    fn from(ct: ColType) -> Self {
+        match ct {
+            ColType::Bool => Self::Bool,
+            ColType::I16 => Self::I16,
+            ColType::I32 => Self::I32,
+            ColType::I64 => Self::I64,
+            ColType::F64 => Self::F64,
+            ColType::Date32 => Self::Date32,
+            ColType::TsMicro => Self::TsMicro,
+            ColType::Utf8 => Self::Utf8,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum CompressionCodec {
+impl From<ColTypeJson> for ColType {
+    fn from(ct: ColTypeJson) -> Self {
+        match ct {
+            ColTypeJson::Bool => Self::Bool,
+            ColTypeJson::I16 => Self::I16,
+            ColTypeJson::I32 => Self::I32,
+            ColTypeJson::I64 => Self::I64,
+            ColTypeJson::F64 => Self::F64,
+            ColTypeJson::Date32 => Self::Date32,
+            ColTypeJson::TsMicro => Self::TsMicro,
+            ColTypeJson::Utf8 => Self::Utf8,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum ColEncodingJson {
+    Plain,
+    DictU16,
+    DictU32,
+    FrameOfRef,
+    IntDictU16,
+    IntDictU32,
+}
+
+impl From<ColEncoding> for ColEncodingJson {
+    fn from(e: ColEncoding) -> Self {
+        match e {
+            ColEncoding::Plain => Self::Plain,
+            ColEncoding::DictU16 => Self::DictU16,
+            ColEncoding::DictU32 => Self::DictU32,
+            ColEncoding::FrameOfRef => Self::FrameOfRef,
+            ColEncoding::IntDictU16 => Self::IntDictU16,
+            ColEncoding::IntDictU32 => Self::IntDictU32,
+        }
+    }
+}
+
+impl From<ColEncodingJson> for ColEncoding {
+    fn from(e: ColEncodingJson) -> Self {
+        match e {
+            ColEncodingJson::Plain => Self::Plain,
+            ColEncodingJson::DictU16 => Self::DictU16,
+            ColEncodingJson::DictU32 => Self::DictU32,
+            ColEncodingJson::FrameOfRef => Self::FrameOfRef,
+            ColEncodingJson::IntDictU16 => Self::IntDictU16,
+            ColEncodingJson::IntDictU32 => Self::IntDictU32,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum CompressionCodecJson {
     Lz4,
     Zstd,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ColumnMeta {
-    pub(crate) name: String,
-    pub(crate) col_type: ColType,
-    pub(crate) pg_oid: u32,
-    pub(crate) nullable: bool,
-    pub(crate) encoding: ColEncoding,
-    pub(crate) codec: CompressionCodec,
-    pub(crate) has_nulls: bool,
-    pub(crate) data_bytes: u64,
+impl From<CompressionCodec> for CompressionCodecJson {
+    fn from(c: CompressionCodec) -> Self {
+        match c {
+            CompressionCodec::Lz4 => Self::Lz4,
+            CompressionCodec::Zstd => Self::Zstd,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PartMeta {
-    pub(crate) version: u32,
-    pub(crate) row_count: u64,
-    pub(crate) granule_rows: u32,
-    pub(crate) granule_count: u32,
-    pub(crate) sort_keys: Vec<usize>,
-    pub(crate) columns: Vec<ColumnMeta>,
+impl From<CompressionCodecJson> for CompressionCodec {
+    fn from(c: CompressionCodecJson) -> Self {
+        match c {
+            CompressionCodecJson::Lz4 => Self::Lz4,
+            CompressionCodecJson::Zstd => Self::Zstd,
+        }
+    }
 }
 
-impl PartMeta {
-    pub(crate) fn arrow_schema(&self) -> SchemaRef {
+#[derive(Serialize, Deserialize)]
+struct ColumnMetaJson {
+    name: String,
+    col_type: ColTypeJson,
+    pg_oid: u32,
+    nullable: bool,
+    encoding: ColEncodingJson,
+    codec: CompressionCodecJson,
+    has_nulls: bool,
+    data_bytes: u64,
+}
+
+impl From<&ColumnMeta> for ColumnMetaJson {
+    fn from(c: &ColumnMeta) -> Self {
+        Self {
+            name: c.name.clone(),
+            col_type: c.col_type.into(),
+            pg_oid: c.pg_oid,
+            nullable: c.nullable,
+            encoding: c.encoding.into(),
+            codec: c.codec.into(),
+            has_nulls: c.has_nulls,
+            data_bytes: c.data_bytes,
+        }
+    }
+}
+
+impl From<ColumnMetaJson> for ColumnMeta {
+    fn from(c: ColumnMetaJson) -> Self {
+        Self {
+            name: c.name,
+            col_type: c.col_type.into(),
+            pg_oid: c.pg_oid,
+            nullable: c.nullable,
+            encoding: c.encoding.into(),
+            codec: c.codec.into(),
+            has_nulls: c.has_nulls,
+            data_bytes: c.data_bytes,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PartMetaJson {
+    version: u32,
+    row_count: u64,
+    granule_rows: u32,
+    granule_count: u32,
+    sort_keys: Vec<usize>,
+    columns: Vec<ColumnMetaJson>,
+}
+
+pub(crate) trait PartMetaExt: Sized {
+    fn arrow_schema(&self) -> SchemaRef;
+    fn encode(&self) -> Result<Vec<u8>, String>;
+    fn decode(bytes: &[u8]) -> Result<Self, String>;
+}
+
+impl PartMetaExt for PartMeta {
+    fn arrow_schema(&self) -> SchemaRef {
         let fields: Vec<Field> = self
             .columns
             .iter()
@@ -189,64 +243,46 @@ impl PartMeta {
         Arc::new(Schema::new(fields))
     }
 
-    pub(crate) fn granule_row_count(&self, granule: usize) -> usize {
-        let start = granule * self.granule_rows as usize;
-        let rem = (self.row_count as usize).saturating_sub(start);
-        rem.min(self.granule_rows as usize)
-    }
-
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
-        let json = serde_json::to_vec(self).map_err(|e| format!("encode part.meta: {e}"))?;
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let json_meta = PartMetaJson {
+            version: self.version,
+            row_count: self.row_count,
+            granule_rows: self.granule_rows,
+            granule_count: self.granule_count,
+            sort_keys: self.sort_keys.clone(),
+            columns: self.columns.iter().map(ColumnMetaJson::from).collect(),
+        };
+        let json = serde_json::to_vec(&json_meta).map_err(|e| format!("encode part.meta: {e}"))?;
+        let json_len =
+            u32::try_from(json.len()).map_err(|_| "part.meta json overflows u32".to_string())?;
         let mut out = Vec::with_capacity(8 + json.len());
         out.extend_from_slice(FORMAT_MAGIC);
-        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json_len.to_le_bytes());
         out.extend_from_slice(&json);
         Ok(out)
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 8 || &bytes[..4] != FORMAT_MAGIC {
             return Err("invalid part.meta magic".into());
         }
         let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        if bytes.len() < 8 + len {
+        if bytes.len() - 8 < len {
             return Err("truncated part.meta".into());
         }
-        let meta: Self = serde_json::from_slice(&bytes[8..8 + len])
+        let meta: PartMetaJson = serde_json::from_slice(&bytes[8..8 + len])
             .map_err(|e| format!("decode part.meta: {e}"))?;
         if meta.version != FORMAT_VERSION {
             return Err(format!("unsupported format_v2 version {}", meta.version));
         }
-        Ok(meta)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MarkEntry {
-    pub(crate) block_offset: u64,
-    pub(crate) compressed_len: u32,
-    pub(crate) uncompressed_len: u32,
-    pub(crate) offset_in_block: u32,
-    pub(crate) granule_len: u32,
-}
-
-impl MarkEntry {
-    pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(&self.block_offset.to_le_bytes());
-        buf.extend_from_slice(&self.compressed_len.to_le_bytes());
-        buf.extend_from_slice(&self.uncompressed_len.to_le_bytes());
-        buf.extend_from_slice(&self.offset_in_block.to_le_bytes());
-        buf.extend_from_slice(&self.granule_len.to_le_bytes());
-    }
-
-    pub(crate) fn read_from(slice: &[u8]) -> Self {
-        Self {
-            block_offset: u64::from_le_bytes(slice[0..8].try_into().unwrap()),
-            compressed_len: u32::from_le_bytes(slice[8..12].try_into().unwrap()),
-            uncompressed_len: u32::from_le_bytes(slice[12..16].try_into().unwrap()),
-            offset_in_block: u32::from_le_bytes(slice[16..20].try_into().unwrap()),
-            granule_len: u32::from_le_bytes(slice[20..24].try_into().unwrap()),
-        }
+        Ok(Self {
+            version: meta.version,
+            row_count: meta.row_count,
+            granule_rows: meta.granule_rows,
+            granule_count: meta.granule_count,
+            sort_keys: meta.sort_keys,
+            columns: meta.columns.into_iter().map(ColumnMeta::from).collect(),
+        })
     }
 }
 

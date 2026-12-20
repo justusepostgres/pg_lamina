@@ -798,7 +798,7 @@ mod tests {
         format_v2::{
             reader::PartReader,
             writer::{finalize_part_dir, write_i32_column, write_i64_column, write_utf8_column},
-            ColEncoding, ColType, ColumnMeta, CompressionCodec,
+            ColEncoding, ColType, ColumnMeta, CompressionCodec, PartMetaExt,
         },
     };
 
@@ -1239,10 +1239,9 @@ mod tests {
         )
         .unwrap();
         let hs = ahash::RandomState::with_seeds(1, 2, 3, 4);
-        let via_dict = crate::exec_v2::group_by_fast::dict_host_buckets(
-            &t.desc, None, &chunks, &plan, 4, &hs,
-        )
-        .unwrap();
+        let via_dict =
+            crate::exec_v2::group_by_fast::dict_host_buckets(&t.desc, None, &chunks, &plan, 4, &hs)
+                .unwrap();
         assert!(
             via_dict.is_some(),
             "sorted dictionaries take the code-level path"

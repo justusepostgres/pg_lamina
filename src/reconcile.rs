@@ -21,7 +21,7 @@ use crate::{
     format_v2::{
         index::{pg_f64_cmp, trim_bpchar_bytes},
         reader::PartReader,
-        ColType,
+        ColType, ColTypeExt, PartMetaExt,
     },
     ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     native_store,

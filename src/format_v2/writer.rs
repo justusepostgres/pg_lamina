@@ -33,8 +33,8 @@ use crate::format_v2::{
         pg_f64_max, pg_f64_min, trim_bpchar_bytes, FixedZoneMap, LenZoneMap, PrimaryKeyIndex,
         StringZoneMap,
     },
-    ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, BLOOM_BYTES_PER_GRANULE,
-    FORMAT_VERSION, GRANULE_ROWS, TARGET_BLOCK_BYTES,
+    ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, PartMetaExt,
+    BLOOM_BYTES_PER_GRANULE, FORMAT_VERSION, GRANULE_ROWS, TARGET_BLOCK_BYTES,
 };
 
 pub(crate) fn fsync_file(file: &File) -> Result<(), String> {
@@ -896,64 +896,11 @@ pub(crate) fn write_f64_column(
         let vals = &values[chunk_start..chunk_end];
         let valids = valid.map(|v| &v[chunk_start..chunk_end]);
 
-        granule_buf.clear();
-        let mut null_count = 0u32;
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        let mut sum_v = 0.0f64;
-        let mut has_non_null = false;
-
-        if let Some(vs) = valids {
-            let chunk_has_nulls = vs.iter().any(|&b| !b);
-            if chunk_has_nulls {
-                any_nulls = true;
-                granule_buf.push(1);
-                pack_bitmap(vs, &mut granule_buf);
-            } else {
-                granule_buf.push(0);
-            }
-            for (&v, &ok) in vals.iter().zip(vs.iter()) {
-                if !ok {
-                    null_count += 1;
-                } else {
-                    sum_v += v;
-                    if !has_non_null {
-                        min_v = v;
-                        max_v = v;
-                        has_non_null = true;
-                    } else {
-                        min_v = pg_f64_min(min_v, v);
-                        max_v = pg_f64_max(max_v, v);
-                    }
-                }
-                granule_buf.extend_from_slice(&v.to_le_bytes());
-            }
-        } else {
-            granule_buf.push(0);
-            for &v in vals {
-                sum_v += v;
-                if !has_non_null {
-                    min_v = v;
-                    max_v = v;
-                    has_non_null = true;
-                } else {
-                    min_v = pg_f64_min(min_v, v);
-                    max_v = pg_f64_max(max_v, v);
-                }
-                granule_buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-
+        let (zm, chunk_has_nulls) =
+            lamina_core::writer_core::encode_f64_granule(vals, valids, &mut granule_buf);
+        any_nulls |= chunk_has_nulls;
         packer.push_granule(&granule_buf)?;
-        let mut sum_raw = [0u8; 16];
-        sum_raw[0..8].copy_from_slice(&sum_v.to_le_bytes());
-        FixedZoneMap {
-            null_count,
-            min_raw: if has_non_null { min_v } else { 0.0 }.to_le_bytes(),
-            max_raw: if has_non_null { max_v } else { 0.0 }.to_le_bytes(),
-            sum_raw,
-        }
-        .write_to(&mut mm_buf);
+        zm.write_to(&mut mm_buf);
         granule_count += 1;
     }
 

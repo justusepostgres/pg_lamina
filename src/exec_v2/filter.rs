@@ -11,7 +11,10 @@ use crate::{
         plan::{CmpOp, LikePattern, NativePred},
     },
     format_v2::{
-        index::{pg_f64_cmp, trim_bpchar_bytes, ColumnZoneMaps, KeyValue},
+        index::{
+            pg_f64_cmp, trim_bpchar_bytes, ColumnZoneMaps, ColumnZoneMapsBpcharExt, KeyValue,
+            PrimaryKeyIndexBpcharExt,
+        },
         int_dict::IntDictionary,
         raw::{bit_is_set_u64, DictMask, RawBlockCursor, RawGranule},
         reader::{PartReader, StringDictionary},
@@ -880,27 +883,7 @@ fn like_selected_rows(
     Ok(())
 }
 
-/// Selection vector for a single 8,192-row granule.
-#[derive(Debug, Clone)]
-pub(crate) enum Selection {
-    All,
-    None,
-    Rows(Vec<u16>),
-}
-
-impl Selection {
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::None) || matches!(self, Self::Rows(v) if v.is_empty())
-    }
-
-    pub(crate) fn count(&self, granule_rows: usize) -> usize {
-        match self {
-            Self::All => granule_rows,
-            Self::None => 0,
-            Self::Rows(v) => v.len(),
-        }
-    }
-}
+pub(crate) use lamina_core::filter_zm::Selection;
 
 /// Flatten top-level `AND` conjunctions and order fixed-width / dictionary predicates
 /// before plain-string `LIKE` predicates (late materialization).
@@ -2714,5 +2697,4 @@ mod tests {
         // Only the code cursor was opened: no value expansion.
         assert!(!cursors.contains_key(&0));
     }
-
 }

@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::{
     exec_v2,
-    format_v2::{block_cache, raw::FileStamp, reader::PartReader},
+    format_v2::{block_cache, raw::FileStamp, reader::PartReader, PartMetaExt},
     native_store,
     provider_v2::V2TableDesc,
 };
@@ -1088,6 +1088,11 @@ impl DatabaseSharedSessionLockGuard {
             locktag_type: pg_sys::LockTagType::LOCKTAG_OBJECT as u8,
             locktag_lockmethodid: pg_sys::DEFAULT_LOCKMETHOD as u8,
         };
+        #[cfg(feature = "pg17")]
+        let res = unsafe {
+            pg_sys::LockAcquireExtended(&tag, lockmode, true, true, false, ptr::null_mut())
+        };
+        #[cfg(not(feature = "pg17"))]
         let res = unsafe {
             pg_sys::LockAcquireExtended(&tag, lockmode, true, true, false, ptr::null_mut(), false)
         };

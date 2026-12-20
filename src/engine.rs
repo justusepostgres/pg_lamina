@@ -14,7 +14,12 @@ use sqlparser::{
     parser::Parser,
 };
 
-use crate::{convert::Result, exec_v2, format_v2::reader::PartReader, provider_v2::V2TableDesc};
+use crate::{
+    convert::Result,
+    exec_v2,
+    format_v2::{reader::PartReader, PartMetaExt},
+    provider_v2::V2TableDesc,
+};
 
 pub(crate) struct Output {
     pub(crate) rows: Vec<Value>,
