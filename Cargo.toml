@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/lamina_core"]
+resolver = "2"
+
 [package]
 name = "pg_lamina"
 version = "0.4.0"
@@ -22,6 +26,7 @@ pg19 = ["pgrx/pg19"]
 pg_test = []
 
 [dependencies]
+lamina_core = { path = "crates/lamina_core" }
 pgrx = { version = "=0.20.1", default-features = false }
 arrow = { version = "59.3.2", default-features = false, features = ["json", "csv"] }
 arrow-json = "59.3.2"

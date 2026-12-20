@@ -11,6 +11,25 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
+  verus:
+    name: Verus Formal Verification (lamina_core)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Cache pinned Verus toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.verus/0.2026.12.13.c2ee748
+          key: verus-0.2026.12.13.c2ee748-${{ runner.os }}-${{ runner.arch }}
+      - name: Verify lamina_core proofs (zero errors, zero admit/assume)
+        run: bash scripts/verify-verus.sh
+
   native-ubuntu:
     name: Native Ubuntu 24.04 / PG${{ matrix.pg }} (${{ matrix.arch }})
     strategy:
@@ -221,7 +240,7 @@ jobs:
 
   release:
     name: Publish tested prerelease or release
-    needs: [native-ubuntu, container]
+    needs: [verus, native-ubuntu, container]
     if: startsWith(github.ref, 'refs/tags/') && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
