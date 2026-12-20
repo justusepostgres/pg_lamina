@@ -1,5 +1,10 @@
 # CNPG deployment validation
 
+> [!WARNING]
+> **Legacy Format v1 (`0.3.x`) Documentation Only:** The CloudNativePG WAL streaming replication, switchover, and Barman backup/PITR validation runs documented below apply **only** to legacy Format v1 (`0.3.x`, `lamina.segments`, removed in `0.4.0`) and standard PostgreSQL tables.
+>
+> In **Format v2 (`0.4.x`)**, columnar part files under `$PGDATA/pg_lamina/` are written via POSIX file I/O and are **not WAL-logged**, so they are **not** replicated via streaming replication or recovered via WAL/Barman PITR or online backups during concurrent columnar writes. Supported backup for Format v2 (`0.4.x`) is an **offline/cold full `$PGDATA` snapshot** (including `$PGDATA/pg_lamina/`) with PostgreSQL shut down. See [Backup & replication](../../README.md#backup--replication).
+
 ## Candidate with grouped sums and distinct counts
 
 The ARM64 PostgreSQL 17.11 image tagged `17.11-q10-pair-runs-0fde3c06` passed a two-node Oracle CNPG switchover. The original and promoted primaries each converted a 270,000-row heap. After WAL replay, both nodes returned the expected distinct count, row count, sum and average for every one of the 23 groups. Both temporary volumes were removed. [Pinned image](image-q10-pair-runs-v1.json) · [Verification and cleanup](../../benchmarks/cnpg/q10-pair-runs-switchover-v1.json)

@@ -947,13 +947,42 @@ fn execute_commit_actions(actions: CommitActions) {
     }
 }
 
-fn execute_abort_actions(abort_paths: Vec<PathBuf>, restores: Vec<(PathBuf, PathBuf)>) {
+fn execute_abort_actions_local(
+    abort_paths: Vec<PathBuf>,
+    restores: Vec<(PathBuf, PathBuf)>,
+) -> Vec<PathBuf> {
+    let mut evict_paths = Vec::with_capacity(abort_paths.len() + restores.len() * 2);
     for path in abort_paths {
+        evict_paths.push(path.clone());
         remove_path_and_empty_table_parent(&path);
     }
     for (stash_path, original_path) in restores {
+        evict_paths.push(stash_path.clone());
+        evict_paths.push(original_path.clone());
         restore_stashed_dir(&stash_path, &original_path);
     }
+    if !evict_paths.is_empty() {
+        crate::format_v2::raw::evict_cached_bin_files_for_prefixes(&evict_paths);
+    }
+    crate::format_v2::raw::prune_unlinked_bin_files();
+    evict_paths
+}
+
+fn execute_abort_actions(abort_paths: Vec<PathBuf>, restores: Vec<(PathBuf, PathBuf)>) {
+    let evict_paths = execute_abort_actions_local(abort_paths, restores);
+    if !evict_paths.is_empty() && !crate::bgworker::is_native_engine_process() {
+        crate::bgworker::try_evict_prefixes(&evict_paths);
+    }
+}
+
+/// Immediately remove uncommitted part directories and evict their cache entries.
+/// Used on `Result::Err` paths before returning to callers such as `BackgroundWorker::transaction`,
+/// which commits the PG transaction even when the closure returns `Err(...)`.
+pub(crate) fn cleanup_uncommitted_dirs_now(dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+    execute_abort_actions(dirs.to_vec(), Vec::new());
 }
 
 #[pgrx::pg_guard]
@@ -1058,6 +1087,17 @@ pub(crate) fn schedule_retire_on_commit(table_id: i64, path: PathBuf) {
     ensure_xact_callback();
     let subid = current_subid();
     let db_oid = current_db_oid();
+    if let Ok(pgdata) = pg_data_dir() {
+        if let Ok(rel) = path.strip_prefix(&pgdata) {
+            if let Some(rel_str) = rel.to_str() {
+                if let Some(path_db) = parse_part_rel_db_oid(rel_str) {
+                    if db_oid != 0 && path_db != db_oid {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     TX_CLEANUP.with(|cell| {
         cell.borrow_mut()
             .schedule_retire_on_commit(subid, db_oid, table_id, path)
@@ -1652,11 +1692,7 @@ fn cleanup_uncommitted_parts_in_dir(
         if !path.is_dir() {
             continue;
         }
-        let Some(part_id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i64>().ok())
-        else {
+        let Some(part_id) = entry.file_name().to_str().and_then(parse_part_dir_id) else {
             continue;
         };
         if part_id >= next_part_id && !committed_parts.contains(&part_id) {
@@ -1809,9 +1845,36 @@ pub(crate) fn current_db_oid() -> u32 {
     unsafe { pg_sys::MyDatabaseId.to_u32() }
 }
 
+/// Parse a part directory name (`<part_id>` legacy or `<part_id>_g<gen>`) into its `part_id`.
+pub(crate) fn parse_part_dir_id(name: &str) -> Option<i64> {
+    let id_part = match name.split_once("_g") {
+        Some((id, gen_str)) => {
+            if gen_str.is_empty()
+                || !gen_str
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return None;
+            }
+            id
+        }
+        None => name,
+    };
+    if id_part.is_empty() || !id_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id_part.parse::<i64>().ok()
+}
+
 /// Relative path stored in `lamina.parts.rel_path` (portable across `pg_basebackup` / relocated PGDATA).
 pub(crate) fn part_rel_path(db_oid: u32, table_id: i64, part_id: i64) -> String {
-    format!("pg_lamina/{db_oid}/{table_id}/{part_id}")
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let seq = next_seq();
+    format!("pg_lamina/{db_oid}/{table_id}/{part_id}_g{nanos:x}_{pid}_{seq}")
 }
 
 pub(crate) fn table_dir(table_id: i64) -> Result<PathBuf, String> {
@@ -1821,12 +1884,66 @@ pub(crate) fn table_dir(table_id: i64) -> Result<PathBuf, String> {
         .join(table_id.to_string()))
 }
 
-pub(crate) fn resolve_part_dir(rel_path: &str) -> Result<PathBuf, String> {
+/// Parse `<db_oid>` from a Format v2 relative part path (`pg_lamina/<db_oid>/<table_id>/<part_id>...`).
+pub(crate) fn parse_part_rel_db_oid(rel_path: &str) -> Option<u32> {
+    let mut comps = Path::new(rel_path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir));
+    match comps.next()? {
+        std::path::Component::Normal(s) if s == "pg_lamina" => {}
+        _ => return None,
+    }
+    let db_str = match comps.next()? {
+        std::path::Component::Normal(s) => s.to_str()?,
+        _ => return None,
+    };
+    if db_str.is_empty() || !db_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    db_str.parse::<u32>().ok()
+}
+
+/// Resolve a relative part path to an absolute path strictly for error/diagnostic formatting
+/// (without verifying database OID ownership). Returns `None` for invalid paths.
+pub(crate) fn part_dir_for_diagnostic(rel_path: &str) -> Option<PathBuf> {
+    let p = Path::new(rel_path);
+    if p.is_absolute() || rel_path.contains("..") {
+        return None;
+    }
+    pg_data_dir().ok().map(|pgd| pgd.join(p))
+}
+
+fn resolve_part_dir_in(
+    pgdata: &Path,
+    rel_path: &str,
+    expected_db_oid: Option<u32>,
+) -> Result<PathBuf, String> {
     let p = Path::new(rel_path);
     if p.is_absolute() || rel_path.contains("..") {
         return Err(format!("invalid part rel_path: {rel_path}"));
     }
-    Ok(pg_data_dir()?.join(p))
+    if let Some(cur_db) = expected_db_oid {
+        if let Some(rel_db) = parse_part_rel_db_oid(rel_path) {
+            if rel_db != cur_db {
+                return Err(format!(
+                    "Format v2 part path '{rel_path}' belongs to database OID {rel_db}, not current database OID {cur_db} (common after pg_dump/pg_restore; Format v2 part files under $PGDATA/pg_lamina/ are not included in pg_dump)"
+                ));
+            }
+        }
+    }
+    Ok(pgdata.join(p))
+}
+
+pub(crate) fn resolve_part_dir(rel_path: &str) -> Result<PathBuf, String> {
+    #[cfg(not(test))]
+    let expected_db = if unsafe { pg_sys::MyDatabaseId } != pg_sys::InvalidOid {
+        Some(current_db_oid())
+    } else {
+        None
+    };
+    #[cfg(test)]
+    let expected_db = None;
+    resolve_part_dir_in(&pg_data_dir()?, rel_path, expected_db)
 }
 
 pub(crate) fn staging_part_dir(table_id: i64, part_id: i64) -> Result<PathBuf, String> {
@@ -1982,7 +2099,7 @@ mod tests {
 
         // Savepoint rollback must preserve all files on disk.
         let (abort_paths, restores, _) = state.on_subxact_abort(2);
-        execute_abort_actions(abort_paths, restores);
+        execute_abort_actions_local(abort_paths, restores);
         assert!(t1_part0.join("part.meta").exists());
         assert!(dirty_file.exists());
 
@@ -2018,7 +2135,7 @@ mod tests {
         state.schedule_remove_on_abort(2, new_part_sp);
 
         let (abort_paths, restores, _) = state.on_subxact_abort(2);
-        execute_abort_actions(abort_paths, restores);
+        execute_abort_actions_local(abort_paths, restores);
         // Original old_v1 directory must be restored!
         assert_eq!(fs::read(old_part.join("part.meta")).unwrap(), b"old_v1");
 
@@ -2078,7 +2195,7 @@ mod tests {
 
         // Outer ROLLBACK must restore orig_v0 cleanly!
         let (abort_paths, restores, _) = state.on_xact_abort();
-        execute_abort_actions(abort_paths, restores);
+        execute_abort_actions_local(abort_paths, restores);
         assert_eq!(
             fs::read(tdir.join("0").join("part.meta")).unwrap(),
             b"orig_v0"
@@ -2105,7 +2222,7 @@ mod tests {
 
         // Savepoint rollback must preserve _tmp, _trash, db_dir, and _dirty/<db_oid>.
         let (abort_paths, restores, _) = state.on_subxact_abort(2);
-        execute_abort_actions(abort_paths, restores);
+        execute_abort_actions_local(abort_paths, restores);
         assert!(tmp_dir.exists());
         assert!(trash_dir.exists());
         assert!(dirty_file.exists());
@@ -2365,7 +2482,7 @@ mod tests {
         assert!(state.pending_retire_keys().is_empty());
 
         let (abort_paths, restores, abort_locks) = state.on_subxact_abort(2);
-        execute_abort_actions(abort_paths, restores);
+        execute_abort_actions_local(abort_paths, restores);
         assert_eq!(abort_locks, vec![(db_oid, 1)]);
         assert!(!state.holds_xact_exclusive_lock(db_oid, 1));
         assert_eq!(fs::read(old_part.join("part.meta")).unwrap(), b"old");
@@ -2531,5 +2648,134 @@ mod tests {
         sweep_stale_inflight_markers_in(&dirty_dir);
         assert!(!inflight_marker_path_in(&dirty_dir, live_oid).exists());
         assert!(dirty_dir.join(live_oid.to_string()).exists());
+    }
+
+    #[test]
+    fn part_rel_path_generates_unique_generation_suffixes() {
+        let p1 = part_rel_path(42, 7, 0);
+        let p2 = part_rel_path(42, 7, 0);
+        assert!(p1.starts_with("pg_lamina/42/7/0_g"), "{p1}");
+        assert!(p2.starts_with("pg_lamina/42/7/0_g"), "{p2}");
+        assert_ne!(p1, p2);
+        let leaf1 = Path::new(&p1).file_name().unwrap().to_str().unwrap();
+        let leaf2 = Path::new(&p2).file_name().unwrap().to_str().unwrap();
+        assert_eq!(parse_part_dir_id(leaf1), Some(0));
+        assert_eq!(parse_part_dir_id(leaf2), Some(0));
+    }
+
+    #[test]
+    fn parse_part_dir_id_handles_legacy_gen_and_invalid_names() {
+        assert_eq!(parse_part_dir_id("0"), Some(0));
+        assert_eq!(parse_part_dir_id("42"), Some(42));
+        assert_eq!(parse_part_dir_id("0_g18d3a_123_1"), Some(0));
+        assert_eq!(parse_part_dir_id("17_gabc-1"), Some(17));
+
+        for bad in ["", "_trash", "_tmp", "0_g", "-1", "1_bad", "abc_g1", "0_g!"] {
+            assert_eq!(parse_part_dir_id(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn cleanup_uncommitted_parts_handles_gen_suffixed_dirs() {
+        let tr = TestRoot::new("cleanup_gen_parts");
+        let tdir = tr.root.join("7");
+        let p0 = tdir.join("0_g111");
+        let p2 = tdir.join("2_g222");
+        let p3 = tdir.join("3_g333");
+        let p4 = tdir.join("4");
+        let trash = tdir.join("_trash");
+
+        for d in [&p0, &p2, &p3, &p4, &trash] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let committed = HashSet::from([0i64, 2i64]);
+        cleanup_uncommitted_parts_in_dir(&tdir, 3, &committed).unwrap();
+
+        assert!(p0.exists());
+        assert!(p2.exists());
+        assert!(!p3.exists());
+        assert!(!p4.exists());
+        assert!(trash.exists());
+    }
+
+    #[test]
+    fn execute_abort_actions_evicts_bin_file_cache_for_abort_and_restore_paths() {
+        let tr = TestRoot::new("abort_evict_cache");
+        let abort_part = tr.root.join("abort_t/0_g1");
+        let abort_bin = abort_part.join("col_0.bin");
+        fs::create_dir_all(&abort_part).unwrap();
+        fs::write(&abort_bin, b"abort_data").unwrap();
+
+        let restored_tdir = tr.root.join("restored_t");
+        let stash_dir = tr.root.join("_tmp_stash");
+        let stash_part = stash_dir.join("0_g1");
+        let stash_bin = stash_part.join("col_0.bin");
+        let sp_part = restored_tdir.join("0_g2");
+        let sp_bin = sp_part.join("col_0.bin");
+        let restored_bin = restored_tdir.join("0_g1/col_0.bin");
+        fs::create_dir_all(&stash_part).unwrap();
+        fs::write(&stash_bin, b"original_data").unwrap();
+        fs::create_dir_all(&sp_part).unwrap();
+        fs::write(&sp_bin, b"sp_overwrite_data").unwrap();
+
+        let _ = crate::format_v2::raw::open_cached_bin_file(abort_bin.clone()).unwrap();
+        let _ = crate::format_v2::raw::open_cached_bin_file(sp_bin.clone()).unwrap();
+        let _ = crate::format_v2::raw::open_cached_bin_file(stash_bin.clone()).unwrap();
+        assert!(crate::format_v2::raw::is_bin_file_cached(&abort_bin));
+        assert!(crate::format_v2::raw::is_bin_file_cached(&sp_bin));
+        assert!(crate::format_v2::raw::is_bin_file_cached(&stash_bin));
+
+        let evict_paths = execute_abort_actions_local(
+            vec![abort_part.clone(), sp_part.clone()],
+            vec![(stash_dir.clone(), restored_tdir.clone())],
+        );
+        assert_eq!(
+            evict_paths,
+            vec![
+                abort_part.clone(),
+                sp_part.clone(),
+                stash_dir,
+                restored_tdir
+            ]
+        );
+
+        assert!(!abort_part.exists());
+        assert!(!sp_part.exists());
+        assert_eq!(fs::read(&restored_bin).unwrap(), b"original_data");
+        assert!(!crate::format_v2::raw::is_bin_file_cached(&abort_bin));
+        assert!(!crate::format_v2::raw::is_bin_file_cached(&sp_bin));
+        assert!(!crate::format_v2::raw::is_bin_file_cached(&stash_bin));
+    }
+
+    #[test]
+    fn parse_part_rel_db_oid_and_cross_db_resolve_guard() {
+        assert_eq!(
+            parse_part_rel_db_oid("pg_lamina/16384/1/0_g123_4_5"),
+            Some(16384)
+        );
+        assert_eq!(parse_part_rel_db_oid("./pg_lamina/42/7/0"), Some(42));
+        assert_eq!(parse_part_rel_db_oid("pg_lamina/0/1/0"), Some(0));
+        for bad in [
+            "",
+            "1/1/0",
+            "pg_lamina/_tmp/t1",
+            "pg_lamina/abc/1/0",
+            "/abs/pg_lamina/16384/1/0",
+        ] {
+            assert_eq!(parse_part_rel_db_oid(bad), None, "{bad:?}");
+        }
+
+        let pgdata = Path::new("/var/lib/postgresql/data");
+        let same = resolve_part_dir_in(pgdata, "pg_lamina/16384/1/0_g1", Some(16384)).unwrap();
+        assert_eq!(same, pgdata.join("pg_lamina/16384/1/0_g1"));
+
+        let err = resolve_part_dir_in(pgdata, "pg_lamina/16384/1/0_g1", Some(16478)).unwrap_err();
+        assert!(err.contains("database OID 16384"), "{err}");
+        assert!(err.contains("current database OID 16478"), "{err}");
+        assert!(err.contains("pg_dump/pg_restore"), "{err}");
+
+        let traversal =
+            resolve_part_dir_in(pgdata, "pg_lamina/16384/../16478/1/0", Some(16478)).unwrap_err();
+        assert!(traversal.contains("invalid part rel_path"), "{traversal}");
     }
 }

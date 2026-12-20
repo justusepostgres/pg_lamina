@@ -1,7 +1,14 @@
 //! Heap change tracking (statement triggers + delta buffer) and Format v2
 //! incremental flush / atomic rebuild reconciliation.
 
-use std::{cmp::Ordering, collections::HashSet, fs, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    cmp::Ordering,
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use arrow::{
     array::{
@@ -15,7 +22,9 @@ use pgrx::{pg_sys, prelude::*, PgTriggerOperation};
 use crate::{
     convert::{
         self,
-        schema::{self, identifier, SourceColumn},
+        schema::{
+            self, identifier, ColumnMigration, ScalarDefault, SchemaMigrationPlan, SourceColumn,
+        },
         Result,
     },
     format_v2::{
@@ -28,6 +37,12 @@ use crate::{
 };
 
 const COMPACT_PART_THRESHOLD: i64 = 16;
+
+pub(crate) fn format_v1_table_error(name: &str) -> String {
+    format!(
+        "table '{name}' uses legacy Format v1 (0.3.x, format_version = 1), which was removed in 0.4.0 and cannot be queried or updated in 0.4.x; delete it from lamina.tables and re-convert from the source heap table (lamina.convert_table) or re-ingest from Parquet (lamina.ingest_parquet) as Format v2"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileMode {
@@ -147,11 +162,15 @@ pub(crate) fn detach_source_triggers(source_relid: pg_sys::Oid, table_id: i64) -
     };
     let ins_trig = insert_trigger_name(table_id);
     let mut_trig = mutate_trigger_name(table_id);
+    let legacy_trig = format!("_lamina_ingest_{table_id}");
     Spi::run(&format!(
         "DROP TRIGGER IF EXISTS {ins_trig} ON {qualified_source}"
     ))?;
     Spi::run(&format!(
         "DROP TRIGGER IF EXISTS {mut_trig} ON {qualified_source}"
+    ))?;
+    Spi::run(&format!(
+        "DROP TRIGGER IF EXISTS {legacy_trig} ON {qualified_source}"
     ))?;
     Ok(())
 }
@@ -161,11 +180,21 @@ pub(crate) fn detach_source_triggers(source_relid: pg_sys::Oid, table_id: i64) -
 pub(crate) fn lock_and_get_next_part_id(table_id: i64) -> Result<i64> {
     let (next_id, committed_parts) = Spi::connect_mut(|client| -> Result<(i64, HashSet<i64>)> {
         let mut trows = client.update(
-            "SELECT id FROM lamina.tables WHERE id = $1 AND format_version = 2 FOR UPDATE",
+            "SELECT id, name, format_version FROM lamina.tables WHERE id = $1 FOR UPDATE",
             None,
             &[table_id.into()],
         )?;
-        if trows.next().is_none() {
+        let Some(trow) = trows.next() else {
+            return Err(format!("lamina v2 table id {table_id} not found").into());
+        };
+        let fv = trow.get::<i32>(3)?.unwrap_or(0);
+        if fv != 2 {
+            let name = trow
+                .get::<String>(2)?
+                .unwrap_or_else(|| table_id.to_string());
+            if fv == 1 {
+                return Err(format_v1_table_error(&name).into());
+            }
             return Err(format!("lamina v2 table id {table_id} not found").into());
         }
 
@@ -219,21 +248,78 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
     let op = trigger
         .op()
         .map_err(|e| format!("read trigger operation: {e}"))?;
+    let trig_rel = trigger
+        .relation()
+        .map_err(|e| format!("read trigger relation: {e}"))?;
 
-    // Lock `lamina.sync_state` row FOR UPDATE before reading `needs_rebuild` so any
-    // concurrent `reconcile_table` / `compact_table` completes first and READ COMMITTED
-    // EvalPlanQual returns the updated `needs_rebuild` state.
-    // Then re-read `lamina.tables` in a second `client.update` (`read_only = false`) so
-    // `t.delta_table` and `t.source_schema` reflect a fresh post-wait snapshot rather than
-    // the pre-wait EPQ snapshot.
+    // Enforce canonical lock order (`source -> lamina.tables -> lamina.sync_state`) via two
+    // separate ordered queries (`FOR UPDATE` on `lamina.tables` first, then `FOR UPDATE` on
+    // `lamina.sync_state`) so PostgreSQL cannot reorder join locking and cause `40P01` deadlocks
+    // against `reconcile_table` / `compact_table` / `append_table`.
+    // Using `client.update` (`read_only = false`) + `FOR UPDATE` also ensures READ COMMITTED
+    // returns freshly committed `delta_table`, `source_schema`, and `needs_rebuild` after waiting.
     let meta = Spi::connect_mut(
-        |client| -> Result<Option<(bool, Option<String>, Option<String>, Option<pg_sys::Oid>)>> {
+        |client| -> Result<
+            Option<(
+                bool,
+                Option<String>,
+                Option<String>,
+                Option<pg_sys::Oid>,
+                Option<pg_sys::Oid>,
+            )>,
+        > {
+            let has_relfilenode = schema::has_source_relfilenode_column();
+            let mut tbl_rows = if has_relfilenode {
+                client.update(
+                    "SELECT t.delta_table, t.source_schema::text, t.source_relid, t.source_relfilenode, t.format_version, t.name
+                     FROM lamina.tables t
+                     WHERE t.id = $1
+                     FOR UPDATE",
+                    None,
+                    &[table_id.into()],
+                )?
+            } else {
+                client.update(
+                    "SELECT t.delta_table, t.source_schema::text, t.source_relid, NULL::oid, t.format_version, t.name
+                     FROM lamina.tables t
+                     WHERE t.id = $1
+                     FOR UPDATE",
+                    None,
+                    &[table_id.into()],
+                )?
+            };
+            let Some(tbl_row) = tbl_rows.next() else {
+                return Ok(None);
+            };
+            let format_version = tbl_row.get::<i32>(5)?.unwrap_or(0);
+            let tbl_name = tbl_row.get::<String>(6)?.unwrap_or_default();
+            if format_version != 2 {
+                if format_version == 1 {
+                    pgrx::warning!("pg_lamina: {}", format_v1_table_error(&tbl_name));
+                }
+                return Ok(None);
+            }
+            let delta_table = tbl_row.get::<String>(1)?;
+            let source_schema = tbl_row.get::<String>(2)?;
+            let source_relid = tbl_row.get::<pg_sys::Oid>(3)?;
+            if let Some(relid) = source_relid {
+                if relid != trig_rel.oid() {
+                    pgrx::warning!(
+                        "pg_lamina: table '{}' has stale source_relid={} (trigger fired on OID {}); delete it from lamina.tables and re-convert",
+                        tbl_name,
+                        relid.to_u32(),
+                        trig_rel.oid().to_u32()
+                    );
+                    return Ok(None);
+                }
+            }
+            let source_relfilenode = tbl_row.get::<pg_sys::Oid>(4)?;
+
             let mut sync_rows = client.update(
                 "SELECT s.needs_rebuild
-                 FROM lamina.tables t
-                 JOIN lamina.sync_state s ON s.table_id = t.id
-                 WHERE t.id = $1 AND t.format_version = 2
-                 FOR UPDATE OF s",
+                 FROM lamina.sync_state s
+                 WHERE s.table_id = $1
+                 FOR UPDATE",
                 None,
                 &[table_id.into()],
             )?;
@@ -242,26 +328,23 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
             };
             let already_needs_rebuild = sync_row.get::<bool>(1)?.unwrap_or(false);
 
-            let mut tbl_rows = client.update(
-                "SELECT t.delta_table, t.source_schema::text, t.source_relid
-                 FROM lamina.tables t
-                 WHERE t.id = $1 AND t.format_version = 2",
-                None,
-                &[table_id.into()],
-            )?;
-            let Some(tbl_row) = tbl_rows.next() else {
-                return Ok(None);
-            };
             Ok(Some((
                 already_needs_rebuild,
-                tbl_row.get::<String>(1)?,
-                tbl_row.get::<String>(2)?,
-                tbl_row.get::<pg_sys::Oid>(3)?,
+                delta_table,
+                source_schema,
+                source_relid,
+                source_relfilenode,
             )))
         },
     )?;
 
-    let Some((already_needs_rebuild, delta_table_opt, source_schema_opt, source_relid_opt)) = meta
+    let Some((
+        already_needs_rebuild,
+        delta_table_opt,
+        source_schema_opt,
+        source_relid_opt,
+        stored_relfilenode_opt,
+    )) = meta
     else {
         return Ok(());
     };
@@ -289,20 +372,29 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
                     let rel = trigger
                         .relation()
                         .map_err(|e| format!("read trigger relation: {e}"))?;
-                    let live_res = if rel.oid() == relid {
-                        schema::inspect_live_columns_from_relation(&rel)
+                    let (live_relfilenode, live_res) = if rel.oid() == relid {
+                        let rfn = unsafe { (*(*rel.as_ptr()).rd_rel).relfilenode };
+                        (rfn, schema::inspect_live_columns_from_relation(&rel))
                     } else {
-                        schema::inspect_live_columns(relid)
-                    };
-                    match live_res {
-                        Ok(live_cols) => {
-                            live_cols.is_empty() || !schema::heap_schema_matches(&cols, &live_cols)
+                        match schema::inspect_open_source_details(relid)? {
+                            Some((_, rfn, res)) => (rfn, res),
+                            None => (pg_sys::InvalidOid, Err("relation does not exist".into())),
                         }
-                        // If a newly added column has an unsupported PG type, mark
-                        // needs_rebuild = true and skip `_delta_<id>` so the heap DML
-                        // still completes and reconcile surfaces the type error cleanly.
-                        Err(_) => true,
-                    }
+                    };
+                    let relfilenode_changed = stored_relfilenode_opt.is_some_and(|sfn| {
+                        live_relfilenode != pg_sys::InvalidOid && sfn != live_relfilenode
+                    });
+                    relfilenode_changed
+                        || match live_res {
+                            Ok(live_cols) => {
+                                live_cols.is_empty()
+                                    || !schema::heap_schema_matches(&cols, &live_cols)
+                            }
+                            // If a newly added column has an unsupported PG type, mark
+                            // needs_rebuild = true and skip `_delta_<id>` so the heap DML
+                            // still completes and reconcile surfaces the type error cleanly.
+                            Err(_) => true,
+                        }
                 } else {
                     false
                 };
@@ -391,6 +483,61 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
     Ok(())
 }
 
+fn resolve_detach_target_relid(
+    source_relid: Option<pg_sys::Oid>,
+    source_name: Option<&str>,
+) -> Option<pg_sys::Oid> {
+    if source_name.is_some_and(|s| s.starts_with("parquet:")) {
+        return None;
+    }
+    if let Some(relid) = source_relid.filter(|&o| o != pg_sys::InvalidOid) {
+        let matches = Spi::connect(|client| -> Result<bool> {
+            let mut rows = client.select(
+                "SELECT format('%I.%I', n.nspname, c.relname)
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.oid = $1
+                   AND n.nspname NOT IN ('lamina', 'pg_catalog', 'information_schema')
+                   AND n.nspname NOT LIKE 'pg_toast%'",
+                None,
+                &[relid.into()],
+            )?;
+            let Some(row) = rows.next() else {
+                return Ok(false);
+            };
+            let Some(live_qname) = row.get::<String>(1)? else {
+                return Ok(false);
+            };
+            Ok(match source_name {
+                Some(sn) if !sn.is_empty() => live_qname == sn,
+                _ => true,
+            })
+        })
+        .unwrap_or(false);
+        if matches {
+            return Some(relid);
+        }
+    }
+    let sn = source_name.filter(|s| !s.is_empty())?;
+    Spi::connect(|client| -> Result<Option<pg_sys::Oid>> {
+        let mut rows = client.select(
+            "SELECT c.oid
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.oid = pg_catalog.to_regclass($1)::oid
+               AND n.nspname NOT IN ('lamina', 'pg_catalog', 'information_schema')
+               AND n.nspname NOT LIKE 'pg_toast%'",
+            None,
+            &[sn.into()],
+        )?;
+        Ok(rows
+            .next()
+            .and_then(|r| r.get::<pg_sys::Oid>(1).ok().flatten()))
+    })
+    .ok()
+    .flatten()
+}
+
 /// Cleanup trigger on `DELETE FROM lamina.tables`: drops source triggers, drops delta table,
 /// and schedules the table's Format v2 directory for removal on commit.
 pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()> {
@@ -405,23 +552,25 @@ pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()
         .get_by_name::<pg_sys::Oid>("source_relid")
         .ok()
         .flatten();
+    let source_name = old_tuple
+        .get_by_name::<String>("source_name")
+        .ok()
+        .flatten();
     let delta_table = old_tuple
         .get_by_name::<String>("delta_table")
         .ok()
         .flatten();
 
-    if let Some(relid) = source_relid {
-        if relid != pg_sys::InvalidOid {
-            if unsafe {
-                pg_sys::ConditionalLockRelationOid(
-                    relid,
-                    pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
-                )
-            } {
-                let _ = detach_source_triggers(relid, table_id);
-            } else {
-                native_store::schedule_detach_on_commit(relid.to_u32(), table_id);
-            }
+    if let Some(relid) = resolve_detach_target_relid(source_relid, source_name.as_deref()) {
+        if unsafe {
+            pg_sys::ConditionalLockRelationOid(
+                relid,
+                pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
+            )
+        } {
+            let _ = detach_source_triggers(relid, table_id);
+        } else {
+            native_store::schedule_detach_on_commit(relid.to_u32(), table_id);
         }
     }
     if let Some(dt) = delta_table {
@@ -448,35 +597,38 @@ pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()
 /// for removal on commit.
 pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
     let rows_to_clean = Spi::connect(
-        |client| -> Result<Vec<(i64, Option<pg_sys::Oid>, Option<String>)>> {
+        |client| -> Result<Vec<(i64, Option<pg_sys::Oid>, Option<String>, Option<String>)>> {
             let rows = client.select(
-                "SELECT id, source_relid, delta_table FROM lamina.tables",
+                "SELECT id, source_relid, source_name, delta_table FROM lamina.tables",
                 None,
                 &[],
             )?;
             let mut out = Vec::new();
             for r in rows {
                 if let Some(id) = r.get::<i64>(1)? {
-                    out.push((id, r.get::<pg_sys::Oid>(2)?, r.get::<String>(3)?));
+                    out.push((
+                        id,
+                        r.get::<pg_sys::Oid>(2)?,
+                        r.get::<String>(3)?,
+                        r.get::<String>(4)?,
+                    ));
                 }
             }
             Ok(out)
         },
     )?;
 
-    for (table_id, source_relid, delta_table) in rows_to_clean {
-        if let Some(relid) = source_relid {
-            if relid != pg_sys::InvalidOid {
-                if unsafe {
-                    pg_sys::ConditionalLockRelationOid(
-                        relid,
-                        pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
-                    )
-                } {
-                    let _ = detach_source_triggers(relid, table_id);
-                } else {
-                    native_store::schedule_detach_on_commit(relid.to_u32(), table_id);
-                }
+    for (table_id, source_relid, source_name, delta_table) in rows_to_clean {
+        if let Some(relid) = resolve_detach_target_relid(source_relid, source_name.as_deref()) {
+            if unsafe {
+                pg_sys::ConditionalLockRelationOid(
+                    relid,
+                    pg_sys::AccessExclusiveLock as pg_sys::LOCKMODE,
+                )
+            } {
+                let _ = detach_source_triggers(relid, table_id);
+            } else {
+                native_store::schedule_detach_on_commit(relid.to_u32(), table_id);
             }
         }
         if let Some(dt) = delta_table {
@@ -494,8 +646,10 @@ pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
 }
 
 struct TableSyncMeta {
+    table_name: String,
     source_name: String,
     source_relid: Option<pg_sys::Oid>,
+    source_relfilenode: Option<pg_sys::Oid>,
     delta_table: Option<String>,
     sort_keys: Vec<String>,
     columns: Vec<SourceColumn>,
@@ -504,15 +658,29 @@ struct TableSyncMeta {
 }
 
 fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
+    let has_relfilenode = schema::has_source_relfilenode_column();
     Spi::connect_mut(|client| -> Result<Option<TableSyncMeta>> {
-        let mut rows = client.update(
-            "SELECT t.source_name, t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
-                    (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id)
-             FROM lamina.tables t
-             WHERE t.id = $1 AND t.format_version = 2",
-            None,
-            &[table_id.into()],
-        )?;
+        let mut rows = if has_relfilenode {
+            client.update(
+                "SELECT t.source_name, t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
+                        (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id),
+                        t.source_relfilenode, t.name
+                 FROM lamina.tables t
+                 WHERE t.id = $1 AND t.format_version = 2",
+                None,
+                &[table_id.into()],
+            )?
+        } else {
+            client.update(
+                "SELECT t.source_name, t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
+                        (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id),
+                        NULL::oid, t.name
+                 FROM lamina.tables t
+                 WHERE t.id = $1 AND t.format_version = 2",
+                None,
+                &[table_id.into()],
+            )?
+        };
         let Some(row) = rows.next() else {
             return Ok(None);
         };
@@ -525,11 +693,15 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
             .ok_or("missing source_schema on lamina v2 table")?;
         let row_count = row.get::<i64>(6)?.unwrap_or(0);
         let part_count = row.get::<i64>(7)?.unwrap_or(0);
+        let source_relfilenode = row.get::<pg_sys::Oid>(8)?;
+        let table_name = row.get::<String>(9)?.unwrap_or_default();
         let val: serde_json::Value = serde_json::from_str(&schema_str)?;
         let columns = schema::source_schema_from_json(&val)?;
         Ok(Some(TableSyncMeta {
+            table_name,
             source_name,
             source_relid,
+            source_relfilenode,
             delta_table,
             sort_keys,
             columns,
@@ -578,9 +750,38 @@ pub(crate) fn handle_source_relation_drop(relid: pg_sys::Oid) -> Result<()> {
     }
     let _sec_guard = unsafe { SecCtxGuard::enter_superuser() };
     let _snap_guard = convert::TransactionSnapshotGuard::ensure_active();
+    // During OAT_DROP, dependent triggers on `relid` may already be deleted,
+    // while `pg_class`/`pg_namespace` for `relid` is still present. Verify the
+    // dropping relation is non-reserved and matches `source_name` before
+    // detaching or dropping `lamina._delta_<id>` (prevents post-pg_restore
+    // source_relid collisions from detaching an unrelated table).
+    let rel_identity = Spi::connect_mut(|client| -> Result<Option<(String, String)>> {
+        let mut rows = client.update(
+            "SELECT n.nspname::text, pg_catalog.format('%I.%I', n.nspname, c.relname)
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.oid = $1",
+            None,
+            &[relid.into()],
+        )?;
+        match rows.next() {
+            Some(r) => match (r.get::<String>(1)?, r.get::<String>(2)?) {
+                (Some(nsp), Some(qname)) => Ok(Some((nsp, qname))),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
+    })?;
+    let Some((nspname, live_qname)) = rel_identity else {
+        return Ok(());
+    };
+    if schema::is_reserved_source_schema(&nspname) {
+        return Ok(());
+    }
+
     let targets = Spi::connect_mut(|client| -> Result<Vec<(i64, Option<String>)>> {
         let rows = client.update(
-            "SELECT id, delta_table
+            "SELECT id, source_name, delta_table
              FROM lamina.tables
              WHERE source_relid = $1
              ORDER BY id
@@ -591,7 +792,18 @@ pub(crate) fn handle_source_relation_drop(relid: pg_sys::Oid) -> Result<()> {
         let mut out = Vec::new();
         for r in rows {
             if let Some(id) = r.get::<i64>(1)? {
-                out.push((id, r.get::<String>(2)?));
+                let source_name = r.get::<String>(2)?.unwrap_or_default();
+                if !source_identity_matches(&live_qname, &source_name) {
+                    pgrx::warning!(
+                        "pg_lamina: skipping detach on DROP TABLE {} (OID {}) because lamina.tables row id={} expects source_name='{}'",
+                        live_qname,
+                        relid.to_u32(),
+                        id,
+                        source_name
+                    );
+                    continue;
+                }
+                out.push((id, r.get::<String>(3)?));
             }
         }
         Ok(out)
@@ -613,16 +825,29 @@ pub(crate) fn handle_source_relation_drop(relid: pg_sys::Oid) -> Result<()> {
             .unwrap_or(false))
     })?;
 
+    let has_relfilenode = schema::has_source_relfilenode_column();
     for (table_id, delta_table) in targets {
         Spi::connect_mut(|client| -> Result<()> {
-            client.update(
-                "UPDATE lamina.tables
-                 SET source_relid = NULL,
-                     delta_table = NULL
-                 WHERE id = $1",
-                None,
-                &[table_id.into()],
-            )?;
+            if has_relfilenode {
+                client.update(
+                    "UPDATE lamina.tables
+                     SET source_relid = NULL,
+                         source_relfilenode = NULL,
+                         delta_table = NULL
+                     WHERE id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+            } else {
+                client.update(
+                    "UPDATE lamina.tables
+                     SET source_relid = NULL,
+                         delta_table = NULL
+                     WHERE id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+            }
             if has_sync_state {
                 client.update(
                     "UPDATE lamina.sync_state
@@ -641,6 +866,269 @@ pub(crate) fn handle_source_relation_drop(relid: pg_sys::Oid) -> Result<()> {
             let qdelta = qualified_delta_table(&dt);
             Spi::run(&format!("DROP TABLE IF EXISTS {qdelta}"))?;
         }
+    }
+    Ok(())
+}
+
+fn lamina_catalog_ready() -> bool {
+    unsafe {
+        if !pg_sys::IsTransactionState() || pg_sys::MyDatabaseId == pg_sys::InvalidOid {
+            return false;
+        }
+        let lamina_nsp = pg_sys::get_namespace_oid(c"lamina".as_ptr(), true);
+        lamina_nsp != pg_sys::InvalidOid
+            && pg_sys::get_relname_relid(c"tables".as_ptr(), lamina_nsp) != pg_sys::InvalidOid
+            && pg_sys::get_relname_relid(c"sync_state".as_ptr(), lamina_nsp) != pg_sys::InvalidOid
+    }
+}
+
+/// `ON table_rewrite` event trigger handler: detects heap rewrites (such as
+/// `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING ...`) on linked source heap tables,
+/// marks `lamina.sync_state.needs_rebuild = true` + `dirty_since`, and schedules a dirty-DB
+/// marker on commit. Preserves canonical lock order (`source -> lamina.tables -> lamina.sync_state`).
+pub(crate) fn handle_table_rewrite_event() -> Result<()> {
+    if !lamina_catalog_ready() {
+        return Ok(());
+    }
+    let _sec_guard = unsafe { SecCtxGuard::enter_superuser() };
+    let _snap_guard = convert::TransactionSnapshotGuard::ensure_active();
+
+    let rewrite_oid = Spi::connect_mut(|client| -> Result<Option<pg_sys::Oid>> {
+        let mut rows = client.update(
+            "SELECT pg_catalog.pg_event_trigger_table_rewrite_oid()",
+            None,
+            &[],
+        )?;
+        Ok(rows
+            .next()
+            .and_then(|r| r.get::<pg_sys::Oid>(1).ok().flatten()))
+    })?;
+    let Some(relid) = rewrite_oid.filter(|&oid| oid != pg_sys::InvalidOid) else {
+        return Ok(());
+    };
+    let Some((nspname, live_qname, _live_relfilenode, _live_cols_res)) =
+        schema::inspect_open_source_identity(relid)?
+    else {
+        return Ok(());
+    };
+    if schema::is_reserved_source_schema(&nspname) {
+        return Ok(());
+    }
+
+    let marked = Spi::connect_mut(|client| -> Result<bool> {
+        let rows = client.update(
+            "SELECT t.id, t.source_name
+             FROM lamina.tables t
+             WHERE t.source_relid = $1
+               AND t.format_version = 2
+               AND EXISTS (
+                   SELECT 1
+                   FROM pg_catalog.pg_trigger tg
+                   WHERE NOT tg.tgisinternal
+                     AND tg.tgrelid = $1
+                     AND tg.tgname IN (
+                         '_lamina_insert_' || t.id::text,
+                         '_lamina_mutate_' || t.id::text
+                     )
+               )
+             ORDER BY t.id
+             FOR UPDATE OF t",
+            None,
+            &[relid.into()],
+        )?;
+        let mut table_ids = Vec::new();
+        for r in rows {
+            if let Some(id) = r.get::<i64>(1)? {
+                let source_name = r.get::<String>(2)?.unwrap_or_default();
+                if source_identity_matches(&live_qname, &source_name) {
+                    table_ids.push(id);
+                }
+            }
+        }
+        if table_ids.is_empty() {
+            return Ok(false);
+        }
+        for tid in table_ids {
+            client.update(
+                "UPDATE lamina.sync_state
+                 SET needs_rebuild = true,
+                     dirty_since = COALESCE(dirty_since, now())
+                 WHERE table_id = $1",
+                None,
+                &[tid.into()],
+            )?;
+        }
+        Ok(true)
+    })?;
+
+    if marked {
+        native_store::schedule_mark_db_dirty_on_commit(native_store::current_db_oid());
+    }
+    Ok(())
+}
+
+/// `ON ddl_command_end WHEN TAG IN ('ALTER TABLE')` event trigger handler:
+/// detects non-rewriting `ALTER TABLE` changes (`ADD/DROP/RENAME COLUMN`, `RENAME TO`,
+/// `SET SCHEMA`, binary-coercible `ALTER COLUMN TYPE`) on linked source heap tables,
+/// syncs `lamina.tables.source_name`, and marks `lamina.sync_state.needs_rebuild = true`
+/// when schema or `relfilenode` changed.
+pub(crate) fn handle_ddl_command_end_event() -> Result<()> {
+    if !lamina_catalog_ready() {
+        return Ok(());
+    }
+    let _sec_guard = unsafe { SecCtxGuard::enter_superuser() };
+    let _snap_guard = convert::TransactionSnapshotGuard::ensure_active();
+
+    let relids = Spi::connect_mut(|client| -> Result<Vec<pg_sys::Oid>> {
+        let rows = client.update(
+            "SELECT DISTINCT objid
+             FROM pg_catalog.pg_event_trigger_ddl_commands()
+             WHERE classid = 'pg_catalog.pg_class'::regclass
+               AND object_type IN ('table', 'table column')
+               AND objid IS NOT NULL
+             ORDER BY objid",
+            None,
+            &[],
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(oid) = r.get::<pg_sys::Oid>(1)? {
+                if oid != pg_sys::InvalidOid {
+                    out.push(oid);
+                }
+            }
+        }
+        Ok(out)
+    })?;
+
+    if relids.is_empty() {
+        return Ok(());
+    }
+
+    let has_relfilenode = schema::has_source_relfilenode_column();
+    let mut any_dirty = false;
+    for relid in relids {
+        let linked = Spi::connect_mut(
+            |client| -> Result<Vec<(i64, String, Vec<SourceColumn>, Option<pg_sys::Oid>)>> {
+                let rows = if has_relfilenode {
+                    client.update(
+                        "SELECT t.id, t.source_name, t.source_schema::text, t.source_relfilenode
+                         FROM lamina.tables t
+                         WHERE t.source_relid = $1
+                           AND t.format_version = 2
+                           AND EXISTS (
+                               SELECT 1
+                               FROM pg_catalog.pg_trigger tg
+                               WHERE NOT tg.tgisinternal
+                                 AND tg.tgrelid = $1
+                                 AND tg.tgname IN (
+                                     '_lamina_insert_' || t.id::text,
+                                     '_lamina_mutate_' || t.id::text
+                                 )
+                           )
+                         ORDER BY t.id
+                         FOR UPDATE OF t",
+                        None,
+                        &[relid.into()],
+                    )?
+                } else {
+                    client.update(
+                        "SELECT t.id, t.source_name, t.source_schema::text, NULL::oid
+                         FROM lamina.tables t
+                         WHERE t.source_relid = $1
+                           AND t.format_version = 2
+                           AND EXISTS (
+                               SELECT 1
+                               FROM pg_catalog.pg_trigger tg
+                               WHERE NOT tg.tgisinternal
+                                 AND tg.tgrelid = $1
+                                 AND tg.tgname IN (
+                                     '_lamina_insert_' || t.id::text,
+                                     '_lamina_mutate_' || t.id::text
+                                 )
+                           )
+                         ORDER BY t.id
+                         FOR UPDATE OF t",
+                        None,
+                        &[relid.into()],
+                    )?
+                };
+                let mut out = Vec::new();
+                for r in rows {
+                    let Some(id) = r.get::<i64>(1)? else {
+                        continue;
+                    };
+                    let source_name = r.get::<String>(2)?.unwrap_or_default();
+                    let schema_str = r.get::<String>(3)?;
+                    let cols = match schema_str {
+                        Some(s) => {
+                            let val: serde_json::Value = serde_json::from_str(&s)?;
+                            schema::source_schema_from_json(&val)?
+                        }
+                        None => Vec::new(),
+                    };
+                    let filenode = r.get::<pg_sys::Oid>(4)?;
+                    out.push((id, source_name, cols, filenode));
+                }
+                Ok(out)
+            },
+        )?;
+
+        if linked.is_empty() {
+            continue;
+        }
+
+        let Some((nspname, live_qname, live_relfilenode, live_cols_res)) =
+            schema::inspect_open_source_identity(relid)?
+        else {
+            continue;
+        };
+        if schema::is_reserved_source_schema(&nspname) {
+            continue;
+        }
+
+        for (tid, old_source_name, stored_cols, stored_fn) in linked {
+            if live_qname != old_source_name {
+                Spi::connect_mut(|client| -> Result<()> {
+                    client.update(
+                        "UPDATE lamina.tables SET source_name = $1 WHERE id = $2",
+                        None,
+                        &[live_qname.as_str().into(), tid.into()],
+                    )?;
+                    Ok(())
+                })?;
+            }
+
+            let schema_changed = match &live_cols_res {
+                Ok(live_cols) => {
+                    live_cols.is_empty() || !schema::heap_schema_matches(&stored_cols, live_cols)
+                }
+                // Unsupported newly added column type: mark dirty so reconcile surfaces the error.
+                Err(_) => true,
+            };
+            let relfilenode_changed = stored_fn.is_some_and(|fn_oid| {
+                live_relfilenode != pg_sys::InvalidOid && fn_oid != live_relfilenode
+            });
+
+            if schema_changed || relfilenode_changed {
+                Spi::connect_mut(|client| -> Result<()> {
+                    client.update(
+                        "UPDATE lamina.sync_state
+                         SET needs_rebuild = true,
+                             dirty_since = COALESCE(dirty_since, now())
+                         WHERE table_id = $1",
+                        None,
+                        &[tid.into()],
+                    )?;
+                    Ok(())
+                })?;
+                any_dirty = true;
+            }
+        }
+    }
+
+    if any_dirty {
+        native_store::schedule_mark_db_dirty_on_commit(native_store::current_db_oid());
     }
     Ok(())
 }
@@ -1051,13 +1539,22 @@ fn compact_parts_and_delta(
         .filter_map(|k| arrow_schema.index_of(k).ok())
         .collect();
 
-    let old_parts: Vec<(String, bool)> =
-        Spi::connect_mut(|client| -> Result<Vec<(String, bool)>> {
-            let rows = client.update(
-            "SELECT rel_path, is_appended FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
-            None,
-            &[table_id.into()],
-        )?;
+    let has_is_appended = schema::has_is_appended_column();
+    let old_parts: Vec<(String, bool)> = Spi::connect_mut(
+        |client| -> Result<Vec<(String, bool)>> {
+            let rows = if has_is_appended {
+                client.update(
+                    "SELECT rel_path, is_appended FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+                    None,
+                    &[table_id.into()],
+                )?
+            } else {
+                client.update(
+                    "SELECT rel_path, false FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+                    None,
+                    &[table_id.into()],
+                )?
+            };
             let mut out = Vec::new();
             for r in rows {
                 if let Some(p) = r.get::<String>(1)? {
@@ -1066,7 +1563,8 @@ fn compact_parts_and_delta(
                 }
             }
             Ok(out)
-        })?;
+        },
+    )?;
     let old_rel_paths: Vec<String> = old_parts.iter().map(|(p, _)| p.clone()).collect();
 
     let mut part_sources: Vec<(Arc<PartReader>, Vec<usize>)> = Vec::with_capacity(old_parts.len());
@@ -1295,6 +1793,216 @@ fn compact_parts_and_delta(
     Ok(ReconcileOutcome::Rebuilt { total: new_total })
 }
 
+/// Migrate committed `is_appended` parts onto `effective_columns` during a `schema_changed`
+/// rebuild. Pre-validates all column mappings, defaults, casts, and `NOT NULL` constraints
+/// before writing any parts, writes new `_g<gen>` parts via `write_flat_columns_as_part`, and
+/// cleans up any newly written directories on `Err` (safe for `BackgroundWorker::transaction`).
+#[allow(clippy::type_complexity)]
+fn migrate_appended_parts(
+    table_id: i64,
+    relid: pg_sys::Oid,
+    old_cols: &[SourceColumn],
+    effective_columns: &[SourceColumn],
+    sort_key_ordinals: &[usize],
+    start_part_id: i64,
+    appended_parts: &[(i64, String, i64)],
+) -> Result<(i64, Vec<WrittenPartRecord>, i64, Vec<PathBuf>)> {
+    let plan = SchemaMigrationPlan::build(relid, old_cols, effective_columns)?;
+    let codec = crate::configured_storage_compression();
+    let col_types: Vec<ColType> = effective_columns
+        .iter()
+        .map(|c| {
+            let dt = schema::field_type(c.type_oid)?;
+            ColType::from_arrow(&dt).map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut cur_part_id = start_part_id;
+    let mut total_appended_rows: i64 = 0;
+    let mut new_appended_parts: Vec<WrittenPartRecord> = Vec::new();
+    let mut written_dirs: Vec<PathBuf> = Vec::new();
+
+    let res = (|| -> Result<()> {
+        for (_old_pid, rel_path, _rc) in appended_parts {
+            let dir = native_store::resolve_part_dir(rel_path)?;
+            let reader = PartReader::open(&dir)?;
+            if reader.meta().row_count == 0 {
+                continue;
+            }
+
+            let mut proj_indices: Vec<usize> = Vec::new();
+            let mut existing_to_proj: Vec<Option<usize>> =
+                Vec::with_capacity(plan.migrations.len());
+            for item in &plan.migrations {
+                match item {
+                    ColumnMigration::Existing { old_col, .. } => {
+                        let old_dt = schema::field_type(old_col.type_oid)?;
+                        let expected_ct = ColType::from_arrow(&old_dt)?;
+                        let part_col_idx = reader
+                            .meta()
+                            .columns
+                            .iter()
+                            .position(|pc| pc.name == old_col.name)
+                            .ok_or_else(|| {
+                                format!(
+                                    "appended part {} missing column '{}' during schema migration",
+                                    dir.display(),
+                                    old_col.name
+                                )
+                            })?;
+                        if reader.meta().columns[part_col_idx].col_type != expected_ct {
+                            return Err(format!(
+                                "appended part {} column '{}' type mismatch during schema migration",
+                                dir.display(),
+                                old_col.name
+                            )
+                            .into());
+                        }
+                        let batch_idx = proj_indices.len();
+                        proj_indices.push(part_col_idx);
+                        existing_to_proj.push(Some(batch_idx));
+                    }
+                    ColumnMigration::Added { .. } => {
+                        existing_to_proj.push(None);
+                    }
+                }
+            }
+
+            let part_already_sorted = !sort_key_ordinals.is_empty()
+                && reader.meta().sort_keys.len() == sort_key_ordinals.len()
+                && sort_key_ordinals
+                    .iter()
+                    .enumerate()
+                    .all(|(sk_pos, &new_ord)| {
+                        let Some(batch_idx) = existing_to_proj[new_ord] else {
+                            return false;
+                        };
+                        match &plan.migrations[new_ord] {
+                            ColumnMigration::Existing {
+                                old_col, new_col, ..
+                            } => {
+                                proj_indices[batch_idx] == reader.meta().sort_keys[sk_pos]
+                                    && old_col.type_oid == new_col.type_oid
+                                    && (old_col.type_oid != 1042
+                                        || old_col.atttypmod == new_col.atttypmod)
+                            }
+                            ColumnMigration::Added { .. } => false,
+                        }
+                    });
+
+            let new_flat = || -> Vec<FlatColumn> {
+                col_types
+                    .iter()
+                    .map(|&ct| FlatColumn::new(ct, convert::BATCH_ROWS as usize))
+                    .collect()
+            };
+            let mut flat_cols = new_flat();
+            let mut part_rows: usize = 0;
+
+            let granule_count = reader.meta().granule_count as usize;
+            for g in 0..granule_count {
+                let batch = reader
+                    .read_granules_batch(&proj_indices, &[g])
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                for (new_c, item) in plan.migrations.iter().enumerate() {
+                    match item {
+                        ColumnMigration::Existing {
+                            old_col,
+                            new_col,
+                            nullable,
+                        } => {
+                            let src_arr = batch.column(existing_to_proj[new_c].unwrap());
+                            let converted =
+                                schema::convert_column_array(src_arr, old_col, new_col)?;
+                            if !*nullable && converted.null_count() > 0 {
+                                return Err(format!(
+                                    "cannot migrate appended parts: column '{}' is NOT NULL on source table but appended rows contain NULL values",
+                                    new_col.name
+                                )
+                                .into());
+                            }
+                            flat_cols[new_c].push_array(&converted)?;
+                        }
+                        ColumnMigration::Added {
+                            new_col,
+                            default,
+                            nullable,
+                        } => {
+                            if !*nullable && matches!(default, ScalarDefault::Null) {
+                                return Err(format!(
+                                    "cannot migrate appended parts: column '{}' is NOT NULL on source table but has NULL default",
+                                    new_col.name
+                                )
+                                .into());
+                            }
+                            flat_cols[new_c].push_repeated_default(default, n)?;
+                        }
+                    }
+                }
+                part_rows += n;
+                total_appended_rows += n as i64;
+
+                if part_rows >= TARGET_PART_ROWS {
+                    let rec = ingest_v2::write_flat_columns_as_part(
+                        table_id,
+                        cur_part_id,
+                        effective_columns,
+                        &col_types,
+                        sort_key_ordinals,
+                        &flat_cols,
+                        part_rows,
+                        part_already_sorted,
+                        codec,
+                    )?;
+                    if let Ok(d) = native_store::resolve_part_dir(&rec.rel_path) {
+                        written_dirs.push(d);
+                    }
+                    new_appended_parts.push(rec);
+                    cur_part_id += 1;
+                    part_rows = 0;
+                    flat_cols = new_flat();
+                }
+            }
+
+            if part_rows > 0 {
+                let rec = ingest_v2::write_flat_columns_as_part(
+                    table_id,
+                    cur_part_id,
+                    effective_columns,
+                    &col_types,
+                    sort_key_ordinals,
+                    &flat_cols,
+                    part_rows,
+                    part_already_sorted,
+                    codec,
+                )?;
+                if let Ok(d) = native_store::resolve_part_dir(&rec.rel_path) {
+                    written_dirs.push(d);
+                }
+                new_appended_parts.push(rec);
+                cur_part_id += 1;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        native_store::cleanup_uncommitted_dirs_now(&written_dirs);
+        return Err(e);
+    }
+
+    Ok((
+        total_appended_rows,
+        new_appended_parts,
+        cur_part_id,
+        written_dirs,
+    ))
+}
+
 /// Reconcile or compact a single Format v2 table by `table_id`.
 /// - Acquires `ConditionalLockRelationOid(source_relid, AccessShareLock)` BEFORE locking
 ///   `lamina.tables FOR UPDATE SKIP LOCKED` so `reconcile_table_by_id` never holds the
@@ -1322,6 +2030,7 @@ pub(crate) fn reconcile_table_by_id(
     mode: ReconcileMode,
     wait_policy: LockWaitPolicy,
 ) -> Result<ReconcileOutcome> {
+    crate::convert::require_read_committed()?;
     let lockmode = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
     let mut lock_wait_iters: u32 = 0;
     let mut locked_source_relid: Option<pg_sys::Oid> = None;
@@ -1330,29 +2039,42 @@ pub(crate) fn reconcile_table_by_id(
     loop {
         // Use `update()` (`read_only = false`) so PostgreSQL refreshes the active snapshot
         // in READ COMMITTED mode and observes concurrent `OAT_DROP` / `DELETE` commits.
-        let peek = Spi::connect_mut(|client| -> Result<Option<(Option<pg_sys::Oid>, String)>> {
-            let mut rows = client.update(
-                "SELECT source_relid, source_name
-                 FROM lamina.tables
-                 WHERE id = $1 AND format_version = 2",
-                None,
-                &[table_id.into()],
-            )?;
-            let Some(row) = rows.next() else {
-                return Ok(None);
-            };
-            Ok(Some((
-                row.get::<pg_sys::Oid>(1)?,
-                row.get::<String>(2)?.unwrap_or_default(),
-            )))
-        })?;
+        let peek = Spi::connect_mut(
+            |client| -> Result<Option<(Option<pg_sys::Oid>, String, String, i32)>> {
+                let mut rows = client.update(
+                    "SELECT source_relid, source_name, name, format_version
+                     FROM lamina.tables
+                     WHERE id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+                let Some(row) = rows.next() else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    row.get::<pg_sys::Oid>(1)?,
+                    row.get::<String>(2)?.unwrap_or_default(),
+                    row.get::<String>(3)?.unwrap_or_default(),
+                    row.get::<i32>(4)?.unwrap_or(0),
+                )))
+            },
+        )?;
 
-        let Some((peek_relid, peek_source_name)) = peek else {
+        let Some((peek_relid, peek_source_name, peek_name, peek_fv)) = peek else {
             break;
         };
+        if peek_fv != 2 {
+            if peek_fv == 1 {
+                return Err(format_v1_table_error(&peek_name).into());
+            }
+            break;
+        }
 
         let peek_is_parquet = peek_source_name.starts_with("parquet:");
         if mode == ReconcileMode::Reconcile && peek_is_parquet {
+            if let Some(missing_dir) = find_missing_part_for_table(table_id)? {
+                return Err(format_missing_parquet_part_error(&peek_name, &missing_dir).into());
+            }
             return Err(
                 "Parquet-ingested table has no linked heap source table to reconcile".into(),
             );
@@ -1526,6 +2248,14 @@ pub(crate) fn reconcile_table_by_id(
                 pg_sys::UnlockRelationOid(relid, lockmode);
             }
         }
+        if let Some(missing_dir) = find_missing_part_for_table(table_id)? {
+            let tname = Spi::get_one_with_args::<String>(
+                "SELECT name FROM lamina.tables WHERE id = $1",
+                &[table_id.into()],
+            )?
+            .unwrap_or_else(|| table_id.to_string());
+            return Err(format_missing_parquet_part_error(&tname, &missing_dir).into());
+        }
         return Err("Parquet-ingested table has no linked heap source table to reconcile".into());
     }
 
@@ -1653,26 +2383,155 @@ pub(crate) fn reconcile_table_by_id(
     };
     let is_parquet = is_parquet || meta.source_name.starts_with("parquet:");
 
-    let (qualified_source, live_columns) = if is_parquet {
-        (None, None)
-    } else {
-        let inspected = match meta.source_relid {
-            Some(relid) => match schema::inspect_open_source(relid)? {
-                Some((qualified, cols)) => (Some(qualified), Some(cols)),
-                None => (None, None),
-            },
-            None => (None, None),
+    let has_is_appended_col = schema::has_is_appended_column();
+    let committed_part_entries = Spi::connect_mut(|client| -> Result<Vec<(String, bool)>> {
+        let rows = if has_is_appended_col {
+            client.update(
+                "SELECT rel_path, is_appended FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+                None,
+                &[table_id.into()],
+            )?
+        } else {
+            client.update(
+                "SELECT rel_path, false FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+                None,
+                &[table_id.into()],
+            )?
         };
-        if meta.source_relid.is_none() || inspected.0.is_none() {
-            return Err("linked source heap table was dropped or is missing".into());
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(p) = r.get::<String>(1)? {
+                let is_app = r.get::<bool>(2)?.unwrap_or(false);
+                out.push((p, is_app));
+            }
         }
-        inspected
+        Ok(out)
+    })?;
+
+    let mut missing_appended: Option<PathBuf> = None;
+    let mut missing_non_appended: Option<PathBuf> = None;
+    for (rel, is_app) in &committed_part_entries {
+        let missing_dir = match native_store::resolve_part_dir(rel) {
+            Ok(dir) => {
+                if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                    Some(dir)
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                let diag_dir = native_store::part_dir_for_diagnostic(rel)
+                    .ok_or_else(|| -> Box<dyn std::error::Error> { err.into() })?;
+                Some(diag_dir)
+            }
+        };
+        if let Some(dir) = missing_dir {
+            if !is_parquet && *is_app {
+                if missing_appended.is_none() {
+                    missing_appended = Some(dir);
+                }
+            } else if missing_non_appended.is_none() {
+                missing_non_appended = Some(dir);
+            }
+        }
+    }
+
+    if let Some(missing_dir) = missing_appended {
+        return Err(format!(
+            "missing appended Format v2 part data for table '{}' at '{}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump, and appended (is_appended) parts cannot be reconstructed from the linked heap table. Restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert/re-ingest",
+            meta.table_name,
+            missing_dir.display()
+        )
+        .into());
+    }
+
+    if is_parquet {
+        if let Some(missing_dir) = missing_non_appended {
+            return Err(format_missing_parquet_part_error(&meta.table_name, &missing_dir).into());
+        }
+    }
+
+    let (qualified_source, live_relfilenode, live_columns) = if is_parquet {
+        (None, None, None)
+    } else {
+        match meta.source_relid {
+            None => {
+                if let Some(missing_dir) = missing_non_appended {
+                    return Err(format!(
+                        "linked source heap table was dropped or is missing (missing Format v2 part data at '{}/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert or re-ingest)",
+                        missing_dir.display()
+                    )
+                    .into());
+                }
+                return Err("linked source heap table was dropped or is missing".into());
+            }
+            Some(relid) => match schema::inspect_open_source_identity(relid)? {
+                None => {
+                    if let Some(missing_dir) = missing_non_appended {
+                        return Err(format!(
+                            "linked source heap table was dropped or is missing (source table '{}' with source_relid={} not found; missing Format v2 part data at '{}/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert from '{}')",
+                            meta.source_name,
+                            relid.to_u32(),
+                            missing_dir.display(),
+                            meta.source_name
+                        )
+                        .into());
+                    }
+                    return Err(format!(
+                        "linked source heap table was dropped or is missing (source table '{}' with source_relid={} not found; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert from '{}')",
+                        meta.source_name,
+                        relid.to_u32(),
+                        meta.source_name
+                    )
+                    .into());
+                }
+                Some((nspname, qualified, relfilenode, cols_res)) => {
+                    if schema::is_reserved_source_schema(&nspname)
+                        || !source_identity_matches(&qualified, &meta.source_name)
+                    {
+                        if let Some(missing_dir) = missing_non_appended {
+                            return Err(format!(
+                                "linked source heap table '{}' (source_relid={}) is missing or resolves to '{}' instead of '{}' (missing Format v2 part data at '{}/part.meta'; common after pg_dump/pg_restore where OIDs are not preserved); delete the row from lamina.tables and re-convert from '{}'",
+                                meta.source_name,
+                                relid.to_u32(),
+                                qualified,
+                                meta.source_name,
+                                missing_dir.display(),
+                                meta.source_name
+                            )
+                            .into());
+                        }
+                        return Err(format!(
+                            "linked source heap table '{}' (source_relid={}) is missing or resolves to '{}' instead of '{}' (common after pg_dump/pg_restore where OIDs are not preserved); delete the row from lamina.tables and re-convert from '{}'",
+                            meta.source_name,
+                            relid.to_u32(),
+                            qualified,
+                            meta.source_name,
+                            meta.source_name
+                        )
+                        .into());
+                    }
+                    let cols = cols_res?;
+                    (
+                        Some(qualified),
+                        (relfilenode != pg_sys::InvalidOid).then_some(relfilenode),
+                        Some(cols),
+                    )
+                }
+            },
+        }
     };
     let schema_changed = live_columns
         .as_ref()
         .is_some_and(|live| !schema::heap_schema_matches(&meta.columns, live));
+    let relfilenode_changed =
+        live_relfilenode.is_some_and(|lfn| meta.source_relfilenode.is_some_and(|sfn| sfn != lfn));
 
-    let should_rebuild = !is_parquet && (needs_rebuild || schema_changed);
+    let should_rebuild = !is_parquet
+        && (needs_rebuild
+            || schema_changed
+            || relfilenode_changed
+            || missing_non_appended.is_some());
     let should_compact = !should_rebuild
         && (mode == ReconcileMode::Compact
             || (pending_inserts > 0 && meta.part_count >= COMPACT_PART_THRESHOLD));
@@ -1684,161 +2543,303 @@ pub(crate) fn reconcile_table_by_id(
     if should_rebuild {
         let qualified_source =
             qualified_source.ok_or("linked source heap table was dropped or is missing")?;
+        let source_relid = meta
+            .source_relid
+            .ok_or("linked source heap table was dropped or is missing")?;
         let effective_columns = live_columns.unwrap_or_else(|| meta.columns.clone());
         if effective_columns.is_empty() {
             return Err("zero-column tables are unsupported".into());
         }
-        let effective_sort_keys: Vec<String> = meta
-            .sort_keys
-            .iter()
-            .filter(|k| effective_columns.iter().any(|c| c.name == **k))
-            .cloned()
-            .collect();
+        let effective_sort_keys =
+            schema::map_sort_keys_for_migration(&meta.sort_keys, &meta.columns, &effective_columns);
         let arrow_schema = schema::source_arrow_schema(&effective_columns)?;
         let sort_key_ordinals: Vec<usize> = effective_sort_keys
             .iter()
             .filter_map(|k| arrow_schema.index_of(k).ok())
             .collect();
 
-        // Collect existing part paths before swapping them out. When the schema has not changed,
-        // preserve `is_appended` parts added via `lamina.append_table` so DML rebuilds from the
-        // linked heap source never silently discard appended rows.
-        let (old_rel_paths, appended_rows): (Vec<String>, i64) =
-            Spi::connect_mut(|client| -> Result<(Vec<String>, i64)> {
-                let rows = client.update(
-                    "SELECT rel_path, is_appended, row_count FROM lamina.parts WHERE table_id = $1",
-                    None,
-                    &[table_id.into()],
-                )?;
-                let mut out = Vec::new();
-                let mut app_rows = 0i64;
-                for r in rows {
-                    let p = r.get::<String>(1)?;
-                    let is_app = r.get::<bool>(2)?.unwrap_or(false);
-                    let rc = r.get::<i64>(3)?.unwrap_or(0);
-                    if !schema_changed && is_app {
-                        app_rows += rc;
-                    } else if let Some(p) = p {
-                        out.push(p);
+        // Collect existing part paths before swapping them out.
+        // - When `!schema_changed`, preserve `is_appended` parts untouched on disk and in `lamina.parts`.
+        // - When `schema_changed && !appended_parts.is_empty()`, migrate `is_appended` parts to
+        //   `effective_columns` as new `_g<gen>` parts before retiring the old ones.
+        let has_is_appended = schema::has_is_appended_column();
+        let (all_old_rel_paths, non_appended_rel_paths, appended_parts, preserved_appended_rows) =
+            Spi::connect_mut(
+                |client| -> Result<(Vec<String>, Vec<String>, Vec<(i64, String, i64)>, i64)> {
+                    let rows = if has_is_appended {
+                        client.update(
+                            "SELECT part_id, rel_path, is_appended, row_count
+                             FROM lamina.parts
+                             WHERE table_id = $1
+                             ORDER BY part_id",
+                            None,
+                            &[table_id.into()],
+                        )?
+                    } else {
+                        client.update(
+                            "SELECT part_id, rel_path, false, row_count
+                             FROM lamina.parts
+                             WHERE table_id = $1
+                             ORDER BY part_id",
+                            None,
+                            &[table_id.into()],
+                        )?
+                    };
+                    let mut all_old = Vec::new();
+                    let mut non_app = Vec::new();
+                    let mut app = Vec::new();
+                    let mut app_rows = 0i64;
+                    for r in rows {
+                        let pid = r.get::<i64>(1)?.unwrap_or(0);
+                        let p = r.get::<String>(2)?;
+                        let is_app = r.get::<bool>(3)?.unwrap_or(false);
+                        let rc = r.get::<i64>(4)?.unwrap_or(0);
+                        if let Some(p) = p {
+                            all_old.push(p.clone());
+                            if is_app {
+                                app_rows += rc;
+                                app.push((pid, p, rc));
+                            } else {
+                                non_app.push(p);
+                            }
+                        }
                     }
-                }
-                Ok((out, app_rows))
-            })?;
+                    Ok((all_old, non_app, app, app_rows))
+                },
+            )?;
+
+        let migrate_appended = schema_changed && !appended_parts.is_empty();
+        let mut new_written_dirs: Vec<PathBuf> = Vec::new();
+
+        let (appended_rows, new_appended_parts, mid_next_part_id) = if migrate_appended {
+            let (rows, recs, next_pid, dirs) = migrate_appended_parts(
+                table_id,
+                source_relid,
+                &meta.columns,
+                &effective_columns,
+                &sort_key_ordinals,
+                next_part_id,
+                &appended_parts,
+            )?;
+            new_written_dirs.extend(dirs);
+            (rows, recs, next_pid)
+        } else {
+            (preserved_appended_rows, Vec::new(), next_part_id)
+        };
 
         let select_sql =
             convert::build_select_sql(&qualified_source, &effective_columns, &effective_sort_keys);
-        let (rebuilt_heap_rows, new_parts, new_next_part_id) = convert::stream_query_to_parts(
+        let (rebuilt_heap_rows, new_parts, new_next_part_id) = match convert::stream_query_to_parts(
             &select_sql,
             table_id,
-            next_part_id,
+            mid_next_part_id,
             &effective_columns,
             &arrow_schema,
             &sort_key_ordinals,
             !effective_sort_keys.is_empty(),
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                native_store::cleanup_uncommitted_dirs_now(&new_written_dirs);
+                return Err(e);
+            }
+        };
+        for p in &new_parts {
+            if let Ok(dir) = native_store::resolve_part_dir(&p.rel_path) {
+                new_written_dirs.push(dir);
+            }
+        }
         let new_total = rebuilt_heap_rows + appended_rows;
 
-        Spi::connect_mut(|client| -> Result<()> {
-            if schema_changed {
-                client.update(
-                    "DELETE FROM lamina.parts WHERE table_id = $1",
-                    None,
-                    &[table_id.into()],
-                )?;
-            } else {
-                client.update(
-                    "DELETE FROM lamina.parts WHERE table_id = $1 AND NOT is_appended",
-                    None,
-                    &[table_id.into()],
-                )?;
+        let catalog_res: Result<()> = (|| {
+            Spi::connect_mut(|client| -> Result<()> {
+                if schema_changed || !has_is_appended {
+                    client.update(
+                        "DELETE FROM lamina.parts WHERE table_id = $1",
+                        None,
+                        &[table_id.into()],
+                    )?;
+                } else {
+                    client.update(
+                        "DELETE FROM lamina.parts WHERE table_id = $1 AND NOT is_appended",
+                        None,
+                        &[table_id.into()],
+                    )?;
+                }
+                Ok(())
+            })?;
+            convert::insert_part_records_typed(table_id, &new_parts, false)?;
+            if migrate_appended {
+                convert::insert_part_records_typed(table_id, &new_appended_parts, true)?;
             }
-            Ok(())
-        })?;
-        convert::insert_part_records(table_id, &new_parts)?;
 
-        if schema_changed {
-            let new_delta_name = if let Some(ref old_delta) = meta.delta_table {
-                let qold = qualified_delta_table(old_delta);
-                Spi::run(&format!("DROP TABLE IF EXISTS {qold}"))?;
-                Some(create_delta_table(table_id, &effective_columns)?)
+            if schema_changed {
+                let new_delta_name = if let Some(ref old_delta) = meta.delta_table {
+                    let qold = qualified_delta_table(old_delta);
+                    Spi::run(&format!("DROP TABLE IF EXISTS {qold}"))?;
+                    Some(create_delta_table(table_id, &effective_columns)?)
+                } else {
+                    None
+                };
+                let schema_json = schema::source_schema_to_json(&effective_columns);
+                let sort_keys_opt: Option<Vec<String>> = if effective_sort_keys.is_empty() {
+                    None
+                } else {
+                    Some(effective_sort_keys)
+                };
+                let has_relfilenode = schema::has_source_relfilenode_column();
+                Spi::connect_mut(|client| -> Result<()> {
+                    if has_relfilenode {
+                        client.update(
+                            "UPDATE lamina.tables
+                             SET row_count = $1,
+                                 source_name = $2,
+                                 source_schema = $3::jsonb,
+                                 sort_keys = $4,
+                                 delta_table = $5,
+                                 source_relfilenode = COALESCE($6, source_relfilenode)
+                             WHERE id = $7",
+                            None,
+                            &[
+                                new_total.into(),
+                                qualified_source.as_str().into(),
+                                pgrx::JsonB(schema_json).into(),
+                                sort_keys_opt.into(),
+                                new_delta_name.as_deref().into(),
+                                live_relfilenode.into(),
+                                table_id.into(),
+                            ],
+                        )?;
+                    } else {
+                        client.update(
+                            "UPDATE lamina.tables
+                             SET row_count = $1,
+                                 source_name = $2,
+                                 source_schema = $3::jsonb,
+                                 sort_keys = $4,
+                                 delta_table = $5
+                             WHERE id = $6",
+                            None,
+                            &[
+                                new_total.into(),
+                                qualified_source.as_str().into(),
+                                pgrx::JsonB(schema_json).into(),
+                                sort_keys_opt.into(),
+                                new_delta_name.as_deref().into(),
+                                table_id.into(),
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })?;
             } else {
-                None
-            };
-            let schema_json = schema::source_schema_to_json(&effective_columns);
-            let sort_keys_opt: Option<Vec<String>> = if effective_sort_keys.is_empty() {
-                None
-            } else {
-                Some(effective_sort_keys)
-            };
+                if let Some(ref delta_name) = meta.delta_table {
+                    let qdelta = qualified_delta_table(delta_name);
+                    Spi::run(&format!("DELETE FROM {qdelta}"))?;
+                }
+                let has_relfilenode = schema::has_source_relfilenode_column();
+                if meta.columns != effective_columns {
+                    let schema_json = schema::source_schema_to_json(&effective_columns);
+                    Spi::connect_mut(|client| -> Result<()> {
+                        if has_relfilenode {
+                            client.update(
+                                "UPDATE lamina.tables
+                                 SET row_count = $1,
+                                     source_name = $2,
+                                     source_schema = $3::jsonb,
+                                     source_relfilenode = COALESCE($4, source_relfilenode)
+                                 WHERE id = $5",
+                                None,
+                                &[
+                                    new_total.into(),
+                                    qualified_source.as_str().into(),
+                                    pgrx::JsonB(schema_json).into(),
+                                    live_relfilenode.into(),
+                                    table_id.into(),
+                                ],
+                            )?;
+                        } else {
+                            client.update(
+                                "UPDATE lamina.tables
+                                 SET row_count = $1,
+                                     source_name = $2,
+                                     source_schema = $3::jsonb
+                                 WHERE id = $4",
+                                None,
+                                &[
+                                    new_total.into(),
+                                    qualified_source.as_str().into(),
+                                    pgrx::JsonB(schema_json).into(),
+                                    table_id.into(),
+                                ],
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    Spi::connect_mut(|client| -> Result<()> {
+                        if has_relfilenode {
+                            client.update(
+                                "UPDATE lamina.tables
+                                 SET row_count = $1,
+                                     source_name = $2,
+                                     source_relfilenode = COALESCE($3, source_relfilenode)
+                                 WHERE id = $4",
+                                None,
+                                &[
+                                    new_total.into(),
+                                    qualified_source.as_str().into(),
+                                    live_relfilenode.into(),
+                                    table_id.into(),
+                                ],
+                            )?;
+                        } else {
+                            client.update(
+                                "UPDATE lamina.tables
+                                 SET row_count = $1,
+                                     source_name = $2
+                                 WHERE id = $3",
+                                None,
+                                &[
+                                    new_total.into(),
+                                    qualified_source.as_str().into(),
+                                    table_id.into(),
+                                ],
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+
             Spi::connect_mut(|client| -> Result<()> {
                 client.update(
-                    "UPDATE lamina.tables
-                     SET row_count = $1,
-                         source_schema = $2::jsonb,
-                         sort_keys = $3,
-                         delta_table = $4
-                     WHERE id = $5",
+                    "UPDATE lamina.sync_state
+                     SET pending_inserts = 0,
+                         needs_rebuild = false,
+                         dirty_since = NULL,
+                         next_part_id = $1,
+                         last_reconciled_at = now(),
+                         last_error = NULL
+                     WHERE table_id = $2",
                     None,
-                    &[
-                        new_total.into(),
-                        pgrx::JsonB(schema_json).into(),
-                        sort_keys_opt.into(),
-                        new_delta_name.as_deref().into(),
-                        table_id.into(),
-                    ],
+                    &[new_next_part_id.into(), table_id.into()],
                 )?;
                 Ok(())
             })?;
-        } else {
-            if let Some(ref delta_name) = meta.delta_table {
-                let qdelta = qualified_delta_table(delta_name);
-                Spi::run(&format!("DELETE FROM {qdelta}"))?;
-            }
-            if meta.columns != effective_columns {
-                let schema_json = schema::source_schema_to_json(&effective_columns);
-                Spi::connect_mut(|client| -> Result<()> {
-                    client.update(
-                        "UPDATE lamina.tables
-                         SET row_count = $1,
-                             source_schema = $2::jsonb
-                         WHERE id = $3",
-                        None,
-                        &[
-                            new_total.into(),
-                            pgrx::JsonB(schema_json).into(),
-                            table_id.into(),
-                        ],
-                    )?;
-                    Ok(())
-                })?;
-            } else {
-                Spi::connect_mut(|client| -> Result<()> {
-                    client.update(
-                        "UPDATE lamina.tables SET row_count = $1 WHERE id = $2",
-                        None,
-                        &[new_total.into(), table_id.into()],
-                    )?;
-                    Ok(())
-                })?;
-            }
+            Ok(())
+        })();
+
+        if let Err(e) = catalog_res {
+            native_store::cleanup_uncommitted_dirs_now(&new_written_dirs);
+            return Err(e);
         }
 
-        Spi::connect_mut(|client| -> Result<()> {
-            client.update(
-                "UPDATE lamina.sync_state
-                 SET pending_inserts = 0,
-                     needs_rebuild = false,
-                     dirty_since = NULL,
-                     next_part_id = $1,
-                     last_reconciled_at = now(),
-                     last_error = NULL
-                 WHERE table_id = $2",
-                None,
-                &[new_next_part_id.into(), table_id.into()],
-            )?;
-            Ok(())
-        })?;
-
+        let old_rel_paths = if schema_changed {
+            all_old_rel_paths
+        } else {
+            non_appended_rel_paths
+        };
         for rel in old_rel_paths {
             if let Ok(dir) = native_store::resolve_part_dir(&rel) {
                 native_store::schedule_retire_on_commit(table_id, dir);
@@ -1903,23 +2904,75 @@ pub(crate) fn reconcile_table_by_id(
     }
 }
 
+pub(crate) fn source_identity_matches(live_qualified: &str, stored_source_name: &str) -> bool {
+    !stored_source_name.is_empty() && live_qualified == stored_source_name
+}
+
+fn format_missing_parquet_part_error(table_name: &str, missing_dir: &Path) -> String {
+    format!(
+        "missing Format v2 part data for Parquet-ingested table '{table_name}' at '{}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. Parquet-ingested tables have no linked source heap table; restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)",
+        missing_dir.display()
+    )
+}
+
+fn find_missing_part_for_table(table_id: i64) -> Result<Option<PathBuf>> {
+    let rel_paths = Spi::connect_mut(|client| -> Result<Vec<String>> {
+        let rows = client.update(
+            "SELECT rel_path FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+            None,
+            &[table_id.into()],
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(p) = r.get::<String>(1)? {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    })?;
+    for rel in rel_paths {
+        match native_store::resolve_part_dir(&rel) {
+            Ok(dir) => {
+                if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                    return Ok(Some(dir));
+                }
+            }
+            Err(err) => {
+                let diag_dir = native_store::part_dir_for_diagnostic(&rel)
+                    .ok_or_else(|| -> Box<dyn std::error::Error> { err.into() })?;
+                return Ok(Some(diag_dir));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn lookup_table_id(destination: &str) -> Result<i64> {
-    let id_opt = Spi::connect(|client| -> Result<Option<i64>> {
+    let row_opt = Spi::connect(|client| -> Result<Option<(i64, i32)>> {
         let mut rows = client.select(
-            "SELECT id FROM lamina.tables WHERE name = $1 AND format_version = 2",
+            "SELECT id, format_version FROM lamina.tables WHERE name = $1",
             None,
             &[destination.into()],
         )?;
         match rows.next() {
-            Some(r) => Ok(r.get::<i64>(1)?),
+            Some(r) => {
+                let id = r.get::<i64>(1)?.ok_or("missing table id")?;
+                let fv = r.get::<i32>(2)?.unwrap_or(0);
+                Ok(Some((id, fv)))
+            }
             None => Ok(None),
         }
     })?;
-    id_opt.ok_or_else(|| format!("lamina v2 table '{destination}' not found").into())
+    match row_opt {
+        Some((id, 2)) => Ok(id),
+        Some((_, 1)) => Err(format_v1_table_error(destination).into()),
+        _ => Err(format!("lamina v2 table '{destination}' not found").into()),
+    }
 }
 
 /// Reconcile pending heap changes (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) for `destination`.
 pub(crate) fn reconcile_table(destination: &str) -> Result<i64> {
+    crate::convert::require_read_committed()?;
     let table_id = lookup_table_id(destination)?;
     let outcome = reconcile_table_by_id(
         table_id,
@@ -1934,6 +2987,7 @@ pub(crate) fn reconcile_table(destination: &str) -> Result<i64> {
 /// Compact `destination` by merging its committed Format v2 parts (preserving `append_table`
 /// and Parquet rows) and any buffered `_delta_<id>` rows into clean Format v2 part(s).
 pub(crate) fn compact_table(destination: &str) -> Result<i64> {
+    crate::convert::require_read_committed()?;
     let table_id = lookup_table_id(destination)?;
     let outcome = reconcile_table_by_id(
         table_id,
@@ -1947,6 +3001,7 @@ pub(crate) fn compact_table(destination: &str) -> Result<i64> {
 
 /// Reconcile all dirty tables in the current database. Returns the number of tables reconciled.
 pub(crate) fn reconcile_all_dirty() -> Result<i64> {
+    crate::convert::require_read_committed()?;
     // Acquire `RowExclusiveLock` on `lamina.tables` before querying `lamina.sync_state`
     // so concurrent `TRUNCATE lamina.tables CASCADE` (`tables -> sync_state`) cannot
     // interleave and deadlock (`40P01`) with subsequent `reconcile_table_by_id`
@@ -2215,7 +3270,7 @@ pub(crate) fn recover_db_crash_artifacts(pg_start: Option<SystemTime>) -> Result
                     let Some(part_id) = part_entry
                         .file_name()
                         .to_str()
-                        .and_then(|s| s.parse::<i64>().ok())
+                        .and_then(crate::native_store::parse_part_dir_id)
                     else {
                         continue;
                     };
@@ -2522,5 +3577,36 @@ mod tests {
         assert_eq!(merged_ids, vec![1, 2, 3, 4, 7, 9]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_v1_table_error_contains_actionable_diagnostics() {
+        let msg = format_v1_table_error("legacy_sales");
+        assert!(msg.contains("legacy_sales"), "{msg}");
+        assert!(msg.contains("Format v1"), "{msg}");
+        assert!(msg.contains("format_version = 1"), "{msg}");
+        assert!(msg.contains("0.4.0"), "{msg}");
+        assert!(msg.contains("lamina.tables"), "{msg}");
+        assert!(msg.contains("lamina.convert_table"), "{msg}");
+        assert!(msg.contains("lamina.ingest_parquet"), "{msg}");
+    }
+
+    #[test]
+    fn source_identity_and_reserved_schema_checks() {
+        assert!(schema::is_reserved_source_schema("lamina"));
+        assert!(schema::is_reserved_source_schema("pg_catalog"));
+        assert!(schema::is_reserved_source_schema("information_schema"));
+        assert!(schema::is_reserved_source_schema("pg_toast_temp_1"));
+        assert!(!schema::is_reserved_source_schema("public"));
+        assert!(!schema::is_reserved_source_schema("analytics"));
+
+        assert!(source_identity_matches("public.events", "public.events"));
+        assert!(source_identity_matches(
+            "\"MySchema\".\"MyTbl\"",
+            "\"MySchema\".\"MyTbl\""
+        ));
+        assert!(!source_identity_matches("lamina._delta_1", "public.events"));
+        assert!(!source_identity_matches("public.other", "public.events"));
+        assert!(!source_identity_matches("public.events", ""));
     }
 }

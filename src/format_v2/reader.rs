@@ -149,12 +149,35 @@ impl std::fmt::Debug for PartReader {
     }
 }
 
+pub(crate) fn format_part_meta_open_error(dir: &Path, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        if !dir.exists() {
+            return format!(
+                "missing Format v2 part data at '{}/part.meta' ({err}); Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR)",
+                dir.display()
+            );
+        }
+        return format!(
+            "read {}/part.meta: {err} (part directory exists on disk, but part.meta is missing)",
+            dir.display()
+        );
+    }
+    format!("read {}/part.meta: {err}", dir.display())
+}
+
+pub(crate) fn check_part_dir_exists(dir: &Path) -> Result<(), String> {
+    let meta_path = dir.join("part.meta");
+    match fs::metadata(&meta_path) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format_part_meta_open_error(dir, &e)),
+    }
+}
+
 impl PartReader {
     pub(crate) fn open_stamped(dir: impl AsRef<Path>) -> Result<(Self, FileStamp), String> {
         let dir = dir.as_ref().to_path_buf();
         let meta_path = dir.join("part.meta");
-        let mut file =
-            File::open(&meta_path).map_err(|e| format!("read {}/part.meta: {e}", dir.display()))?;
+        let mut file = File::open(&meta_path).map_err(|e| format_part_meta_open_error(&dir, &e))?;
         let file_meta = file
             .metadata()
             .map_err(|e| format!("stat {}/part.meta: {e}", dir.display()))?;
@@ -1180,5 +1203,42 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_part_meta_open_error_and_check_part_dir_exists() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".local")
+            .join(format!("pgl_reader_missing_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let missing_dir = root.join("nonexistent_part");
+        let err_missing = check_part_dir_exists(&missing_dir).unwrap_err();
+        assert!(
+            err_missing.contains("missing Format v2 part data"),
+            "{err_missing}"
+        );
+        assert!(err_missing.contains("part.meta"), "{err_missing}");
+        assert!(err_missing.contains("$PGDATA/pg_lamina/"), "{err_missing}");
+        assert!(err_missing.contains("not WAL-logged"), "{err_missing}");
+        assert!(err_missing.contains("pg_dump"), "{err_missing}");
+
+        fs::create_dir_all(&missing_dir).unwrap();
+        let err_no_meta = check_part_dir_exists(&missing_dir).unwrap_err();
+        assert!(
+            err_no_meta.contains("part directory exists on disk, but part.meta is missing"),
+            "{err_no_meta}"
+        );
+        assert!(err_no_meta.contains("part.meta"), "{err_no_meta}");
+
+        let open_err = PartReader::open(&missing_dir).unwrap_err();
+        assert!(open_err.contains("part.meta is missing"), "{open_err}");
+
+        let perm_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let formatted_perm = format_part_meta_open_error(&missing_dir, &perm_err);
+        assert!(formatted_perm.starts_with("read "), "{formatted_perm}");
+        assert!(formatted_perm.contains("part.meta"), "{formatted_perm}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

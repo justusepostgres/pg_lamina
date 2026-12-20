@@ -14,7 +14,8 @@ CREATE TABLE lamina.tables (
     source_relid oid,
     delta_table text,
     parquet_schema bytea,
-    schema_hash bigint
+    schema_hash bigint,
+    source_relfilenode oid
 );
 CREATE TABLE lamina.segments (
     table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
@@ -163,8 +164,27 @@ REVOKE ALL ON FUNCTION lamina._ensure_loaded() FROM PUBLIC;
 
 CREATE EVENT TRIGGER _lamina_ensure_loaded
 ON ddl_command_start
-WHEN TAG IN ('DROP EXTENSION', 'DROP SCHEMA', 'DROP TABLE', 'DROP OWNED')
+WHEN TAG IN ('DROP EXTENSION', 'DROP SCHEMA', 'DROP TABLE', 'DROP OWNED', 'ALTER TABLE')
 EXECUTE FUNCTION lamina._ensure_loaded();
+
+CREATE FUNCTION lamina._table_rewrite_trigger()
+RETURNS event_trigger AS 'MODULE_PATHNAME', '_table_rewrite_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina._table_rewrite_trigger() FROM PUBLIC;
+
+CREATE EVENT TRIGGER _lamina_table_rewrite
+ON table_rewrite
+EXECUTE FUNCTION lamina._table_rewrite_trigger();
+
+CREATE FUNCTION lamina._ddl_command_end_trigger()
+RETURNS event_trigger AS 'MODULE_PATHNAME', '_ddl_command_end_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina._ddl_command_end_trigger() FROM PUBLIC;
+
+CREATE EVENT TRIGGER _lamina_ddl_command_end
+ON ddl_command_end
+WHEN TAG IN ('ALTER TABLE')
+EXECUTE FUNCTION lamina._ddl_command_end_trigger();
 
 CREATE FUNCTION lamina._invalidate_segment_meta_trigger()
 RETURNS trigger AS $$

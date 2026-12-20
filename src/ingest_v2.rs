@@ -667,6 +667,102 @@ impl FlatColumn {
         Ok(())
     }
 
+    pub(crate) fn push_repeated_default(
+        &mut self,
+        val: &schema::ScalarDefault,
+        count: usize,
+    ) -> std::result::Result<(), String> {
+        #[inline]
+        fn push_repeated_valid(
+            valid: &mut Option<Vec<bool>>,
+            prev_len: usize,
+            count: usize,
+            is_valid: bool,
+        ) {
+            if !is_valid && valid.is_none() {
+                let mut v = vec![true; prev_len];
+                v.resize(prev_len + count, false);
+                *valid = Some(v);
+            } else if let Some(ref mut v) = valid {
+                v.resize(prev_len + count, is_valid);
+            }
+        }
+
+        if count == 0 {
+            return Ok(());
+        }
+        match (self, val) {
+            (Self::Bool(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, false);
+            }
+            (Self::Bool(vals, valid), schema::ScalarDefault::Bool(b)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *b);
+            }
+            (Self::I16(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, 0);
+            }
+            (Self::I16(vals, valid), schema::ScalarDefault::I16(v)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *v);
+            }
+            (Self::I32(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, 0);
+            }
+            (Self::I32(vals, valid), schema::ScalarDefault::I32(v)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *v);
+            }
+            (Self::I64(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, 0);
+            }
+            (Self::I64(vals, valid), schema::ScalarDefault::I64(v)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *v);
+            }
+            (Self::F64(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, 0.0);
+            }
+            (Self::F64(vals, valid), schema::ScalarDefault::F64(v)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *v);
+            }
+            (Self::Date32(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, 0);
+            }
+            (Self::Date32(vals, valid), schema::ScalarDefault::Date32(v)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *v);
+            }
+            (Self::TsMicro(vals, valid), schema::ScalarDefault::Null) => {
+                push_repeated_valid(valid, vals.len(), count, false);
+                vals.resize(vals.len() + count, 0);
+            }
+            (Self::TsMicro(vals, valid), schema::ScalarDefault::TsMicro(v)) => {
+                push_repeated_valid(valid, vals.len(), count, true);
+                vals.resize(vals.len() + count, *v);
+            }
+            (Self::Utf8(buf), schema::ScalarDefault::Null) => {
+                for _ in 0..count {
+                    buf.push_opt(None);
+                }
+            }
+            (Self::Utf8(buf), schema::ScalarDefault::Utf8(s)) => {
+                for _ in 0..count {
+                    buf.push_opt(Some(s.as_str()));
+                }
+            }
+            _ => return Err("default value type mismatch for column".into()),
+        }
+        Ok(())
+    }
+
     pub(crate) fn push_array_row(
         &mut self,
         arr: &dyn Array,

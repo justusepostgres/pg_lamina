@@ -57,3 +57,63 @@ DO $$ BEGIN
     ASSERT (SELECT count(*) FROM lamina.query('SELECT counter_id, avg(length(url)) AS l, count(*) AS c FROM sorted_events WHERE url <> '''' GROUP BY counter_id HAVING count(*) > 2 ORDER BY l DESC LIMIT 5') q) = 1,
         'HAVING AVG(length) mismatch';
 END $$;
+
+-- Finding #13: Reject TABLESAMPLE and table column alias lists instead of silently ignoring them
+DO $$
+DECLARE
+    v_sql text;
+    v_err text;
+BEGIN
+    FOR v_sql IN
+        SELECT unnest(ARRAY[
+            'SELECT count(*) FROM events TABLESAMPLE SYSTEM (10)',
+            'SELECT count(*) FROM events TABLESAMPLE BERNOULLI (50)',
+            'SELECT count(*) FROM events TABLESAMPLE SYSTEM (10) REPEATABLE (1)',
+            'WITH c AS (SELECT id FROM events TABLESAMPLE SYSTEM (10)) SELECT count(*) FROM c',
+            'SELECT id FROM events WHERE id IN (SELECT id FROM events TABLESAMPLE SYSTEM (10))'
+        ])
+    LOOP
+        BEGIN
+            PERFORM * FROM lamina.query(v_sql);
+            RAISE EXCEPTION 'expected TABLESAMPLE query to fail: %', v_sql;
+        EXCEPTION WHEN OTHERS THEN
+            v_err := SQLERRM;
+            IF position('TABLESAMPLE' in v_err) = 0 THEN
+                RAISE EXCEPTION 'expected TABLESAMPLE diagnostic for %, got: %', v_sql, v_err;
+            END IF;
+        END;
+
+        BEGIN
+            PERFORM lamina.profile_query(v_sql);
+            RAISE EXCEPTION 'expected profile_query TABLESAMPLE to fail: %', v_sql;
+        EXCEPTION WHEN OTHERS THEN
+            v_err := SQLERRM;
+            IF position('TABLESAMPLE' in v_err) = 0 THEN
+                RAISE EXCEPTION 'expected profile_query TABLESAMPLE diagnostic for %, got: %', v_sql, v_err;
+            END IF;
+        END;
+    END LOOP;
+
+    BEGIN
+        PERFORM * FROM lamina.query('SELECT x FROM events AS e(x)');
+        RAISE EXCEPTION 'expected column alias list query to fail';
+    EXCEPTION WHEN OTHERS THEN
+        v_err := SQLERRM;
+        IF position('table column alias lists' in v_err) = 0 THEN
+            RAISE EXCEPTION 'expected table column alias lists diagnostic, got: %', v_err;
+        END IF;
+    END;
+
+    BEGIN
+        PERFORM lamina.profile_query('SELECT x FROM events AS e(x)');
+        RAISE EXCEPTION 'expected profile_query column alias list to fail';
+    EXCEPTION WHEN OTHERS THEN
+        v_err := SQLERRM;
+        IF position('table column alias lists' in v_err) = 0 THEN
+            RAISE EXCEPTION 'expected profile_query column alias lists diagnostic, got: %', v_err;
+        END IF;
+    END;
+
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM events WHERE url <> ''tablesample''') q) = '4',
+        'literal string tablesample should remain valid';
+END $$;

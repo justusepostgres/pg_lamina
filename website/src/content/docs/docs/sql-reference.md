@@ -20,6 +20,6 @@ description: Heap conversion, auto-reconciliation, Parquet ingestion, native que
 
 These functions require a PostgreSQL superuser. For `ingest_parquet`, the optional schema table provides column definitions and `path` is resolved by the PostgreSQL server.
 
-`profile_query` executes the query and returns a JSONB object with `engine` (`native_v2`), `elapsed_ms`, `phases_ms.catalog`, `phases_ms.execute`, `row_count`, and `rows`. The row count describes the returned result.
+`profile_query` executes the query and returns a JSONB object with `engine` (`native_v2`), `execution_mode` (`"bgworker"` or `"in_process"`), `elapsed_ms`, `phases_ms.catalog`, `phases_ms.execute`, `row_count`, and `rows`. The row count describes the returned result.
 
 Use `lamina.tables` for table names and row counts, `lamina.parts` for part paths and granule counts, and `lamina.sync_state` for pending inserts, rebuild flags, and last reconciliation timestamps. Deleting a row from `lamina.tables` automatically drops its source triggers, delta table, and part files on commit. See the [quick start](../quick-start/) for complete examples.

@@ -9,7 +9,7 @@ use arrow::datatypes::Schema;
 use sqlparser::{
     ast::{
         BinaryOperator, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-        ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
+        ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, UnaryOperator,
         Value as SqlValue,
     },
     dialect::PostgreSqlDialect,
@@ -1611,13 +1611,51 @@ fn check_expr_ordered_set(expr: &SqlExpr) -> Result<(), String> {
             check_expr_ordered_set(expr)?;
             check_query_ordered_set(subquery)
         }
+        SqlExpr::AnyOp { left, right, .. } | SqlExpr::AllOp { left, right, .. } => {
+            check_expr_ordered_set(left)?;
+            check_expr_ordered_set(right)
+        }
         _ => Ok(()),
     }
 }
 
 fn check_table_factor_ordered_set(tf: &TableFactor) -> Result<(), String> {
     match tf {
-        TableFactor::Derived { subquery, .. } => check_query_ordered_set(subquery),
+        TableFactor::Table { sample, alias, .. } => {
+            if sample.is_some() {
+                return Err("TABLESAMPLE is not supported by the native v2 executor".into());
+            }
+            if alias
+                .as_ref()
+                .is_some_and(|a| !a.columns.is_empty() || a.at.is_some())
+            {
+                return Err(
+                    "table column alias lists (FROM t AS alias(col, ...)) are not supported by the native v2 executor"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        TableFactor::Derived {
+            subquery,
+            alias,
+            sample,
+            ..
+        } => {
+            if sample.is_some() {
+                return Err("TABLESAMPLE is not supported by the native v2 executor".into());
+            }
+            if alias
+                .as_ref()
+                .is_some_and(|a| !a.columns.is_empty() || a.at.is_some())
+            {
+                return Err(
+                    "table column alias lists (FROM t AS alias(col, ...)) are not supported by the native v2 executor"
+                        .into(),
+                );
+            }
+            check_query_ordered_set(subquery)
+        }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
@@ -1769,9 +1807,32 @@ fn lower_query(
     if select.from.len() != 1 || !select.from[0].joins.is_empty() {
         return None;
     }
-    let TableFactor::Table { name, alias, .. } = &select.from[0].relation else {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = &select.from[0].relation
+    else {
         return None;
     };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+    {
+        return None;
+    }
     let tbl_name = object_name_last(name)?;
     if !tbl_name.eq_ignore_ascii_case(expected_table) {
         return None;
@@ -1783,7 +1844,20 @@ fn lower_query(
     } else {
         return None;
     };
-    let from_alias = alias.as_ref().map(|a| unquote_ident(&a.name));
+    let from_alias = match alias {
+        Some(TableAlias {
+            explicit: _,
+            name: alias_name,
+            columns,
+            at,
+        }) => {
+            if !columns.is_empty() || at.is_some() {
+                return None;
+            }
+            Some(unquote_ident(alias_name))
+        }
+        None => None,
+    };
     let valid_compound_ident = |parts: &[Ident]| -> bool {
         match parts {
             [_col] => true,
@@ -3872,5 +3946,61 @@ mod tests {
                 "expected Some for valid varchar/text/bpchar query: {good_sql}"
             );
         }
+    }
+
+    #[test]
+    fn issue13_rejects_tablesample_and_table_alias_column_lists() {
+        let schema = test_schema();
+        for bad_sql in [
+            "SELECT count(*) FROM t TABLESAMPLE SYSTEM (10)",
+            "SELECT a FROM t TABLESAMPLE BERNOULLI (50)",
+            "SELECT count(*) FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (42)",
+            "SELECT count(*) FROM t AS s TABLESAMPLE SYSTEM (10)",
+            "SELECT a FROM t AS e(x)",
+            "SELECT count(*) FROM t e(x, y)",
+            "SELECT a FROM t(1)",
+            "SELECT a FROM t WITH (NOLOCK)",
+            "SELECT a FROM t PARTITION (p1)",
+            "SELECT a FROM t WITH ORDINALITY",
+        ] {
+            assert!(
+                try_lower_sql(bad_sql, "t", &schema).is_none(),
+                "expected try_lower_sql to return None for {bad_sql}"
+            );
+        }
+
+        for sample_sql in [
+            "SELECT count(*) FROM t TABLESAMPLE SYSTEM (10)",
+            "SELECT a FROM t TABLESAMPLE BERNOULLI (25) REPEATABLE (1)",
+            "SELECT * FROM (SELECT a FROM t) sub TABLESAMPLE SYSTEM (10)",
+            "WITH c AS (SELECT a FROM t TABLESAMPLE SYSTEM (5)) SELECT count(*) FROM c",
+            "SELECT count(*) FROM t a JOIN t b TABLESAMPLE BERNOULLI (10) ON a.a = b.a",
+            "SELECT count(*) FROM t WHERE a IN (SELECT a FROM t TABLESAMPLE SYSTEM (10))",
+            "SELECT count(*) FROM t WHERE a = ANY (SELECT a FROM t TABLESAMPLE SYSTEM (10))",
+            "SELECT count(*) FROM t WHERE a > ALL (SELECT a FROM t TABLESAMPLE BERNOULLI (10))",
+            "SELECT count(*) FROM t UNION ALL SELECT count(*) FROM t TABLESAMPLE SYSTEM (10)",
+        ] {
+            let err = check_unsupported_ordered_set(sample_sql).unwrap_err();
+            assert!(err.contains("TABLESAMPLE"), "{sample_sql} -> {err}");
+        }
+
+        for alias_sql in [
+            "SELECT x FROM t AS e(x)",
+            "WITH c AS (SELECT x FROM t AS e(x)) SELECT x FROM c",
+            "SELECT count(*) FROM t a(x) JOIN t b ON a.x = b.a",
+            "SELECT x FROM (SELECT a FROM t) AS s(x)",
+        ] {
+            let err = check_unsupported_ordered_set(alias_sql).unwrap_err();
+            assert!(
+                err.contains("table column alias lists"),
+                "{alias_sql} -> {err}"
+            );
+        }
+
+        assert!(
+            check_unsupported_ordered_set("SELECT count(*) FROM t WHERE txt = 'tablesample'")
+                .is_ok()
+        );
+        assert!(try_lower_sql("SELECT e.a FROM t AS e", "t", &schema).is_some());
     }
 }

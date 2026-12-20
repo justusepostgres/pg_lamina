@@ -257,6 +257,13 @@ pub(crate) fn bin_cache_len() -> usize {
     BIN_FILE_CACHE.get().map_or(0, |c| c.lock().unwrap().len())
 }
 
+#[cfg(test)]
+pub(crate) fn is_bin_file_cached(path: &Path) -> bool {
+    BIN_FILE_CACHE
+        .get()
+        .is_some_and(|c| c.lock().unwrap().contains_key(path))
+}
+
 /// Clear all cached `.bin`/`.lbin` file descriptors from the current process's cache
 /// (used at the end of in-process fallback queries so idle backends hold zero `.bin` FDs).
 pub(crate) fn clear_bin_file_cache() {

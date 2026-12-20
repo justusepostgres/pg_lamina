@@ -1228,9 +1228,14 @@ def t4_s05_crash_recovery_orphan_survival(ctx: VerusTestContext) -> None:
                 f"Expected 1 new uncommitted table dir, got before={before_tids}, after={after_tids}"
             )
             pq_orphan_tid = next(iter(new_tids))
-            pq_orphan_part0 = db_storage / pq_orphan_tid / "0"
-            assert pq_orphan_part0.is_dir(), (
-                f"Expected published uncommitted part dir at {pq_orphan_part0}"
+            pq_orphan_part0_dirs = [
+                p
+                for p in (db_storage / pq_orphan_tid).iterdir()
+                if p.is_dir() and re.match(r"^0(?:_g[0-9A-Za-z_-]+)?$", p.name)
+            ]
+            assert len(pq_orphan_part0_dirs) == 1, (
+                f"Expected published uncommitted part dir 0[_g*] under {db_storage / pq_orphan_tid}, "
+                f"got {[p.name for p in (db_storage / pq_orphan_tid).iterdir()]}"
             )
 
             # Fire SIGQUIT immediate stop while ingest_parquet txn is still uncommitted
@@ -1249,7 +1254,7 @@ def t4_s05_crash_recovery_orphan_survival(ctx: VerusTestContext) -> None:
         assert pq_meta is None, f"Expected pq_crash_tbl to be rolled back after crash, got {pq_meta}"
         # PR #13 cleans up uncommitted orphan directories on crash recovery, so pq_orphan_part0 may
         # already be removed; either way re-ingesting must succeed cleanly without os error 66.
-        _ = pq_orphan_part0
+        _ = pq_orphan_part0_dirs
 
         # Re-ingesting must succeed cleanly without os error 66 and match oracle parity
         run_psql(ephem_cfg, bg_sql)
@@ -1867,6 +1872,136 @@ def t4_s09_prepare_xact_bgworker_and_no_preload(ctx: VerusTestContext) -> None:
             int_cols=("id", "val"),
             context="s09_bgworker_append_after_second_delete",
         )
+
+        # Finding #5 E2E: unique _g<gen> path + savepoint/full rollback bgworker cache eviction
+        run_psql(
+            cfg1,
+            """
+            CREATE TABLE t_abort (id integer, v text);
+            INSERT INTO t_abort VALUES (1, 'committed_v1');
+            SELECT lamina.convert_table('t_abort'::regclass, 'l_abort');
+            """,
+        )
+        parts_abort_init = helpers.get_parts(cfg1, "l_abort")
+        assert len(parts_abort_init) == 1
+        assert re.search(r"_g[0-9A-Za-z_-]+$", parts_abort_init[0]["rel_path"]), parts_abort_init
+
+        with PostgresSession(cfg1) as sess_sp:
+            sess_sp.execute(
+                """
+                BEGIN;
+                SAVEPOINT sp1;
+                INSERT INTO t_abort VALUES (2, 'sp_stale');
+                SELECT lamina.reconcile_table('l_abort');
+                """,
+                check=True,
+            )
+            sp_parts = helpers.get_parts(sess_sp, "l_abort")
+            sp_p1 = [p for p in sp_parts if p["part_id"] == 1]
+            assert len(sp_p1) == 1, sp_parts
+            rel_path_sp = sp_p1[0]["rel_path"]
+            assert helpers.resolve_part_dir(cfg1, rel_path_sp).is_dir()
+            # Warm bgworker part_cache & BIN_FILE_CACHE on the savepoint part
+            sp_rows = oracle.query_lamina(sess_sp, "SELECT id, v FROM l_abort ORDER BY id ASC")
+            assert sp_rows == [{"id": 1, "v": "committed_v1"}, {"id": 2, "v": "sp_stale"}], sp_rows
+
+            sess_sp.execute("ROLLBACK TO SAVEPOINT sp1;", check=True)
+            assert not helpers.resolve_part_dir(cfg1, rel_path_sp).exists(), (
+                f"Savepoint-rolled-back dir still exists: {rel_path_sp}"
+            )
+            sess_sp.execute(
+                """
+                INSERT INTO t_abort VALUES (3, 'fresh_row');
+                SELECT lamina.reconcile_table('l_abort');
+                COMMIT;
+                """,
+                check=True,
+            )
+        new_parts = [p for p in helpers.get_parts(cfg1, "l_abort") if p["part_id"] == 1]
+        assert len(new_parts) == 1 and new_parts[0]["rel_path"] != rel_path_sp, (
+            rel_path_sp,
+            new_parts,
+        )
+        assert oracle.query_lamina(cfg1, "SELECT id, v FROM l_abort ORDER BY id ASC") == [
+            {"id": 1, "v": "committed_v1"},
+            {"id": 3, "v": "fresh_row"},
+        ]
+
+        with PostgresSession(cfg1) as sess_rb:
+            sess_rb.execute(
+                """
+                BEGIN;
+                UPDATE t_abort SET v = 'aborted_rebuild' WHERE id = 1;
+                SELECT lamina.reconcile_table('l_abort');
+                """,
+                check=True,
+            )
+            rb_rows = oracle.query_lamina(sess_rb, "SELECT id, v FROM l_abort ORDER BY id ASC")
+            assert rb_rows == [
+                {"id": 1, "v": "aborted_rebuild"},
+                {"id": 3, "v": "fresh_row"},
+            ], rb_rows
+            sess_rb.execute("ROLLBACK;", check=True)
+        run_psql(
+            cfg1,
+            """
+            UPDATE t_abort SET v = 'committed_rebuild' WHERE id = 1;
+            SELECT lamina.reconcile_table('l_abort');
+            """,
+        )
+        assert oracle.query_lamina(cfg1, "SELECT id, v FROM l_abort ORDER BY id ASC") == [
+            {"id": 1, "v": "committed_rebuild"},
+            {"id": 3, "v": "fresh_row"},
+        ]
+
+        # Finding #9 E2E: transient Err(err_msg) in pg_lamina_reconcile_db_main sets needs_retry=true
+        # and keeps _dirty/<db_oid> until source_relid is restored
+        run_psql(
+            cfg1,
+            """
+            CREATE TABLE t_err (id integer, val bigint);
+            INSERT INTO t_err VALUES (1, 10);
+            SELECT lamina.convert_table('t_err'::regclass, 'l_err');
+            UPDATE lamina.tables SET source_relid = NULL WHERE name = 'l_err';
+            INSERT INTO t_err VALUES (2, 20);
+            """,
+        )
+        deadline = time.monotonic() + 10.0
+        saw_err = False
+        while time.monotonic() < deadline:
+            st_err = helpers.get_sync_state(cfg1, "l_err")
+            if st_err is not None and st_err.get("last_error"):
+                saw_err = True
+                break
+            time.sleep(0.05)
+        assert saw_err, f"Expected bgworker to record last_error: {helpers.get_sync_state(cfg1, 'l_err')}"
+
+        db_oid1 = helpers.get_current_db_oid(cfg1)
+        dirty_dir1 = pgdata1 / "pg_lamina" / "_dirty"
+        time.sleep(0.15)  # > 3x reconcile_interval_ms = 50ms
+        assert (dirty_dir1 / str(db_oid1)).exists() or (dirty_dir1 / f".inflight_{db_oid1}").exists(), (
+            f"Dirty marker dropped after bgworker Err(err_msg): {list(dirty_dir1.iterdir()) if dirty_dir1.is_dir() else None}"
+        )
+
+        # Restore source_relid directly in catalog (no DML/DDL triggers fired, no restart) -> worker must retry and clear
+        run_psql(cfg1, "UPDATE lamina.tables SET source_relid = 't_err'::regclass WHERE name = 'l_err';")
+        deadline = time.monotonic() + 10.0
+        recovered = False
+        while time.monotonic() < deadline:
+            st_rec = helpers.get_sync_state(cfg1, "l_err")
+            if (
+                st_rec is not None
+                and not st_rec["needs_rebuild"]
+                and st_rec["pending_inserts"] == 0
+                and st_rec.get("last_error") is None
+            ):
+                recovered = True
+                break
+            time.sleep(0.05)
+        assert recovered, f"Bgworker did not retry after Err(err_msg): {helpers.get_sync_state(cfg1, 'l_err')}"
+        assert oracle.query_lamina(cfg1, "SELECT count(*) AS n, sum(val) AS s FROM l_err") == [
+            {"n": 2, "s": 30}
+        ]
         pg_ctl(cfg1, "stop", data_dir=pgdata1, mode="fast")
 
         # --- Cluster 2: shared_preload_libraries = '' (in-process fallback without bgworker socket) ---
@@ -1957,3 +2092,1383 @@ def t4_s09_prepare_xact_bgworker_and_no_preload(ctx: VerusTestContext) -> None:
                     capture_output=True,
                 )
         shutil.rmtree(base_tmp, ignore_errors=True)
+
+
+def _wait_ungranted_lock(
+    ctx: VerusTestContext,
+    rel_qname: str,
+    mode: str = "AccessExclusiveLock",
+    timeout_s: float = 10.0,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        res = ctx.exec_sql(
+            f"""
+            SELECT count(*)
+            FROM pg_locks
+            WHERE relation = {sql_literal(rel_qname)}::regclass
+              AND mode = {sql_literal(mode)}
+              AND NOT granted;
+            """
+        )
+        if res.stdout.strip() == "1":
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for ungranted {mode} on {rel_qname}")
+
+
+@test_case(
+    id="t4_s10_snapshot_freshness_post_lock",
+    tier=4,
+    feature="F13",
+    related_features=("F2",),
+    description="Issue #2: convert_table and append_table capture post-lock snapshot after waiting on concurrent READ COMMITTED writers",
+)
+def t4_s10_snapshot_freshness_post_lock(ctx: VerusTestContext) -> None:
+    # Subtest 1: convert_table waits on concurrent READ COMMITTED writer holding RowExclusiveLock
+    src = ctx.qname("src_s10_conv")
+    dst = ctx.lamina_name("s10_conv")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {src} (id integer, tag text);
+        INSERT INTO {src} VALUES (1, 'init');
+        """
+    )
+
+    with ctx.open_session() as sess_w:
+        sess_w.execute("BEGIN; INSERT INTO src_s10_conv VALUES (2, 'concurrent_commit');", check=True)
+        conv_err: list[BaseException] = []
+
+        def _run_convert() -> None:
+            try:
+                with ctx.open_session() as sess_c:
+                    sess_c.execute(
+                        f"SELECT lamina.convert_table({sql_literal(src)}::regclass, {sql_literal(dst)});",
+                        check=True,
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                conv_err.append(exc)
+
+        th = threading.Thread(target=_run_convert, daemon=True)
+        th.start()
+        _wait_ungranted_lock(ctx, src, "AccessExclusiveLock")
+        sess_w.execute("COMMIT;", check=True)
+        th.join(timeout=15.0)
+        assert not th.is_alive(), "convert_table thread timed out"
+        assert not conv_err, f"convert_table failed: {conv_err[0]}"
+
+    assert oracle.query_lamina(ctx.cfg, f"SELECT id, tag FROM {dst} ORDER BY id ASC") == [
+        {"id": 1, "tag": "init"},
+        {"id": 2, "tag": "concurrent_commit"},
+    ]
+    meta = helpers.get_table_meta(ctx.cfg, dst)
+    assert meta is not None and meta["row_count"] == 2, meta
+
+    # Subtest 2: append_table(..., 'drop') and append_table(..., 'truncate') wait on concurrent writer
+    for mode, stg_name, base_id in (("drop", "stg_s10_drop", 10), ("truncate", "stg_s10_trunc", 30)):
+        stg_q = ctx.qname(stg_name)
+        ctx.exec_sql(
+            f"""
+            CREATE TABLE {stg_q} (id integer, tag text);
+            INSERT INTO {stg_q} VALUES ({base_id}, '{mode}_s1');
+            """
+        )
+        with ctx.open_session() as sess_w:
+            sess_w.execute(
+                f"BEGIN; INSERT INTO {stg_q} VALUES ({base_id + 1}, '{mode}_s2');",
+                check=True,
+            )
+            app_err: list[BaseException] = []
+
+            def _run_append(stg=stg_q, m=mode) -> None:
+                try:
+                    with ctx.open_session() as sess_a:
+                        sess_a.execute(
+                            f"SELECT lamina.append_table({sql_literal(stg)}::regclass, {sql_literal(dst)}, {sql_literal(m)});",
+                            check=True,
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    app_err.append(exc)
+
+            th = threading.Thread(target=_run_append, daemon=True)
+            th.start()
+            _wait_ungranted_lock(ctx, stg_q, "AccessExclusiveLock")
+            sess_w.execute("COMMIT;", check=True)
+            th.join(timeout=15.0)
+            assert not th.is_alive(), f"append_table({mode}) thread timed out"
+            assert not app_err, f"append_table({mode}) failed: {app_err[0]}"
+
+        if mode == "drop":
+            assert ctx.exec_sql(f"SELECT to_regclass({sql_literal(stg_q)}) IS NULL;").stdout.strip() == "t"
+        else:
+            assert ctx.exec_sql(f"SELECT count(*) FROM {stg_q};").stdout.strip() == "0"
+
+    actual_rows = oracle.query_lamina(ctx.cfg, f"SELECT id, tag FROM {dst} ORDER BY id ASC")
+    expected_rows = [
+        {"id": 1, "tag": "init"},
+        {"id": 2, "tag": "concurrent_commit"},
+        {"id": 10, "tag": "drop_s1"},
+        {"id": 11, "tag": "drop_s2"},
+        {"id": 30, "tag": "truncate_s1"},
+        {"id": 31, "tag": "truncate_s2"},
+    ]
+    assert actual_rows == expected_rows, f"actual={actual_rows} expected={expected_rows}"
+
+
+@test_case(
+    id="t4_s11_isolation_rejection_concurrent_rebuild_delete",
+    tier=4,
+    feature="F13",
+    related_features=("F2",),
+    description="Issue #7: REPEATABLE READ / SERIALIZABLE entrypoints rejected cleanly across concurrent rebuilds/deletes, READ COMMITTED with prior XID stays consistent",
+)
+def t4_s11_isolation_rejection_concurrent_rebuild_delete(ctx: VerusTestContext) -> None:
+    src = ctx.qname("src_s11")
+    stg = ctx.qname("stg_s11")
+    unrel = ctx.qname("unrel_s11")
+    dst = ctx.lamina_name("s11_tbl")
+    bad_dst = ctx.lamina_name("s11_bad")
+    bad_dst2 = ctx.lamina_name("s11_bad2")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {src} (id integer, v integer);
+        INSERT INTO {src} SELECT g, g * 10 FROM generate_series(1, 100) g;
+        SELECT lamina.convert_table({sql_literal(src)}::regclass, {sql_literal(dst)});
+        CREATE TABLE {stg} (id integer, v integer);
+        INSERT INTO {stg} VALUES (101, 1010);
+        CREATE TABLE {unrel} (x integer);
+        """
+    )
+
+    # Subtest 1: Concurrent REPEATABLE READ / SERIALIZABLE readers across rebuild & delete
+    for iso_level in ("REPEATABLE READ", "SERIALIZABLE"):
+        with ctx.open_session() as sess_r, ctx.open_session() as sess_w:
+            sess_r.execute(f"BEGIN ISOLATION LEVEL {iso_level}; SELECT 1;", check=True)
+            sess_w.execute(
+                f"""
+                UPDATE {src} SET v = v + 1 WHERE id <= 10;
+                SELECT lamina.reconcile_table({sql_literal(dst)});
+                """,
+                check=True,
+            )
+            _assert_sql_error(
+                ctx,
+                f"SELECT * FROM lamina.query({sql_literal(f'SELECT count(*) AS n FROM {dst}')});",
+                sess=sess_r,
+                expected_substr="READ COMMITTED",
+            )
+            sess_r.execute("ROLLBACK;", check=True)
+
+        # Subtest 2: All 9 entrypoints rejected in this isolation level
+        entrypoints = [
+            f"SELECT * FROM lamina.query({sql_literal(f'SELECT count(*) FROM {dst}')});",
+            f"SELECT * FROM lamina.profile_query({sql_literal(f'SELECT count(*) FROM {dst}')});",
+            f"SELECT lamina.convert_table({sql_literal(src)}::regclass, {sql_literal(bad_dst)});",
+            f"SELECT lamina.convert_table_sorted({sql_literal(src)}::regclass, {sql_literal(bad_dst2)}, ARRAY['id']);",
+            f"SELECT lamina.append_table({sql_literal(stg)}::regclass, {sql_literal(dst)}, 'keep');",
+            f"SELECT lamina.reconcile_table({sql_literal(dst)});",
+            f"SELECT lamina.flush_table({sql_literal(dst)});",
+            f"SELECT lamina.compact_table({sql_literal(dst)});",
+            "SELECT lamina.reconcile_all();",
+        ]
+        for stmt in entrypoints:
+            with ctx.open_session() as sess_iso:
+                sess_iso.execute(f"BEGIN ISOLATION LEVEL {iso_level}; SELECT 1;", check=True)
+                _assert_sql_error(ctx, stmt, sess=sess_iso, expected_substr="READ COMMITTED")
+                sess_iso.execute("ROLLBACK;", check=True)
+
+    # Subtest 3: Concurrent READ COMMITTED reader with prior XID across rebuild & delete
+    with ctx.open_session() as sess_rc, ctx.open_session() as sess_w:
+        sess_rc.execute(f"BEGIN; INSERT INTO {unrel} VALUES (1);", check=True)
+        sess_w.execute(
+            f"""
+            UPDATE {src} SET v = v + 5 WHERE id <= 5;
+            SELECT lamina.reconcile_table({sql_literal(dst)});
+            """,
+            check=True,
+        )
+        rows = oracle.query_lamina(sess_rc, f"SELECT count(*) AS n FROM {dst}")
+        assert rows == [{"n": 100}], rows
+
+        # Concurrent delete in sess_w while sess_rc holds an open READ COMMITTED tx with prior XID
+        sess_w.execute(f"DELETE FROM lamina.tables WHERE name = {sql_literal(dst)};", check=True)
+        _assert_sql_error(
+            ctx,
+            f"SELECT * FROM lamina.query({sql_literal(f'SELECT count(*) AS n FROM {dst}')});",
+            sess=sess_rc,
+            expected_substr="not found",
+        )
+        sess_rc.execute("ROLLBACK;", check=True)
+
+    # Repeat concurrent DELETE test while a REPEATABLE READ reader has frozen snapshot
+    ctx.exec_sql(f"SELECT lamina.convert_table({sql_literal(src)}::regclass, {sql_literal(dst)});")
+    with ctx.open_session() as sess_rr, ctx.open_session() as sess_w:
+        sess_rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;", check=True)
+        sess_w.execute(f"DELETE FROM lamina.tables WHERE name = {sql_literal(dst)};", check=True)
+        _assert_sql_error(
+            ctx,
+            f"SELECT * FROM lamina.query({sql_literal(f'SELECT count(*) AS n FROM {dst}')});",
+            sess=sess_rr,
+            expected_substr="READ COMMITTED",
+        )
+        sess_rr.execute("ROLLBACK;", check=True)
+    assert pg_isready(ctx.cfg)
+
+
+@test_case(
+    id="t4_s12_append_integrity_and_heap_rewrite",
+    tier=4,
+    feature="F13",
+    related_features=("F2",),
+    description="Issues #1 & #10: self-append guard, schema_changed is_appended preservation/recovery, live bgworker auto-reconcile on ALTER TABLE rewrite, and no-preload fresh-session ALTER TABLE auto-load",
+)
+def t4_s12_append_integrity_and_heap_rewrite(ctx: VerusTestContext) -> None:
+    # --- Part 1: Self-append guard across drop/truncate/keep ---
+    src = ctx.qname("src_s12_self")
+    dst = ctx.lamina_name("s12_self")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {src} (id integer, val text);
+        INSERT INTO {src} VALUES (1, 'a'), (2, 'b');
+        SELECT lamina.convert_table({sql_literal(src)}::regclass, {sql_literal(dst)});
+        """
+    )
+    for mode in ("drop", "truncate", "keep"):
+        _assert_sql_error(
+            ctx,
+            f"SELECT lamina.append_table({sql_literal(src)}::regclass, {sql_literal(dst)}, {sql_literal(mode)});",
+            expected_substr="cannot append linked source heap table",
+        )
+    assert ctx.exec_sql(f"SELECT count(*) FROM {src};").stdout.strip() == "2"
+    meta_self = helpers.get_table_meta(ctx.cfg, dst)
+    assert meta_self is not None and meta_self["row_count"] == 2, meta_self
+    assert len(helpers.get_parts(ctx.cfg, dst)) == 1
+
+    # --- Part 1b: Concurrency / Lock-Order Freedom (no 40P01 deadlocks) ---
+    def _wait_blocked_query(substr: str, timeout_s: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            res = ctx.exec_sql(
+                f"""
+                SELECT count(*)
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND state = 'active'
+                  AND wait_event_type = 'Lock'
+                  AND query LIKE {sql_literal(f'%{substr}%')};
+                """
+            )
+            if int(res.stdout.strip() or "0") >= 1:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"Timed out waiting for lock-blocked query matching {substr!r}")
+
+    dl_src = ctx.qname("dl_src_s12")
+    dl_ext = ctx.qname("dl_ext_s12")
+    dl_dst = ctx.lamina_name("s12_dl")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {dl_src} (id integer, val text);
+        INSERT INTO {dl_src} VALUES (1, 'a');
+        SELECT lamina.convert_table({sql_literal(dl_src)}::regclass, {sql_literal(dl_dst)});
+        CREATE TABLE {dl_ext} (id integer, val text);
+        INSERT INTO {dl_ext} VALUES (2, 'b');
+        """
+    )
+
+    # 1b-i: Session A (BEGIN; INSERT) -> Session B (append_table) -> Session A (reconcile_table; COMMIT)
+    with ctx.open_session() as sess_a:
+        sess_a.execute(f"BEGIN; INSERT INTO {dl_src} VALUES (3, 'c');", check=True)
+        err_b: list[BaseException] = []
+
+        def _run_dl_append() -> None:
+            try:
+                with ctx.open_session() as sess_b:
+                    sess_b.execute(
+                        f"SELECT lamina.append_table({sql_literal(dl_ext)}::regclass, {sql_literal(dl_dst)}, 'keep');",
+                        check=True,
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                err_b.append(exc)
+
+        th_b = threading.Thread(target=_run_dl_append, daemon=True)
+        th_b.start()
+        _wait_blocked_query("append_table")
+        sess_a.execute(f"SELECT lamina.reconcile_table({sql_literal(dl_dst)}); COMMIT;", check=True)
+        th_b.join(timeout=15.0)
+        assert not th_b.is_alive(), "concurrent append_table timed out"
+        assert not err_b, f"concurrent append_table vs INSERT+reconcile failed (deadlock?): {err_b[0]}"
+
+    assert oracle.query_lamina(ctx.cfg, f"SELECT id, val FROM {dl_dst} ORDER BY id ASC") == [
+        {"id": 1, "val": "a"},
+        {"id": 2, "val": "b"},
+        {"id": 3, "val": "c"},
+    ]
+
+    # 1b-ii: Session A (BEGIN; INSERT) -> Session B (reconcile_table) -> Session A (reconcile_table; COMMIT)
+    with ctx.open_session() as sess_a:
+        sess_a.execute(f"BEGIN; INSERT INTO {dl_src} VALUES (4, 'd');", check=True)
+        err_b2: list[BaseException] = []
+
+        def _run_dl_reconcile() -> None:
+            try:
+                with ctx.open_session() as sess_b:
+                    sess_b.execute(
+                        f"SELECT lamina.reconcile_table({sql_literal(dl_dst)});",
+                        check=True,
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                err_b2.append(exc)
+
+        th_b2 = threading.Thread(target=_run_dl_reconcile, daemon=True)
+        th_b2.start()
+        _wait_blocked_query("reconcile_table")
+        sess_a.execute(f"SELECT lamina.reconcile_table({sql_literal(dl_dst)}); COMMIT;", check=True)
+        th_b2.join(timeout=15.0)
+        assert not th_b2.is_alive(), "concurrent reconcile_table timed out"
+        assert not err_b2, f"concurrent reconcile_table vs INSERT+reconcile failed (deadlock?): {err_b2[0]}"
+
+    assert oracle.query_lamina(ctx.cfg, f"SELECT id, val FROM {dl_dst} ORDER BY id ASC") == [
+        {"id": 1, "val": "a"},
+        {"id": 2, "val": "b"},
+        {"id": 3, "val": "c"},
+        {"id": 4, "val": "d"},
+    ]
+
+    # 1b-iii: Multi-worker concurrency stress (4 append_table + 4 INSERT+reconcile_table)
+    stress_exts = []
+    for i in range(4):
+        qext = ctx.qname(f"dl_stress_ext_{i}")
+        stress_exts.append(qext)
+        ctx.exec_sql(
+            f"""
+            CREATE TABLE {qext} (id integer, val text);
+            INSERT INTO {qext} VALUES ({100 + i}, 'ext_{i}');
+            """
+        )
+
+    barrier = threading.Barrier(8, timeout=30.0)
+    stress_errs: list[BaseException] = []
+    stress_lock = threading.Lock()
+
+    def _stress_append(ext_q: str) -> None:
+        try:
+            with ctx.open_session() as s:
+                barrier.wait()
+                s.execute(
+                    f"SELECT lamina.append_table({sql_literal(ext_q)}::regclass, {sql_literal(dl_dst)}, 'drop');",
+                    check=True,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            with stress_lock:
+                stress_errs.append(exc)
+
+    def _stress_insert_reconcile(row_id: int) -> None:
+        try:
+            with ctx.open_session() as s:
+                barrier.wait()
+                s.execute(
+                    f"""
+                    BEGIN;
+                    INSERT INTO {dl_src} VALUES ({row_id}, 'ins_{row_id}');
+                    SELECT lamina.reconcile_table({sql_literal(dl_dst)});
+                    COMMIT;
+                    """,
+                    check=True,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            with stress_lock:
+                stress_errs.append(exc)
+
+    threads = [threading.Thread(target=_stress_append, args=(q,)) for q in stress_exts] + [
+        threading.Thread(target=_stress_insert_reconcile, args=(200 + i,)) for i in range(4)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30.0)
+        assert not th.is_alive(), "concurrency stress thread timed out"
+    assert not stress_errs, f"concurrency stress errors (expected 0 deadlocks): {stress_errs}"
+    stress_rows = oracle.query_lamina(ctx.cfg, f"SELECT count(*) AS n FROM {dl_dst}")
+    assert stress_rows == [{"n": 12}], stress_rows
+
+    # --- Part 2: schema_changed is_appended preservation + NOT NULL error & recovery ---
+    ae_src = ctx.qname("src_s12_ae")
+    ae_stg = ctx.qname("stg_s12_ae")
+    ae_dst = ctx.lamina_name("s12_ae")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {ae_src} (id integer, drop_me integer, val text);
+        INSERT INTO {ae_src} VALUES (1, 10, 'h1'), (2, 20, 'h2');
+        SELECT lamina.convert_table_sorted({sql_literal(ae_src)}::regclass, {sql_literal(ae_dst)}, ARRAY['id']);
+        CREATE TABLE {ae_stg} (id integer, drop_me integer, val text);
+        INSERT INTO {ae_stg} VALUES (3, 30, 'a1'), (4, 40, 'a2');
+        SELECT lamina.append_table({sql_literal(ae_stg)}::regclass, {sql_literal(ae_dst)}, 'drop');
+        TRUNCATE {ae_src};
+        INSERT INTO {ae_src} VALUES (1, 10, 'h1'), (2, 20, 'h2');
+        ALTER TABLE {ae_src} DROP COLUMN drop_me;
+        ALTER TABLE {ae_src} ADD COLUMN tag text DEFAULT 'dflt';
+        ALTER TABLE {ae_src} ALTER COLUMN id TYPE bigint;
+        SELECT lamina.reconcile_table({sql_literal(ae_dst)});
+        """
+    )
+    ae_rows = oracle.query_lamina(ctx.cfg, f"SELECT id, tag, val FROM {ae_dst} ORDER BY id ASC")
+    assert ae_rows == [
+        {"id": 1, "tag": "dflt", "val": "h1"},
+        {"id": 2, "tag": "dflt", "val": "h2"},
+        {"id": 3, "tag": "dflt", "val": "a1"},
+        {"id": 4, "tag": "dflt", "val": "a2"},
+    ], ae_rows
+    ae_parts = helpers.get_parts(ctx.cfg, ae_dst)
+    app_rel_res = ctx.exec_sql(
+        f"""
+        SELECT p.rel_path
+        FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+        WHERE t.name = {sql_literal(ae_dst)} AND p.is_appended
+        ORDER BY p.part_id;
+        """
+    )
+    old_app_rel = [r.strip() for r in app_rel_res.stdout.splitlines() if r.strip()]
+    assert len(old_app_rel) == 1, ae_parts
+    meta_ae = helpers.get_table_meta(ctx.cfg, ae_dst)
+    assert meta_ae is not None
+    assert helpers.list_on_disk_part_ids(ctx.cfg, meta_ae["id"]) == [
+        p["part_id"] for p in ae_parts
+    ]
+
+    # Trigger clean NOT NULL failure on appended migration, then recover by adding DEFAULT
+    ctx.exec_sql(
+        f"""
+        TRUNCATE {ae_src};
+        ALTER TABLE {ae_src} ADD COLUMN req integer NOT NULL;
+        """
+    )
+    _assert_sql_error(
+        ctx,
+        f"SELECT lamina.reconcile_table({sql_literal(ae_dst)});",
+        expected_substr="has no default value",
+    )
+    cur_app_rel = [
+        r.strip()
+        for r in ctx.exec_sql(
+            f"""
+            SELECT p.rel_path
+            FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+            WHERE t.name = {sql_literal(ae_dst)} AND p.is_appended
+            ORDER BY p.part_id;
+            """
+        ).stdout.splitlines()
+        if r.strip()
+    ]
+    assert cur_app_rel == old_app_rel
+    ctx.exec_sql(
+        f"""
+        INSERT INTO {ae_src} (id, val, tag, req) VALUES (1, 'h1', 'dflt', 100);
+        ALTER TABLE {ae_src} ALTER COLUMN req SET DEFAULT 555;
+        SELECT lamina.reconcile_table({sql_literal(ae_dst)});
+        """
+    )
+    rec_rows = oracle.query_lamina(ctx.cfg, f"SELECT id, req FROM {ae_dst} ORDER BY id ASC")
+    assert rec_rows == [
+        {"id": 1, "req": 100},
+        {"id": 3, "req": 555},
+        {"id": 4, "req": 555},
+    ], rec_rows
+
+    # --- Part 2b: RENAME COLUMN on sorted table with is_appended parts preserves sort_keys & PrimaryKeyIndex ---
+    sk_src = ctx.qname("src_s12_sk_ren")
+    sk_stg = ctx.qname("stg_s12_sk_ren")
+    sk_dst = ctx.lamina_name("s12_sk_ren")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {sk_src} (id integer, k2 text, val text);
+        INSERT INTO {sk_src} VALUES (2, 'b', 'h2'), (1, 'a', 'h1');
+        SELECT lamina.convert_table_sorted({sql_literal(sk_src)}::regclass, {sql_literal(sk_dst)}, ARRAY['id', 'k2']);
+        CREATE TABLE {sk_stg} (id integer, k2 text, val text);
+        INSERT INTO {sk_stg} VALUES (4, 'd', 'a4'), (3, 'c', 'a3');
+        SELECT lamina.append_table({sql_literal(sk_stg)}::regclass, {sql_literal(sk_dst)}, 'drop');
+        ALTER TABLE {sk_src} RENAME COLUMN id TO item_id;
+        ALTER TABLE {sk_src} RENAME COLUMN k2 TO k2_ren;
+        SELECT lamina.reconcile_table({sql_literal(sk_dst)});
+        """
+    )
+    sk_meta = helpers.get_table_meta(ctx.cfg, sk_dst)
+    assert sk_meta is not None and sk_meta["sort_keys"] == ["item_id", "k2_ren"], sk_meta
+    sk_parts = helpers.get_parts(ctx.cfg, sk_dst)
+    assert len(sk_parts) == 2, sk_parts
+    for p in sk_parts:
+        p_info = helpers.inspect_part_dir(helpers.resolve_part_dir(ctx.cfg, p["rel_path"]))
+        assert p_info["meta"]["sort_keys"] == [0, 1], p_info["meta"]
+        assert p_info["has_primary_idx"] is True, p_info
+    assert oracle.query_lamina(
+        ctx.cfg, f"SELECT item_id, k2_ren, val FROM {sk_dst} WHERE item_id = 3"
+    ) == [{"item_id": 3, "k2_ren": "c", "val": "a3"}]
+    assert oracle.query_lamina(
+        ctx.cfg, f"SELECT item_id, k2_ren, val FROM {sk_dst} ORDER BY item_id ASC"
+    ) == [
+        {"item_id": 1, "k2_ren": "a", "val": "h1"},
+        {"item_id": 2, "k2_ren": "b", "val": "h2"},
+        {"item_id": 3, "k2_ren": "c", "val": "a3"},
+        {"item_id": 4, "k2_ren": "d", "val": "a4"},
+    ]
+
+    # --- Part 3 & 4: Isolated clusters for live bgworker (#10 + #1) and shared_preload_libraries='' ---
+    pg_bin = ctx.cfg.pg_bin or ""
+    port1 = _free_tcp_port(avoid=int(ctx.cfg.port))
+    port2 = _free_tcp_port(avoid=port1)
+
+    base_tmp = Path(tempfile.mkdtemp(prefix="lmn10_"))
+    if len(str(base_tmp / "d1" / "pg_lamina" / "engine.sock").encode("utf-8")) > 103:
+        shutil.rmtree(base_tmp, ignore_errors=True)
+        base_tmp = Path(tempfile.mkdtemp(prefix="lmn10_", dir="/tmp"))
+
+    try:
+        # Cluster 1: live bgworker with reconcile_interval_ms = 50
+        sock1 = base_tmp / "s1"
+        pgdata1 = base_tmp / "d1"
+        sock1.mkdir(parents=True, exist_ok=True)
+        log1 = base_tmp / "pg1.log"
+        cfg1 = PgConfig(
+            pg_bin=pg_bin,
+            host=str(sock1),
+            port=str(port1),
+            user="postgres",
+            database="lamina_t12_bg",
+        )
+        subprocess.run(
+            [
+                cfg1.binary("initdb"),
+                "-D",
+                str(pgdata1),
+                "-U",
+                "postgres",
+                "--auth-local=trust",
+                "--auth-host=reject",
+                "--encoding=UTF8",
+                "--locale=C",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+        with (pgdata1 / "postgresql.conf").open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n"
+                "listen_addresses = ''\n"
+                f"unix_socket_directories = '{sock1.as_posix()}'\n"
+                f"port = {port1}\n"
+                "shared_preload_libraries = 'pg_lamina'\n"
+                "lamina.reconcile_interval_ms = 50\n"
+                "shared_buffers = '64MB'\n"
+            )
+        pg_ctl(cfg1, "start", data_dir=pgdata1, log_file=log1)
+        for _ in range(40):
+            if pg_isready(cfg1):
+                break
+            time.sleep(0.1)
+        assert pg_isready(cfg1), log1.read_text(errors="ignore")
+        createdb(cfg1, "lamina_t12_bg")
+        run_psql(cfg1, "CREATE EXTENSION pg_lamina;")
+
+        # 3a. Live bgworker auto-reconciles schema-preserving ALTER TABLE rewrite (no manual reconcile, no DML)
+        run_psql(
+            cfg1,
+            """
+            CREATE TABLE t_bg_rew (id integer, val text);
+            INSERT INTO t_bg_rew VALUES (1, 'alpha'), (2, 'beta');
+            SELECT lamina.convert_table('t_bg_rew'::regclass, 'l_bg_rew');
+
+            CREATE TABLE t_bg_app_rew (id integer, val text);
+            INSERT INTO t_bg_app_rew VALUES (1, 'heap_one');
+            SELECT lamina.convert_table('t_bg_app_rew'::regclass, 'l_bg_app_rew');
+            CREATE TABLE t_bg_app_stg (id integer, val text);
+            INSERT INTO t_bg_app_stg VALUES (2, 'app_two');
+            SELECT lamina.append_table('t_bg_app_stg'::regclass, 'l_bg_app_rew', 'drop');
+            """,
+        )
+
+        run_psql(
+            cfg1,
+            """
+            ALTER TABLE t_bg_rew ALTER COLUMN val TYPE text USING upper(val);
+            ALTER TABLE t_bg_app_rew ALTER COLUMN val TYPE text USING upper(val);
+            """,
+        )
+
+        for lname in ("l_bg_rew", "l_bg_app_rew"):
+            deadline = time.monotonic() + 15.0
+            synced = False
+            while time.monotonic() < deadline:
+                st = helpers.get_sync_state(cfg1, lname)
+                if st is not None and not st["needs_rebuild"] and st["pending_inserts"] == 0:
+                    synced = True
+                    break
+                time.sleep(0.05)
+            assert synced, f"Live bgworker did not auto-reconcile {lname}: {helpers.get_sync_state(cfg1, lname)}"
+
+        assert oracle.query_lamina(cfg1, "SELECT id, val FROM l_bg_rew ORDER BY id ASC") == [
+            {"id": 1, "val": "ALPHA"},
+            {"id": 2, "val": "BETA"},
+        ]
+        assert oracle.query_lamina(cfg1, "SELECT id, val FROM l_bg_app_rew ORDER BY id ASC") == [
+            {"id": 1, "val": "HEAP_ONE"},
+            {"id": 2, "val": "app_two"},
+        ]
+
+        # 3b. Live bgworker clean Err(err_msg) on NOT NULL without default leaves 0 leaked part dirs
+        run_psql(
+            cfg1,
+            """
+            TRUNCATE t_bg_app_rew;
+            ALTER TABLE t_bg_app_rew ADD COLUMN req integer NOT NULL;
+            """,
+        )
+        tid_bg_app = helpers.get_table_meta(cfg1, "l_bg_app_rew")["id"]
+        deadline = time.monotonic() + 10.0
+        saw_err = False
+        while time.monotonic() < deadline:
+            st = helpers.get_sync_state(cfg1, "l_bg_app_rew")
+            if st is not None and st.get("last_error"):
+                saw_err = True
+                break
+            time.sleep(0.05)
+        assert saw_err, helpers.get_sync_state(cfg1, "l_bg_app_rew")
+        assert helpers.list_on_disk_part_ids(cfg1, tid_bg_app) == [
+            p["part_id"] for p in helpers.get_parts(cfg1, "l_bg_app_rew")
+        ]
+
+        run_psql(
+            cfg1,
+            """
+            INSERT INTO t_bg_app_rew (id, val, req) VALUES (1, 'HEAP_ONE', 11);
+            ALTER TABLE t_bg_app_rew ALTER COLUMN req SET DEFAULT 42;
+            """,
+        )
+        deadline = time.monotonic() + 15.0
+        recovered = False
+        while time.monotonic() < deadline:
+            st = helpers.get_sync_state(cfg1, "l_bg_app_rew")
+            if (
+                st is not None
+                and not st["needs_rebuild"]
+                and st["pending_inserts"] == 0
+                and st.get("last_error") is None
+            ):
+                recovered = True
+                break
+            time.sleep(0.05)
+        assert recovered, helpers.get_sync_state(cfg1, "l_bg_app_rew")
+        assert oracle.query_lamina(cfg1, "SELECT id, val, req FROM l_bg_app_rew ORDER BY id ASC") == [
+            {"id": 1, "val": "HEAP_ONE", "req": 11},
+            {"id": 2, "val": "app_two", "req": 42},
+        ]
+        pg_ctl(cfg1, "stop", data_dir=pgdata1, mode="fast")
+
+        # Cluster 2: shared_preload_libraries = '' — fresh psql session runs ALTER TABLE as VERY FIRST command
+        sock2 = base_tmp / "s2"
+        pgdata2 = base_tmp / "d2"
+        sock2.mkdir(parents=True, exist_ok=True)
+        log2 = base_tmp / "pg2.log"
+        cfg2 = PgConfig(
+            pg_bin=pg_bin,
+            host=str(sock2),
+            port=str(port2),
+            user="postgres",
+            database="lamina_t12_np",
+        )
+        subprocess.run(
+            [
+                cfg2.binary("initdb"),
+                "-D",
+                str(pgdata2),
+                "-U",
+                "postgres",
+                "--auth-local=trust",
+                "--auth-host=reject",
+                "--encoding=UTF8",
+                "--locale=C",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+        with (pgdata2 / "postgresql.conf").open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n"
+                "listen_addresses = ''\n"
+                f"unix_socket_directories = '{sock2.as_posix()}'\n"
+                f"port = {port2}\n"
+                "shared_preload_libraries = ''\n"
+                "shared_buffers = '64MB'\n"
+            )
+        pg_ctl(cfg2, "start", data_dir=pgdata2, log_file=log2)
+        for _ in range(40):
+            if pg_isready(cfg2):
+                break
+            time.sleep(0.1)
+        assert pg_isready(cfg2), log2.read_text(errors="ignore")
+        createdb(cfg2, "lamina_t12_np")
+        run_psql(
+            cfg2,
+            """
+            CREATE EXTENSION pg_lamina;
+            CREATE TABLE t_np_rew (id integer, val text);
+            INSERT INTO t_np_rew VALUES (1, 'hello'), (2, 'world');
+            SELECT lamina.convert_table('t_np_rew'::regclass, 'l_np_rew');
+            """,
+        )
+        # Fresh session: ALTER TABLE is the very first statement (pg_lamina not yet loaded!)
+        run_psql(cfg2, "ALTER TABLE t_np_rew ALTER COLUMN val TYPE text USING upper(val);")
+        st_np = helpers.get_sync_state(cfg2, "l_np_rew")
+        assert st_np is not None and st_np["needs_rebuild"] is True, st_np
+        run_psql(cfg2, "SELECT lamina.reconcile_table('l_np_rew');")
+        assert oracle.query_lamina(cfg2, "SELECT id, val FROM l_np_rew ORDER BY id ASC") == [
+            {"id": 1, "val": "HELLO"},
+            {"id": 2, "val": "WORLD"},
+        ]
+        pg_ctl(cfg2, "stop", data_dir=pgdata2, mode="fast")
+    finally:
+        for d in ("d1", "d2"):
+            p = base_tmp / d
+            if (p / "postmaster.pid").is_file():
+                subprocess.run(
+                    [
+                        str(Path(pg_bin) / "pg_ctl") if pg_bin else "pg_ctl",
+                        "-D",
+                        str(p),
+                        "-m",
+                        "immediate",
+                        "-w",
+                        "stop",
+                    ],
+                    capture_output=True,
+                )
+        shutil.rmtree(base_tmp, ignore_errors=True)
+
+
+@test_case(
+    id="t4_s13_missing_parts_tablesample_and_v1",
+    tier=4,
+    feature="F2",
+    related_features=("F3", "F13"),
+    description="Findings #6, #13, #14: missing-part diagnostics & rebuild recovery (bgworker + pg_dump/pg_restore fallback), TABLESAMPLE/alias rejection, and format_version=1 diagnostics",
+)
+def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
+    # 1. Finding #6: Heap-backed missing non-appended part -> query error -> reconcile_table & compact_table rebuild
+    src = ctx.qname("s13_heap_src")
+    dst = ctx.lamina_name("s13_heap_dst")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {src} (id integer, val text);
+        INSERT INTO {src} VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        SELECT lamina.convert_table({sql_literal(src)}::regclass, {sql_literal(dst)});
+        """
+    )
+    assert oracle.query_lamina(ctx.cfg, f"SELECT count(*) AS n FROM {dst}") == [{"n": 3}]
+
+    parts = helpers.get_parts(ctx.cfg, dst)
+    assert len(parts) == 1, parts
+    part_dir = helpers.resolve_part_dir(ctx.cfg, parts[0]["rel_path"])
+    assert part_dir.is_dir(), part_dir
+    shutil.rmtree(part_dir)
+
+    for sql_call in (
+        f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {dst}')}) AS q;",
+        f"SELECT lamina.profile_query({sql_literal(f'SELECT count(*) FROM {dst}')})::text;",
+    ):
+        err = _assert_sql_error(ctx, sql_call, expected_substr="missing Format v2 part data")
+        assert "$PGDATA/pg_lamina/" in err, err
+        assert "not WAL-logged" in err, err
+        assert "lamina.reconcile_table" in err, err
+
+    # reconcile_table rebuilds missing non-appended parts from the linked heap source.
+    ctx.exec_sql(f"SELECT lamina.reconcile_table({sql_literal(dst)});")
+    assert oracle.query_lamina(ctx.cfg, f"SELECT id, val FROM {dst} ORDER BY id") == [
+        {"id": 1, "val": "a"},
+        {"id": 2, "val": "b"},
+        {"id": 3, "val": "c"},
+    ]
+
+    # Delete newly rebuilt part dir and verify compact_table also rebuilds non-appended parts cleanly.
+    parts_after_rec = helpers.get_parts(ctx.cfg, dst)
+    assert len(parts_after_rec) == 1, parts_after_rec
+    shutil.rmtree(helpers.resolve_part_dir(ctx.cfg, parts_after_rec[0]["rel_path"]))
+    ctx.exec_sql(f"SELECT lamina.compact_table({sql_literal(dst)});")
+    assert oracle.query_lamina(ctx.cfg, f"SELECT count(*) AS n FROM {dst}") == [{"n": 3}]
+
+    # 2. Finding #6: Missing is_appended part cannot be reconstructed from linked heap
+    stg = ctx.qname("s13_app_stg")
+    ctx.exec_sql(
+        f"""
+        CREATE TABLE {stg} (id integer, val text);
+        INSERT INTO {stg} VALUES (4, 'd'), (5, 'e');
+        SELECT lamina.append_table({sql_literal(stg)}::regclass, {sql_literal(dst)}, 'drop');
+        """
+    )
+    app_rel = ctx.exec_sql(
+        f"""
+        SELECT p.rel_path
+        FROM lamina.parts p
+        JOIN lamina.tables t ON t.id = p.table_id
+        WHERE t.name = {sql_literal(dst)} AND p.is_appended
+        ORDER BY p.part_id
+        LIMIT 1;
+        """
+    ).stdout.strip()
+    assert app_rel, "expected an is_appended part"
+    shutil.rmtree(helpers.resolve_part_dir(ctx.cfg, app_rel))
+
+    for fn in ("reconcile_table", "compact_table"):
+        err = _assert_sql_error(
+            ctx,
+            f"SELECT lamina.{fn}({sql_literal(dst)});",
+            expected_substr="missing appended Format v2 part data",
+        )
+        assert "is_appended" in err, err
+        assert "cannot be reconstructed" in err, err
+
+    ctx.exec_sql(f"DELETE FROM lamina.tables WHERE name = {sql_literal(dst)};")
+
+    # 3. Finding #6: Parquet-ingested table with missing part dir
+    pq_path = helpers.e2e_tmp_root() / f"s13_pq_{os.getpid()}.parquet"
+    helpers.write_parquet_file(
+        pq_path,
+        [("id", "int64", [10, 20]), ("val", "utf8", ["p1", "p2"])],
+    )
+    pq_dst = ctx.lamina_name("s13_pq_dst")
+    try:
+        ctx.exec_sql(
+            f"SELECT lamina.ingest_parquet({sql_literal(str(pq_path))}, {sql_literal(pq_dst)});"
+        )
+        pq_parts = helpers.get_parts(ctx.cfg, pq_dst)
+        assert len(pq_parts) == 1, pq_parts
+        shutil.rmtree(helpers.resolve_part_dir(ctx.cfg, pq_parts[0]["rel_path"]))
+
+        for sql_call in (
+            f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {pq_dst}')}) AS q;",
+            f"SELECT lamina.profile_query({sql_literal(f'SELECT count(*) FROM {pq_dst}')})::text;",
+            f"SELECT lamina.reconcile_table({sql_literal(pq_dst)});",
+            f"SELECT lamina.compact_table({sql_literal(pq_dst)});",
+        ):
+            err = _assert_sql_error(ctx, sql_call, expected_substr="missing Format v2 part data")
+            assert "no linked source heap table" in err, err
+            assert "ingest_parquet" in err, err
+    finally:
+        ctx.exec_sql(f"DELETE FROM lamina.tables WHERE name = {sql_literal(pq_dst)};")
+        pq_path.unlink(missing_ok=True)
+
+    # 4. Finding #13: TABLESAMPLE and table column alias lists rejected in bgworker path
+    for bad_sql in (
+        f"SELECT count(*) FROM {dst} TABLESAMPLE SYSTEM (10)",
+        f"SELECT count(*) FROM {dst} TABLESAMPLE BERNOULLI (25) REPEATABLE (1)",
+        f"WITH c AS (SELECT id FROM {dst} TABLESAMPLE SYSTEM (10)) SELECT count(*) FROM c",
+        f"SELECT count(*) FROM {dst} WHERE id = ANY (SELECT id FROM {dst} TABLESAMPLE SYSTEM (10))",
+        f"SELECT x FROM {dst} AS a(x)",
+        f"SELECT x FROM (SELECT id FROM {dst}) AS s(x)",
+    ):
+        expected = "TABLESAMPLE" if "TABLESAMPLE" in bad_sql else "table column alias lists"
+        _assert_sql_error(
+            ctx,
+            f"SELECT q::text FROM lamina.query({sql_literal(bad_sql)}) AS q;",
+            expected_substr=expected,
+        )
+        _assert_sql_error(
+            ctx,
+            f"SELECT lamina.profile_query({sql_literal(bad_sql)})::text;",
+            expected_substr=expected,
+        )
+
+    # 5. Finding #14: format_version = 1 diagnostics across entrypoints + reconcile_all() safety
+    v1_name = ctx.lamina_name("s13_v1_tbl")
+    ctx.exec_sql(
+        f"INSERT INTO lamina.tables (name, source_name, row_count, format_version, source_relid) "
+        f"VALUES ({sql_literal(v1_name)}, {sql_literal(src)}, 3, 1, {sql_literal(src)}::regclass);"
+    )
+    try:
+        for sql_call in (
+            f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {v1_name}')}) AS q;",
+            f"SELECT lamina.profile_query({sql_literal(f'SELECT count(*) FROM {v1_name}')})::text;",
+            f"SELECT lamina.append_table({sql_literal(src)}::regclass, {sql_literal(v1_name)}, 'keep');",
+            f"SELECT lamina.reconcile_table({sql_literal(v1_name)});",
+            f"SELECT lamina.flush_table({sql_literal(v1_name)});",
+            f"SELECT lamina.compact_table({sql_literal(v1_name)});",
+        ):
+            err = _assert_sql_error(ctx, sql_call, expected_substr="Format v1")
+            assert "0.4.0" in err, err
+        ctx.exec_sql("SELECT lamina.reconcile_all();")
+    finally:
+        ctx.exec_sql(f"DELETE FROM lamina.tables WHERE name = {sql_literal(v1_name)};")
+
+    # 6. Finding #6 + #13: Real pg_dump/pg_restore + in-process fallback (shared_preload_libraries = '')
+    pg_bin = ctx.cfg.pg_bin or ""
+    port = _free_tcp_port(avoid=int(ctx.cfg.port))
+    base_tmp = Path(tempfile.mkdtemp(prefix="lmn13_"))
+    if len(str(base_tmp / "d" / "pg_lamina" / "engine.sock").encode("utf-8")) > 103:
+        shutil.rmtree(base_tmp, ignore_errors=True)
+        base_tmp = Path(tempfile.mkdtemp(prefix="lmn13_", dir="/tmp"))
+
+    try:
+        sock = base_tmp / "s"
+        pgdata = base_tmp / "d"
+        sock.mkdir(parents=True, exist_ok=True)
+        log = base_tmp / "pg.log"
+        cfg_db1 = PgConfig(
+            pg_bin=pg_bin,
+            host=str(sock),
+            port=str(port),
+            user="postgres",
+            database="lmn_dump_src",
+        )
+        cfg_db2 = PgConfig(
+            pg_bin=pg_bin,
+            host=str(sock),
+            port=str(port),
+            user="postgres",
+            database="lmn_dump_dst",
+        )
+        subprocess.run(
+            [
+                cfg_db1.binary("initdb"),
+                "-D",
+                str(pgdata),
+                "-U",
+                "postgres",
+                "--auth-local=trust",
+                "--auth-host=reject",
+                "--encoding=UTF8",
+                "--locale=C",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+        with (pgdata / "postgresql.conf").open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n"
+                "listen_addresses = ''\n"
+                f"unix_socket_directories = '{sock.as_posix()}'\n"
+                f"port = {port}\n"
+                "shared_preload_libraries = ''\n"
+                "shared_buffers = '64MB'\n"
+            )
+        pg_ctl(cfg_db1, "start", data_dir=pgdata, log_file=log)
+        for _ in range(40):
+            if pg_isready(cfg_db1):
+                break
+            time.sleep(0.1)
+        assert pg_isready(cfg_db1), log.read_text(errors="ignore")
+
+        createdb(cfg_db1, "lmn_dump_src")
+        createdb(cfg_db2, "lmn_dump_dst")
+        pq_dump_path = base_tmp / "dump.parquet"
+        helpers.write_parquet_file(pq_dump_path, [("id", "int64", [1, 2])])
+        run_psql(
+            cfg_db1,
+            f"""
+            CREATE EXTENSION pg_lamina;
+            CREATE TABLE src_dump (id integer, val text);
+            INSERT INTO src_dump VALUES (1, 'x'), (2, 'y');
+            SELECT lamina.convert_table('src_dump'::regclass, 'tbl_dump');
+            SELECT lamina.ingest_parquet({sql_literal(str(pq_dump_path))}, 'tbl_pq_dump');
+            """,
+        )
+        db1_parts = helpers.get_parts(cfg_db1, "tbl_dump")
+        assert len(db1_parts) == 1, db1_parts
+        db1_part_dir = pgdata / db1_parts[0]["rel_path"]
+        assert db1_part_dir.is_dir(), db1_part_dir
+
+        dump_file = base_tmp / "db1.dump"
+        subprocess.run(
+            [
+                cfg_db1.binary("pg_dump"),
+                "-h",
+                cfg_db1.host,
+                "-p",
+                cfg_db1.port,
+                "-U",
+                cfg_db1.user,
+                "-Fc",
+                "-f",
+                str(dump_file),
+                "lmn_dump_src",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+        subprocess.run(
+            [
+                cfg_db2.binary("pg_restore"),
+                "-h",
+                cfg_db2.host,
+                "-p",
+                cfg_db2.port,
+                "-U",
+                cfg_db2.user,
+                "-d",
+                "lmn_dump_dst",
+                str(dump_file),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+
+        # 6a. Same-cluster pg_dump -> pg_restore WITHOUT deleting db1's part directory on disk:
+        # lmn_dump_dst must NEVER silently read lmn_dump_src's pg_lamina/<db1_oid>/ files,
+        # and heap-backed tbl_dump must give heap convert_table advice (not ingest_parquet).
+        assert db1_part_dir.is_dir(), db1_part_dir
+        res_q = run_psql(
+            cfg_db2,
+            "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_dump') AS q;",
+            check=False,
+        )
+        assert res_q.returncode != 0 and "missing Format v2 part data" in res_q.stderr, res_q.stderr
+        assert "$PGDATA/pg_lamina/" in res_q.stderr, res_q.stderr
+        assert "lamina.convert_table" in res_q.stderr, res_q.stderr
+        assert "ingest_parquet" not in res_q.stderr, res_q.stderr
+        assert "reconcile_table" not in res_q.stderr, res_q.stderr
+
+        res_pq = run_psql(
+            cfg_db2,
+            "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_pq_dump') AS q;",
+            check=False,
+        )
+        assert res_pq.returncode != 0 and "missing Format v2 part data" in res_pq.stderr, res_pq.stderr
+        assert "lamina.ingest_parquet" in res_pq.stderr, res_pq.stderr
+
+        for fn in ("reconcile_table", "compact_table"):
+            res_op = run_psql(cfg_db2, f"SELECT lamina.{fn}('tbl_dump');", check=False)
+            assert res_op.returncode != 0, f"{fn} unexpectedly succeeded: {res_op.stdout}"
+            assert "pg_dump/pg_restore" in res_op.stderr, res_op.stderr
+            assert "missing Format v2 part data" in res_op.stderr, res_op.stderr
+
+        # Deleting restored catalog rows in lmn_dump_dst must NOT delete lmn_dump_src's files on disk,
+        # and must cleanly detach restored triggers from lmn_dump_dst's src_dump so re-convert works.
+        run_psql(
+            cfg_db2,
+            """
+            INSERT INTO src_dump VALUES (3, 'z');
+            DELETE FROM lamina.tables WHERE name IN ('tbl_dump', 'tbl_pq_dump');
+            SELECT lamina.convert_table('src_dump'::regclass, 'tbl_dump');
+            """,
+        )
+        assert db1_part_dir.is_dir(), f"db1 part dir was deleted by db2: {db1_part_dir}"
+        assert run_psql(
+            cfg_db1,
+            "SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM tbl_dump') AS q;",
+        ).stdout.strip() == "2"
+        assert run_psql(
+            cfg_db2,
+            "SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM tbl_dump') AS q;",
+        ).stdout.strip() == "3"
+
+        # In-process fallback also rejects TABLESAMPLE cleanly.
+        res_ts = run_psql(
+            cfg_db2,
+            "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_dump TABLESAMPLE SYSTEM (10)') AS q;",
+            check=False,
+        )
+        assert res_ts.returncode != 0 and "TABLESAMPLE" in res_ts.stderr, res_ts.stderr
+
+        pg_ctl(cfg_db1, "stop", data_dir=pgdata, mode="fast")
+
+        # 6b. Cross-cluster pg_dump -> pg_restore + source_relid collision with lamina._delta_1 (bgworker enabled)
+        port2 = _free_tcp_port(avoid=port)
+        pgdata2 = base_tmp / "d2"
+        sock2 = base_tmp / "s2"
+        sock2.mkdir(parents=True, exist_ok=True)
+        log2 = base_tmp / "pg2.log"
+        cfg_other = PgConfig(
+            pg_bin=pg_bin,
+            host=str(sock2),
+            port=str(port2),
+            user="postgres",
+            database="lmn_dump_other",
+        )
+        subprocess.run(
+            [
+                cfg_other.binary("initdb"),
+                "-D",
+                str(pgdata2),
+                "-U",
+                "postgres",
+                "--auth-local=trust",
+                "--auth-host=reject",
+                "--encoding=UTF8",
+                "--locale=C",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+        with (pgdata2 / "postgresql.conf").open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n"
+                "listen_addresses = ''\n"
+                f"unix_socket_directories = '{sock2.as_posix()}'\n"
+                f"port = {port2}\n"
+                "shared_preload_libraries = 'pg_lamina'\n"
+                "lamina.reconcile_interval_ms = 50\n"
+                "shared_buffers = '64MB'\n"
+            )
+        pg_ctl(cfg_other, "start", data_dir=pgdata2, log_file=log2)
+        for _ in range(40):
+            if pg_isready(cfg_other):
+                break
+            time.sleep(0.1)
+        assert pg_isready(cfg_other), log2.read_text(errors="ignore")
+        createdb(cfg_other, "lmn_dump_other")
+        subprocess.run(
+            [
+                cfg_other.binary("pg_restore"),
+                "-h",
+                cfg_other.host,
+                "-p",
+                cfg_other.port,
+                "-U",
+                cfg_other.user,
+                "-d",
+                "lmn_dump_other",
+                str(dump_file),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=True,
+        )
+
+        try:
+            # Verify restored heap table never gets reconcile_table/ingest_parquet advice and never wipes row_count.
+            res_other_q = run_psql(
+                cfg_other,
+                "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_dump') AS q;",
+                check=False,
+            )
+            assert (
+                res_other_q.returncode != 0
+                and "missing Format v2 part data" in res_other_q.stderr
+            ), res_other_q.stderr
+            assert "lamina.convert_table" in res_other_q.stderr, res_other_q.stderr
+            assert "reconcile_table" not in res_other_q.stderr, res_other_q.stderr
+            assert "ingest_parquet" not in res_other_q.stderr, res_other_q.stderr
+
+            for fn in ("reconcile_table", "compact_table"):
+                res_other_op = run_psql(
+                    cfg_other, f"SELECT lamina.{fn}('tbl_dump');", check=False
+                )
+                assert res_other_op.returncode != 0, (
+                    f"{fn} unexpectedly succeeded after cross-cluster restore: {res_other_op.stdout}"
+                )
+                assert "pg_dump/pg_restore" in res_other_op.stderr, res_other_op.stderr
+
+            assert (
+                run_psql(
+                    cfg_other,
+                    "SELECT row_count FROM lamina.tables WHERE name = 'tbl_dump';",
+                ).stdout.strip()
+                == "2"
+            )
+
+            # append_table on a reserved relation returns explicit reserved-schema diagnostic.
+            res_resv_app = run_psql(
+                cfg_other,
+                "SELECT lamina.append_table('lamina._delta_1'::regclass, 'tbl_dump', 'keep');",
+                check=False,
+            )
+            assert res_resv_app.returncode != 0, res_resv_app.stdout
+            assert "does not exist or is in a reserved schema" in res_resv_app.stderr, (
+                res_resv_app.stderr
+            )
+
+            # Non-reserved user table decoy colliding with tbl_dump.source_relid:
+            # ALTER TABLE RENAME TO / ADD COLUMN / ALTER COLUMN TYPE (rewrite) and DROP TABLE
+            # must NEVER hijack source_name, set needs_rebuild, trigger bgworker overwrite,
+            # or detach/drop lamina._delta_1 on tbl_dump.
+            run_psql(
+                cfg_other,
+                """
+                CREATE TABLE public.decoy (id integer, val text);
+                INSERT INTO public.decoy VALUES (999, 'decoy');
+                UPDATE lamina.tables
+                SET source_relid = 'public.decoy'::regclass::oid
+                WHERE name = 'tbl_dump';
+                ALTER TABLE public.decoy RENAME TO decoy2;
+                """,
+            )
+            time.sleep(0.5)
+            run_psql(
+                cfg_other,
+                """
+                ALTER TABLE public.decoy2 ADD COLUMN z integer;
+                ALTER TABLE public.decoy2 ALTER COLUMN val TYPE varchar(100) USING val::varchar(100);
+                """,
+            )
+            time.sleep(0.5)
+            decoy_ddl_state = run_psql(
+                cfg_other,
+                """
+                SELECT t.source_name || '|' || t.row_count::text || '|' || s.needs_rebuild::text
+                       || '|' || COALESCE(t.delta_table, '<NULL>')
+                       || '|' || (pg_catalog.to_regclass('lamina._delta_1') IS NOT NULL)::text
+                FROM lamina.tables t
+                JOIN lamina.sync_state s ON s.table_id = t.id
+                WHERE t.name = 'tbl_dump';
+                """,
+            ).stdout.strip()
+            assert decoy_ddl_state == "public.src_dump|2|false|_delta_1|true", decoy_ddl_state
+
+            for fn in ("reconcile_table", "compact_table"):
+                res_decoy_op = run_psql(
+                    cfg_other, f"SELECT lamina.{fn}('tbl_dump');", check=False
+                )
+                assert res_decoy_op.returncode != 0, (
+                    f"{fn} unexpectedly succeeded on public.decoy2 OID collision"
+                )
+                assert "public.decoy2" in res_decoy_op.stderr, res_decoy_op.stderr
+                assert "pg_dump/pg_restore" in res_decoy_op.stderr, res_decoy_op.stderr
+
+            run_psql(cfg_other, "DROP TABLE public.decoy2;")
+            after_decoy_drop = run_psql(
+                cfg_other,
+                """
+                SELECT (t.source_relid IS NOT NULL)::text || '|' || t.source_name
+                       || '|' || t.row_count::text
+                       || '|' || COALESCE(t.delta_table, '<NULL>')
+                       || '|' || (pg_catalog.to_regclass('lamina._delta_1') IS NOT NULL)::text
+                FROM lamina.tables t
+                WHERE t.name = 'tbl_dump';
+                """,
+            ).stdout.strip()
+            assert after_decoy_drop == "true|public.src_dump|2|_delta_1|true", after_decoy_drop
+
+            # Deterministically verify explicit lamina._delta_1 OID-collision rejection regardless of OID allocation.
+            run_psql(
+                cfg_other,
+                "UPDATE lamina.tables SET source_relid = 'lamina._delta_1'::regclass WHERE name = 'tbl_dump';",
+            )
+            res_col_q = run_psql(
+                cfg_other,
+                "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_dump') AS q;",
+                check=False,
+            )
+            assert res_col_q.returncode != 0 and "lamina.convert_table" in res_col_q.stderr, (
+                res_col_q.stderr
+            )
+            assert "reconcile_table" not in res_col_q.stderr, res_col_q.stderr
+
+            for fn in ("reconcile_table", "compact_table"):
+                res_col_op = run_psql(
+                    cfg_other, f"SELECT lamina.{fn}('tbl_dump');", check=False
+                )
+                assert res_col_op.returncode != 0, (
+                    f"{fn} unexpectedly succeeded on lamina._delta_1 OID collision"
+                )
+                assert "lamina._delta_1" in res_col_op.stderr, res_col_op.stderr
+                assert "pg_dump/pg_restore" in res_col_op.stderr, res_col_op.stderr
+
+            assert (
+                run_psql(
+                    cfg_other,
+                    "SELECT row_count FROM lamina.tables WHERE name = 'tbl_dump';",
+                ).stdout.strip()
+                == "2"
+            )
+
+            # append_table on a reserved relation returns explicit reserved-schema diagnostic.
+            res_resv_app = run_psql(
+                cfg_other,
+                "SELECT lamina.append_table('lamina._delta_1'::regclass, 'tbl_dump', 'keep');",
+                check=False,
+            )
+            assert res_resv_app.returncode != 0, res_resv_app.stdout
+            assert "does not exist or is in a reserved schema" in res_resv_app.stderr, (
+                res_resv_app.stderr
+            )
+
+            # Non-reserved user table decoy colliding with tbl_dump.source_relid:
+            # ALTER TABLE RENAME TO / ADD COLUMN / ALTER COLUMN TYPE (rewrite) and DROP TABLE
+            # must NEVER hijack source_name, set needs_rebuild, trigger bgworker overwrite,
+            # or detach/drop lamina._delta_1 on tbl_dump.
+            run_psql(
+                cfg_other,
+                """
+                CREATE TABLE public.decoy (id integer, val text);
+                INSERT INTO public.decoy VALUES (999, 'decoy');
+                UPDATE lamina.tables
+                SET source_relid = 'public.decoy'::regclass::oid
+                WHERE name = 'tbl_dump';
+                ALTER TABLE public.decoy RENAME TO decoy2;
+                """,
+            )
+            time.sleep(0.5)
+            run_psql(
+                cfg_other,
+                """
+                ALTER TABLE public.decoy2 ADD COLUMN z integer;
+                ALTER TABLE public.decoy2 ALTER COLUMN val TYPE varchar(100) USING val::varchar(100);
+                """,
+            )
+            time.sleep(0.5)
+            decoy_ddl_state = run_psql(
+                cfg_other,
+                """
+                SELECT t.source_name || '|' || t.row_count::text || '|' || s.needs_rebuild::text
+                       || '|' || COALESCE(t.delta_table, '<NULL>')
+                       || '|' || (pg_catalog.to_regclass('lamina._delta_1') IS NOT NULL)::text
+                FROM lamina.tables t
+                JOIN lamina.sync_state s ON s.table_id = t.id
+                WHERE t.name = 'tbl_dump';
+                """,
+            ).stdout.strip()
+            assert decoy_ddl_state == "public.src_dump|2|false|_delta_1|true", decoy_ddl_state
+
+            for fn in ("reconcile_table", "compact_table"):
+                res_decoy_op = run_psql(
+                    cfg_other, f"SELECT lamina.{fn}('tbl_dump');", check=False
+                )
+                assert res_decoy_op.returncode != 0, (
+                    f"{fn} unexpectedly succeeded on public.decoy2 OID collision"
+                )
+                assert "public.decoy2" in res_decoy_op.stderr, res_decoy_op.stderr
+                assert "pg_dump/pg_restore" in res_decoy_op.stderr, res_decoy_op.stderr
+
+            run_psql(cfg_other, "DROP TABLE public.decoy2;")
+            after_decoy_drop = run_psql(
+                cfg_other,
+                """
+                SELECT (t.source_relid IS NOT NULL)::text || '|' || t.source_name
+                       || '|' || t.row_count::text
+                       || '|' || COALESCE(t.delta_table, '<NULL>')
+                       || '|' || (pg_catalog.to_regclass('lamina._delta_1') IS NOT NULL)::text
+                FROM lamina.tables t
+                WHERE t.name = 'tbl_dump';
+                """,
+            ).stdout.strip()
+            assert after_decoy_drop == "true|public.src_dump|2|_delta_1|true", after_decoy_drop
+        finally:
+            pg_ctl(cfg_other, "stop", data_dir=pgdata2, mode="fast")
+    finally:
+        for ddir in (base_tmp / "d", base_tmp / "d2"):
+            if (ddir / "postmaster.pid").is_file():
+                subprocess.run(
+                    [
+                        str(Path(pg_bin) / "pg_ctl") if pg_bin else "pg_ctl",
+                        "-D",
+                        str(ddir),
+                        "-m",
+                        "immediate",
+                        "-w",
+                        "stop",
+                    ],
+                    capture_output=True,
+                )
+        shutil.rmtree(base_tmp, ignore_errors=True)
+

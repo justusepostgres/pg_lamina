@@ -702,8 +702,10 @@ def list_on_disk_part_ids(conn: PgConfig | PostgresSession, table_id: int) -> li
         return []
     ids: list[int] = []
     for child in tdir.iterdir():
-        if child.is_dir() and child.name.isdigit():
-            ids.append(int(child.name))
+        if child.is_dir():
+            m = re.match(r"^(\d+)(?:_g[0-9A-Za-z_-]+)?$", child.name)
+            if m:
+                ids.append(int(m.group(1)))
     return sorted(ids)
 
 

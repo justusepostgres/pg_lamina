@@ -34,4 +34,9 @@ cargo test --lib --locked --no-default-features --features "pg${PG_MAJOR}"
 "$PG_BIN/createdb" pg_lamina_upgrade_test
 "$PG_BIN/psql" -X -d pg_lamina_upgrade_test \
   -f "$ROOT/tests/upgrade_0_4_1.sql"
+
+"$PG_BIN/dropdb" --if-exists pg_lamina_upgrade_031_test
+"$PG_BIN/createdb" pg_lamina_upgrade_031_test
+"$PG_BIN/psql" -X -d pg_lamina_upgrade_031_test \
+  -f "$ROOT/tests/upgrade_0_3_1.sql"
 echo "v0.4 native integration tests passed"
