@@ -216,9 +216,9 @@ def query_pg_oracle(
     schema: str | None = None,
     timeout: float = 120.0,
 ) -> list[dict[str, Any]]:
-    """Execute SQL directly on PostgreSQL and strip NULL keys to match lamina JSONB."""
+    """Execute SQL directly on PostgreSQL as JSONB (preserving explicit NULL keys like lamina)."""
     clean_sql = _strip_trailing_semicolon_and_comments(sql)
-    wrapped = f"SELECT jsonb_strip_nulls(to_jsonb(_oracle_row))::text FROM ({clean_sql}\n) AS _oracle_row;"
+    wrapped = f"SELECT to_jsonb(_oracle_row)::text FROM ({clean_sql}\n) AS _oracle_row;"
     res = _exec_conn(conn, wrapped, schema=schema, timeout=timeout)
     return _parse_json_lines(res.stdout)
 

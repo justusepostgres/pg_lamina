@@ -83,9 +83,19 @@ impl InlineNumAcc {
 /// General per-aggregate slot for arbitrary multi-aggregate queries.
 enum AggSlot {
     Count(u64),
-    SumI128 { sum: i128, count: u64 },
-    SumF64 { sum: f64, count: u64 },
-    AvgLen { sum_bytes: u64, count: u64 },
+    SumI128 {
+        sum: i128,
+        count: u64,
+    },
+    SumF64 {
+        sum: f64,
+        count: u64,
+        overflowed: bool,
+    },
+    AvgLen {
+        sum_bytes: u64,
+        count: u64,
+    },
     MinI64(Option<i64>),
     MaxI64(Option<i64>),
     MinF64(Option<f64>),
@@ -116,7 +126,11 @@ impl GeneralAcc {
                 AggKind::CountStar | AggKind::CountNull | AggKind::CountCol(_) => AggSlot::Count(0),
                 AggKind::SumCol { col, .. } | AggKind::AvgCol { col, .. } => {
                     if col_types[col] == ColType::F64 {
-                        AggSlot::SumF64 { sum: 0.0, count: 0 }
+                        AggSlot::SumF64 {
+                            sum: 0.0,
+                            count: 0,
+                            overflowed: false,
+                        }
                     } else {
                         AggSlot::SumI128 { sum: 0, count: 0 }
                     }
@@ -256,10 +270,18 @@ impl GeneralAcc {
                     *c1 += c2;
                 }
                 (
-                    AggSlot::SumF64 { sum: s1, count: c1 },
-                    AggSlot::SumF64 { sum: s2, count: c2 },
+                    AggSlot::SumF64 {
+                        sum: s1,
+                        count: c1,
+                        overflowed: o1,
+                    },
+                    AggSlot::SumF64 {
+                        sum: s2,
+                        count: c2,
+                        overflowed: o2,
+                    },
                 ) => {
-                    *s1 += s2;
+                    lamina_core::agg::f64_sum_merge(s1, o1, s2, o2);
                     *c1 += c2;
                 }
                 (
@@ -956,11 +978,19 @@ pub(super) fn update_general_acc(
                 }
             }
             (
-                AggSlot::SumF64 { sum, count },
+                AggSlot::SumF64 {
+                    sum,
+                    count,
+                    overflowed,
+                },
                 AggKind::SumCol { col, add_const } | AggKind::AvgCol { col, add_const },
             ) => {
                 if let Some(v) = decoded[*col].as_ref().unwrap().get_f64(row) {
-                    *sum += v + *add_const as f64;
+                    let term = v + *add_const as f64;
+                    if term.is_infinite() && v.is_finite() {
+                        *overflowed = true;
+                    }
+                    lamina_core::agg::f64_sum_step(sum, overflowed, term);
                     *count += 1;
                 }
             }
@@ -1072,16 +1102,34 @@ fn agg_slot_to_key_value(
                 KeyValue::F64((*sum as f64) / (*count as f64))
             }
         }
-        (AggSlot::SumF64 { sum, count }, AggKind::SumCol { .. }) => {
+        (
+            AggSlot::SumF64 {
+                sum,
+                count,
+                overflowed,
+            },
+            AggKind::SumCol { .. },
+        ) => {
             if *count == 0 {
                 KeyValue::Null
+            } else if *overflowed {
+                return Err("value out of range: overflow".to_string());
             } else {
                 KeyValue::F64(*sum)
             }
         }
-        (AggSlot::SumF64 { sum, count }, AggKind::AvgCol { .. }) => {
+        (
+            AggSlot::SumF64 {
+                sum,
+                count,
+                overflowed,
+            },
+            AggKind::AvgCol { .. },
+        ) => {
             if *count == 0 {
                 KeyValue::Null
+            } else if *overflowed {
+                return Err("value out of range: overflow".to_string());
             } else {
                 KeyValue::F64(*sum / (*count as f64))
             }

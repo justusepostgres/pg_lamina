@@ -274,7 +274,7 @@ fn object_name_last(name: &ObjectName) -> Option<String> {
 }
 
 fn resolve_col(schema: &Schema, expr: &SqlExpr) -> Option<usize> {
-    match expr {
+    match unwrap_nested(expr) {
         SqlExpr::Identifier(ident) => {
             let name = unquote_ident(ident);
             schema.index_of(&name).ok().or_else(|| {
@@ -1193,7 +1193,11 @@ fn lower_agg_expr(
                 ) {
                     return None;
                 }
-                let dname = format!("avg({})", schema.field(col).name());
+                let dname = if add_const != 0 {
+                    format!("avg({} + Int64({add_const}))", schema.field(col).name())
+                } else {
+                    format!("avg({})", schema.field(col).name())
+                };
                 (AggKind::AvgCol { col, add_const }, dname)
             }
         }
@@ -1707,12 +1711,152 @@ fn lower_query(
     if select.from.len() != 1 || !select.from[0].joins.is_empty() {
         return None;
     }
-    let TableFactor::Table { name, .. } = &select.from[0].relation else {
+    let TableFactor::Table { name, alias, .. } = &select.from[0].relation else {
         return None;
     };
     let tbl_name = object_name_last(name)?;
     if !tbl_name.eq_ignore_ascii_case(expected_table) {
         return None;
+    }
+    let from_schema = if name.0.len() == 2 {
+        name.0[0].as_ident().map(unquote_ident)
+    } else if name.0.len() == 1 {
+        None
+    } else {
+        return None;
+    };
+    let from_alias = alias.as_ref().map(|a| unquote_ident(&a.name));
+    let valid_compound_ident = |parts: &[Ident]| -> bool {
+        match parts {
+            [_col] => true,
+            [qual, _col] => {
+                let q = unquote_ident(qual);
+                match &from_alias {
+                    Some(a) => q == *a,
+                    None => q == tbl_name,
+                }
+            }
+            [sch, tbl, _col] => {
+                if from_alias.is_some() {
+                    return false;
+                }
+                let s = unquote_ident(sch);
+                let t = unquote_ident(tbl);
+                t == tbl_name && from_schema.as_deref().unwrap_or("public") == s.as_str()
+            }
+            _ => false,
+        }
+    };
+    fn validate_expr_qualifiers(expr: &SqlExpr, check: &dyn Fn(&[Ident]) -> bool) -> bool {
+        match expr {
+            SqlExpr::CompoundIdentifier(parts) => check(parts),
+            SqlExpr::Nested(inner) | SqlExpr::UnaryOp { expr: inner, .. } => {
+                validate_expr_qualifiers(inner, check)
+            }
+            SqlExpr::IsNull(e) | SqlExpr::IsNotNull(e) | SqlExpr::Cast { expr: e, .. } => {
+                validate_expr_qualifiers(e, check)
+            }
+            SqlExpr::BinaryOp { left, right, .. } => {
+                validate_expr_qualifiers(left, check) && validate_expr_qualifiers(right, check)
+            }
+            SqlExpr::Between {
+                expr, low, high, ..
+            } => {
+                validate_expr_qualifiers(expr, check)
+                    && validate_expr_qualifiers(low, check)
+                    && validate_expr_qualifiers(high, check)
+            }
+            SqlExpr::InList { expr, list, .. } => {
+                validate_expr_qualifiers(expr, check)
+                    && list.iter().all(|e| validate_expr_qualifiers(e, check))
+            }
+            SqlExpr::Like { expr, pattern, .. } | SqlExpr::ILike { expr, pattern, .. } => {
+                validate_expr_qualifiers(expr, check) && validate_expr_qualifiers(pattern, check)
+            }
+            SqlExpr::Extract { expr, .. } => validate_expr_qualifiers(expr, check),
+            SqlExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                operand
+                    .as_ref()
+                    .is_none_or(|e| validate_expr_qualifiers(e, check))
+                    && conditions.iter().all(|cw| {
+                        validate_expr_qualifiers(&cw.condition, check)
+                            && validate_expr_qualifiers(&cw.result, check)
+                    })
+                    && else_result
+                        .as_ref()
+                        .is_none_or(|e| validate_expr_qualifiers(e, check))
+            }
+            SqlExpr::Function(func) => {
+                if func.filter.is_some() || func.over.is_some() || !func.within_group.is_empty() {
+                    return false;
+                }
+                if let FunctionArguments::List(ref arg_list) = func.args {
+                    arg_list.args.iter().all(|a| match a {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => validate_expr_qualifiers(e, check),
+                        _ => true,
+                    })
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    }
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                if !validate_expr_qualifiers(e, &valid_compound_ident) {
+                    return None;
+                }
+            }
+            SelectItem::QualifiedWildcard(
+                sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(obj),
+                _,
+            ) => {
+                let mut with_dummy: Vec<Ident> =
+                    obj.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+                with_dummy.push(Ident::new("_"));
+                if !valid_compound_ident(&with_dummy) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref sel) = select.selection {
+        if !validate_expr_qualifiers(sel, &valid_compound_ident) {
+            return None;
+        }
+    }
+    if let sqlparser::ast::GroupByExpr::Expressions(ref exprs, _) = select.group_by {
+        for e in exprs {
+            if !validate_expr_qualifiers(e, &valid_compound_ident) {
+                return None;
+            }
+        }
+    }
+    if let Some(ref hav) = select.having {
+        if !validate_expr_qualifiers(hav, &valid_compound_ident) {
+            return None;
+        }
+    }
+    if let Some(ref ob) = query.order_by {
+        if let sqlparser::ast::OrderByKind::Expressions(ref exprs) = ob.kind {
+            for oe in exprs {
+                if !validate_expr_qualifiers(&oe.expr, &valid_compound_ident) {
+                    return None;
+                }
+            }
+        }
     }
 
     let col_types: Vec<ColType> = schema
@@ -2163,7 +2307,7 @@ fn lower_group_by_query(
             continue;
         }
         // Explicit SELECT alias fallback (only when not a table column/expression)
-        if let SqlExpr::Identifier(id) = gb_expr {
+        if let SqlExpr::Identifier(id) = unwrap_nested(gb_expr) {
             let name = unquote_ident(id);
             if let Some(Some((out_idx, _))) = alias_to_output.get(&name) {
                 if let GroupOutputRef::Key(ki) = outputs[*out_idx].item_ref {
@@ -2238,8 +2382,8 @@ fn lower_group_by_query(
                     .copied()
             })
             .or_else(|| {
-                // Match aggregate expression like `ORDER BY COUNT(*) DESC`
-                let agg = lower_agg_expr(&o.expr, None, schema, col_types)?;
+                // Match aggregate expression like `ORDER BY COUNT(*) DESC` or `ORDER BY ((COUNT(*)))`
+                let agg = lower_agg_expr(unwrap_nested(&o.expr), None, schema, col_types)?;
                 outputs.iter().position(|out| {
                     if let GroupOutputRef::Agg(ai) = out.item_ref {
                         aggs[ai].kind == agg.kind

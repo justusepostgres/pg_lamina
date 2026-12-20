@@ -131,15 +131,15 @@ DO $$ BEGIN
         'count(*) after compact_table mismatch';
 END $$;
 
--- 7. TRUNCATE on heap table -> reconcile_table -> 0 rows
+-- 7. TRUNCATE on heap table -> reconcile_table -> 0 source rows, 1 preserved appended row
 TRUNCATE TABLE public.orders_heap;
 SELECT lamina.reconcile_table('orders');
 
 DO $$ BEGIN
-    ASSERT (SELECT row_count FROM lamina.tables WHERE name = 'orders') = 0,
-        'row_count after TRUNCATE reconcile should be 0';
-    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM orders') q) = '0',
-        'count(*) after TRUNCATE reconcile should be 0';
+    ASSERT (SELECT row_count FROM lamina.tables WHERE name = 'orders') = 1,
+        'row_count after TRUNCATE reconcile should preserve 1 appended row';
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM orders') q) = '1',
+        'count(*) after TRUNCATE reconcile should preserve 1 appended row';
 END $$;
 
 -- 8. DELETE FROM lamina.tables -> cleanup trigger removes triggers and delta table

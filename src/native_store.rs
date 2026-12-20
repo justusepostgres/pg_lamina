@@ -976,6 +976,20 @@ unsafe extern "C-unwind" fn lamina_xact_callback(
                 }
             }
         }
+        pg_sys::XactEvent::XACT_EVENT_PRE_PREPARE => {
+            let has_pending_fs = TX_CLEANUP.with(|cell| {
+                let st = cell.borrow();
+                !st.on_commit_remove.is_empty()
+                    || !st.on_abort_remove.is_empty()
+                    || !st.on_commit_remove_if_empty.is_empty()
+                    || !st.stashed_dirs.is_empty()
+            });
+            if has_pending_fs {
+                pgrx::error!(
+                    "cannot PREPARE TRANSACTION with pending pg_lamina filesystem operations"
+                );
+            }
+        }
         pg_sys::XactEvent::XACT_EVENT_COMMIT | pg_sys::XactEvent::XACT_EVENT_PARALLEL_COMMIT => {
             release_leaked_query_pins(None);
             let actions = TX_CLEANUP.with(|cell| cell.borrow_mut().on_xact_commit());

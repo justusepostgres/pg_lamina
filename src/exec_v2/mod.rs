@@ -261,6 +261,7 @@ struct ColAggState {
     sum_i128: i128,
     sum_char_len: i128,
     sum_f64: f64,
+    sum_f64_overflow: bool,
     min_i64: Option<i64>,
     max_i64: Option<i64>,
     min_f64: Option<f64>,
@@ -277,6 +278,7 @@ impl ColAggState {
             sum_i128: 0,
             sum_char_len: 0,
             sum_f64: 0.0,
+            sum_f64_overflow: false,
             min_i64: None,
             max_i64: None,
             min_f64: None,
@@ -290,7 +292,12 @@ impl ColAggState {
         self.count += other.count;
         self.sum_i128 += other.sum_i128;
         self.sum_char_len += other.sum_char_len;
-        self.sum_f64 += other.sum_f64;
+        lamina_core::agg::f64_sum_merge(
+            &mut self.sum_f64,
+            &mut self.sum_f64_overflow,
+            other.sum_f64,
+            other.sum_f64_overflow,
+        );
         if let Some(v) = other.min_i64 {
             self.min_i64 = Some(self.min_i64.map_or(v, |cur| cur.min(v)));
         }
@@ -435,7 +442,12 @@ fn exec_ungrouped_agg(
                                 };
                                 st.min_f64 = Some(st.min_f64.map_or(lo, |cur| pg_f64_min(cur, lo)));
                                 st.max_f64 = Some(st.max_f64.map_or(hi, |cur| pg_f64_max(cur, hi)));
-                                st.sum_f64 += e.sum_f64();
+                                lamina_core::agg::f64_sum_merge(
+                                    &mut st.sum_f64,
+                                    &mut st.sum_f64_overflow,
+                                    e.sum_f64(),
+                                    e.f64_overflow(),
+                                );
                             } else {
                                 let lo = e.min_i64();
                                 let hi = e.max_i64();
@@ -812,7 +824,7 @@ fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut
             let mut step = |r: usize| {
                 if let Some(v) = raw.get_f64(r) {
                     st.count += 1;
-                    st.sum_f64 += v;
+                    lamina_core::agg::f64_sum_step(&mut st.sum_f64, &mut st.sum_f64_overflow, v);
                     st.min_f64 = Some(st.min_f64.map_or(v, |c| pg_f64_min(c, v)));
                     st.max_f64 = Some(st.max_f64.map_or(v, |c| pg_f64_max(c, v)));
                 }
@@ -1115,7 +1127,22 @@ fn build_agg_result_json(
                     let val = if st.count == 0 {
                         None
                     } else {
-                        Some(st.sum_f64 + (add_const as f64) * (st.count as f64))
+                        if st.sum_f64_overflow {
+                            return Err("value out of range: overflow".to_string());
+                        }
+                        let mut total = st.sum_f64;
+                        let mut ovf = false;
+                        if add_const != 0 {
+                            lamina_core::agg::f64_sum_step(
+                                &mut total,
+                                &mut ovf,
+                                (add_const as f64) * (st.count as f64),
+                            );
+                            if ovf {
+                                return Err("value out of range: overflow".to_string());
+                            }
+                        }
+                        Some(total)
                     };
                     arrays.push(Arc::new(Float64Array::from(vec![val])));
                 } else {
@@ -1144,6 +1171,9 @@ fn build_agg_result_json(
                 let val = if st.count == 0 {
                     None
                 } else if col_types[col] == ColType::F64 {
+                    if st.sum_f64_overflow {
+                        return Err("value out of range: overflow".to_string());
+                    }
                     Some((st.sum_f64 + (add_const as f64) * (st.count as f64)) / (st.count as f64))
                 } else {
                     if add_const != 0 {

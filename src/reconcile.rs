@@ -1051,24 +1051,27 @@ fn compact_parts_and_delta(
         .filter_map(|k| arrow_schema.index_of(k).ok())
         .collect();
 
-    let old_rel_paths: Vec<String> = Spi::connect_mut(|client| -> Result<Vec<String>> {
-        let rows = client.update(
-            "SELECT rel_path FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
+    let old_parts: Vec<(String, bool)> =
+        Spi::connect_mut(|client| -> Result<Vec<(String, bool)>> {
+            let rows = client.update(
+            "SELECT rel_path, is_appended FROM lamina.parts WHERE table_id = $1 ORDER BY part_id",
             None,
             &[table_id.into()],
         )?;
-        let mut out = Vec::new();
-        for r in rows {
-            if let Some(p) = r.get::<String>(1)? {
-                out.push(p);
+            let mut out = Vec::new();
+            for r in rows {
+                if let Some(p) = r.get::<String>(1)? {
+                    let is_app = r.get::<bool>(2)?.unwrap_or(false);
+                    out.push((p, is_app));
+                }
             }
-        }
-        Ok(out)
-    })?;
+            Ok(out)
+        })?;
+    let old_rel_paths: Vec<String> = old_parts.iter().map(|(p, _)| p.clone()).collect();
 
-    let mut part_sources: Vec<(Arc<PartReader>, Vec<usize>)> =
-        Vec::with_capacity(old_rel_paths.len());
-    for rel in &old_rel_paths {
+    let mut part_sources: Vec<(Arc<PartReader>, Vec<usize>)> = Vec::with_capacity(old_parts.len());
+    let mut appended_sources: Vec<(Arc<PartReader>, Vec<usize>)> = Vec::new();
+    for (rel, is_app) in &old_parts {
         let dir = native_store::resolve_part_dir(rel)?;
         let reader = Arc::new(PartReader::open(&dir)?);
         if reader.meta().row_count == 0 {
@@ -1098,17 +1101,25 @@ fn compact_parts_and_delta(
             }
             col_map.push(idx);
         }
-        part_sources.push((reader, col_map));
+        if !is_parquet && *is_app {
+            appended_sources.push((reader, col_map));
+        } else {
+            part_sources.push((reader, col_map));
+        }
     }
 
-    let all_parts_sorted = part_sources.iter().all(|(p, col_map)| {
-        let p_sk = &p.meta().sort_keys;
-        p_sk.len() == sort_key_ordinals.len()
-            && sort_key_ordinals
-                .iter()
-                .zip(p_sk.iter())
-                .all(|(&t_ord, &p_ord)| col_map[t_ord] == p_ord)
-    });
+    let check_sorted = |srcs: &[(Arc<PartReader>, Vec<usize>)]| {
+        srcs.iter().all(|(p, col_map)| {
+            let p_sk = &p.meta().sort_keys;
+            p_sk.len() == sort_key_ordinals.len()
+                && sort_key_ordinals
+                    .iter()
+                    .zip(p_sk.iter())
+                    .all(|(&t_ord, &p_ord)| col_map[t_ord] == p_ord)
+        })
+    };
+    let all_parts_sorted = check_sorted(&part_sources);
+    let all_appended_sorted = check_sorted(&appended_sources);
 
     let delta_info = if pending_inserts > 0 && !is_parquet {
         let delta_name = meta
@@ -1124,7 +1135,7 @@ fn compact_parts_and_delta(
 
     let col_is_bpchar: Vec<bool> = meta.columns.iter().map(|c| c.type_oid == 1042).collect();
 
-    let (new_total, new_parts, new_next_part_id) = if let Some((_, ref delta_sql)) = delta_info {
+    let (heap_total, new_parts, mid_next_part_id) = if let Some((_, ref delta_sql)) = delta_info {
         let _snap_guard = convert::TransactionSnapshotGuard::push();
         Spi::connect(|client| -> Result<(i64, Vec<WrittenPartRecord>, i64)> {
             let mut cursor = client.open_cursor(delta_sql, &[]);
@@ -1201,6 +1212,44 @@ fn compact_parts_and_delta(
         )?
     };
 
+    let (appended_total, new_appended_parts, new_next_part_id) = if appended_sources.is_empty() {
+        (0i64, Vec::new(), mid_next_part_id)
+    } else {
+        let mut streams: Vec<Box<dyn BatchStream>> = Vec::with_capacity(appended_sources.len());
+        for (reader, col_map) in &appended_sources {
+            let granule_count = reader.meta().granule_count as usize;
+            streams.push(Box::new(PartGranuleStream {
+                reader: reader.clone(),
+                col_map: col_map.clone(),
+                next_granule: 0,
+                granule_count,
+            }));
+        }
+        merge_streams_into_parts(
+            streams,
+            &col_types,
+            &col_is_bpchar,
+            &sort_key_ordinals,
+            all_appended_sorted,
+            mid_next_part_id,
+            TARGET_PART_ROWS,
+            |pid, flat_cols, rows, already_sorted| {
+                ingest_v2::write_flat_columns_as_part(
+                    table_id,
+                    pid,
+                    &meta.columns,
+                    &col_types,
+                    &sort_key_ordinals,
+                    flat_cols,
+                    rows,
+                    already_sorted,
+                    codec,
+                )
+            },
+        )?
+    };
+    let new_total = heap_total + appended_total;
+
     Spi::connect_mut(|client| -> Result<()> {
         client.update(
             "DELETE FROM lamina.parts WHERE table_id = $1",
@@ -1209,7 +1258,8 @@ fn compact_parts_and_delta(
         )?;
         Ok(())
     })?;
-    convert::insert_part_records(table_id, &new_parts)?;
+    convert::insert_part_records_typed(table_id, &new_parts, false)?;
+    convert::insert_part_records_typed(table_id, &new_appended_parts, true)?;
 
     if let Some((qdelta, _)) = delta_info {
         Spi::run(&format!("DELETE FROM {qdelta}"))?;
@@ -1650,25 +1700,34 @@ pub(crate) fn reconcile_table_by_id(
             .filter_map(|k| arrow_schema.index_of(k).ok())
             .collect();
 
-        // Collect existing part paths before swapping them out.
-        let old_rel_paths: Vec<String> = Spi::connect_mut(|client| -> Result<Vec<String>> {
-            let rows = client.update(
-                "SELECT rel_path FROM lamina.parts WHERE table_id = $1",
-                None,
-                &[table_id.into()],
-            )?;
-            let mut out = Vec::new();
-            for r in rows {
-                if let Some(p) = r.get::<String>(1)? {
-                    out.push(p);
+        // Collect existing part paths before swapping them out. When the schema has not changed,
+        // preserve `is_appended` parts added via `lamina.append_table` so DML rebuilds from the
+        // linked heap source never silently discard appended rows.
+        let (old_rel_paths, appended_rows): (Vec<String>, i64) =
+            Spi::connect_mut(|client| -> Result<(Vec<String>, i64)> {
+                let rows = client.update(
+                    "SELECT rel_path, is_appended, row_count FROM lamina.parts WHERE table_id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+                let mut out = Vec::new();
+                let mut app_rows = 0i64;
+                for r in rows {
+                    let p = r.get::<String>(1)?;
+                    let is_app = r.get::<bool>(2)?.unwrap_or(false);
+                    let rc = r.get::<i64>(3)?.unwrap_or(0);
+                    if !schema_changed && is_app {
+                        app_rows += rc;
+                    } else if let Some(p) = p {
+                        out.push(p);
+                    }
                 }
-            }
-            Ok(out)
-        })?;
+                Ok((out, app_rows))
+            })?;
 
         let select_sql =
             convert::build_select_sql(&qualified_source, &effective_columns, &effective_sort_keys);
-        let (new_total, new_parts, new_next_part_id) = convert::stream_query_to_parts(
+        let (rebuilt_heap_rows, new_parts, new_next_part_id) = convert::stream_query_to_parts(
             &select_sql,
             table_id,
             next_part_id,
@@ -1677,13 +1736,22 @@ pub(crate) fn reconcile_table_by_id(
             &sort_key_ordinals,
             !effective_sort_keys.is_empty(),
         )?;
+        let new_total = rebuilt_heap_rows + appended_rows;
 
         Spi::connect_mut(|client| -> Result<()> {
-            client.update(
-                "DELETE FROM lamina.parts WHERE table_id = $1",
-                None,
-                &[table_id.into()],
-            )?;
+            if schema_changed {
+                client.update(
+                    "DELETE FROM lamina.parts WHERE table_id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+            } else {
+                client.update(
+                    "DELETE FROM lamina.parts WHERE table_id = $1 AND NOT is_appended",
+                    None,
+                    &[table_id.into()],
+                )?;
+            }
             Ok(())
         })?;
         convert::insert_part_records(table_id, &new_parts)?;

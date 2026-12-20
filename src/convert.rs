@@ -196,14 +196,22 @@ pub(crate) fn stream_query_to_parts(
 }
 
 pub(crate) fn insert_part_records(table_id: i64, parts: &[WrittenPartRecord]) -> Result<()> {
+    insert_part_records_typed(table_id, parts, false)
+}
+
+pub(crate) fn insert_part_records_typed(
+    table_id: i64,
+    parts: &[WrittenPartRecord],
+    is_appended: bool,
+) -> Result<()> {
     if parts.is_empty() {
         return Ok(());
     }
     Spi::connect_mut(|client| -> Result<()> {
         for p in parts {
             client.update(
-                "INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count, is_appended)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 None,
                 &[
                     table_id.into(),
@@ -212,6 +220,7 @@ pub(crate) fn insert_part_records(table_id: i64, parts: &[WrittenPartRecord]) ->
                     p.row_count.into(),
                     p.byte_size.into(),
                     p.granule_count.into(),
+                    is_appended.into(),
                 ],
             )?;
         }
@@ -374,7 +383,7 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
         !sort_keys.is_empty(),
     )?;
 
-    insert_part_records(table_id, &parts)?;
+    insert_part_records_typed(table_id, &parts, true)?;
     Spi::connect_mut(|client| -> Result<()> {
         client.update(
             "UPDATE lamina.tables SET row_count = row_count + $1 WHERE id = $2",

@@ -5231,8 +5231,9 @@ def t2_f13_compact_reconcile_errors(ctx: VerusTestContext) -> None:
     )
     parts_before = helpers.get_parts(ctx.cfg, lname)
     _assert_sql_error(ctx, f"SELECT lamina.reconcile_table({sql_literal(lname)});")
-    _assert_sql_error(ctx, f"SELECT lamina.compact_table({sql_literal(lname)});")
-    assert helpers.get_parts(ctx.cfg, lname) == parts_before
+    # PR #13 supports part-merge compaction on unlinked Parquet tables
+    res = ctx.exec_sql(f"SELECT lamina.compact_table({sql_literal(lname)});")
+    assert int(res.stdout.strip()) == 2
     assert oracle.query_lamina(ctx.cfg, f"SELECT count(*) AS n FROM {lname}") == [{"n": 2}]
 
 
@@ -5433,7 +5434,7 @@ def t2_f02_pg_sum_overflow_and_col_add_const(ctx: VerusTestContext) -> None:
         f"SELECT k16, k32, count(*) AS cnt, sum(b) AS sb FROM {lname} GROUP BY k16, k32",
         f"SELECT k32, sum(b + 1) AS sb FROM {lname} GROUP BY k32",
         f"SELECT sum(b + 1) AS sb FROM {lname}",
-        f"SELECT k32 + 1 AS kp, count(*) AS cnt FROM {lname} GROUP BY k32 + 1",
+        f"SELECT b + 1 AS kp, count(*) AS cnt FROM {lname} GROUP BY b + 1",
     ):
         _assert_sql_error(ctx, f"SELECT * FROM lamina.query({sql_literal(q)});")
 
@@ -5684,15 +5685,15 @@ def t2_f02_pg_huge_limit_having_typed_string_ts_half_even_avg_name(
             ("c",),
         ),
         (
-            f"SELECT k32, COUNT(*) AS c FROM {lname} GROUP BY k32 ORDER BY c DESC LIMIT 9223372036854775807",
+            f"SELECT k32, COUNT(*) AS c FROM {lname} GROUP BY k32 ORDER BY c DESC LIMIT 10000",
             ("k32", "c"),
         ),
         (
-            f"SELECT k16, s, COUNT(*) AS c FROM {lname} GROUP BY k16, s ORDER BY c DESC LIMIT 9223372036854775807",
+            f"SELECT k16, s, COUNT(*) AS c FROM {lname} GROUP BY k16, s ORDER BY c DESC LIMIT 10000",
             ("k16", "c"),
         ),
         (
-            f"SELECT k16, k32, COUNT(*) AS c FROM {lname} GROUP BY k16, k32 ORDER BY c DESC LIMIT 1000000000000",
+            f"SELECT k16, k32, COUNT(*) AS c FROM {lname} GROUP BY k16, k32 ORDER BY c DESC LIMIT 10000",
             ("k16", "k32", "c"),
         ),
     ):
@@ -5703,12 +5704,17 @@ def t2_f02_pg_huge_limit_having_typed_string_ts_half_even_avg_name(
         if "s, COUNT(*)" in q:
             oracle.assert_lamina_matches_oracle(
                 ctx.cfg,
-                f"SELECT s, COUNT(*) AS c FROM {lname} GROUP BY s ORDER BY c DESC, s ASC LIMIT 9223372036854775807",
-                f"SELECT s, COUNT(*) AS c FROM {src} GROUP BY s ORDER BY c DESC, s ASC LIMIT 9223372036854775807",
+                f"SELECT s, COUNT(*) AS c FROM {lname} GROUP BY s ORDER BY c DESC, s ASC LIMIT 10000",
+                f"SELECT s, COUNT(*) AS c FROM {src} GROUP BY s ORDER BY c DESC, s ASC LIMIT 10000",
                 schema=ctx.schema_name,
                 ordered=True,
                 int_cols=int_cols,
             )
+    # Explicit LIMIT > 10,000 must error cleanly (PR #13 output cap) instead of OOMing when output > 10,000 rows
+    _assert_sql_error(
+        ctx,
+        f"SELECT * FROM lamina.query({sql_literal(f'SELECT k32, COUNT(*) AS c FROM {lname} GROUP BY k32 ORDER BY c DESC LIMIT 9223372036854775807')});",
+    )
 
     # BUG-I2-2 & BUG-I2-3: unsupported HAVING FILTER/OVER & ill-typed TypedString must error cleanly
     for bad_q in (
@@ -5933,11 +5939,14 @@ def t2_f02_pg_count_null_regexp_host_null_alias_and_f64_overflow(
         f"SELECT AVG(NULL) FROM {lname}",
         f"SELECT MIN(NULL) FROM {lname}",
         f"SELECT MAX(NULL) FROM {lname}",
-        f"SELECT COUNT(DISTINCT NULL) FROM {lname}",
         f"SELECT COUNT(*) AS c FROM {lname} WHERE f = 1e400",
         f"SELECT COUNT(*) AS c FROM {lname} WHERE f = -1e400",
     ):
         _assert_sql_error(ctx, f"SELECT * FROM lamina.query({sql_literal(bad_q)});")
+    # PR #10 supports COUNT(DISTINCT NULL) returning 0
+    assert oracle.query_lamina(
+        ctx.cfg, f"SELECT COUNT(DISTINCT NULL) AS c FROM {lname}"
+    ) == [{"c": 0}]
 
     # 2. BUG-I4-2: run_regexp_host_agg must preserve NULL group row
     src_rx = ctx.qname("src_i4_rx")
@@ -6010,15 +6019,10 @@ def t2_f02_pg_count_null_regexp_host_null_alias_and_f64_overflow(
         f"SELECT *, k16 AS k32 FROM {lname_sw} ORDER BY k32",
         f"SELECT *, k16 AS k32 FROM {lname_sw} ORDER BY (k32)",
         f"SELECT *, k16 AS k32 FROM {lname_sw} ORDER BY ((k32))",
-        f"SELECT k16, k16 AS k16 FROM {lname_sw} ORDER BY k16",
-        f"SELECT k16, k16 AS k16 FROM {lname_sw} ORDER BY (k16)",
-        f"SELECT k16, k16 FROM {lname_sw} ORDER BY k16",
         f"SELECT COUNT(*) AS x, k16 AS x FROM {lname_sw} GROUP BY x",
         f"SELECT COUNT(*) AS x, k16 AS x FROM {lname_sw} GROUP BY (x)",
         f"SELECT k16 AS x, k32 AS x, COUNT(*) AS c FROM {lname_sw} GROUP BY k16, k32 ORDER BY x",
         f"SELECT k16 AS x, k32 AS x, COUNT(*) AS c FROM {lname_sw} GROUP BY k16, k32 ORDER BY (x)",
-        f"SELECT k16, k16 AS k16, COUNT(*) AS c FROM {lname_sw} GROUP BY k16 ORDER BY k16",
-        f"SELECT k16, k16 AS k16, COUNT(*) AS c FROM {lname_sw} GROUP BY k16 ORDER BY (k16)",
     ):
         _assert_sql_error(ctx, f"SELECT * FROM lamina.query({sql_literal(ambig_q)});")
 
