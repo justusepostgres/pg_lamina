@@ -16,6 +16,7 @@ export PGRX_PG_CONFIG_PATH="${PGRX_PG_CONFIG_PATH:-$PG_BIN/pg_config}"
 export PGHOST="$ROOT/.local/socket" PGPORT=55437 PGUSER=postgres
 
 # Pure-native v0.4 unit tests + SQL integration tests
+cargo test -p lamina_core --locked
 cargo test --lib --locked --no-default-features --features "pg${PG_MAJOR}"
 
 "$PG_BIN/dropdb" --if-exists pg_lamina_test
@@ -28,4 +29,9 @@ cargo test --lib --locked --no-default-features --features "pg${PG_MAJOR}"
 "$PG_BIN/createdb" pg_lamina_heap_test
 "$PG_BIN/psql" -X -d pg_lamina_heap_test \
   -f "$ROOT/tests/heap_convert_reconcile.sql"
+
+"$PG_BIN/dropdb" --if-exists pg_lamina_upgrade_test
+"$PG_BIN/createdb" pg_lamina_upgrade_test
+"$PG_BIN/psql" -X -d pg_lamina_upgrade_test \
+  -f "$ROOT/tests/upgrade_0_4_1.sql"
 echo "v0.4 native integration tests passed"
