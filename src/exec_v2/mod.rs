@@ -23,7 +23,7 @@ mod test_util;
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
     sync::{
         atomic::{AtomicUsize, Ordering as AtomOrd},
         Arc, Mutex,
@@ -71,10 +71,37 @@ const POINT_LOOKUP_MAX_ROWS: usize = 64;
 const GRANULE_CHUNK: usize = 16;
 const DISTINCT_BUCKETS: usize = 256;
 
-/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for a Format v2 table.
+/// Multi-table catalog passed into `try_execute_native_multi` and `generic::execute_query_multi`,
+/// keyed by lowercased table name.
+pub(crate) type CatalogMap = HashMap<String, Arc<V2TableDesc>>;
+
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for 0, 1, or N Format v2 tables.
+/// Preserves the specialized 1-table SIMD fast-path when `catalog.len() == 1` and
+/// `try_lower_query_with_oids` matches, and delegates everything else to `generic::execute_query_multi`.
+pub(crate) fn try_execute_native_multi(
+    sql: &str,
+    catalog: &CatalogMap,
+    workers: usize,
+    dialect: SqlDialect,
+) -> Result<Option<Vec<Value>>, String> {
+    let query = parse_query(sql, dialect)?;
+    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    if catalog.len() == 1 {
+        if let Some(desc) = catalog.values().next() {
+            if let Some(rows) = try_execute_fast_path(&query, desc, workers)? {
+                return Ok(Some(rows));
+            }
+        }
+    }
+    let rows = generic::execute_query_multi(&query, catalog, dialect, workers)?;
+    Ok(Some(rows))
+}
+
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for a single Format v2 table.
 /// Parses `sql` with `dialect`, runs the specialized SIMD fast-path when `try_lower_query`
 /// matches, and transparently falls back to the general vectorized evaluator (`generic`)
 /// for arbitrary ClickHouse / SQL queries.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_execute_native(
     sql: &str,
     desc: &V2TableDesc,
@@ -83,11 +110,28 @@ pub(crate) fn try_execute_native(
 ) -> Result<Option<Vec<Value>>, String> {
     let query = parse_query(sql, dialect)?;
     let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    if !desc.name.is_empty() {
+        if let Some(rows) = try_execute_fast_path(&query, desc, workers)? {
+            return Ok(Some(rows));
+        }
+    }
+    let mut catalog = CatalogMap::new();
+    if !desc.name.is_empty() {
+        catalog.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
+    }
+    let rows = generic::execute_query_multi(&query, &catalog, dialect, workers)?;
+    Ok(Some(rows))
+}
+
+fn try_execute_fast_path(
+    query: &sqlparser::ast::Query,
+    desc: &V2TableDesc,
+    workers: usize,
+) -> Result<Option<Vec<Value>>, String> {
     let pg_oids = desc.pg_oids_from_parts();
-    let Some(mut plan) = try_lower_query_with_oids(&query, &desc.name, &desc.schema, &pg_oids)
+    let Some(mut plan) = try_lower_query_with_oids(query, &desc.name, &desc.schema, &pg_oids)
     else {
-        let rows = generic::execute_query(&query, desc, dialect, workers)?;
-        return Ok(Some(rows));
+        return Ok(None);
     };
     // A bounded ordered scan visits few granules: `LIKE` then resolves only their rows'
     // dictionary entries instead of prebuilding masks over every dictionary, unless a
@@ -2713,14 +2757,26 @@ mod tests {
         assert_eq!(r_q17.len(), 5);
         assert_eq!(r_q17[0]["c"], 1);
 
-        // Unsupported SQL (window function) returns an explicit error.
+        // Window functions now execute via generic evaluator; unsupported window modifiers error cleanly.
         let r_win = try_execute_native(
-            "SELECT AdvEngineID, ROW_NUMBER() OVER () FROM hits LIMIT 5",
+            "SELECT AdvEngineID, ROW_NUMBER() OVER () AS rn FROM hits LIMIT 5",
+            &desc,
+            4,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_win.len(), 5);
+        assert_eq!(r_win[0]["rn"], 1);
+        assert_eq!(r_win[4]["rn"], 5);
+
+        let r_unsupported_win = try_execute_native(
+            "SELECT AdvEngineID, SUM(WatchID) OVER (ORDER BY AdvEngineID GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM hits LIMIT 5",
             &desc,
             4,
             SqlDialect::Postgres,
         );
-        assert!(r_win.is_err());
+        assert!(r_unsupported_win.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

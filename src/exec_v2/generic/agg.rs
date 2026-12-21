@@ -138,35 +138,92 @@ pub(crate) struct AggSpec {
 }
 
 fn is_float_or_numeric_dt(dt: &sqlparser::ast::DataType) -> bool {
-    matches!(
-        dt,
+    match dt {
         sqlparser::ast::DataType::Float(_)
-            | sqlparser::ast::DataType::Float4
-            | sqlparser::ast::DataType::Float8
-            | sqlparser::ast::DataType::Float32
-            | sqlparser::ast::DataType::Float64
-            | sqlparser::ast::DataType::Double(_)
-            | sqlparser::ast::DataType::DoublePrecision
-            | sqlparser::ast::DataType::Real
-            | sqlparser::ast::DataType::Numeric(_)
-            | sqlparser::ast::DataType::Decimal(_)
-    )
+        | sqlparser::ast::DataType::Float4
+        | sqlparser::ast::DataType::Float8
+        | sqlparser::ast::DataType::Float32
+        | sqlparser::ast::DataType::Float64
+        | sqlparser::ast::DataType::Double(_)
+        | sqlparser::ast::DataType::DoublePrecision
+        | sqlparser::ast::DataType::Real
+        | sqlparser::ast::DataType::Numeric(_)
+        | sqlparser::ast::DataType::Decimal(_)
+        | sqlparser::ast::DataType::Dec(_) => true,
+        sqlparser::ast::DataType::Custom(name, mods) if name.0.len() == 1 => {
+            let Some(id) = name.0[0].as_ident() else {
+                return false;
+            };
+            let unquoted = id.quote_style.is_none();
+            let allow_pg_quoted =
+                id.quote_style == Some('"') && super::is_pg_quoted_typname(id.value.as_str());
+            if !(unquoted || allow_pg_quoted) {
+                return false;
+            }
+            let lower = id.value.to_ascii_lowercase();
+            match lower.as_str() {
+                "float4" | "float8" | "float32" | "float64" | "double" | "double precision"
+                | "real" => mods.is_empty(),
+                "float" => {
+                    mods.is_empty()
+                        || (mods.len() == 1
+                            && mods[0]
+                                .trim()
+                                .parse::<u64>()
+                                .is_ok_and(|p| (1..=53).contains(&p)))
+                }
+                "numeric" | "decimal" | "dec" => {
+                    mods.is_empty()
+                        || (mods.len() == 1 && mods[0].trim().parse::<u64>().is_ok())
+                        || (mods.len() == 2
+                            && mods[0].trim().parse::<u64>().is_ok()
+                            && mods[1].trim().parse::<i64>().is_ok())
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn is_int_dt(dt: &sqlparser::ast::DataType) -> bool {
-    matches!(
-        dt,
+    match dt {
         sqlparser::ast::DataType::TinyInt(_)
-            | sqlparser::ast::DataType::SmallInt(_)
-            | sqlparser::ast::DataType::MediumInt(_)
-            | sqlparser::ast::DataType::Int(_)
-            | sqlparser::ast::DataType::Integer(_)
-            | sqlparser::ast::DataType::Int2(_)
-            | sqlparser::ast::DataType::Int4(_)
-            | sqlparser::ast::DataType::Int8(_)
-            | sqlparser::ast::DataType::BigInt(_)
-            | sqlparser::ast::DataType::Int64
-    )
+        | sqlparser::ast::DataType::SmallInt(_)
+        | sqlparser::ast::DataType::MediumInt(_)
+        | sqlparser::ast::DataType::Int(_)
+        | sqlparser::ast::DataType::Integer(_)
+        | sqlparser::ast::DataType::Int2(_)
+        | sqlparser::ast::DataType::Int4(_)
+        | sqlparser::ast::DataType::Int8(_)
+        | sqlparser::ast::DataType::BigInt(_)
+        | sqlparser::ast::DataType::Int64 => true,
+        sqlparser::ast::DataType::Custom(name, mods) if name.0.len() == 1 && mods.is_empty() => {
+            let Some(id) = name.0[0].as_ident() else {
+                return false;
+            };
+            let unquoted = id.quote_style.is_none();
+            let allow_pg_quoted =
+                id.quote_style == Some('"') && super::is_pg_quoted_typname(id.value.as_str());
+            if !(unquoted || allow_pg_quoted) {
+                return false;
+            }
+            matches!(
+                id.value.to_ascii_lowercase().as_str(),
+                "tinyint"
+                    | "smallint"
+                    | "mediumint"
+                    | "int"
+                    | "integer"
+                    | "int2"
+                    | "int4"
+                    | "int8"
+                    | "bigint"
+                    | "int64"
+            )
+        }
+        _ => false,
+    }
 }
 
 fn is_null_percentile_level(e: &Expr) -> bool {
@@ -245,12 +302,41 @@ fn number_param(e: &Expr) -> Option<f64> {
 }
 
 pub(crate) fn parse_agg(f: &Function) -> R<AggSpec> {
+    parse_agg_inner(f, false)
+}
+
+pub(crate) fn parse_window_agg(f: &Function) -> R<AggSpec> {
+    let name = func_name_lower(f);
+    let spec = parse_agg_inner(f, true).map_err(|e| {
+        if e.ends_with("is not an aggregate") {
+            format!("unsupported window function {name}()")
+        } else {
+            e
+        }
+    })?;
+    if !matches!(
+        spec.func,
+        AggFn::CountStar
+            | AggFn::Count
+            | AggFn::Sum
+            | AggFn::Avg
+            | AggFn::Min
+            | AggFn::Max
+            | AggFn::BoolAnd
+            | AggFn::BoolOr
+    ) {
+        return Err(format!("unsupported window function {name}()"));
+    }
+    Ok(spec)
+}
+
+fn parse_agg_inner(f: &Function, allow_over: bool) -> R<AggSpec> {
     let name = func_name_lower(f);
     let (base, is_if) =
         parse_agg_name(&name).ok_or_else(|| format!("{name} is not an aggregate"))?;
-    if f.over.is_some() {
+    if !allow_over && f.over.is_some() {
         return Err(format!(
-            "window function {name}() OVER (...) is not supported yet"
+            "window function {name}() OVER (...) is not allowed in this context"
         ));
     }
     let mut distinct = false;
@@ -264,6 +350,9 @@ pub(crate) fn parse_agg(f: &Function) -> R<AggSpec> {
                 return Err(format!("unsupported clause inside {name}()"));
             }
             distinct = matches!(l.duplicate_treatment, Some(DuplicateTreatment::Distinct));
+            if allow_over && distinct {
+                return Err("DISTINCT is not implemented for window functions".into());
+            }
             for a in &l.args {
                 match a {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => args.push(e.clone()),
@@ -507,12 +596,12 @@ pub(crate) fn canon_type(dt: &DataType) -> DataType {
     }
 }
 
-fn canon(a: &ArrayRef) -> R<ArrayRef> {
+pub(crate) fn canon(a: &ArrayRef) -> R<ArrayRef> {
     cast_arr(a, &canon_type(a.data_type()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Val {
+pub(crate) enum Val {
     I(i64),
     U(u64),
     F(f64),
@@ -521,7 +610,7 @@ enum Val {
 }
 
 impl Val {
-    fn cmp_bpchar(&self, o: &Val, is_bpchar: bool) -> std::cmp::Ordering {
+    pub(crate) fn cmp_bpchar(&self, o: &Val, is_bpchar: bool) -> std::cmp::Ordering {
         use std::cmp::Ordering::Equal;
         match (self, o) {
             (Val::I(a), Val::I(b)) => a.cmp(b),
@@ -540,7 +629,7 @@ impl Val {
     }
 }
 
-fn val_at(a: &ArrayRef, i: usize) -> Option<Val> {
+pub(crate) fn val_at(a: &ArrayRef, i: usize) -> Option<Val> {
     if a.is_null(i) {
         return None;
     }
@@ -556,7 +645,7 @@ fn val_at(a: &ArrayRef, i: usize) -> Option<Val> {
     })
 }
 
-fn build_vals(dt: &DataType, vals: Vec<Option<Val>>) -> ArrayRef {
+pub(crate) fn build_vals(dt: &DataType, vals: Vec<Option<Val>>) -> ArrayRef {
     let n = vals.len();
     match dt {
         DataType::Int64 => Arc::new(Int64Array::from_iter(vals.into_iter().map(|v| match v {
@@ -664,6 +753,7 @@ pub(crate) trait Acc: Send {
     /// Merge `other`, whose group `i` corresponds to `map[i]` in `self`.
     fn merge(&mut self, other: Box<dyn Acc>, map: &[u32], ngroups: usize) -> R<()>;
     fn finish(&mut self, ngroups: usize) -> R<ArrayRef>;
+    fn clone_box(&self) -> Box<dyn Acc>;
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 }
 
@@ -792,6 +882,7 @@ pub(crate) fn canon_args(args: &[ArrayRef]) -> R<Vec<ArrayRef>> {
 
 // ---- count ------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct CountAcc {
     v: Vec<i64>,
 }
@@ -830,6 +921,9 @@ impl Acc for CountAcc {
         self.v.resize(ng, 0);
         Ok(Arc::new(Int64Array::from(std::mem::take(&mut self.v))))
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -837,6 +931,7 @@ impl Acc for CountAcc {
 
 // ---- sum --------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct SumAcc {
     float: bool,
     i: Vec<i64>,
@@ -912,6 +1007,9 @@ impl Acc for SumAcc {
             ))
         })
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -919,6 +1017,7 @@ impl Acc for SumAcc {
 
 // ---- avg --------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct AvgAcc {
     s: Vec<f64>,
     c: Vec<u64>,
@@ -962,6 +1061,9 @@ impl Acc for AvgAcc {
             (self.c[g] > 0).then(|| self.s[g] / self.c[g] as f64)
         }))))
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -969,6 +1071,7 @@ impl Acc for AvgAcc {
 
 // ---- variance / stddev -----------------------------------------------------------------------
 
+#[derive(Clone)]
 struct VarAcc {
     n: Vec<f64>,
     mean: Vec<f64>,
@@ -1013,6 +1116,12 @@ impl Acc for VarAcc {
             }
             let g = map[k] as usize;
             let (na, nb) = (self.n[g], o.n[k]);
+            if na == 0.0 {
+                self.n[g] = nb;
+                self.mean[g] = o.mean[k];
+                self.m2[g] = o.m2[k];
+                continue;
+            }
             let n = na + nb;
             let d = o.mean[k] - self.mean[g];
             self.mean[g] += d * nb / n;
@@ -1034,6 +1143,9 @@ impl Acc for VarAcc {
             Some(if self.sqrt { v.sqrt() } else { v })
         }))))
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -1041,6 +1153,7 @@ impl Acc for VarAcc {
 
 // ---- min / max / any / anyLast --------------------------------------------------------------
 
+#[derive(Clone)]
 struct ValAcc {
     v: Vec<Option<Val>>,
     dt: DataType,
@@ -1100,6 +1213,9 @@ impl Acc for ValAcc {
         self.v.resize(ng, None);
         Ok(build_vals(&self.dt, std::mem::take(&mut self.v)))
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -1107,6 +1223,7 @@ impl Acc for ValAcc {
 
 // ---- argMin / argMax --------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct ArgAcc {
     v: Vec<Option<(Val, Val)>>,
     arg_dt: DataType,
@@ -1168,6 +1285,9 @@ impl Acc for ArgAcc {
             .collect();
         Ok(build_vals(&self.arg_dt, vals))
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -1175,6 +1295,7 @@ impl Acc for ArgAcc {
 
 // ---- uniqExact / count(DISTINCT) ---------------------------------------------------------
 
+#[derive(Clone)]
 struct UniqExactAcc {
     v: Vec<HashSet<u64, ahash::RandomState>>,
     arg_is_bpchar: Vec<bool>,
@@ -1218,6 +1339,9 @@ impl Acc for UniqExactAcc {
         Ok(Arc::new(Int64Array::from_iter_values(
             self.v.iter().map(|s| s.len() as i64),
         )))
+    }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
@@ -1317,6 +1441,7 @@ impl Hll {
     }
 }
 
+#[derive(Clone)]
 struct HllAcc {
     v: Vec<Hll>,
     arg_is_bpchar: Vec<bool>,
@@ -1352,6 +1477,9 @@ impl Acc for HllAcc {
         Ok(Arc::new(UInt64Array::from_iter_values(
             self.v.iter().map(|s| s.estimate()),
         )))
+    }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
@@ -1488,6 +1616,7 @@ impl Reservoir {
     }
 }
 
+#[derive(Clone)]
 struct QuantileAcc {
     v: Vec<Reservoir>,
     level: Option<f64>,
@@ -1559,6 +1688,9 @@ impl Acc for QuantileAcc {
             _ => Arc::new(Float64Array::from(vals)),
         })
     }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
+    }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -1566,6 +1698,7 @@ impl Acc for QuantileAcc {
 
 // ---- bool_and / bool_or ------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct BoolAcc {
     v: Vec<Option<bool>>,
     and: bool,
@@ -1623,6 +1756,9 @@ impl Acc for BoolAcc {
     fn finish(&mut self, ng: usize) -> R<ArrayRef> {
         self.v.resize(ng, None);
         Ok(Arc::new(BooleanArray::from(std::mem::take(&mut self.v))))
+    }
+    fn clone_box(&self) -> Box<dyn Acc> {
+        Box::new(self.clone())
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self

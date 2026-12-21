@@ -23,7 +23,8 @@ use arrow::{
     row::{RowConverter, SortField},
 };
 use sqlparser::ast::{
-    BinaryOperator, CharacterLength, Expr, Function, Interval, TrimWhereField, UnaryOperator, Value,
+    BinaryOperator, CharacterLength, Expr, Function, Interval, Query, TrimWhereField,
+    UnaryOperator, Value,
 };
 
 use super::time::{self, Unit, US_PER_DAY, US_PER_SEC};
@@ -306,7 +307,7 @@ impl InSet {
 pub(crate) struct Ctx {
     pub(crate) dialect: SqlDialect,
     pub(crate) now_us: i64,
-    pub(crate) subq: HashMap<String, SubqVal>,
+    pub(crate) subq: HashMap<(bool, Query), SubqVal>,
 }
 
 impl Ctx {
@@ -513,6 +514,7 @@ fn parse_width_len(cl: &CharacterLength, ty: &str) -> R<usize> {
 pub(crate) fn parse_str_cast_ast(dt: &sqlparser::ast::DataType) -> R<Option<StrCastSpec>> {
     use sqlparser::ast::DataType as DT;
     match dt {
+        DT::Nullable(inner) | DT::LowCardinality(inner) => parse_str_cast_ast(inner),
         DT::Text => Ok(Some(StrCastSpec {
             kind: StrKind::Text,
             width: None,
@@ -522,11 +524,56 @@ pub(crate) fn parse_str_cast_ast(dt: &sqlparser::ast::DataType) -> R<Option<StrC
             width: None,
         })),
         DT::Custom(name, mods)
-            if name
-                .0
-                .last()
-                .and_then(|p| p.as_ident())
-                .is_some_and(|i| i.value.eq_ignore_ascii_case("bpchar")) =>
+            if mods.is_empty()
+                && name.0.len() == 1
+                && name.0[0].as_ident().is_some_and(|i| {
+                    (i.quote_style.is_none()
+                        && (i.value.eq_ignore_ascii_case("text")
+                            || i.value.eq_ignore_ascii_case("string")))
+                        || (i.quote_style == Some('"') && i.value == "text")
+                }) =>
+        {
+            Ok(Some(StrCastSpec {
+                kind: StrKind::Text,
+                width: None,
+            }))
+        }
+        DT::Custom(name, mods)
+            if name.0.len() == 1
+                && name.0[0].as_ident().is_some_and(|i| {
+                    (i.quote_style.is_none()
+                        && (i.value.eq_ignore_ascii_case("varchar")
+                            || i.value.eq_ignore_ascii_case("character varying")
+                            || i.value.eq_ignore_ascii_case("char varying")))
+                        || (i.quote_style == Some('"') && i.value == "varchar")
+                }) =>
+        {
+            if mods.is_empty() {
+                Ok(Some(StrCastSpec {
+                    kind: StrKind::Varchar,
+                    width: None,
+                }))
+            } else if mods.len() == 1 {
+                let w: usize = mods[0]
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid varchar length {}", mods[0]))?;
+                if w == 0 {
+                    return Err("length for type varchar must be at least 1".into());
+                }
+                Ok(Some(StrCastSpec {
+                    kind: StrKind::Varchar,
+                    width: Some(w),
+                }))
+            } else {
+                Err("invalid varchar type modifier".into())
+            }
+        }
+        DT::Custom(name, mods)
+            if name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| {
+                (i.quote_style.is_none() && i.value.eq_ignore_ascii_case("bpchar"))
+                    || (i.quote_style == Some('"') && i.value == "bpchar")
+            }) =>
         {
             if mods.is_empty() {
                 Ok(Some(StrCastSpec {
@@ -547,6 +594,35 @@ pub(crate) fn parse_str_cast_ast(dt: &sqlparser::ast::DataType) -> R<Option<StrC
                 }))
             } else {
                 Err("invalid bpchar type modifier".into())
+            }
+        }
+        DT::Custom(name, mods)
+            if name.0.len() == 1
+                && name.0[0].as_ident().is_some_and(|i| {
+                    i.quote_style.is_none()
+                        && (i.value.eq_ignore_ascii_case("char")
+                            || i.value.eq_ignore_ascii_case("character"))
+                }) =>
+        {
+            if mods.is_empty() {
+                Ok(Some(StrCastSpec {
+                    kind: StrKind::Bpchar,
+                    width: Some(1),
+                }))
+            } else if mods.len() == 1 {
+                let w: usize = mods[0]
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid char length {}", mods[0]))?;
+                if w == 0 {
+                    return Err("length for type char must be at least 1".into());
+                }
+                Ok(Some(StrCastSpec {
+                    kind: StrKind::Bpchar,
+                    width: Some(w),
+                }))
+            } else {
+                Err("invalid char type modifier".into())
             }
         }
         DT::Char(None) | DT::Character(None) => Ok(Some(StrCastSpec {
@@ -573,16 +649,82 @@ pub(crate) fn parse_str_cast_ast(dt: &sqlparser::ast::DataType) -> R<Option<StrC
     }
 }
 
-pub(crate) fn parse_str_cast_name(name: &str) -> R<Option<StrCastSpec>> {
-    let s = name.trim().to_ascii_lowercase();
-    if let Some(inner) = s
-        .strip_prefix("nullable(")
-        .or_else(|| s.strip_prefix("lowcardinality("))
-    {
-        return parse_str_cast_name(inner.strip_suffix(')').unwrap_or(inner));
+fn strip_ch_type_wrapper(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let prefix_len = if bytes.len() >= 9 && bytes[..9].eq_ignore_ascii_case(b"nullable(") {
+        9
+    } else if bytes.len() >= 15 && bytes[..15].eq_ignore_ascii_case(b"lowcardinality(") {
+        15
+    } else {
+        return None;
+    };
+    let rest = &trimmed[prefix_len..];
+    let mut depth: usize = 1;
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in rest.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (idx + 1 == rest.len()).then_some(&rest[..idx]);
+                }
+            }
+            _ => {}
+        }
     }
-    let (base, width) = if let Some((b, rest)) = s.split_once('(') {
-        let num = rest
+    None
+}
+
+fn unquote_pg_typname_str(trimmed: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = rest.find('"') {
+            let ident = &rest[..end_quote];
+            let suffix = rest[end_quote + 1..].trim();
+            if (suffix.is_empty() || (suffix.starts_with('(') && suffix.ends_with(')')))
+                && super::is_pg_quoted_typname(ident)
+            {
+                return std::borrow::Cow::Owned(format!("{ident}{suffix}"));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(trimmed)
+}
+
+pub(crate) fn parse_str_cast_name(name: &str) -> R<Option<StrCastSpec>> {
+    let trimmed = name.trim();
+    if let Some(inner) = strip_ch_type_wrapper(trimmed) {
+        return parse_str_cast_name(inner);
+    }
+    let unquoted = unquote_pg_typname_str(trimmed);
+    let s = unquoted.to_ascii_lowercase();
+    let (base, rest) = match s.split_once('(') {
+        Some((b, r)) => (b.trim(), Some(r)),
+        None => (s.as_str(), None),
+    };
+    let kind = match base {
+        "text" | "string" => {
+            if rest.is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(StrCastSpec {
+                kind: StrKind::Text,
+                width: None,
+            }));
+        }
+        "bpchar" | "char" | "character" => StrKind::Bpchar,
+        "varchar" | "character varying" | "char varying" => StrKind::Varchar,
+        _ => return Ok(None),
+    };
+    let width = if let Some(r) = rest {
+        let num = r
             .strip_suffix(')')
             .ok_or_else(|| format!("invalid type modifier in {name}"))?
             .trim();
@@ -590,31 +732,15 @@ pub(crate) fn parse_str_cast_name(name: &str) -> R<Option<StrCastSpec>> {
             .parse()
             .map_err(|_| format!("invalid type length in {name}"))?;
         if w == 0 {
-            return Err(format!("length for type {b} must be at least 1"));
+            return Err(format!("length for type {base} must be at least 1"));
         }
-        (b.trim(), Some(w))
+        Some(w)
+    } else if matches!(base, "char" | "character") {
+        Some(1)
     } else {
-        (s.as_str(), None)
+        None
     };
-    Ok(match base {
-        "text" | "string" => Some(StrCastSpec {
-            kind: StrKind::Text,
-            width: None,
-        }),
-        "bpchar" => Some(StrCastSpec {
-            kind: StrKind::Bpchar,
-            width,
-        }),
-        "char" | "character" => Some(StrCastSpec {
-            kind: StrKind::Bpchar,
-            width: Some(width.unwrap_or(1)),
-        }),
-        "varchar" | "character varying" | "char varying" => Some(StrCastSpec {
-            kind: StrKind::Varchar,
-            width,
-        }),
-        _ => None,
-    })
+    Ok(Some(StrCastSpec { kind, width }))
 }
 
 pub(crate) fn apply_str_cast(
@@ -691,7 +817,7 @@ pub(crate) fn cast_cv_mode(v: &CV, dt: &DataType, strict_temporal: bool) -> R<CV
     Ok(v.wrap_with_kind(out, StrKind::Text))
 }
 
-fn coerce_pair(l: &CV, r: &CV, strict_temporal: bool) -> R<(CV, CV)> {
+pub(crate) fn coerce_pair(l: &CV, r: &CV, strict_temporal: bool) -> R<(CV, CV)> {
     if strict_temporal {
         let bad_str_coerce = (is_str(l.dt())
             && l.str_kind() != StrKind::UnknownLit
@@ -734,6 +860,45 @@ fn coerce_pair(l: &CV, r: &CV, strict_temporal: bool) -> R<(CV, CV)> {
     ))
 }
 
+/// Coerce two arrays for equality comparison (used by Hash JOIN equi-keys), matching
+/// `binop` `=` semantics (`Bpchar` trailing-space trimming and `Float32`/`Float64`
+/// `-0.0` / `NaN` canonicalization).
+pub(crate) fn coerce_arrays_for_eq(
+    l: &ArrayRef,
+    l_sk: StrKind,
+    r: &ArrayRef,
+    r_sk: StrKind,
+    strict_temporal: bool,
+) -> R<(ArrayRef, ArrayRef, StrKind)> {
+    let (cl, cr) = coerce_pair(
+        &CV::Array(l.clone(), l_sk),
+        &CV::Array(r.clone(), r_sk),
+        strict_temporal,
+    )?;
+    if *cl.dt() == DataType::Null {
+        return Ok((cl.inner().clone(), cr.inner().clone(), StrKind::Text));
+    }
+    if is_str(cl.dt()) {
+        let sk = cl.str_kind();
+        if sk == StrKind::Bpchar {
+            return Ok((
+                trim_bpchar_array(cl.inner())?,
+                trim_bpchar_array(cr.inner())?,
+                sk,
+            ));
+        }
+        return Ok((cl.inner().clone(), cr.inner().clone(), sk));
+    }
+    if matches!(cl.dt(), DataType::Float64 | DataType::Float32) {
+        return Ok((
+            canonicalize_float_array(cl.inner())?,
+            canonicalize_float_array(cr.inner())?,
+            StrKind::Text,
+        ));
+    }
+    Ok((cl.inner().clone(), cr.inner().clone(), StrKind::Text))
+}
+
 pub(crate) fn type_name(dt: &DataType) -> String {
     match dt {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "String".into(),
@@ -755,7 +920,7 @@ pub(crate) fn us_of_array(a: &ArrayRef) -> R<Int64Array> {
     Ok(p.reinterpret_cast::<Int64Type>())
 }
 
-fn days_of_array(a: &ArrayRef) -> R<Int64Array> {
+pub(crate) fn days_of_array(a: &ArrayRef) -> R<Int64Array> {
     match a.data_type() {
         DataType::Date32 => Ok(a.as_primitive::<Date32Type>().unary(|v| v as i64)),
         _ => Ok(us_of_array(a)?.unary(|us| time::floor_div(us, US_PER_DAY))),
@@ -1169,7 +1334,7 @@ pub(crate) fn eval(e: &Expr, b: &RecordBatch, cx: &Ctx) -> R<CV> {
             negated,
         } => {
             let v = eval(expr, b, cx)?;
-            let key = subquery.to_string();
+            let key = (true, (**subquery).clone());
             let Some(SubqVal::Set(set)) = cx.subq.get(&key) else {
                 return Err("IN subquery was not pre-computed".into());
             };
@@ -1180,10 +1345,13 @@ pub(crate) fn eval(e: &Expr, b: &RecordBatch, cx: &Ctx) -> R<CV> {
                 Ok(out)
             }
         }
-        Expr::Subquery(q) => match cx.subq.get(&q.to_string()) {
-            Some(SubqVal::Scalar(a, sk)) => Ok(CV::Scalar(a.clone(), *sk)),
-            _ => Err("scalar subquery was not pre-computed".into()),
-        },
+        Expr::Subquery(q) => {
+            let key = (false, (**q).clone());
+            match cx.subq.get(&key) {
+                Some(SubqVal::Scalar(a, sk)) => Ok(CV::Scalar(a.clone(), *sk)),
+                _ => Err("scalar subquery was not pre-computed".into()),
+            }
+        }
         Expr::Like {
             negated,
             expr,
@@ -1649,41 +1817,194 @@ fn temporal_arith(l: &CV, op: &BinaryOperator, r: &CV, n: usize) -> R<CV> {
     Ok(wrap_out(&[l, r], out))
 }
 
+fn parse_interval_unit(s: &str) -> Option<Unit> {
+    if let Some(u) = Unit::parse(s) {
+        return Some(u);
+    }
+    let clean = s.trim().trim_matches('\'').to_ascii_lowercase();
+    Some(match clean.trim_end_matches('s') {
+        "mon" => Unit::Month,
+        "yr" => Unit::Year,
+        "hr" => Unit::Hour,
+        "msec" => Unit::Millisecond,
+        "usec" => Unit::Microsecond,
+        _ => return None,
+    })
+}
+
+fn parse_interval_hms_us(tok: &str) -> Option<i64> {
+    let (sign, rest) = if let Some(r) = tok.strip_prefix('-') {
+        (-1i64, r)
+    } else if let Some(r) = tok.strip_prefix('+') {
+        (1i64, r)
+    } else {
+        (1i64, tok)
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    if parts[0].is_empty()
+        || !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || parts[1].is_empty()
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hh: i64 = parts[0].parse().ok()?;
+    let mm: i64 = parts[1].parse().ok()?;
+    if mm >= 60 {
+        return None;
+    }
+    let (ss, frac_us) = if parts.len() == 3 {
+        let (sec_str, frac_str) = match parts[2].split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (parts[2], None),
+        };
+        if sec_str.is_empty() || !sec_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ss: i64 = sec_str.parse().ok()?;
+        if ss >= 60 {
+            return None;
+        }
+        let mut us = 0i64;
+        if let Some(f) = frac_str {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let fb = f.as_bytes();
+            for i in 0..6 {
+                let d = if i < fb.len() {
+                    (fb[i] - b'0') as i64
+                } else {
+                    0
+                };
+                us = us * 10 + d;
+            }
+            if fb.len() > 6 && fb[6] >= b'5' {
+                us += 1;
+            }
+        }
+        (ss, us)
+    } else {
+        (0, 0)
+    };
+    let mag = hh
+        .checked_mul(time::US_PER_HOUR)?
+        .checked_add(mm.checked_mul(time::US_PER_MIN)?)?
+        .checked_add(ss.checked_mul(US_PER_SEC)?)?
+        .checked_add(frac_us)?;
+    sign.checked_mul(mag)
+}
+
+fn add_interval_unit(total_months: &mut i64, total_us: &mut i64, qty: f64, unit: Unit) -> R<()> {
+    if !qty.is_finite() {
+        return Err("INTERVAL out of range".into());
+    }
+    match unit.months() {
+        Some(mo) => {
+            let mf = qty * (mo as f64);
+            let whole = mf.trunc();
+            if !whole.is_finite() || whole.abs() >= (i64::MAX as f64) / 2.0 {
+                return Err("INTERVAL out of range".into());
+            }
+            let m = whole as i64;
+            *total_months = total_months.checked_add(m).ok_or("INTERVAL out of range")?;
+            let rem_frac = mf - whole;
+            if rem_frac != 0.0 {
+                let extra_us = (rem_frac * 30.0 * (US_PER_DAY as f64)).round();
+                if !extra_us.is_finite() || extra_us.abs() >= (i64::MAX as f64) / 2.0 {
+                    return Err("INTERVAL out of range".into());
+                }
+                *total_us = total_us
+                    .checked_add(extra_us as i64)
+                    .ok_or("INTERVAL out of range")?;
+            }
+        }
+        None => {
+            let uf = qty * (unit.fixed_us().unwrap() as f64);
+            if !uf.is_finite() || uf.abs() >= (i64::MAX as f64) / 2.0 {
+                return Err("INTERVAL out of range".into());
+            }
+            *total_us = total_us
+                .checked_add(uf.round() as i64)
+                .ok_or("INTERVAL out of range")?;
+        }
+    }
+    Ok(())
+}
+
 /// `(months, microseconds)` represented by an `INTERVAL` literal.
 pub(crate) fn interval_parts(iv: &Interval, cx: &Ctx) -> R<(i64, i64)> {
     let empty = RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty()));
     let v = eval(&iv.value, &empty, cx)?;
-    let (qty, unit_txt): (f64, String) = match (&iv.leading_field, scalar_str(&v)) {
-        (Some(f), Some(s)) => (
-            s.trim()
+    let mut total_months = 0i64;
+    let mut total_us = 0i64;
+    match (&iv.leading_field, scalar_str(&v)) {
+        (Some(f), Some(s)) => {
+            let q = s
+                .trim()
                 .parse::<f64>()
-                .map_err(|_| format!("invalid INTERVAL '{s}'"))?,
-            f.to_string(),
-        ),
-        (Some(f), None) => (
-            f64_of(&v, 1)?
+                .map_err(|_| format!("invalid INTERVAL '{s}'"))?;
+            let unit_txt = f.to_string();
+            let unit = parse_interval_unit(&unit_txt)
+                .ok_or_else(|| format!("unsupported INTERVAL unit {unit_txt}"))?;
+            add_interval_unit(&mut total_months, &mut total_us, q, unit)?;
+        }
+        (Some(f), None) => {
+            let q = f64_of(&v, 1)?
                 .iter()
                 .next()
                 .flatten()
-                .ok_or("invalid INTERVAL")?,
-            f.to_string(),
-        ),
+                .ok_or("invalid INTERVAL")?;
+            let unit_txt = f.to_string();
+            let unit = parse_interval_unit(&unit_txt)
+                .ok_or_else(|| format!("unsupported INTERVAL unit {unit_txt}"))?;
+            add_interval_unit(&mut total_months, &mut total_us, q, unit)?;
+        }
         (None, Some(s)) => {
-            let mut it = s.split_whitespace();
-            let q = it
-                .next()
-                .and_then(|x| x.parse::<f64>().ok())
-                .ok_or_else(|| format!("invalid INTERVAL '{s}'"))?;
-            (q, it.next().unwrap_or("second").to_string())
+            let tokens: Vec<&str> = s.split_whitespace().collect();
+            if tokens.is_empty() {
+                return Err(format!("invalid INTERVAL '{s}'"));
+            }
+            if tokens.len() == 1 {
+                if tokens[0].contains(':') {
+                    total_us = parse_interval_hms_us(tokens[0])
+                        .ok_or_else(|| format!("invalid INTERVAL '{s}'"))?;
+                } else {
+                    let q = tokens[0]
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid INTERVAL '{s}'"))?;
+                    add_interval_unit(&mut total_months, &mut total_us, q, Unit::Second)?;
+                }
+            } else {
+                let mut i = 0usize;
+                while i < tokens.len() {
+                    if tokens[i].contains(':') {
+                        let u = parse_interval_hms_us(tokens[i])
+                            .ok_or_else(|| format!("invalid INTERVAL '{s}'"))?;
+                        total_us = total_us.checked_add(u).ok_or("INTERVAL out of range")?;
+                        i += 1;
+                    } else {
+                        let q = tokens[i]
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid INTERVAL '{s}'"))?;
+                        let unit_raw = tokens
+                            .get(i + 1)
+                            .ok_or_else(|| format!("invalid INTERVAL '{s}'"))?;
+                        let unit_clean = unit_raw.strip_suffix(',').unwrap_or(unit_raw);
+                        let unit = parse_interval_unit(unit_clean)
+                            .ok_or_else(|| format!("unsupported INTERVAL unit {unit_clean}"))?;
+                        add_interval_unit(&mut total_months, &mut total_us, q, unit)?;
+                        i += 2;
+                    }
+                }
+            }
         }
         (None, None) => return Err("INTERVAL requires a unit".into()),
-    };
-    let unit =
-        Unit::parse(&unit_txt).ok_or_else(|| format!("unsupported INTERVAL unit {unit_txt}"))?;
-    Ok(match unit.months() {
-        Some(mo) => ((qty as i64) * mo, 0),
-        None => (0, (qty * unit.fixed_us().unwrap() as f64) as i64),
-    })
+    }
+    Ok((total_months, total_us))
 }
 
 fn apply_interval(v: &CV, iv: &Interval, sign: i64, n: usize, cx: &Ctx) -> R<CV> {
@@ -1798,13 +2119,12 @@ fn case_select(conds: &[CV], results: &[CV], els: CV, n: usize) -> R<CV> {
 
 /// Map a SQL / ClickHouse type name to an Arrow type.
 pub(crate) fn sql_type_to_arrow(name: &str, cx: &Ctx) -> R<DataType> {
-    let s = name.trim().to_ascii_lowercase();
-    if let Some(inner) = s
-        .strip_prefix("nullable(")
-        .or_else(|| s.strip_prefix("lowcardinality("))
-    {
-        return sql_type_to_arrow(inner.strip_suffix(')').unwrap_or(inner), cx);
+    let trimmed = name.trim();
+    if let Some(inner) = strip_ch_type_wrapper(trimmed) {
+        return sql_type_to_arrow(inner, cx);
     }
+    let unquoted = unquote_pg_typname_str(trimmed);
+    let s = unquoted.to_ascii_lowercase();
     let base = s.split('(').next().unwrap_or("").trim();
     Ok(match base {
         "bool" | "boolean" => DataType::Boolean,
@@ -1818,7 +2138,24 @@ pub(crate) fn sql_type_to_arrow(name: &str, cx: &Ctx) -> R<DataType> {
         "uint32" => DataType::UInt32,
         "uint64" => DataType::UInt64,
         "float32" | "real" | "float4" => DataType::Float32,
-        "float" | "float64" | "double" | "double precision" | "float8" | "numeric" | "decimal"
+        "float" => {
+            if let Some((_, rest)) = s.split_once('(') {
+                let p = rest
+                    .trim()
+                    .strip_suffix(')')
+                    .map(str::trim)
+                    .and_then(|num| num.parse::<u64>().ok())
+                    .ok_or_else(|| format!("unsupported type {name}"))?;
+                match p {
+                    1..=24 => DataType::Float32,
+                    25..=53 => DataType::Float64,
+                    _ => return Err(format!("unsupported type {name}")),
+                }
+            } else {
+                DataType::Float64
+            }
+        }
+        "float64" | "double" | "double precision" | "float8" | "numeric" | "decimal" | "dec"
         | "decimal32" | "decimal64" | "decimal128" => DataType::Float64,
         "text" | "string" | "varchar" | "char" | "bpchar" | "character" | "character varying"
         | "char varying" | "fixedstring" | "nvarchar" | "uuid" => DataType::Utf8,
@@ -2201,22 +2538,29 @@ fn greatest_least(args: &[CV], greatest: bool, n: usize, cx: &Ctx) -> R<CV> {
     Ok(acc)
 }
 
-/// Names of functions handled by the aggregate engine (`agg.rs`).
+/// Names of functions handled by the grouped aggregate engine (`agg.rs`).
+/// Window calls (`f.over.is_some()`) are handled by `window.rs`, not grouped aggregation.
 pub(crate) fn is_aggregate_call(f: &Function) -> bool {
-    super::agg::parse_agg_name(&func_name_lower(f)).is_some()
+    f.over.is_none() && super::agg::parse_agg_name(&func_name_lower(f)).is_some()
 }
 
 fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
     let name = func_name_lower(f);
     if f.over.is_some() {
         return Err(format!(
-            "window function {name}() OVER (...) is not supported yet"
+            "window function {name}() OVER (...) is not allowed in this context"
         ));
     }
     if is_aggregate_call(f) {
         return Err(format!(
             "aggregate function {name}() is not allowed in this context"
         ));
+    }
+    if name == "grouping" {
+        return Err(
+            "arguments to GROUPING must be grouping expressions of the associated query level"
+                .into(),
+        );
     }
     let raw = plain_args(f).ok_or_else(|| format!("unsupported argument syntax in {f}"))?;
     let n = b.num_rows();

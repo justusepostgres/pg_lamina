@@ -9,8 +9,9 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 use pgrx::prelude::*;
 use serde_json::{json, Value};
 use sqlparser::ast::{
-    Distinct, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, JoinConstraint, JoinOperator,
-    LimitClause, OrderByKind, Query, SelectItem, SetExpr, TableFactor,
+    Distinct, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, GroupByWithModifier, JoinConstraint,
+    JoinOperator, LimitClause, NamedWindowExpr, OrderByKind, Query, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, WindowFrameBound,
 };
 
 use crate::{
@@ -104,7 +105,8 @@ fn collect_tables_from_set_expr(
                 match item {
                     SelectItem::UnnamedExpr(e)
                     | SelectItem::ExprWithAlias { expr: e, .. }
-                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    | SelectItem::ExprWithAliases { expr: e, .. }
+                    | SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(e), _) => {
                         collect_tables_from_expr(e, ctes, out);
                     }
                     _ => {}
@@ -123,9 +125,23 @@ fn collect_tables_from_set_expr(
             if let Some(e) = &select.selection {
                 collect_tables_from_expr(e, ctes, out);
             }
-            if let GroupByExpr::Expressions(v, _) = &select.group_by {
-                for e in v {
-                    collect_tables_from_expr(e, ctes, out);
+            match &select.group_by {
+                GroupByExpr::Expressions(v, mods) => {
+                    for e in v {
+                        collect_tables_from_expr(e, ctes, out);
+                    }
+                    for m in mods {
+                        if let GroupByWithModifier::GroupingSets(e) = m {
+                            collect_tables_from_expr(e, ctes, out);
+                        }
+                    }
+                }
+                GroupByExpr::All(mods) => {
+                    for m in mods {
+                        if let GroupByWithModifier::GroupingSets(e) = m {
+                            collect_tables_from_expr(e, ctes, out);
+                        }
+                    }
                 }
             }
             if let Some(e) = &select.having {
@@ -137,6 +153,28 @@ fn collect_tables_from_set_expr(
             if let Some(Distinct::On(v)) = &select.distinct {
                 for e in v {
                     collect_tables_from_expr(e, ctes, out);
+                }
+            }
+            for nw in &select.named_window {
+                if let NamedWindowExpr::WindowSpec(ws) = &nw.1 {
+                    for e in &ws.partition_by {
+                        collect_tables_from_expr(e, ctes, out);
+                    }
+                    for o in &ws.order_by {
+                        collect_tables_from_expr(&o.expr, ctes, out);
+                    }
+                    if let Some(frame) = &ws.window_frame {
+                        for bound in [&frame.start_bound]
+                            .into_iter()
+                            .chain(frame.end_bound.iter())
+                        {
+                            if let WindowFrameBound::Preceding(Some(e))
+                            | WindowFrameBound::Following(Some(e)) = bound
+                            {
+                                collect_tables_from_expr(e, ctes, out);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -155,7 +193,7 @@ fn collect_tables_from_set_expr(
         SetExpr::Table(t) => {
             if let Some(name) = &t.table_name {
                 let lc = name.to_ascii_lowercase();
-                if !ctes.contains(&lc) {
+                if !(t.schema_name.is_none() && ctes.contains(&lc)) {
                     out.insert(lc);
                 }
             }
@@ -220,7 +258,7 @@ fn collect_table_factor(tf: &TableFactor, ctes: &BTreeSet<String>, out: &mut BTr
             if let Some(last) = name.0.last() {
                 if let Some(ident) = last.as_ident() {
                     let lc = ident.value.to_ascii_lowercase();
-                    if !ctes.contains(&lc) {
+                    if !(name.0.len() == 1 && ctes.contains(&lc)) {
                         out.insert(lc);
                     }
                 }
@@ -508,33 +546,69 @@ fn fast_single_table_name(sql: &str) -> Option<String> {
     }
 }
 
-/// Catalog row of a Format v2 table: `(id, name, part paths)`.
-fn lookup_v2_table(
-    target_name: &str,
+#[derive(Clone, Debug)]
+struct ResolvedV2Table {
+    id: i64,
+    name: String,
+    rel_paths: Vec<String>,
+}
+
+fn sorted_unique_table_ids(tables: &[ResolvedV2Table]) -> Vec<i64> {
+    let mut ids: Vec<i64> = tables.iter().map(|t| t.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Batch catalog lookup for Format v2 tables. Verifies every name in `target_names` exists.
+fn lookup_v2_tables(
+    target_names: &[String],
     latest_snapshot: bool,
-) -> Result<Option<(i64, String, Vec<String>)>> {
+) -> Result<Vec<ResolvedV2Table>> {
+    if target_names.is_empty() {
+        return Ok(Vec::new());
+    }
     let _snap_guard = if latest_snapshot {
         Some(LatestSnapshotGuard::push())
     } else {
         None
     };
-    Spi::connect(|client| {
+    let rows_vec = Spi::connect(|client| {
         let mut rows = client.select(
             "SELECT t.id, t.name,
                     ARRAY(SELECT p.rel_path FROM lamina.parts p WHERE p.table_id = t.id ORDER BY p.part_id)
              FROM lamina.tables t
-             WHERE t.name = $1 AND t.format_version = 2",
+             WHERE t.name = ANY($1) AND t.format_version = 2",
             None,
-            &[target_name.into()],
+            &[target_names.to_vec().into()],
         )?;
-        if let Some(row) = rows.next() {
+        let mut found = Vec::new();
+        while let Some(row) = rows.next() {
             let id = row.get::<i64>(1)?.ok_or("missing v2 table id")?;
             let name = row.get::<String>(2)?.ok_or("missing v2 table name")?;
             let rel_paths = row.get::<Vec<String>>(3)?.unwrap_or_default();
-            return Ok(Some((id, name, rel_paths)));
+            found.push(ResolvedV2Table {
+                id,
+                name,
+                rel_paths,
+            });
         }
-        Ok(None)
-    })
+        Ok::<_, Box<dyn std::error::Error>>(found)
+    })?;
+    let by_name: std::collections::HashMap<String, ResolvedV2Table> = rows_vec
+        .into_iter()
+        .map(|t| (t.name.to_ascii_lowercase(), t))
+        .collect();
+    let mut resolved = Vec::with_capacity(target_names.len());
+    for req in target_names {
+        let key = req.to_ascii_lowercase();
+        let entry = by_name
+            .get(&key)
+            .ok_or_else(|| format!("lamina v2 table '{}' not found", req))?
+            .clone();
+        resolved.push(entry);
+    }
+    Ok(resolved)
 }
 
 /// Metadata the in-process fallback needs: `(row_count, sort_keys, source_schema)`.
@@ -582,16 +656,9 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
     };
     if names.is_empty() {
         let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let desc = V2TableDesc {
-            table_id: 0,
-            name: String::new(),
-            schema: Arc::new(arrow::datatypes::Schema::empty()),
-            sort_keys: vec![],
-            row_count: 0,
-            parts: vec![],
-        };
+        let catalog = exec_v2::CatalogMap::new();
         let exec_started = Instant::now();
-        let rows = exec_v2::try_execute_native(sql, &desc, 1, dialect)
+        let rows = exec_v2::try_execute_native_multi(sql, &catalog, 1, dialect)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
             .ok_or("query shape is not supported")?;
         return Ok(Output {
@@ -602,31 +669,34 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
             execution_mode: "in_process",
         });
     }
-    if names.len() != 1 {
-        return Err(format!(
-            "native v2 engine requires a single table reference, found {}",
-            names.len()
-        )
-        .into());
-    }
-    let Some(initial) = lookup_v2_table(&names[0], false)? else {
-        return Err(format!("lamina v2 table '{}' not found", names[0]).into());
-    };
-    let mut table_id = initial.0;
-    let mut pin = crate::native_store::QueryTablePin::acquire(table_id)
+
+    let initial = lookup_v2_tables(&names, false)?;
+    let mut pinned_ids = sorted_unique_table_ids(&initial);
+    let mut pins: Vec<crate::native_store::QueryTablePin> = pinned_ids
+        .iter()
+        .map(|&id| crate::native_store::QueryTablePin::acquire(id))
+        .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-    let (table_id, table_name, rel_paths) = loop {
-        let Some(fresh) = lookup_v2_table(&names[0], true)? else {
-            drop(pin);
-            crate::native_store::try_reap_trash_for_db(crate::native_store::current_db_oid());
-            return Err(format!("lamina v2 table '{}' not found", names[0]).into());
+
+    let resolved = loop {
+        let fresh = match lookup_v2_tables(&names, true) {
+            Ok(f) => f,
+            Err(e) => {
+                drop(pins);
+                crate::native_store::try_reap_trash_for_db(crate::native_store::current_db_oid());
+                return Err(e);
+            }
         };
-        if fresh.0 == table_id {
+        let fresh_ids = sorted_unique_table_ids(&fresh);
+        if fresh_ids == pinned_ids {
             break fresh;
         }
-        drop(pin);
-        table_id = fresh.0;
-        pin = crate::native_store::QueryTablePin::acquire(table_id)
+        drop(pins);
+        pinned_ids = fresh_ids;
+        pins = pinned_ids
+            .iter()
+            .map(|&id| crate::native_store::QueryTablePin::acquire(id))
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     };
     let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -634,17 +704,24 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
 
     let result: Result<Output> = (|| {
         // Fast path: dispatch resolved part paths directly to the persistent bgworker (0 file opens here!).
-        if !rel_paths.is_empty() && crate::bgworker::is_available() {
-            let mut part_dirs = Vec::with_capacity(rel_paths.len());
-            for rel in &rel_paths {
-                let dir = crate::native_store::resolve_part_dir(rel)?;
-                part_dirs.push(dir.to_string_lossy().into_owned());
+        if resolved.iter().all(|t| !t.rel_paths.is_empty()) && crate::bgworker::is_available() {
+            let mut worker_tables = Vec::with_capacity(resolved.len());
+            for t in &resolved {
+                let mut part_dirs = Vec::with_capacity(t.rel_paths.len());
+                for rel in &t.rel_paths {
+                    let dir = crate::native_store::resolve_part_dir(rel)?;
+                    part_dirs.push(dir.to_string_lossy().into_owned());
+                }
+                worker_tables.push(crate::bgworker::WorkerTableInput {
+                    table_name: t.name.clone(),
+                    part_dirs,
+                    table_id: t.id,
+                });
             }
             let exec_started = Instant::now();
-            if let Some(rows) = crate::bgworker::try_dispatch_native_paths(
+            if let Some(rows) = crate::bgworker::try_dispatch_native_multi_paths(
                 sql,
-                &table_name,
-                part_dirs,
+                worker_tables,
                 workers,
                 dialect,
             )
@@ -660,37 +737,47 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
             }
         }
 
-        // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or empty table).
-        let (row_count, sort_key_names, source_schema_str) =
-            lookup_v2_table_fallback_meta(table_id, true)?;
-        let mut parts = Vec::with_capacity(rel_paths.len());
-        for rel in &rel_paths {
-            let dir = crate::native_store::resolve_part_dir(rel)?;
-            parts.push(Arc::new(PartReader::open(&dir)?));
+        // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or any table is empty).
+        let mut catalog = exec_v2::CatalogMap::with_capacity(resolved.len());
+        for t in &resolved {
+            let mut parts = Vec::with_capacity(t.rel_paths.len());
+            for rel in &t.rel_paths {
+                let dir = crate::native_store::resolve_part_dir(rel)?;
+                parts.push(Arc::new(PartReader::open(&dir)?));
+            }
+            let (schema, sort_keys, row_count) = if let Some(first) = parts.first() {
+                (
+                    first.arrow_schema(),
+                    first.meta().sort_keys.clone(),
+                    parts.iter().map(|p| p.meta().row_count).sum(),
+                )
+            } else {
+                let (row_count, sort_key_names, source_schema_str) =
+                    lookup_v2_table_fallback_meta(t.id, true)?;
+                let raw_json =
+                    source_schema_str.ok_or("missing source_schema on empty v2 table")?;
+                let val: Value = serde_json::from_str(&raw_json)?;
+                let cols = crate::convert::schema::source_schema_from_json(&val)?;
+                let schema = crate::convert::schema::source_arrow_schema(&cols)?;
+                let sk: Vec<usize> = sort_key_names
+                    .iter()
+                    .filter_map(|k| schema.index_of(k).ok())
+                    .collect();
+                (schema, sk, row_count)
+            };
+            let desc = V2TableDesc {
+                table_id: t.id,
+                name: t.name.clone(),
+                schema,
+                sort_keys,
+                row_count,
+                parts,
+            };
+            catalog.insert(t.name.to_ascii_lowercase(), Arc::new(desc));
         }
-        let (schema, sort_keys) = if let Some(first) = parts.first() {
-            (first.arrow_schema(), first.meta().sort_keys.clone())
-        } else {
-            let raw_json = source_schema_str.ok_or("missing source_schema on empty v2 table")?;
-            let val: Value = serde_json::from_str(&raw_json)?;
-            let cols = crate::convert::schema::source_schema_from_json(&val)?;
-            let schema = crate::convert::schema::source_arrow_schema(&cols)?;
-            let sk: Vec<usize> = sort_key_names
-                .iter()
-                .filter_map(|k| schema.index_of(k).ok())
-                .collect();
-            (schema, sk)
-        };
-        let desc = V2TableDesc {
-            table_id,
-            name: table_name,
-            schema,
-            sort_keys,
-            row_count,
-            parts,
-        };
+
         let exec_started = Instant::now();
-        let Some(rows) = exec_v2::try_execute_native(sql, &desc, workers, dialect)
+        let Some(rows) = exec_v2::try_execute_native_multi(sql, &catalog, workers, dialect)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
         else {
             // The fast table scan does not validate the SQL: report a parse error first.
@@ -706,7 +793,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         })
     })();
 
-    drop(pin);
+    drop(pins);
     crate::native_store::try_reap_trash_for_db(crate::native_store::current_db_oid());
     result
 }
@@ -882,5 +969,64 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn referenced_names_handles_multi_table_cte_schema_and_windows() {
+        // Schema-qualified table must NOT be shadowed by a same-named CTE.
+        assert_eq!(
+            referenced_names(
+                "WITH c AS (SELECT 1 AS id) SELECT * FROM public.c JOIN t2 ON c.id = t2.id",
+                SqlDialect::Postgres
+            )
+            .unwrap(),
+            vec!["c".to_string(), "t2".to_string()]
+        );
+        // Subquery inside named WINDOW spec must be extracted.
+        assert_eq!(
+            referenced_names(
+                "SELECT a, sum(a) OVER w FROM t1 WINDOW w AS (PARTITION BY a ORDER BY (SELECT max(x) FROM t2))",
+                SqlDialect::Postgres
+            )
+            .unwrap(),
+            vec!["t1".to_string(), "t2".to_string()]
+        );
+        // NestedJoin and self-join deduplicate cleanly.
+        assert_eq!(
+            referenced_names(
+                "SELECT * FROM (t1 a JOIN t1 b ON a.id = b.id) LEFT JOIN t3 ON b.id = t3.id",
+                SqlDialect::Postgres
+            )
+            .unwrap(),
+            vec!["t1".to_string(), "t3".to_string()]
+        );
+    }
+
+    #[test]
+    fn sorted_unique_table_ids_orders_and_deduplicates() {
+        use super::{sorted_unique_table_ids, ResolvedV2Table};
+        let tables = vec![
+            ResolvedV2Table {
+                id: 30,
+                name: "z".into(),
+                rel_paths: vec![],
+            },
+            ResolvedV2Table {
+                id: 10,
+                name: "a".into(),
+                rel_paths: vec![],
+            },
+            ResolvedV2Table {
+                id: 30,
+                name: "z".into(),
+                rel_paths: vec![],
+            },
+            ResolvedV2Table {
+                id: 20,
+                name: "m".into(),
+                rel_paths: vec![],
+            },
+        ];
+        assert_eq!(sorted_unique_table_ids(&tables), vec![10, 20, 30]);
     }
 }

@@ -27,9 +27,10 @@ use sqlparser::{
     ast::{
         AccessExpr, BinaryOperator, DataType, DateTimeField, Distinct, DuplicateTreatment, Expr,
         ExtractSyntax, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-        FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, LimitClause,
-        ObjectName, Offset, OffsetRows, OrderByKind, Query, SelectItem, SetExpr, Statement,
-        Subscript, TableFactor, TypedString, UnaryOperator, Value, WindowType,
+        FunctionArguments, GroupByExpr, GroupByWithModifier, Ident, JoinConstraint, JoinOperator,
+        LimitClause, NamedWindowExpr, ObjectName, Offset, OffsetRows, OrderByKind, Query,
+        SelectItem, SetExpr, Statement, Subscript, TableFactor, TypedString, UnaryOperator, Value,
+        WindowFrameBound, WindowType,
     },
     dialect::{ClickHouseDialect, PostgreSqlDialect},
     parser::Parser,
@@ -341,6 +342,18 @@ pub(crate) fn expr_children_mut(e: &mut Expr) -> Vec<&mut Expr> {
                 for o in &mut ws.order_by {
                     out.push(&mut o.expr);
                 }
+                if let Some(frame) = &mut ws.window_frame {
+                    for bound in [&mut frame.start_bound]
+                        .into_iter()
+                        .chain(frame.end_bound.iter_mut())
+                    {
+                        if let WindowFrameBound::Preceding(Some(e))
+                        | WindowFrameBound::Following(Some(e)) = bound
+                        {
+                            out.push(e);
+                        }
+                    }
+                }
             }
         }
         Expr::Case {
@@ -361,6 +374,11 @@ pub(crate) fn expr_children_mut(e: &mut Expr) -> Vec<&mut Expr> {
             }
         }
         Expr::Tuple(items) => out.extend(items.iter_mut()),
+        Expr::Rollup(groups) | Expr::Cube(groups) | Expr::GroupingSets(groups) => {
+            for g in groups {
+                out.extend(g.iter_mut());
+            }
+        }
         _ => {}
     }
     out
@@ -521,9 +539,23 @@ fn walk_setexpr_mut(body: &mut SetExpr, f: &mut dyn FnMut(&mut Expr)) {
             if let Some(e) = &mut s.selection {
                 walk_expr_mut(e, f, true);
             }
-            if let GroupByExpr::Expressions(v, _) = &mut s.group_by {
-                for e in v {
-                    walk_expr_mut(e, f, true);
+            match &mut s.group_by {
+                GroupByExpr::Expressions(v, mods) => {
+                    for e in v {
+                        walk_expr_mut(e, f, true);
+                    }
+                    for m in mods {
+                        if let GroupByWithModifier::GroupingSets(e) = m {
+                            walk_expr_mut(e, f, true);
+                        }
+                    }
+                }
+                GroupByExpr::All(mods) => {
+                    for m in mods {
+                        if let GroupByWithModifier::GroupingSets(e) = m {
+                            walk_expr_mut(e, f, true);
+                        }
+                    }
                 }
             }
             if let Some(e) = &mut s.having {
@@ -535,6 +567,28 @@ fn walk_setexpr_mut(body: &mut SetExpr, f: &mut dyn FnMut(&mut Expr)) {
             if let Some(Distinct::On(v)) = &mut s.distinct {
                 for e in v {
                     walk_expr_mut(e, f, true);
+                }
+            }
+            for nw in &mut s.named_window {
+                if let NamedWindowExpr::WindowSpec(ws) = &mut nw.1 {
+                    for e in &mut ws.partition_by {
+                        walk_expr_mut(e, f, true);
+                    }
+                    for o in &mut ws.order_by {
+                        walk_expr_mut(&mut o.expr, f, true);
+                    }
+                    if let Some(frame) = &mut ws.window_frame {
+                        for bound in [&mut frame.start_bound]
+                            .into_iter()
+                            .chain(frame.end_bound.iter_mut())
+                        {
+                            if let WindowFrameBound::Preceding(Some(e))
+                            | WindowFrameBound::Following(Some(e)) = bound
+                            {
+                                walk_expr_mut(e, f, true);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -579,6 +633,30 @@ fn normalize_query_clauses(q: &mut Query) {
                     // ClickHouse sorts NULLs last for both ASC and DESC by default.
                     o.options.nulls_first = Some(false);
                 }
+                normalize_expr_subqueries_clauses(&mut o.expr);
+            }
+        }
+    }
+    if let Some(lc) = &mut q.limit_clause {
+        match lc {
+            LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            } => {
+                if let Some(e) = limit {
+                    normalize_expr_subqueries_clauses(e);
+                }
+                if let Some(o) = offset {
+                    normalize_expr_subqueries_clauses(&mut o.value);
+                }
+                for e in limit_by {
+                    normalize_expr_subqueries_clauses(e);
+                }
+            }
+            LimitClause::OffsetCommaLimit { offset, limit } => {
+                normalize_expr_subqueries_clauses(offset);
+                normalize_expr_subqueries_clauses(limit);
             }
         }
     }
@@ -590,6 +668,69 @@ fn normalize_query_clauses(q: &mut Query) {
     normalize_setexpr_clauses(&mut q.body);
 }
 
+fn normalize_expr_subqueries_clauses(e: &mut Expr) {
+    for sq in expr_queries_mut(e) {
+        normalize_query_clauses(sq);
+    }
+    for c in expr_children_mut(e) {
+        normalize_expr_subqueries_clauses(c);
+    }
+}
+
+fn normalize_table_factor_clauses(tf: &mut TableFactor) {
+    match tf {
+        TableFactor::Derived { subquery, .. } => normalize_query_clauses(subquery),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            normalize_table_factor_clauses(&mut table_with_joins.relation);
+            for j in &mut table_with_joins.joins {
+                normalize_table_factor_clauses(&mut j.relation);
+                normalize_join_op_clauses(&mut j.join_operator);
+            }
+        }
+        TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
+            normalize_table_factor_clauses(table);
+        }
+        _ => {}
+    }
+}
+
+fn normalize_join_op_clauses(op: &mut JoinOperator) {
+    let constraint = match op {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::CrossJoin(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::StraightJoin(c) => Some(c),
+        JoinOperator::AsOf {
+            match_condition,
+            constraint,
+        } => {
+            normalize_expr_subqueries_clauses(match_condition);
+            Some(constraint)
+        }
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    };
+    if let Some(JoinConstraint::On(e)) = constraint {
+        normalize_expr_subqueries_clauses(e);
+    }
+}
+
 fn normalize_setexpr_clauses(body: &mut SetExpr) {
     match body {
         SetExpr::Select(s) => {
@@ -599,9 +740,76 @@ fn normalize_setexpr_clauses(body: &mut SetExpr) {
                     None => pre,
                 });
             }
+            for item in &mut s.projection {
+                match item {
+                    SelectItem::UnnamedExpr(e)
+                    | SelectItem::ExprWithAlias { expr: e, .. }
+                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                        normalize_expr_subqueries_clauses(e);
+                    }
+                    _ => {}
+                }
+            }
             for twj in &mut s.from {
-                if let TableFactor::Derived { subquery, .. } = &mut twj.relation {
-                    normalize_query_clauses(subquery);
+                normalize_table_factor_clauses(&mut twj.relation);
+                for j in &mut twj.joins {
+                    normalize_table_factor_clauses(&mut j.relation);
+                    normalize_join_op_clauses(&mut j.join_operator);
+                }
+            }
+            if let Some(e) = &mut s.selection {
+                normalize_expr_subqueries_clauses(e);
+            }
+            match &mut s.group_by {
+                GroupByExpr::Expressions(v, mods) => {
+                    for e in v {
+                        normalize_expr_subqueries_clauses(e);
+                    }
+                    for m in mods {
+                        if let GroupByWithModifier::GroupingSets(e) = m {
+                            normalize_expr_subqueries_clauses(e);
+                        }
+                    }
+                }
+                GroupByExpr::All(mods) => {
+                    for m in mods {
+                        if let GroupByWithModifier::GroupingSets(e) = m {
+                            normalize_expr_subqueries_clauses(e);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = &mut s.having {
+                normalize_expr_subqueries_clauses(e);
+            }
+            if let Some(e) = &mut s.qualify {
+                normalize_expr_subqueries_clauses(e);
+            }
+            if let Some(Distinct::On(v)) = &mut s.distinct {
+                for e in v {
+                    normalize_expr_subqueries_clauses(e);
+                }
+            }
+            for nw in &mut s.named_window {
+                if let NamedWindowExpr::WindowSpec(ws) = &mut nw.1 {
+                    for e in &mut ws.partition_by {
+                        normalize_expr_subqueries_clauses(e);
+                    }
+                    for o in &mut ws.order_by {
+                        normalize_expr_subqueries_clauses(&mut o.expr);
+                    }
+                    if let Some(frame) = &mut ws.window_frame {
+                        for bound in [&mut frame.start_bound]
+                            .into_iter()
+                            .chain(frame.end_bound.iter_mut())
+                        {
+                            if let WindowFrameBound::Preceding(Some(e))
+                            | WindowFrameBound::Following(Some(e)) = bound
+                            {
+                                normalize_expr_subqueries_clauses(e);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -609,6 +817,13 @@ fn normalize_setexpr_clauses(body: &mut SetExpr) {
         SetExpr::SetOperation { left, right, .. } => {
             normalize_setexpr_clauses(left);
             normalize_setexpr_clauses(right);
+        }
+        SetExpr::Values(v) => {
+            for row in &mut v.rows {
+                for e in row.iter_mut() {
+                    normalize_expr_subqueries_clauses(e);
+                }
+            }
         }
         _ => {}
     }
@@ -749,5 +964,99 @@ mod tests {
             norm("SELECT x::date FROM t").contains("x::DATE")
                 || norm("SELECT x::date FROM t").contains("CAST")
         );
+    }
+
+    #[test]
+    fn clickhouse_normalization_in_joins_and_subqueries() {
+        let q1 = norm(
+            "SELECT a.id FROM a INNER JOIN (SELECT id, x FROM b PREWHERE notEmpty(u) ORDER BY x DESC LIMIT 1, 2 SETTINGS max_threads = 2) s ON a.id = s.id",
+        );
+        assert!(
+            q1.contains("WHERE u <> '' ORDER BY x DESC NULLS LAST LIMIT 2 OFFSET 1"),
+            "{q1}"
+        );
+        assert!(!q1.contains("PREWHERE"), "{q1}");
+        assert!(!q1.contains("SETTINGS"), "{q1}");
+
+        let q2 = norm(
+            "SELECT a.id FROM a LEFT OUTER JOIN ((SELECT id FROM b ORDER BY id LIMIT 0, 5) JOIN c USING (id)) ON a.id = b.id WHERE a.id IN (SELECT id FROM d ORDER BY id DESC LIMIT 2, 3)",
+        );
+        assert!(
+            q2.contains("ORDER BY id NULLS LAST LIMIT 5 OFFSET 0"),
+            "{q2}"
+        );
+        assert!(
+            q2.contains("ORDER BY id DESC NULLS LAST LIMIT 3 OFFSET 2"),
+            "{q2}"
+        );
+
+        let mut q3 = parse_query(
+            "SELECT a, b FROM t GROUP BY ROLLUP(length(s), notEmpty(u))",
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        let s3 = q3.to_string();
+        assert!(s3.contains("octet_length(s)"), "{s3}");
+        assert!(s3.contains("u <> ''"), "{s3}");
+        walk_query_exprs_mut(&mut q3, &mut |_| {});
+    }
+
+    #[test]
+    fn clickhouse_normalization_in_named_window_and_frames() {
+        let q = norm(
+            "SELECT row_number() OVER w FROM t WINDOW w AS (PARTITION BY length(s) ORDER BY notEmpty(u) DESC ROWS BETWEEN plus(1, 1) PRECEDING AND 1 FOLLOWING)",
+        );
+        assert!(q.contains("PARTITION BY octet_length(s)"), "{q}");
+        assert!(q.contains("ORDER BY u <> '' DESC"), "{q}");
+        assert!(q.contains("1 + 1 PRECEDING"), "{q}");
+    }
+
+    #[test]
+    fn clickhouse_and_postgres_rollup_totals_grouping_parsing() {
+        // ClickHouse accepts WITH ROLLUP, WITH TOTALS, both modifier orders, ALL WITH ..., ROLLUP(...), (), GROUPING(...)
+        for sql in [
+            "SELECT a, b, count() FROM t GROUP BY a, b WITH ROLLUP",
+            "SELECT a, count() FROM t GROUP BY a WITH TOTALS",
+            "SELECT a, b, count() FROM t GROUP BY a, b WITH ROLLUP WITH TOTALS",
+            "SELECT a, b, count() FROM t GROUP BY a, b WITH TOTALS WITH ROLLUP",
+            "SELECT a, count() FROM t GROUP BY ALL WITH TOTALS",
+            "SELECT a, count() FROM t GROUP BY ALL WITH ROLLUP",
+            "SELECT count() FROM t GROUP BY ()",
+        ] {
+            assert!(
+                parse_query(sql, SqlDialect::ClickHouse).is_ok(),
+                "expected ClickHouse parse ok: {sql}"
+            );
+        }
+
+        // ClickHouse expression normalization applies uniformly inside ROLLUP(...) and GROUPING(...)
+        let q = norm(
+            "SELECT length(s), GROUPING(length(s), notEmpty(u)), count() FROM t GROUP BY ROLLUP(length(s), notEmpty(u))",
+        );
+        assert!(q.contains("GROUPING(octet_length(s), u <> '')"), "{q}");
+        assert!(q.contains("ROLLUP (octet_length(s), u <> '')"), "{q}");
+
+        // PostgreSQL rejects ClickHouse-only WITH ROLLUP and WITH TOTALS modifiers cleanly
+        for bad_pg in [
+            "SELECT a, count(*) FROM t GROUP BY a WITH ROLLUP",
+            "SELECT a, count(*) FROM t GROUP BY a WITH TOTALS",
+            "SELECT a, count(*) FROM t GROUP BY a WITH ROLLUP WITH TOTALS",
+        ] {
+            assert!(
+                parse_query(bad_pg, SqlDialect::Postgres).is_err(),
+                "expected Postgres parse error: {bad_pg}"
+            );
+        }
+
+        // PostgreSQL accepts ROLLUP(...), GROUP BY (), GROUPING(...)
+        for good_pg in [
+            "SELECT a, b, GROUPING(a, b), count(*) FROM t GROUP BY ROLLUP(a, b)",
+            "SELECT count(*) FROM t GROUP BY ()",
+        ] {
+            assert!(
+                parse_query(good_pg, SqlDialect::Postgres).is_ok(),
+                "expected Postgres parse ok: {good_pg}"
+            );
+        }
     }
 }

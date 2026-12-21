@@ -245,6 +245,14 @@ pub(crate) fn is_native_engine_process() -> bool {
     IS_NATIVE_ENGINE_BGWORKER.load(Ordering::Relaxed)
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerTableInput {
+    pub(crate) table_name: String,
+    pub(crate) part_dirs: Vec<String>,
+    #[serde(default)]
+    pub(crate) table_id: i64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum WorkerRequest {
@@ -253,8 +261,12 @@ enum WorkerRequest {
     },
     Query {
         sql: String,
+        #[serde(default)]
         table_name: String,
+        #[serde(default)]
         part_dirs: Vec<String>,
+        #[serde(default)]
+        tables: Vec<WorkerTableInput>,
         workers: usize,
         #[serde(default)]
         dialect: SqlDialect,
@@ -423,13 +435,38 @@ pub(crate) fn try_dispatch_native_paths(
     if part_dirs.is_empty() {
         return Ok(None);
     }
+    try_dispatch_native_multi_paths(
+        sql,
+        vec![WorkerTableInput {
+            table_name: table_name.to_string(),
+            part_dirs,
+            table_id: 0,
+        }],
+        workers,
+        dialect,
+    )
+}
+
+/// Dispatch a multi-table query directly to the persistent background worker using resolved
+/// part directory paths for each referenced table. Returns `Ok(None)` if any table is empty,
+/// the worker is unavailable, or the worker returns `Fallback`.
+pub(crate) fn try_dispatch_native_multi_paths(
+    sql: &str,
+    tables: Vec<WorkerTableInput>,
+    workers: usize,
+    dialect: SqlDialect,
+) -> Result<Option<Vec<Value>>, String> {
+    if tables.is_empty() || tables.iter().any(|t| t.part_dirs.is_empty()) {
+        return Ok(None);
+    }
     let Ok(sock) = socket_path() else {
         return Ok(None);
     };
     let req = WorkerRequest::Query {
         sql: sql.to_string(),
-        table_name: table_name.to_string(),
-        part_dirs,
+        table_name: String::new(),
+        part_dirs: Vec::new(),
+        tables,
         workers,
         dialect,
     };
@@ -732,34 +769,55 @@ fn execute_request(
             sql,
             table_name,
             part_dirs,
+            tables,
             workers,
             dialect,
         }) => {
-            let parts_res: Result<Vec<Arc<PartReader>>, String> = part_dirs
-                .into_iter()
-                .map(|p| get_or_open_part(part_cache, PathBuf::from(p)))
-                .collect();
-            match parts_res {
+            let table_inputs = if !tables.is_empty() {
+                tables
+            } else if !table_name.is_empty() || !part_dirs.is_empty() {
+                vec![WorkerTableInput {
+                    table_name,
+                    part_dirs,
+                    table_id: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+
+            if table_inputs.iter().any(|t| t.part_dirs.is_empty()) {
+                return WorkerResponse::Fallback;
+            }
+
+            let mut catalog = exec_v2::CatalogMap::with_capacity(table_inputs.len());
+            for input in table_inputs {
+                let parts_res: Result<Vec<Arc<PartReader>>, String> = input
+                    .part_dirs
+                    .into_iter()
+                    .map(|p| get_or_open_part(part_cache, PathBuf::from(p)))
+                    .collect();
+                let parts = match parts_res {
+                    Ok(p) => p,
+                    Err(e) => return WorkerResponse::Err(e),
+                };
+                let Some(first) = parts.first() else {
+                    return WorkerResponse::Fallback;
+                };
+                let desc = V2TableDesc {
+                    table_id: input.table_id,
+                    name: input.table_name.clone(),
+                    schema: first.arrow_schema(),
+                    sort_keys: first.meta().sort_keys.clone(),
+                    row_count: parts.iter().map(|p| p.meta().row_count).sum(),
+                    parts,
+                };
+                catalog.insert(input.table_name.to_ascii_lowercase(), Arc::new(desc));
+            }
+
+            match exec_v2::try_execute_native_multi(&sql, &catalog, workers, dialect) {
+                Ok(Some(rows)) => WorkerResponse::Ok(rows),
+                Ok(None) => WorkerResponse::Fallback,
                 Err(e) => WorkerResponse::Err(e),
-                Ok(parts) => {
-                    if let Some(first) = parts.first() {
-                        let desc = V2TableDesc {
-                            table_id: 0,
-                            name: table_name,
-                            schema: first.arrow_schema(),
-                            sort_keys: first.meta().sort_keys.clone(),
-                            row_count: parts.iter().map(|p| p.meta().row_count).sum(),
-                            parts,
-                        };
-                        match exec_v2::try_execute_native(&sql, &desc, workers, dialect) {
-                            Ok(Some(rows)) => WorkerResponse::Ok(rows),
-                            Ok(None) => WorkerResponse::Fallback,
-                            Err(e) => WorkerResponse::Err(e),
-                        }
-                    } else {
-                        WorkerResponse::Fallback
-                    }
-                }
             }
         }
     }
@@ -2131,14 +2189,40 @@ mod tests {
                 sql,
                 table_name,
                 part_dirs,
+                tables,
                 workers,
                 dialect,
             } => {
                 assert_eq!(sql, "SELECT count(*) FROM t");
                 assert_eq!(table_name, "t");
                 assert_eq!(part_dirs, vec!["/tmp/p0".to_string()]);
+                assert!(tables.is_empty());
                 assert_eq!(workers, 4);
                 assert_eq!(dialect, SqlDialect::ClickHouse);
+            }
+            WorkerRequest::Evict { .. } => panic!("expected Query variant"),
+        }
+
+        let raw_multi = r#"{"sql":"SELECT a.id FROM a JOIN b ON a.id = b.id","tables":[{"table_name":"a","part_dirs":["/tmp/a0"],"table_id":10},{"table_name":"b","part_dirs":["/tmp/b0"],"table_id":20}],"workers":2,"dialect":"Postgres"}"#;
+        match serde_json::from_str::<WorkerRequest>(raw_multi).unwrap() {
+            WorkerRequest::Query {
+                sql,
+                table_name,
+                part_dirs,
+                tables,
+                workers,
+                dialect,
+            } => {
+                assert_eq!(sql, "SELECT a.id FROM a JOIN b ON a.id = b.id");
+                assert!(table_name.is_empty());
+                assert!(part_dirs.is_empty());
+                assert_eq!(tables.len(), 2);
+                assert_eq!(tables[0].table_name, "a");
+                assert_eq!(tables[0].table_id, 10);
+                assert_eq!(tables[1].table_name, "b");
+                assert_eq!(tables[1].table_id, 20);
+                assert_eq!(workers, 2);
+                assert_eq!(dialect, SqlDialect::Postgres);
             }
             WorkerRequest::Evict { .. } => panic!("expected Query variant"),
         }
@@ -2150,6 +2234,71 @@ mod tests {
             }
             WorkerRequest::Query { .. } => panic!("expected Evict variant"),
         }
+    }
+
+    #[test]
+    fn execute_request_handles_multi_table_join_and_empty_fallback() {
+        let tr = TestRoot::new("multi_join");
+        let cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>> = Arc::new(Mutex::new(HashMap::new()));
+        let a_p0 = tr.root.join("1/0");
+        let b_p0 = tr.root.join("2/0");
+        write_i32_part(&a_p0, &[1, 2, 3]);
+        write_i32_part(&b_p0, &[2, 3, 4]);
+
+        let req = WorkerRequest::Query {
+            sql: "SELECT a.id AS id FROM a LEFT JOIN b ON a.id = b.id WHERE b.id IS NULL ORDER BY a.id".into(),
+            table_name: String::new(),
+            part_dirs: Vec::new(),
+            tables: vec![
+                WorkerTableInput {
+                    table_name: "a".into(),
+                    part_dirs: vec![a_p0.to_string_lossy().into_owned()],
+                    table_id: 1,
+                },
+                WorkerTableInput {
+                    table_name: "b".into(),
+                    part_dirs: vec![b_p0.to_string_lossy().into_owned()],
+                    table_id: 2,
+                },
+            ],
+            workers: 2,
+            dialect: SqlDialect::Postgres,
+        };
+        let payload = serde_json::to_vec(&req).unwrap();
+        match execute_request(&payload, &cache) {
+            WorkerResponse::Ok(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["id"], 1);
+            }
+            WorkerResponse::Fallback => panic!("expected Ok response"),
+            WorkerResponse::Err(e) => panic!("unexpected error: {e}"),
+        }
+
+        // Empty part_dirs on any table triggers Fallback so backend resolves source_schema.
+        let req_empty = WorkerRequest::Query {
+            sql: "SELECT a.id FROM a LEFT JOIN b ON a.id = b.id".into(),
+            table_name: String::new(),
+            part_dirs: Vec::new(),
+            tables: vec![
+                WorkerTableInput {
+                    table_name: "a".into(),
+                    part_dirs: vec![a_p0.to_string_lossy().into_owned()],
+                    table_id: 1,
+                },
+                WorkerTableInput {
+                    table_name: "b".into(),
+                    part_dirs: Vec::new(),
+                    table_id: 2,
+                },
+            ],
+            workers: 2,
+            dialect: SqlDialect::Postgres,
+        };
+        let payload_empty = serde_json::to_vec(&req_empty).unwrap();
+        assert!(matches!(
+            execute_request(&payload_empty, &cache),
+            WorkerResponse::Fallback
+        ));
     }
 
     #[test]

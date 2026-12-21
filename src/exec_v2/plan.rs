@@ -587,7 +587,10 @@ fn parse_pg_string_cast(dt: &sqlparser::ast::DataType) -> Option<(Option<usize>,
         | DataType::CharVarying(None) => Some((None, false)),
         DataType::Custom(name, mods)
             if mods.is_empty()
-                && object_name_last(name).is_some_and(|n| n.eq_ignore_ascii_case("bpchar")) =>
+                && name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| {
+                    (i.quote_style.is_none() && i.value.eq_ignore_ascii_case("bpchar"))
+                        || (i.quote_style == Some('"') && i.value == "bpchar")
+                }) =>
         {
             Some((None, true))
         }
@@ -1268,6 +1271,9 @@ fn extract_str_length_col(
     let SqlExpr::Function(func) = expr else {
         return None;
     };
+    if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+        return None;
+    }
     let fname = object_name_last(&func.name)?.to_ascii_lowercase();
     let is_char_len = match fname.as_str() {
         "octet_length" | "byte_length" => false,
@@ -1340,6 +1346,9 @@ fn lower_group_key_expr(
         }
     }
     if let SqlExpr::Function(func) = expr {
+        if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+            return None;
+        }
         let fname = object_name_last(&func.name)?.to_ascii_lowercase();
         let FunctionArguments::List(arg_list) = &func.args else {
             return None;
@@ -1793,6 +1802,20 @@ pub(crate) fn try_lower_sql_with_oids(
     lower_query(&query, expected_table, schema, pg_oids)
 }
 
+fn expr_has_window(expr: &SqlExpr) -> bool {
+    let mut found = false;
+    crate::dialect::visit_expr(expr, &mut |node| {
+        if let SqlExpr::Function(f) = node {
+            if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
+                found = true;
+                return false;
+            }
+        }
+        true
+    });
+    found
+}
+
 fn lower_query(
     query: &Query,
     expected_table: &str,
@@ -1812,6 +1835,44 @@ fn lower_query(
         || !select.lateral_views.is_empty()
         || !select.named_window.is_empty()
     {
+        return None;
+    }
+    let has_window_in_select = select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e)
+        | SelectItem::ExprWithAlias { expr: e, .. }
+        | SelectItem::ExprWithAliases { expr: e, .. }
+        | SelectItem::QualifiedWildcard(
+            sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(e),
+            _,
+        ) => expr_has_window(e),
+        _ => false,
+    }) || select.selection.as_ref().is_some_and(expr_has_window)
+        || match &select.group_by {
+            sqlparser::ast::GroupByExpr::Expressions(v, _) => v.iter().any(expr_has_window),
+            sqlparser::ast::GroupByExpr::All(_) => false,
+        }
+        || select.having.as_ref().is_some_and(expr_has_window)
+        || query.order_by.as_ref().is_some_and(|ob| match &ob.kind {
+            sqlparser::ast::OrderByKind::Expressions(exprs) => {
+                exprs.iter().any(|o| expr_has_window(&o.expr))
+            }
+            _ => false,
+        })
+        || query.limit_clause.as_ref().is_some_and(|lc| match lc {
+            sqlparser::ast::LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            } => {
+                limit.as_ref().is_some_and(expr_has_window)
+                    || offset.as_ref().is_some_and(|o| expr_has_window(&o.value))
+                    || limit_by.iter().any(expr_has_window)
+            }
+            sqlparser::ast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                expr_has_window(offset) || expr_has_window(limit)
+            }
+        });
+    if has_window_in_select {
         return None;
     }
     // Single table, no joins.
@@ -3918,6 +3979,79 @@ mod tests {
             assert!(
                 try_lower_sql_with_oids(good_sql, "t", &schema, &pg_oids).is_some(),
                 "expected Some for valid varchar/text/bpchar query: {good_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_queries_never_lower_to_fast_path() {
+        let schema = test_schema();
+        let pg_oids = vec![0u32; schema.fields().len()];
+        for sql in [
+            "SELECT a, sum(b) OVER () FROM t",
+            "SELECT a FROM t WINDOW w AS (ORDER BY a)",
+            "SELECT a FROM t ORDER BY row_number() OVER ()",
+            "SELECT (a, row_number() OVER ()) FROM t",
+            "SELECT substring(txt FROM row_number() OVER ()::int FOR 1) FROM t",
+            "SELECT a FROM t GROUP BY a HAVING count(*) > 0 ORDER BY rank() OVER (ORDER BY a)",
+            "SELECT a FROM t GROUP BY date_trunc('day', row_number() OVER ())",
+            "SELECT sum(octet_length(txt) OVER ()) FROM t",
+        ] {
+            assert!(
+                try_lower_sql_with_oids(sql, "t", &schema, &pg_oids).is_none(),
+                "expected None for window query: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollup_totals_grouping_never_lower_to_fast_path() {
+        let schema = test_schema();
+        let pg_oids = vec![0u32; schema.fields().len()];
+        for (sql, dialect) in [
+            (
+                "SELECT a, b, count(*) FROM t GROUP BY ROLLUP(a, b)",
+                SqlDialect::Postgres,
+            ),
+            (
+                "SELECT a, b, count(*) FROM t GROUP BY ROLLUP(a, b)",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, b, count() FROM t GROUP BY a, b WITH ROLLUP",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, count() FROM t GROUP BY a WITH TOTALS",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, b, count() FROM t GROUP BY a, b WITH ROLLUP WITH TOTALS",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, count() FROM t GROUP BY ALL WITH TOTALS",
+                SqlDialect::ClickHouse,
+            ),
+            ("SELECT count(*) FROM t GROUP BY ()", SqlDialect::Postgres),
+            (
+                "SELECT a, GROUPING(a), count(*) FROM t GROUP BY a",
+                SqlDialect::Postgres,
+            ),
+            (
+                "SELECT a, count(*) FROM t GROUP BY a HAVING GROUPING(a) = 0",
+                SqlDialect::Postgres,
+            ),
+            (
+                "SELECT a, count(*) FROM t GROUP BY a ORDER BY GROUPING(a)",
+                SqlDialect::Postgres,
+            ),
+            ("SELECT GROUPING(a) FROM t", SqlDialect::Postgres),
+        ] {
+            let q = crate::dialect::parse_query(sql, dialect).unwrap();
+            assert!(
+                try_lower_query_with_oids(&q, "t", &schema, &pg_oids).is_none(),
+                "expected None for M2.3 query ({dialect:?}): {sql}"
             );
         }
     }
