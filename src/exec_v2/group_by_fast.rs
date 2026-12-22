@@ -20,10 +20,12 @@ use crate::{
         eval_conjuncts_on_granule,
         filter::{decode_col, pred_cost, split_conjuncts, Selection},
         flat_map::{for_each_marking_first, radix_256, FlatI64CountMap, FlatKey, FlatMap, PairKey},
+        generic::budget::{MemGuard, MemoryBudget},
         group_by::{
-            format_inline_num_row, hash_u128_bucket, i64_to_typed_kv, passes_having, take_largest,
-            ArenaBucket, BucketTopKMode, CompiledRegexpReplace, InlineNumAcc, InlineNumPlan,
-            PartCursorPool, StrScatterBucket, NUM_BUCKETS,
+            format_inline_num_row, hash_u128_bucket, i64_to_typed_kv, passes_having,
+            scatter_buckets_bytes, take_largest, ArenaBucket, BucketTopKMode,
+            CompiledRegexpReplace, InlineNumAcc, InlineNumPlan, PartCursorPool, StrScatterBucket,
+            NUM_BUCKETS,
         },
         plan::{
             AggItem, AggKind, GroupKeyExpr, GroupOutputItem, GroupOutputRef, HavingPred, NativePred,
@@ -167,6 +169,10 @@ impl<K: std::hash::Hash + Eq + Copy> DictCodeAgg<K> {
         *self.map.entry((key, code)).or_insert(0) += 1;
     }
 
+    fn estimated_bytes(&self) -> usize {
+        self.map.len() * (std::mem::size_of::<(K, u32)>() + 16)
+    }
+
     /// Resolve and push every pending pair as `key bytes ++ string` into `buckets`.
     fn flush(
         &mut self,
@@ -174,6 +180,7 @@ impl<K: std::hash::Hash + Eq + Copy> DictCodeAgg<K> {
         key_buf: &mut Vec<u8>,
         write_key: impl Fn(&K, &mut Vec<u8>),
         buckets: &mut [StrScatterBucket],
+        guard: &mut MemGuard<'_>,
     ) -> Result<(), String> {
         let Some(dict) = self.dict.take() else {
             return Ok(());
@@ -181,13 +188,17 @@ impl<K: std::hash::Hash + Eq + Copy> DictCodeAgg<K> {
         let mut pending: Vec<((K, u32), u32)> = self.map.drain().collect();
         pending.sort_unstable_by_key(|((_, code), _)| *code);
         let mut cursor = DictBlockCursor::new(&dict);
-        for ((key, code), cnt) in pending {
+        for (idx, ((key, code), cnt)) in pending.into_iter().enumerate() {
             key_buf.clear();
             write_key(&key, key_buf);
             key_buf.extend_from_slice(cursor.get(code)?);
             let h = hs.hash_one(key_buf.as_slice());
             buckets[(h >> 58) as usize].push_cnt(h, key_buf, cnt);
+            if idx & 511 == 511 {
+                guard.resize(scatter_buckets_bytes(buckets))?;
+            }
         }
+        guard.resize(scatter_buckets_bytes(buckets))?;
         Ok(())
     }
 }
@@ -853,6 +864,7 @@ fn run_i64_plus_str_count(
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
+    budget: &MemoryBudget,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -891,10 +903,11 @@ fn run_i64_plus_str_count(
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
             let mut dict_agg: DictCodeAgg<i64> = DictCodeAgg::new();
+            let mut guard = MemGuard::empty(budget);
             let write_key = |k: &i64, b: &mut Vec<u8>| b.extend_from_slice(&k.to_le_bytes());
 
             loop {
-                if err_ref.lock().unwrap().is_some() {
+                if err_ref.lock().unwrap().is_some() || budget.is_cancelled() {
                     break;
                 }
                 let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -904,9 +917,13 @@ fn run_i64_plus_str_count(
                 let (p_idx, ref granules) = chunks[idx];
                 let part = &parts[p_idx];
                 if cur_part != Some(p_idx) {
-                    if let Err(e) =
-                        dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets)
-                    {
+                    if let Err(e) = dict_agg.flush(
+                        &hs,
+                        &mut key_buf,
+                        write_key,
+                        &mut nonempty_buckets,
+                        &mut guard,
+                    ) {
                         err_ref.lock().unwrap().get_or_insert(e);
                         break;
                     }
@@ -922,6 +939,9 @@ fn run_i64_plus_str_count(
                 }
                 let res = (|| -> Result<(), String> {
                     for &g in granules {
+                        guard.resize(
+                            scatter_buckets_bytes(&nonempty_buckets) + dict_agg.estimated_bytes(),
+                        )?;
                         let g_rows = part.meta().granule_row_count(g);
                         let sel = if ordered_preds.is_empty() {
                             Selection::All
@@ -1143,6 +1163,9 @@ fn run_i64_plus_str_count(
                             empty_buckets[b].push((pv, pc));
                         }
                     }
+                    guard.resize(
+                        scatter_buckets_bytes(&nonempty_buckets) + dict_agg.estimated_bytes(),
+                    )?;
                     Ok(())
                 })();
                 if let Err(e) = res {
@@ -1153,7 +1176,13 @@ fn run_i64_plus_str_count(
                     break;
                 }
             }
-            if let Err(e) = dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets) {
+            if let Err(e) = dict_agg.flush(
+                &hs,
+                &mut key_buf,
+                write_key,
+                &mut nonempty_buckets,
+                &mut guard,
+            ) {
                 err_ref.lock().unwrap().get_or_insert(e);
             }
             ThreadSplit64 {
@@ -1166,6 +1195,7 @@ fn run_i64_plus_str_count(
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    budget.check_not_cancelled()?;
 
     let empty_count = if fused_nonempty { 0 } else { RADIX_1024 };
     let mut per_empty: Vec<Vec<Vec<(i64, u32)>>> = (0..empty_count)
@@ -1352,6 +1382,7 @@ fn run_i64_i32_plus_str_count(
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
+    budget: &MemoryBudget,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -1380,13 +1411,14 @@ fn run_i64_i32_plus_str_count(
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
             let mut dict_agg: DictCodeAgg<(i64, i32)> = DictCodeAgg::new();
+            let mut guard = MemGuard::empty(budget);
             let write_key = |k: &(i64, i32), b: &mut Vec<u8>| {
                 b.extend_from_slice(&k.0.to_le_bytes());
                 b.extend_from_slice(&k.1.to_le_bytes());
             };
 
             loop {
-                if err_ref.lock().unwrap().is_some() {
+                if err_ref.lock().unwrap().is_some() || budget.is_cancelled() {
                     break;
                 }
                 let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -1396,9 +1428,13 @@ fn run_i64_i32_plus_str_count(
                 let (p_idx, ref granules) = chunks[idx];
                 let part = &parts[p_idx];
                 if cur_part != Some(p_idx) {
-                    if let Err(e) =
-                        dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets)
-                    {
+                    if let Err(e) = dict_agg.flush(
+                        &hs,
+                        &mut key_buf,
+                        write_key,
+                        &mut nonempty_buckets,
+                        &mut guard,
+                    ) {
                         err_ref.lock().unwrap().get_or_insert(e);
                         break;
                     }
@@ -1412,6 +1448,9 @@ fn run_i64_i32_plus_str_count(
                 }
                 let res = (|| -> Result<(), String> {
                     for &g in granules {
+                        guard.resize(
+                            scatter_buckets_bytes(&nonempty_buckets) + dict_agg.estimated_bytes(),
+                        )?;
                         let g_rows = part.meta().granule_row_count(g);
                         let sel = if ordered_preds.is_empty() {
                             Selection::All
@@ -1554,6 +1593,9 @@ fn run_i64_i32_plus_str_count(
                             empty_buckets[hash_k0_k1_bucket_1024(pr.k0, pr.k1)].push(pr);
                         }
                     }
+                    guard.resize(
+                        scatter_buckets_bytes(&nonempty_buckets) + dict_agg.estimated_bytes(),
+                    )?;
                     Ok(())
                 })();
                 if let Err(e) = res {
@@ -1564,7 +1606,13 @@ fn run_i64_i32_plus_str_count(
                     break;
                 }
             }
-            if let Err(e) = dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets) {
+            if let Err(e) = dict_agg.flush(
+                &hs,
+                &mut key_buf,
+                write_key,
+                &mut nonempty_buckets,
+                &mut guard,
+            ) {
                 err_ref.lock().unwrap().get_or_insert(e);
             }
             ThreadSplit16 {
@@ -1577,6 +1625,7 @@ fn run_i64_i32_plus_str_count(
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    budget.check_not_cancelled()?;
 
     let mut per_empty: Vec<Vec<Vec<KeyPairRun>>> = (0..RADIX_1024)
         .map(|_| Vec::with_capacity(thread_res.len()))
@@ -1770,6 +1819,7 @@ pub(super) fn run_int_plus_str_count(
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
+    budget: &MemoryBudget,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     // Only take this fast path when key columns have no nulls.
     let any_nulls = desc.parts.iter().any(|p| {
@@ -1797,6 +1847,7 @@ pub(super) fn run_int_plus_str_count(
             topk_mode,
             workers,
             hasher_state,
+            budget,
         );
     }
 
@@ -1821,6 +1872,7 @@ pub(super) fn run_int_plus_str_count(
                 topk_mode,
                 workers,
                 hasher_state,
+                budget,
             );
         }
     }
@@ -1851,10 +1903,11 @@ pub(super) fn run_int_plus_str_count(
             let mut ordered_preds: Vec<&NativePred> = Vec::new();
             let mut key_buf = Vec::with_capacity(128);
             let mut dict_agg: DictCodeAgg<u128> = DictCodeAgg::new();
+            let mut guard = MemGuard::empty(budget);
             let write_key = |k: &u128, b: &mut Vec<u8>| b.extend_from_slice(&k.to_le_bytes());
 
             loop {
-                if err_ref.lock().unwrap().is_some() {
+                if err_ref.lock().unwrap().is_some() || budget.is_cancelled() {
                     break;
                 }
                 let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -1864,9 +1917,13 @@ pub(super) fn run_int_plus_str_count(
                 let (p_idx, ref granules) = chunks[idx];
                 let part = &parts[p_idx];
                 if cur_part != Some(p_idx) {
-                    if let Err(e) =
-                        dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets)
-                    {
+                    if let Err(e) = dict_agg.flush(
+                        &hs,
+                        &mut key_buf,
+                        write_key,
+                        &mut nonempty_buckets,
+                        &mut guard,
+                    ) {
                         err_ref.lock().unwrap().get_or_insert(e);
                         break;
                     }
@@ -1880,6 +1937,9 @@ pub(super) fn run_int_plus_str_count(
                 }
                 let res = (|| -> Result<(), String> {
                     for &g in granules {
+                        guard.resize(
+                            scatter_buckets_bytes(&nonempty_buckets) + dict_agg.estimated_bytes(),
+                        )?;
                         let g_rows = part.meta().granule_row_count(g);
                         let sel = if ordered_preds.is_empty() {
                             Selection::All
@@ -1962,6 +2022,9 @@ pub(super) fn run_int_plus_str_count(
                             empty_buckets[hash_u128_bucket(pk)].push((pk, pc));
                         }
                     }
+                    guard.resize(
+                        scatter_buckets_bytes(&nonempty_buckets) + dict_agg.estimated_bytes(),
+                    )?;
                     Ok(())
                 })();
                 if let Err(e) = res {
@@ -1972,7 +2035,13 @@ pub(super) fn run_int_plus_str_count(
                     break;
                 }
             }
-            if let Err(e) = dict_agg.flush(&hs, &mut key_buf, write_key, &mut nonempty_buckets) {
+            if let Err(e) = dict_agg.flush(
+                &hs,
+                &mut key_buf,
+                write_key,
+                &mut nonempty_buckets,
+                &mut guard,
+            ) {
                 err_ref.lock().unwrap().get_or_insert(e);
             }
             ThreadSplit {
@@ -1985,6 +2054,7 @@ pub(super) fn run_int_plus_str_count(
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    budget.check_not_cancelled()?;
 
     let mut per_empty: Vec<Vec<Vec<(u128, u32)>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_res.len()))

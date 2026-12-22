@@ -7,7 +7,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomOrd},
+        Arc,
+    },
 };
 
 use arrow::{
@@ -25,19 +28,21 @@ use sqlparser::ast::{
 };
 
 use super::{
-    apply_filter, collect_alias_map, concat_all, contains_agg, default_col_name, eval_query,
-    exec_grouped, exec_project, exec_project_windowed,
+    apply_filter,
+    budget::{batch_mem_bytes, MemGuard},
+    collect_alias_map, concat_all, contains_agg, default_col_name, eval_query, exec_grouped,
+    exec_project, exec_project_windowed,
     expr::{
         ae, apply_str_cast, bool_mask, cast_arr_mode, coerce_arrays_for_eq, common_str_kind,
         common_type, eval, field_with_str_kind, is_aggregate_call, is_str, schema_str_kind,
         type_name, Ctx, StrKind, R,
     },
-    limit_by_exprs, referenced_columns, scan_parallel, tagged_table_schema, unquote_ident,
-    wildcard_except, window, DistinctOrderPlan, Input, SelectOutput,
+    limit_by_exprs, referenced_columns, scan_parallel, tagged_table_schema, try_prunable_pred,
+    unquote_ident, wildcard_except, window, DistinctOrderPlan, Input, LimitSpec, SelectOutput,
 };
 use crate::{
     dialect::{expr_children_mut, visit_expr, walk_expr_pre_mut},
-    exec_v2::{pool::run_parallel, CatalogMap},
+    exec_v2::{filter::prune_granules_native, pool::run_parallel, CatalogMap},
     provider_v2::V2TableDesc,
 };
 
@@ -336,6 +341,8 @@ pub(super) fn eval_joined_select(
     ctes: &HashMap<String, RecordBatch>,
     cx: &Ctx,
     workers: usize,
+    limit_spec: LimitSpec,
+    is_top_level: bool,
 ) -> R<SelectOutput> {
     let mut next_leaf_id = 0usize;
     let mut next_col_id = 0usize;
@@ -576,12 +583,7 @@ pub(super) fn eval_joined_select(
     }
     mark_needed_cols(&mut root_plan, &top_needed);
 
-    // 9. Execute the FromPlan tree to produce the joined RecordBatch (`__jcol_*` schema).
-    let joined_batch = eval_from_plan(&root_plan, cx, workers)?;
-    let input = Input::Batch(joined_batch);
-
-    // 10. Execute projection / aggregation / window / HAVING / ORDER BY prep on the joined batch.
-    //     Pass empty `aliases` because all aliases & __jcol refs were already resolved!
+    // 9. Execute the FromPlan tree (or dry-run explain) and step 10 projection/agg/window.
     let empty_aliases = HashMap::new();
     let empty_named = HashMap::new();
     let order_has_window = rewritten_order_by
@@ -593,6 +595,44 @@ pub(super) fn eval_joined_select(
     let has_window = proj.iter().any(|(e, _)| window::contains_window(e))
         || (!is_distinct
             && (order_has_window || rewritten_limit_by.iter().any(window::contains_window)));
+    let plain_project =
+        !has_group && !has_agg && !has_window && !is_distinct && !limit_spec.has_limit_by;
+
+    let mut _joined_guard: Option<MemGuard<'_>> = None;
+    let mut _joined_guards: Vec<MemGuard<'_>> = Vec::new();
+    let input = if cx.explain_only {
+        let joined_batch = if plain_project && limit_spec.limit == Some(0) {
+            record_zero_scan_for_plan(&root_plan, cx);
+            explain_from_plan(&root_plan, false, cx)?
+        } else {
+            explain_from_plan(&root_plan, true, cx)?
+        };
+        Input::Batch(joined_batch)
+    } else if plain_project && limit_spec.limit == Some(0) {
+        record_zero_scan_for_plan(&root_plan, cx);
+        let empty_batch = explain_from_plan(&root_plan, false, cx)?;
+        Input::Batch(empty_batch)
+    } else if plain_project {
+        let early_cap = if rewritten_order_by.is_none() && residual_where_expr.is_none() {
+            if let Some(lim) = limit_spec.limit {
+                Some(lim.saturating_add(limit_spec.offset))
+            } else if is_top_level {
+                Some(crate::exec_v2::MAX_RESULT_ROWS.saturating_add(limit_spec.offset) + 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (batches, schema, guards) = eval_from_plan_batches(&root_plan, early_cap, cx, workers)?;
+        _joined_guards = guards;
+        Input::Batches(batches, schema)
+    } else {
+        let (joined_batch, guard) = eval_from_plan(&root_plan, None, cx, workers)?;
+        _joined_guard = Some(guard);
+        Input::Batch(joined_batch)
+    };
+
     if has_group || has_agg {
         exec_grouped(
             &input,
@@ -640,6 +680,8 @@ pub(super) fn eval_joined_select(
                 &empty_aliases,
                 is_distinct,
                 false,
+                limit_spec,
+                is_top_level,
                 cx,
                 workers,
             )
@@ -1865,7 +1907,123 @@ fn mark_needed_cols(plan: &mut FromPlan, parent_needed: &BTreeSet<String>) {
 // Plan Execution
 // ---------------------------------------------------------------------------------------
 
-fn eval_from_plan(plan: &FromPlan, cx: &Ctx, workers: usize) -> R<RecordBatch> {
+fn record_zero_scan_for_plan(plan: &FromPlan, cx: &Ctx) {
+    match plan {
+        FromPlan::Leaf { source, .. } => {
+            if let LeafSource::Table(desc) = source {
+                let p_total = desc.parts.len();
+                let g_total: usize = desc
+                    .parts
+                    .iter()
+                    .map(|p| p.meta().granule_count as usize)
+                    .sum();
+                cx.telemetry.record_scan(p_total, p_total, g_total, 0, 0);
+            }
+        }
+        FromPlan::Join { left, right, .. } => {
+            record_zero_scan_for_plan(left, cx);
+            record_zero_scan_for_plan(right, cx);
+        }
+    }
+}
+
+fn leaf_out_schema(
+    schema: &SchemaRef,
+    col_offset: usize,
+    needed_local_cols: &[usize],
+) -> SchemaRef {
+    let out_fields: Vec<Field> = needed_local_cols
+        .iter()
+        .map(|&local_idx| {
+            let f = schema.field(local_idx);
+            let sk = schema_str_kind(schema, local_idx);
+            field_with_str_kind(
+                format!("__jcol_{}", col_offset + local_idx),
+                f.data_type().clone(),
+                sk,
+            )
+        })
+        .collect();
+    Arc::new(Schema::new(out_fields))
+}
+
+fn explain_from_plan(plan: &FromPlan, record_scans: bool, cx: &Ctx) -> R<RecordBatch> {
+    match plan {
+        FromPlan::Leaf {
+            source,
+            schema,
+            col_offset,
+            pushed_filters,
+            needed_local_cols,
+            ..
+        } => {
+            let out_schema = leaf_out_schema(schema, *col_offset, needed_local_cols);
+            if record_scans {
+                if let LeafSource::Table(desc) = source {
+                    let real_filter = combine_and(pushed_filters.to_vec())
+                        .map(|f| rewrite_jcols_to_real(&f, *col_offset, schema));
+                    let pred = try_prunable_pred(real_filter.as_ref(), desc);
+                    let p_total = desc.parts.len();
+                    let mut p_pruned = 0usize;
+                    let mut g_total = 0usize;
+                    let mut g_scanned = 0usize;
+                    for part in &desc.parts {
+                        let gc = part.meta().granule_count as usize;
+                        g_total += gc;
+                        let surviving = prune_granules_native(part, pred.as_ref())?.len();
+                        if surviving == 0 {
+                            p_pruned += 1;
+                        } else {
+                            g_scanned += surviving;
+                        }
+                    }
+                    cx.telemetry
+                        .record_scan(p_total, p_pruned, g_total, g_scanned, 0);
+                }
+            }
+            Ok(RecordBatch::new_empty(out_schema))
+        }
+        FromPlan::Join {
+            kind: _,
+            left,
+            right,
+            equi_keys,
+            out_cols,
+            needed_out_jcols,
+            ..
+        } => {
+            let left_batch = explain_from_plan(left, record_scans, cx)?;
+            let right_batch = explain_from_plan(right, record_scans, cx)?;
+            let kept_out_cols: Vec<JoinOutCol> = out_cols
+                .iter()
+                .filter(|oc| needed_out_jcols.contains(&oc.internal_name))
+                .cloned()
+                .collect();
+            let out_schema = build_out_schema(&left_batch, &right_batch, &kept_out_cols)?;
+            for (l_expr, r_expr) in equi_keys {
+                let l_cv = eval(l_expr, &left_batch, cx)?;
+                let r_cv = eval(r_expr, &right_batch, cx)?;
+                let l_arr = l_cv.to_array(0)?;
+                let r_arr = r_cv.to_array(0)?;
+                coerce_arrays_for_eq(
+                    &l_arr,
+                    l_cv.str_kind(),
+                    &r_arr,
+                    r_cv.str_kind(),
+                    !cx.dialect.is_clickhouse(),
+                )?;
+            }
+            Ok(RecordBatch::new_empty(out_schema))
+        }
+    }
+}
+
+fn eval_from_plan<'a>(
+    plan: &FromPlan,
+    early_stop_cap: Option<usize>,
+    cx: &'a Ctx,
+    workers: usize,
+) -> R<(RecordBatch, MemGuard<'a>)> {
     match plan {
         FromPlan::Leaf {
             source,
@@ -1894,8 +2052,8 @@ fn eval_from_plan(plan: &FromPlan, cx: &Ctx, workers: usize) -> R<RecordBatch> {
             needed_out_jcols,
             ..
         } => {
-            let left_batch = eval_from_plan(left, cx, workers)?;
-            let right_batch = eval_from_plan(right, cx, workers)?;
+            let (left_batch, left_guard) = eval_from_plan(left, None, cx, workers)?;
+            let (right_batch, right_guard) = eval_from_plan(right, None, cx, workers)?;
 
             let kept_out_cols: Vec<JoinOutCol> = out_cols
                 .iter()
@@ -1903,21 +2061,118 @@ fn eval_from_plan(plan: &FromPlan, cx: &Ctx, workers: usize) -> R<RecordBatch> {
                 .cloned()
                 .collect();
 
-            let mut joined = join_batches(
+            let cap = if post_filters.is_empty() {
+                early_stop_cap
+            } else {
+                None
+            };
+            let (batches, out_schema, out_guards) = join_batches_vec(
                 *kind,
                 &left_batch,
                 &right_batch,
                 equi_keys,
                 residual_on,
                 &kept_out_cols,
+                cap,
                 cx,
                 workers,
             )?;
+            drop(left_batch);
+            drop(left_guard);
+            drop(right_batch);
+            drop(right_guard);
+
+            let mut joined = if batches.is_empty() {
+                RecordBatch::new_empty(out_schema)
+            } else {
+                concat_all(&batches)?
+            };
+            let mut joined_guard = MemGuard::from_batch(&cx.budget, &joined)?;
+            drop(batches);
+            drop(out_guards);
 
             if let Some(pf) = combine_and(post_filters.clone()) {
                 joined = apply_filter(&joined, Some(&pf), cx)?;
+                joined_guard.resize(batch_mem_bytes(&joined))?;
             }
-            Ok(joined)
+            Ok((joined, joined_guard))
+        }
+    }
+}
+
+fn eval_from_plan_batches<'a>(
+    plan: &FromPlan,
+    early_stop_cap: Option<usize>,
+    cx: &'a Ctx,
+    workers: usize,
+) -> R<(Vec<RecordBatch>, SchemaRef, Vec<MemGuard<'a>>)> {
+    match plan {
+        FromPlan::Leaf { .. } => {
+            let (b, g) = eval_from_plan(plan, early_stop_cap, cx, workers)?;
+            let s = b.schema();
+            if b.num_rows() == 0 {
+                Ok((Vec::new(), s, Vec::new()))
+            } else {
+                Ok((vec![b], s, vec![g]))
+            }
+        }
+        FromPlan::Join {
+            kind,
+            left,
+            right,
+            equi_keys,
+            residual_on,
+            post_filters,
+            out_cols,
+            needed_out_jcols,
+            ..
+        } => {
+            let (left_batch, left_guard) = eval_from_plan(left, None, cx, workers)?;
+            let (right_batch, right_guard) = eval_from_plan(right, None, cx, workers)?;
+
+            let kept_out_cols: Vec<JoinOutCol> = out_cols
+                .iter()
+                .filter(|oc| needed_out_jcols.contains(&oc.internal_name))
+                .cloned()
+                .collect();
+
+            let cap = if post_filters.is_empty() {
+                early_stop_cap
+            } else {
+                None
+            };
+            let (batches, out_schema, out_guards) = join_batches_vec(
+                *kind,
+                &left_batch,
+                &right_batch,
+                equi_keys,
+                residual_on,
+                &kept_out_cols,
+                cap,
+                cx,
+                workers,
+            )?;
+            drop(left_batch);
+            drop(left_guard);
+            drop(right_batch);
+            drop(right_guard);
+
+            if let Some(pf) = combine_and(post_filters.clone()) {
+                let mut filtered_batches = Vec::with_capacity(batches.len());
+                let mut filtered_guards = Vec::with_capacity(batches.len());
+                for (b, g) in batches.into_iter().zip(out_guards) {
+                    let fb = apply_filter(&b, Some(&pf), cx)?;
+                    drop(b);
+                    drop(g);
+                    if fb.num_rows() > 0 {
+                        filtered_guards.push(MemGuard::from_batch(&cx.budget, &fb)?);
+                        filtered_batches.push(fb);
+                    }
+                }
+                Ok((filtered_batches, out_schema, filtered_guards))
+            } else {
+                Ok((batches, out_schema, out_guards))
+            }
         }
     }
 }
@@ -1942,28 +2197,16 @@ fn rewrite_jcols_to_real(expr: &Expr, col_offset: usize, schema: &Schema) -> Exp
     out
 }
 
-fn scan_leaf_batch(
+fn scan_leaf_batch<'a>(
     source: &LeafSource,
     schema: &SchemaRef,
     col_offset: usize,
     pushed_filters: &[Expr],
     needed_local_cols: &[usize],
-    cx: &Ctx,
+    cx: &'a Ctx,
     workers: usize,
-) -> R<RecordBatch> {
-    let out_fields: Vec<Field> = needed_local_cols
-        .iter()
-        .map(|&local_idx| {
-            let f = schema.field(local_idx);
-            let sk = schema_str_kind(schema, local_idx);
-            field_with_str_kind(
-                format!("__jcol_{}", col_offset + local_idx),
-                f.data_type().clone(),
-                sk,
-            )
-        })
-        .collect();
-    let out_schema = Arc::new(Schema::new(out_fields));
+) -> R<(RecordBatch, MemGuard<'a>)> {
+    let out_schema = leaf_out_schema(schema, col_offset, needed_local_cols);
 
     match source {
         LeafSource::Batch(b) => {
@@ -1973,19 +2216,22 @@ fn scan_leaf_batch(
                 cur = apply_filter(&cur, Some(&real_f), cx)?;
             }
             let n = cur.num_rows();
-            if out_schema.fields().is_empty() {
-                return RecordBatch::try_new_with_options(
+            let out = if out_schema.fields().is_empty() {
+                RecordBatch::try_new_with_options(
                     out_schema,
                     vec![],
                     &RecordBatchOptions::new().with_row_count(Some(n)),
                 )
-                .map_err(ae);
-            }
-            let cols: Vec<ArrayRef> = needed_local_cols
-                .iter()
-                .map(|&c| cur.column(c).clone())
-                .collect();
-            RecordBatch::try_new(out_schema, cols).map_err(ae)
+                .map_err(ae)?
+            } else {
+                let cols: Vec<ArrayRef> = needed_local_cols
+                    .iter()
+                    .map(|&c| cur.column(c).clone())
+                    .collect();
+                RecordBatch::try_new(out_schema, cols).map_err(ae)?
+            };
+            let g = MemGuard::from_batch(&cx.budget, &out)?;
+            Ok((out, g))
         }
         LeafSource::Table(desc) => {
             let real_filter = combine_and(pushed_filters.to_vec())
@@ -2003,7 +2249,7 @@ fn scan_leaf_batch(
                 .collect();
 
             let input = Input::Table(desc.as_ref());
-            let per_worker: Vec<Vec<RecordBatch>> = scan_parallel(
+            let per_worker: Vec<Vec<(RecordBatch, MemGuard<'a>)>> = scan_parallel(
                 &input,
                 &scan_cols,
                 real_filter.as_ref(),
@@ -2026,18 +2272,30 @@ fn scan_leaf_batch(
                             .collect();
                         RecordBatch::try_new(out_schema.clone(), arrays).map_err(ae)?
                     };
-                    acc.push(projected);
+                    let g = MemGuard::from_batch(&cx.budget, &projected)?;
+                    acc.push((projected, g));
                     Ok(())
                 },
             )?;
             let mut all = Vec::new();
+            let mut all_guards = Vec::new();
             for v in per_worker {
-                all.extend(v);
+                for (b, g) in v {
+                    all.push(b);
+                    all_guards.push(g);
+                }
             }
             if all.is_empty() {
-                Ok(RecordBatch::new_empty(out_schema))
+                Ok((
+                    RecordBatch::new_empty(out_schema),
+                    MemGuard::empty(&cx.budget),
+                ))
             } else {
-                concat_all(&all)
+                let cat = concat_all(&all)?;
+                let cat_guard = MemGuard::from_batch(&cx.budget, &cat)?;
+                drop(all);
+                drop(all_guards);
+                Ok((cat, cat_guard))
             }
         }
     }
@@ -2089,16 +2347,18 @@ fn build_out_schema(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn join_batches(
+fn join_batches_vec<'a>(
     kind: JoinKind,
     left_batch: &RecordBatch,
     right_batch: &RecordBatch,
     equi_keys: &[(Expr, Expr)],
     residual_on: &[Expr],
     out_cols: &[JoinOutCol],
-    cx: &Ctx,
+    early_stop_cap: Option<usize>,
+    cx: &'a Ctx,
     workers: usize,
-) -> R<RecordBatch> {
+) -> R<(Vec<RecordBatch>, SchemaRef, Vec<MemGuard<'a>>)> {
+    cx.budget.check_not_cancelled()?;
     let n_l = left_batch.num_rows();
     let n_r = right_batch.num_rows();
     let out_schema = build_out_schema(left_batch, right_batch, out_cols)?;
@@ -2123,30 +2383,37 @@ fn join_batches(
         }
     }
 
-    // Fast path: empty left.
-    if n_l == 0 {
-        return Ok(RecordBatch::new_empty(out_schema));
+    // Fast path: empty left or cap == 0.
+    if n_l == 0 || early_stop_cap == Some(0) {
+        return Ok((Vec::new(), out_schema, Vec::new()));
     }
 
     // Fast path: empty right.
     if n_r == 0 {
         return match kind {
-            JoinKind::Inner => Ok(RecordBatch::new_empty(out_schema)),
+            JoinKind::Inner => Ok((Vec::new(), out_schema, Vec::new())),
             JoinKind::Left => {
-                let l_schema = left_batch.schema();
+                let take_n = early_stop_cap.map_or(n_l, |cap| n_l.min(cap));
+                let l_slice = if take_n < n_l {
+                    let idx = UInt32Array::from_iter_values(0..take_n as u32);
+                    super::take_batch(left_batch, &idx)?
+                } else {
+                    left_batch.clone()
+                };
+                let l_schema = l_slice.schema();
                 let mut arrays = Vec::with_capacity(out_cols.len());
                 for (pos, oc) in out_cols.iter().enumerate() {
                     let arr = match &oc.source {
                         JoinOutSource::Left(name) => {
                             let idx = l_schema.index_of(name).map_err(ae)?;
-                            left_batch.column(idx).clone()
+                            l_slice.column(idx).clone()
                         }
                         JoinOutSource::Right(_) => {
-                            arrow::array::new_null_array(out_schema.field(pos).data_type(), n_l)
+                            arrow::array::new_null_array(out_schema.field(pos).data_type(), take_n)
                         }
                         JoinOutSource::CoalesceLeft { l_internal, dt, sk } => {
                             let idx = l_schema.index_of(l_internal).map_err(ae)?;
-                            let src_arr = left_batch.column(idx);
+                            let src_arr = l_slice.column(idx);
                             let src_sk = schema_str_kind(&l_schema, idx);
                             cast_coalesce_array(
                                 src_arr,
@@ -2159,16 +2426,18 @@ fn join_batches(
                     };
                     arrays.push(arr);
                 }
-                if arrays.is_empty() {
+                let batch = if arrays.is_empty() {
                     RecordBatch::try_new_with_options(
-                        out_schema,
+                        out_schema.clone(),
                         vec![],
-                        &RecordBatchOptions::new().with_row_count(Some(n_l)),
+                        &RecordBatchOptions::new().with_row_count(Some(take_n)),
                     )
-                    .map_err(ae)
+                    .map_err(ae)?
                 } else {
-                    RecordBatch::try_new(out_schema, arrays).map_err(ae)
-                }
+                    RecordBatch::try_new(out_schema.clone(), arrays).map_err(ae)?
+                };
+                let g = MemGuard::from_batch(&cx.budget, &batch)?;
+                Ok((vec![batch], out_schema, vec![g]))
             }
         };
     }
@@ -2178,6 +2447,7 @@ fn join_batches(
     let mut r_keys = Vec::with_capacity(equi_keys.len());
     let mut key_types = Vec::with_capacity(equi_keys.len());
     let mut any_null_typed_key = false;
+    let mut _keys_guard = MemGuard::empty(&cx.budget);
 
     for (l_expr, r_expr) in equi_keys {
         let l_cv = eval(l_expr, left_batch, cx)?;
@@ -2191,6 +2461,7 @@ fn join_batches(
             r_cv.str_kind(),
             !cx.dialect.is_clickhouse(),
         )?;
+        _keys_guard.add(ln.get_array_memory_size() + rn.get_array_memory_size())?;
         if *ln.data_type() == DataType::Null || *rn.data_type() == DataType::Null {
             any_null_typed_key = true;
         }
@@ -2202,17 +2473,18 @@ fn join_batches(
     // If any key column has DataType::Null, all rows are NULL on that key so NULL = NULL never matches.
     if any_null_typed_key {
         return match kind {
-            JoinKind::Inner => Ok(RecordBatch::new_empty(out_schema)),
+            JoinKind::Inner => Ok((Vec::new(), out_schema, Vec::new())),
             JoinKind::Left => {
-                // Re-use empty-right NULL padding logic!
+                drop(_keys_guard);
                 let empty_right = RecordBatch::new_empty(right_batch.schema());
-                join_batches(
+                join_batches_vec(
                     JoinKind::Left,
                     left_batch,
                     &empty_right,
                     &[],
                     &[],
                     out_cols,
+                    early_stop_cap,
                     cx,
                     workers,
                 )
@@ -2235,14 +2507,21 @@ fn join_batches(
         next: Vec<u32>,
     }
 
+    let mut _hash_guard = MemGuard::empty(&cx.budget);
     let hash_index = if !equi_keys.is_empty() {
         let sort_fields: Vec<SortField> = key_types.iter().cloned().map(SortField::new).collect();
         let conv = RowConverter::new(sort_fields).map_err(ae)?;
         let build_rows = conv.convert_columns(build_keys).map_err(ae)?;
+        let _build_rows_guard = MemGuard::new(&cx.budget, build_rows.size())?;
         let build_nulls = compute_row_nulls(build_keys, n_build);
 
         let mut next = vec![u32::MAX; n_build];
         let mut head: HbHashMap<Vec<u8>, u32> = HbHashMap::with_capacity(n_build);
+        let mut key_bytes = 0usize;
+        _hash_guard.add(
+            next.capacity() * std::mem::size_of::<u32>()
+                + head.capacity() * (std::mem::size_of::<(Vec<u8>, u32)>() + 1),
+        )?;
         for r in (0..n_build).rev() {
             if build_nulls[r] {
                 continue;
@@ -2253,9 +2532,11 @@ fn join_batches(
                 next[r] = *slot;
                 *slot = r as u32;
             } else {
+                key_bytes += kb.len();
                 head.insert(kb.to_vec(), r as u32);
             }
         }
+        _hash_guard.add(key_bytes)?;
         Some(HashIndex { conv, head, next })
     } else {
         None
@@ -2271,12 +2552,22 @@ fn join_batches(
         .collect();
 
     let n_workers = workers.min(ranges.len()).max(1);
-    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let next_chunk = AtomicUsize::new(0);
+    let collected = AtomicUsize::new(0);
+    let stop_flag = AtomicBool::new(false);
 
-    let per_worker: Vec<R<Vec<RecordBatch>>> = run_parallel(n_workers, |_| {
+    let per_worker: Vec<R<Vec<(RecordBatch, MemGuard<'a>)>>> = run_parallel(n_workers, |_| {
         let mut batches = Vec::new();
         loop {
-            let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if cx.budget.is_cancelled() {
+                return Err(cx
+                    .budget
+                    .budget_exceeded_error(0, cx.budget.current_bytes()));
+            }
+            if early_stop_cap.is_some() && stop_flag.load(AtomOrd::Acquire) {
+                break;
+            }
+            let idx = next_chunk.fetch_add(1, AtomOrd::Relaxed);
             if idx >= ranges.len() {
                 break;
             }
@@ -2299,6 +2590,7 @@ fn join_batches(
                     .map(|c| c.slice(p_start, chunk_len))
                     .collect();
                 let probe_rows = hi.conv.convert_columns(&probe_slice).map_err(ae)?;
+                let _probe_guard = MemGuard::new(&cx.budget, probe_rows.size())?;
                 let probe_nulls = compute_row_nulls(&probe_slice, chunk_len);
 
                 for local_p in 0..chunk_len {
@@ -2383,7 +2675,27 @@ fn join_batches(
             }
 
             if !out_l.is_empty() {
-                batches.push(materialize_join_output(
+                if let Some(cap) = early_stop_cap {
+                    let prev = collected.load(AtomOrd::Acquire);
+                    if prev >= cap {
+                        stop_flag.store(true, AtomOrd::Release);
+                        break;
+                    }
+                    let rem = cap - prev;
+                    if out_l.len() > rem {
+                        out_l.truncate(rem);
+                        out_r.truncate(rem);
+                    }
+                    let new_tot = collected.fetch_add(out_l.len(), AtomOrd::AcqRel) + out_l.len();
+                    if new_tot >= cap {
+                        stop_flag.store(true, AtomOrd::Release);
+                    }
+                }
+                let _idx_guard = MemGuard::new(
+                    &cx.budget,
+                    out_l.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<Option<u32>>()),
+                )?;
+                let out_b = materialize_join_output(
                     left_batch,
                     right_batch,
                     out_cols,
@@ -2391,21 +2703,23 @@ fn join_batches(
                     &out_l,
                     &out_r,
                     cx,
-                )?);
+                )?;
+                let bg = MemGuard::from_batch(&cx.budget, &out_b)?;
+                batches.push((out_b, bg));
             }
         }
         Ok(batches)
     });
 
     let mut all_batches = Vec::new();
+    let mut all_guards = Vec::new();
     for res in per_worker {
-        all_batches.extend(res?);
+        for (b, g) in res? {
+            all_batches.push(b);
+            all_guards.push(g);
+        }
     }
-    if all_batches.is_empty() {
-        Ok(RecordBatch::new_empty(out_schema))
-    } else {
-        concat_all(&all_batches)
-    }
+    Ok((all_batches, out_schema, all_guards))
 }
 
 fn compute_row_nulls(cols: &[ArrayRef], n: usize) -> Vec<bool> {
@@ -2650,6 +2964,9 @@ pub(crate) fn split_pushdown_for_test(
         dialect,
         now_us: 0,
         subq: HashMap::new(),
+        budget: Arc::new(super::budget::MemoryBudget::new(None)),
+        telemetry: Arc::new(super::budget::GenericTelemetry::new()),
+        explain_only: false,
     };
     let ctes = HashMap::new();
     let mut next_leaf = 0;

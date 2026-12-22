@@ -197,3 +197,8 @@ CREATE FUNCTION lamina.ingest_parquet(
 RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_parquet_wrapper'
 LANGUAGE c VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.ingest_parquet(text, text, text[], regclass) FROM PUBLIC;
+
+CREATE FUNCTION lamina.explain(sql text)
+RETURNS SETOF text AS 'MODULE_PATHNAME', 'explain_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.explain(text) FROM PUBLIC;

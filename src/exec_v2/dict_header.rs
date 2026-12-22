@@ -668,6 +668,60 @@ pub(super) fn run_header_count_topk(
     Ok(Some(rows))
 }
 
+pub(super) fn can_header_count_topk(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    group_keys: &[GroupKeyExpr],
+    col_types: &[ColType],
+    having: Option<HavingPred>,
+) -> Result<bool, String> {
+    let Some(col) = single_dict_key_col(group_keys, col_types) else {
+        return Ok(false);
+    };
+    if !crate::exec_v2::scan::having_is_lower_bound_only(having) {
+        return Ok(false);
+    }
+    let Some(excl) = classify_dict_exclusion(filter, col) else {
+        return Ok(false);
+    };
+    let ct = col_types[col];
+    if ct == ColType::Utf8 {
+        if matches!(excl, DictExclusionFilter::NeqInt(_)) {
+            return Ok(false);
+        }
+        for part in &desc.parts {
+            match part.dict(col)? {
+                Some(d) if string_dict_has_stats(d) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    } else {
+        if !matches!(
+            ct,
+            ColType::I16 | ColType::I32 | ColType::I64 | ColType::Date32 | ColType::TsMicro
+        ) || matches!(excl, DictExclusionFilter::NeqUtf8(_))
+        {
+            return Ok(false);
+        }
+        for part in &desc.parts {
+            if part.int_dict(col)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(super) fn can_count_distinct_int_dict(desc: &V2TableDesc, col: usize) -> Result<bool, String> {
+    for part in &desc.parts {
+        if part.int_dict(col)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Target values (summed over parts) per [`count_distinct_int_dict`] range.
 const DISTINCT_RANGE_VALUES: usize = 1 << 14;
 
@@ -1112,6 +1166,112 @@ pub(super) fn scan_eq_from_code_counts(
     let batch = RecordBatch::try_new(schema, vec![repeated_array(ct, &kv, n)?])
         .map_err(|e| format!("build RecordBatch: {e}"))?;
     serialize_batch_to_json(&batch).map(Some)
+}
+
+pub(super) fn can_scan_eq_from_code_counts(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    projections: &[(usize, String)],
+    order_by: &[OrderKeySpec],
+) -> Result<bool, String> {
+    let (
+        [(col, _)],
+        Some(NativePred::Cmp {
+            col: fc,
+            op: CmpOp::Eq,
+            val,
+        }),
+    ) = (projections, filter)
+    else {
+        return Ok(false);
+    };
+    let col = *col;
+    if *fc != col || order_by.iter().any(|o| o.col != col) {
+        return Ok(false);
+    }
+    let Ok(ct) = ColType::from_arrow(desc.schema.field(col).data_type()) else {
+        return Ok(false);
+    };
+    if ct == ColType::Utf8 {
+        if !matches!(val, KeyValue::Utf8(_)) {
+            return Ok(false);
+        }
+        for part in &desc.parts {
+            if part
+                .dict(col)?
+                .filter(|d| d.is_sorted() && d.has_code_counts())
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    } else {
+        if !matches!(
+            ct,
+            ColType::I16 | ColType::I32 | ColType::I64 | ColType::Date32 | ColType::TsMicro
+        ) || val.to_raw_i64().is_none()
+        {
+            return Ok(false);
+        }
+        for part in &desc.parts {
+            if part.int_dict(col)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(super) fn can_scan_order_by_dict(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    projections: &[(usize, String)],
+    order_by: &[OrderKeySpec],
+    limit: Option<usize>,
+    offset: usize,
+) -> Result<bool, String> {
+    let (Some(&(col, _)), Some(_spec), Some(limit)) =
+        (projections.first(), order_by.first(), limit)
+    else {
+        return Ok(false);
+    };
+    let want = limit.saturating_add(offset);
+    if want > MAX_ORDERED_ROWS
+        || projections.iter().any(|(c, _)| *c != col)
+        || order_by.iter().any(|o| o.col != col)
+    {
+        return Ok(false);
+    }
+    if !matches!(
+        classify_dict_exclusion(filter, col),
+        Some(
+            DictExclusionFilter::All
+                | DictExclusionFilter::NotNull
+                | DictExclusionFilter::NeqUtf8(_)
+        )
+    ) {
+        return Ok(false);
+    }
+    if !matches!(
+        ColType::from_arrow(desc.schema.field(col).data_type()),
+        Ok(ColType::Utf8)
+    ) {
+        return Ok(false);
+    }
+    for part in &desc.parts {
+        if part.meta().row_count == 0 {
+            continue;
+        }
+        if part
+            .dict(col)?
+            .filter(|d| d.is_sorted() && d.has_code_counts())
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use sqlparser::ast::{
     Distinct, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, GroupByWithModifier, JoinConstraint,
     JoinOperator, LimitClause, NamedWindowExpr, OrderByKind, Query, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, WindowFrameBound,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, WindowFrameBound,
 };
 
 use crate::{
@@ -28,13 +28,25 @@ pub(crate) struct Output {
     pub(crate) catalog_ms: f64,
     pub(crate) exec_ms: f64,
     pub(crate) execution_mode: &'static str,
+    pub(crate) stats: exec_v2::ExecStats,
 }
 
 impl Output {
     pub(crate) fn profile(self) -> Value {
+        let parts_scanned = self.stats.parts_scanned();
         json!({
             "engine": "native_v2",
             "execution_mode": self.execution_mode,
+            "execution_path": self.stats.execution_path.as_str(),
+            "exec_mode": self.stats.mode,
+            "parts_total": self.stats.parts_total,
+            "parts_pruned": self.stats.parts_pruned,
+            "parts_scanned": parts_scanned,
+            "granules_total": self.stats.granules_total,
+            "granules_scanned": self.stats.granules_scanned,
+            "granules_pruned": self.stats.granules_pruned,
+            "rows_scanned": self.stats.rows_scanned,
+            "peak_memory_bytes": self.stats.peak_memory_bytes,
             "elapsed_ms": self.elapsed_ms,
             "phases_ms": {
                 "catalog": self.catalog_ms,
@@ -637,40 +649,22 @@ fn lookup_v2_table_fallback_meta(
     })
 }
 
-pub(crate) fn query(sql: &str) -> Result<Output> {
-    struct BackendBinCacheGuard;
-    impl Drop for BackendBinCacheGuard {
-        fn drop(&mut self) {
-            if !crate::bgworker::is_native_engine_process() {
-                crate::format_v2::raw::clear_bin_file_cache();
-            }
+struct BackendBinCacheGuard;
+impl Drop for BackendBinCacheGuard {
+    fn drop(&mut self) {
+        if !crate::bgworker::is_native_engine_process() {
+            crate::format_v2::raw::clear_bin_file_cache();
         }
     }
-    let _bin_cache_guard = BackendBinCacheGuard;
+}
 
-    let started = Instant::now();
-    let dialect = crate::effective_sql_dialect();
-    let names = match fast_single_table_name(sql) {
-        Some(name) => vec![name],
-        None => referenced_names(sql, dialect)?,
-    };
-    if names.is_empty() {
-        let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let catalog = exec_v2::CatalogMap::new();
-        let exec_started = Instant::now();
-        let rows = exec_v2::try_execute_native_multi(sql, &catalog, 1, dialect)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-            .ok_or("query shape is not supported")?;
-        return Ok(Output {
-            rows,
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            catalog_ms,
-            exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
-            execution_mode: "in_process",
-        });
-    }
-
-    let initial = lookup_v2_tables(&names, false)?;
+fn pin_resolved_tables(
+    names: &[String],
+) -> Result<(
+    Vec<ResolvedV2Table>,
+    Vec<crate::native_store::QueryTablePin>,
+)> {
+    let initial = lookup_v2_tables(names, false)?;
     let mut pinned_ids = sorted_unique_table_ids(&initial);
     let mut pins: Vec<crate::native_store::QueryTablePin> = pinned_ids
         .iter()
@@ -679,7 +673,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     let resolved = loop {
-        let fresh = match lookup_v2_tables(&names, true) {
+        let fresh = match lookup_v2_tables(names, true) {
             Ok(f) => f,
             Err(e) => {
                 drop(pins);
@@ -699,33 +693,212 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     };
+    Ok((resolved, pins))
+}
+
+fn build_worker_table_inputs(
+    resolved: &[ResolvedV2Table],
+) -> Result<Vec<crate::bgworker::WorkerTableInput>> {
+    let mut worker_tables = Vec::with_capacity(resolved.len());
+    for t in resolved {
+        let mut part_dirs = Vec::with_capacity(t.rel_paths.len());
+        for rel in &t.rel_paths {
+            let dir = crate::native_store::resolve_part_dir(rel)?;
+            part_dirs.push(dir.to_string_lossy().into_owned());
+        }
+        worker_tables.push(crate::bgworker::WorkerTableInput {
+            table_name: t.name.clone(),
+            part_dirs,
+            table_id: t.id,
+        });
+    }
+    Ok(worker_tables)
+}
+
+fn build_in_process_catalog(resolved: &[ResolvedV2Table]) -> Result<exec_v2::CatalogMap> {
+    let mut catalog = exec_v2::CatalogMap::with_capacity(resolved.len());
+    for t in resolved {
+        let mut parts = Vec::with_capacity(t.rel_paths.len());
+        for rel in &t.rel_paths {
+            let dir = crate::native_store::resolve_part_dir(rel)?;
+            parts.push(Arc::new(PartReader::open(&dir)?));
+        }
+        let (schema, sort_keys, row_count) = if let Some(first) = parts.first() {
+            (
+                first.arrow_schema(),
+                first.meta().sort_keys.clone(),
+                parts.iter().map(|p| p.meta().row_count).sum(),
+            )
+        } else {
+            let (row_count, sort_key_names, source_schema_str) =
+                lookup_v2_table_fallback_meta(t.id, true)?;
+            let raw_json = source_schema_str.ok_or("missing source_schema on empty v2 table")?;
+            let val: Value = serde_json::from_str(&raw_json)?;
+            let cols = crate::convert::schema::source_schema_from_json(&val)?;
+            let schema = crate::convert::schema::source_arrow_schema(&cols)?;
+            let sk: Vec<usize> = sort_key_names
+                .iter()
+                .filter_map(|k| schema.index_of(k).ok())
+                .collect();
+            (schema, sk, row_count)
+        };
+        let desc = V2TableDesc {
+            table_id: t.id,
+            name: t.name.clone(),
+            schema,
+            sort_keys,
+            row_count,
+            parts,
+        };
+        catalog.insert(t.name.to_ascii_lowercase(), Arc::new(desc));
+    }
+    Ok(catalog)
+}
+
+fn maybe_parse_explain_prefix(sql: &str, dialect: SqlDialect) -> Result<Option<(bool, String)>> {
+    let trimmed = sql.trim_start();
+    let is_explain_prefix = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("explain"))
+        && trimmed
+            .as_bytes()
+            .get(7)
+            .is_none_or(|b| b.is_ascii_whitespace());
+    if !is_explain_prefix {
+        return Ok(None);
+    }
+    let stmt = crate::dialect::parse_statement(sql, dialect)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if let Statement::Explain {
+        analyze, statement, ..
+    } = stmt
+    {
+        let Statement::Query(inner_q) = *statement else {
+            return Err("EXPLAIN only supports SELECT queries".into());
+        };
+        return Ok(Some((analyze, inner_q.to_string())));
+    }
+    Ok(None)
+}
+
+pub(crate) fn explain(sql: &str) -> Result<Vec<String>> {
+    let _bin_cache_guard = BackendBinCacheGuard;
+    let dialect = crate::effective_sql_dialect();
+    let names = match fast_single_table_name(sql) {
+        Some(name) => vec![name],
+        None => referenced_names(sql, dialect)?,
+    };
+    if names.is_empty() {
+        let catalog = exec_v2::CatalogMap::new();
+        let stats = exec_v2::plan_explain_multi(sql, &catalog, dialect)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        return Ok(stats.format_explain_lines());
+    }
+
+    let (resolved, pins) = pin_resolved_tables(&names)?;
+    let result: Result<Vec<String>> = (|| {
+        if resolved.iter().all(|t| !t.rel_paths.is_empty()) && crate::bgworker::is_available() {
+            let worker_tables = build_worker_table_inputs(&resolved)?;
+            if let Some(stats) =
+                crate::bgworker::try_dispatch_explain_multi_paths(sql, worker_tables, dialect)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            {
+                return Ok(stats.format_explain_lines());
+            }
+        }
+        let catalog = build_in_process_catalog(&resolved)?;
+        let stats = exec_v2::plan_explain_multi(sql, &catalog, dialect)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        Ok(stats.format_explain_lines())
+    })();
+
+    drop(pins);
+    crate::native_store::try_reap_trash_for_db(crate::native_store::current_db_oid());
+    result
+}
+
+pub(crate) fn query(sql: &str) -> Result<Output> {
+    let _bin_cache_guard = BackendBinCacheGuard;
+
+    let started = Instant::now();
+    let dialect = crate::effective_sql_dialect();
+    if let Some((analyze, inner_sql)) = maybe_parse_explain_prefix(sql, dialect)? {
+        if analyze {
+            let inner_out = query(&inner_sql)?;
+            let mut lines = inner_out.stats.format_explain_lines();
+            lines.push(format!("Rows Returned: {}", inner_out.rows.len()));
+            lines.push(format!("Execution Time: {:.3} ms", inner_out.elapsed_ms));
+            let rows = lines
+                .into_iter()
+                .map(|line| json!({ "EXPLAIN": line }))
+                .collect();
+            return Ok(Output {
+                rows,
+                elapsed_ms: inner_out.elapsed_ms,
+                catalog_ms: inner_out.catalog_ms,
+                exec_ms: inner_out.exec_ms,
+                execution_mode: inner_out.execution_mode,
+                stats: inner_out.stats,
+            });
+        } else {
+            let lines = explain(&inner_sql)?;
+            let rows = lines
+                .into_iter()
+                .map(|line| json!({ "EXPLAIN": line }))
+                .collect();
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Output {
+                rows,
+                elapsed_ms,
+                catalog_ms: elapsed_ms,
+                exec_ms: 0.0,
+                execution_mode: "explain",
+                stats: exec_v2::ExecStats::default(),
+            });
+        }
+    }
+
+    let max_memory_mb = crate::generic_max_memory_mb();
+    let names = match fast_single_table_name(sql) {
+        Some(name) => vec![name],
+        None => referenced_names(sql, dialect)?,
+    };
+    if names.is_empty() {
+        let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let catalog = exec_v2::CatalogMap::new();
+        let exec_started = Instant::now();
+        let (rows, stats) =
+            exec_v2::try_execute_native_multi_with_stats(sql, &catalog, 1, dialect, max_memory_mb)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                .ok_or("query shape is not supported")?;
+        return Ok(Output {
+            rows,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            catalog_ms,
+            exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
+            execution_mode: "in_process",
+            stats,
+        });
+    }
+
+    let (resolved, pins) = pin_resolved_tables(&names)?;
     let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
     let workers = crate::effective_query_workers();
 
     let result: Result<Output> = (|| {
         // Fast path: dispatch resolved part paths directly to the persistent bgworker (0 file opens here!).
         if resolved.iter().all(|t| !t.rel_paths.is_empty()) && crate::bgworker::is_available() {
-            let mut worker_tables = Vec::with_capacity(resolved.len());
-            for t in &resolved {
-                let mut part_dirs = Vec::with_capacity(t.rel_paths.len());
-                for rel in &t.rel_paths {
-                    let dir = crate::native_store::resolve_part_dir(rel)?;
-                    part_dirs.push(dir.to_string_lossy().into_owned());
-                }
-                worker_tables.push(crate::bgworker::WorkerTableInput {
-                    table_name: t.name.clone(),
-                    part_dirs,
-                    table_id: t.id,
-                });
-            }
+            let worker_tables = build_worker_table_inputs(&resolved)?;
             let exec_started = Instant::now();
-            if let Some(rows) = crate::bgworker::try_dispatch_native_multi_paths(
-                sql,
-                worker_tables,
-                workers,
-                dialect,
-            )
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            if let Some((rows, stats)) =
+                crate::bgworker::try_dispatch_native_multi_paths_with_stats(
+                    sql,
+                    worker_tables,
+                    workers,
+                    dialect,
+                    max_memory_mb,
+                )
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
             {
                 return Ok(Output {
                     rows,
@@ -733,52 +906,23 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
                     catalog_ms,
                     exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
                     execution_mode: "bgworker",
+                    stats,
                 });
             }
         }
 
         // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or any table is empty).
-        let mut catalog = exec_v2::CatalogMap::with_capacity(resolved.len());
-        for t in &resolved {
-            let mut parts = Vec::with_capacity(t.rel_paths.len());
-            for rel in &t.rel_paths {
-                let dir = crate::native_store::resolve_part_dir(rel)?;
-                parts.push(Arc::new(PartReader::open(&dir)?));
-            }
-            let (schema, sort_keys, row_count) = if let Some(first) = parts.first() {
-                (
-                    first.arrow_schema(),
-                    first.meta().sort_keys.clone(),
-                    parts.iter().map(|p| p.meta().row_count).sum(),
-                )
-            } else {
-                let (row_count, sort_key_names, source_schema_str) =
-                    lookup_v2_table_fallback_meta(t.id, true)?;
-                let raw_json =
-                    source_schema_str.ok_or("missing source_schema on empty v2 table")?;
-                let val: Value = serde_json::from_str(&raw_json)?;
-                let cols = crate::convert::schema::source_schema_from_json(&val)?;
-                let schema = crate::convert::schema::source_arrow_schema(&cols)?;
-                let sk: Vec<usize> = sort_key_names
-                    .iter()
-                    .filter_map(|k| schema.index_of(k).ok())
-                    .collect();
-                (schema, sk, row_count)
-            };
-            let desc = V2TableDesc {
-                table_id: t.id,
-                name: t.name.clone(),
-                schema,
-                sort_keys,
-                row_count,
-                parts,
-            };
-            catalog.insert(t.name.to_ascii_lowercase(), Arc::new(desc));
-        }
+        let catalog = build_in_process_catalog(&resolved)?;
 
         let exec_started = Instant::now();
-        let Some(rows) = exec_v2::try_execute_native_multi(sql, &catalog, workers, dialect)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        let Some((rows, stats)) = exec_v2::try_execute_native_multi_with_stats(
+            sql,
+            &catalog,
+            workers,
+            dialect,
+            max_memory_mb,
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
         else {
             // The fast table scan does not validate the SQL: report a parse error first.
             referenced_names(sql, dialect)?;
@@ -790,6 +934,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
             catalog_ms,
             exec_ms: exec_started.elapsed().as_secs_f64() * 1000.0,
             execution_mode: "in_process",
+            stats,
         })
     })();
 

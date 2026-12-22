@@ -253,6 +253,10 @@ pub(crate) struct WorkerTableInput {
     pub(crate) table_id: i64,
 }
 
+fn default_generic_max_memory_mb() -> usize {
+    256
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum WorkerRequest {
@@ -270,12 +274,85 @@ enum WorkerRequest {
         workers: usize,
         #[serde(default)]
         dialect: SqlDialect,
+        #[serde(default = "default_generic_max_memory_mb")]
+        generic_max_memory_mb: usize,
+        #[serde(default)]
+        explain_only: bool,
     },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireExecStats {
+    pub(crate) execution_path: exec_v2::ExecPath,
+    pub(crate) mode: String,
+    pub(crate) parts_total: usize,
+    pub(crate) parts_pruned: usize,
+    pub(crate) granules_total: usize,
+    pub(crate) granules_scanned: usize,
+    pub(crate) granules_pruned: usize,
+    pub(crate) rows_scanned: u64,
+    pub(crate) peak_memory_bytes: usize,
+}
+
+fn mode_to_static(mode: &str) -> &'static str {
+    match mode {
+        "metadata_only" => "metadata_only",
+        "dict_fast_count" => "dict_fast_count",
+        "dict_distinct" => "dict_distinct",
+        "ungrouped_agg" => "ungrouped_agg",
+        "dict_header_topk" => "dict_header_topk",
+        "group_by" => "group_by",
+        "scan_limit_zero" => "scan_limit_zero",
+        "dict_eq_lookup" => "dict_eq_lookup",
+        "dict_order_by" => "dict_order_by",
+        "scan_select" => "scan_select",
+        "generic" => "generic",
+        "fast_path" => "fast_path",
+        _ => "unknown",
+    }
+}
+
+impl From<exec_v2::ExecStats> for WireExecStats {
+    fn from(s: exec_v2::ExecStats) -> Self {
+        Self {
+            execution_path: s.execution_path,
+            mode: s.mode.to_string(),
+            parts_total: s.parts_total,
+            parts_pruned: s.parts_pruned,
+            granules_total: s.granules_total,
+            granules_scanned: s.granules_scanned,
+            granules_pruned: s.granules_pruned,
+            rows_scanned: s.rows_scanned,
+            peak_memory_bytes: s.peak_memory_bytes,
+        }
+    }
+}
+
+impl From<WireExecStats> for exec_v2::ExecStats {
+    fn from(w: WireExecStats) -> Self {
+        let granules_scanned = w.granules_scanned.min(w.granules_total);
+        Self {
+            execution_path: w.execution_path,
+            mode: mode_to_static(&w.mode),
+            parts_total: w.parts_total,
+            parts_pruned: w.parts_pruned.min(w.parts_total),
+            granules_total: w.granules_total,
+            granules_scanned,
+            granules_pruned: w.granules_total.saturating_sub(granules_scanned),
+            rows_scanned: w.rows_scanned,
+            peak_memory_bytes: w.peak_memory_bytes,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 enum WorkerResponse {
     Ok(Vec<Value>),
+    OkWithStats {
+        rows: Vec<Value>,
+        stats: WireExecStats,
+    },
+    Explain(WireExecStats),
     Fallback,
     Err(String),
 }
@@ -450,12 +527,24 @@ pub(crate) fn try_dispatch_native_paths(
 /// Dispatch a multi-table query directly to the persistent background worker using resolved
 /// part directory paths for each referenced table. Returns `Ok(None)` if any table is empty,
 /// the worker is unavailable, or the worker returns `Fallback`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_dispatch_native_multi_paths(
     sql: &str,
     tables: Vec<WorkerTableInput>,
     workers: usize,
     dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
+    try_dispatch_native_multi_paths_with_stats(sql, tables, workers, dialect, 256)
+        .map(|opt| opt.map(|(rows, _)| rows))
+}
+
+pub(crate) fn try_dispatch_native_multi_paths_with_stats(
+    sql: &str,
+    tables: Vec<WorkerTableInput>,
+    workers: usize,
+    dialect: SqlDialect,
+    generic_max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, exec_v2::ExecStats)>, String> {
     if tables.is_empty() || tables.iter().any(|t| t.part_dirs.is_empty()) {
         return Ok(None);
     }
@@ -469,6 +558,8 @@ pub(crate) fn try_dispatch_native_multi_paths(
         tables,
         workers,
         dialect,
+        generic_max_memory_mb,
+        explain_only: false,
     };
     let Ok(payload) = serde_json::to_vec(&req) else {
         return Ok(None);
@@ -488,9 +579,55 @@ pub(crate) fn try_dispatch_native_multi_paths(
         return Ok(None);
     };
     match resp {
-        WorkerResponse::Ok(rows) => Ok(Some(rows)),
+        WorkerResponse::Ok(rows) => Ok(Some((rows, exec_v2::ExecStats::default()))),
+        WorkerResponse::OkWithStats { rows, stats } => Ok(Some((rows, stats.into()))),
+        WorkerResponse::Explain(_) => Ok(None),
         WorkerResponse::Fallback => Ok(None),
         WorkerResponse::Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn try_dispatch_explain_multi_paths(
+    sql: &str,
+    tables: Vec<WorkerTableInput>,
+    dialect: SqlDialect,
+) -> Result<Option<exec_v2::ExecStats>, String> {
+    if tables.is_empty() || tables.iter().any(|t| t.part_dirs.is_empty()) {
+        return Ok(None);
+    }
+    let Ok(sock) = socket_path() else {
+        return Ok(None);
+    };
+    let req = WorkerRequest::Query {
+        sql: sql.to_string(),
+        table_name: String::new(),
+        part_dirs: Vec::new(),
+        tables,
+        workers: 1,
+        dialect,
+        generic_max_memory_mb: 256,
+        explain_only: true,
+    };
+    let Ok(payload) = serde_json::to_vec(&req) else {
+        return Ok(None);
+    };
+    let resp_buf = match call_worker(&sock, &payload, &backend_interrupt_pending) {
+        Ok(buf) => buf,
+        Err(CallError::Unreachable) => return Ok(None),
+        Err(CallError::Cancelled) => {
+            #[cfg(not(test))]
+            pgrx::check_for_interrupts();
+            return Err("canceling statement due to user request".into());
+        }
+    };
+    let Ok(resp) = serde_json::from_slice::<WorkerResponse>(&resp_buf) else {
+        return Ok(None);
+    };
+    match resp {
+        WorkerResponse::Explain(stats) => Ok(Some(stats.into())),
+        WorkerResponse::Fallback => Ok(None),
+        WorkerResponse::Err(e) => Err(e),
+        WorkerResponse::Ok(_) | WorkerResponse::OkWithStats { .. } => Ok(None),
     }
 }
 
@@ -772,6 +909,8 @@ fn execute_request(
             tables,
             workers,
             dialect,
+            generic_max_memory_mb,
+            explain_only,
         }) => {
             let table_inputs = if !tables.is_empty() {
                 tables
@@ -814,10 +953,26 @@ fn execute_request(
                 catalog.insert(input.table_name.to_ascii_lowercase(), Arc::new(desc));
             }
 
-            match exec_v2::try_execute_native_multi(&sql, &catalog, workers, dialect) {
-                Ok(Some(rows)) => WorkerResponse::Ok(rows),
-                Ok(None) => WorkerResponse::Fallback,
-                Err(e) => WorkerResponse::Err(e),
+            if explain_only {
+                match exec_v2::plan_explain_multi(&sql, &catalog, dialect) {
+                    Ok(stats) => WorkerResponse::Explain(stats.into()),
+                    Err(e) => WorkerResponse::Err(e),
+                }
+            } else {
+                match exec_v2::try_execute_native_multi_with_stats(
+                    &sql,
+                    &catalog,
+                    workers,
+                    dialect,
+                    generic_max_memory_mb,
+                ) {
+                    Ok(Some((rows, stats))) => WorkerResponse::OkWithStats {
+                        rows,
+                        stats: stats.into(),
+                    },
+                    Ok(None) => WorkerResponse::Fallback,
+                    Err(e) => WorkerResponse::Err(e),
+                }
             }
         }
     }
@@ -2192,6 +2347,8 @@ mod tests {
                 tables,
                 workers,
                 dialect,
+                generic_max_memory_mb,
+                explain_only,
             } => {
                 assert_eq!(sql, "SELECT count(*) FROM t");
                 assert_eq!(table_name, "t");
@@ -2199,11 +2356,13 @@ mod tests {
                 assert!(tables.is_empty());
                 assert_eq!(workers, 4);
                 assert_eq!(dialect, SqlDialect::ClickHouse);
+                assert_eq!(generic_max_memory_mb, 256);
+                assert!(!explain_only);
             }
             WorkerRequest::Evict { .. } => panic!("expected Query variant"),
         }
 
-        let raw_multi = r#"{"sql":"SELECT a.id FROM a JOIN b ON a.id = b.id","tables":[{"table_name":"a","part_dirs":["/tmp/a0"],"table_id":10},{"table_name":"b","part_dirs":["/tmp/b0"],"table_id":20}],"workers":2,"dialect":"Postgres"}"#;
+        let raw_multi = r#"{"sql":"SELECT a.id FROM a JOIN b ON a.id = b.id","tables":[{"table_name":"a","part_dirs":["/tmp/a0"],"table_id":10},{"table_name":"b","part_dirs":["/tmp/b0"],"table_id":20}],"workers":2,"dialect":"Postgres","generic_max_memory_mb":4,"explain_only":true}"#;
         match serde_json::from_str::<WorkerRequest>(raw_multi).unwrap() {
             WorkerRequest::Query {
                 sql,
@@ -2212,6 +2371,8 @@ mod tests {
                 tables,
                 workers,
                 dialect,
+                generic_max_memory_mb,
+                explain_only,
             } => {
                 assert_eq!(sql, "SELECT a.id FROM a JOIN b ON a.id = b.id");
                 assert!(table_name.is_empty());
@@ -2223,6 +2384,8 @@ mod tests {
                 assert_eq!(tables[1].table_id, 20);
                 assert_eq!(workers, 2);
                 assert_eq!(dialect, SqlDialect::Postgres);
+                assert_eq!(generic_max_memory_mb, 4);
+                assert!(explain_only);
             }
             WorkerRequest::Evict { .. } => panic!("expected Query variant"),
         }
@@ -2263,15 +2426,58 @@ mod tests {
             ],
             workers: 2,
             dialect: SqlDialect::Postgres,
+            generic_max_memory_mb: 256,
+            explain_only: false,
         };
         let payload = serde_json::to_vec(&req).unwrap();
         match execute_request(&payload, &cache) {
-            WorkerResponse::Ok(rows) => {
+            WorkerResponse::OkWithStats { rows, stats } => {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["id"], 1);
+                assert_eq!(stats.execution_path, exec_v2::ExecPath::Generic);
+                assert_eq!(stats.parts_total, 2);
+                assert_eq!(
+                    stats.granules_scanned + stats.granules_pruned,
+                    stats.granules_total
+                );
             }
-            WorkerResponse::Fallback => panic!("expected Ok response"),
+            WorkerResponse::Ok(_) => panic!("expected OkWithStats"),
+            WorkerResponse::Explain(_) => panic!("expected OkWithStats"),
+            WorkerResponse::Fallback => panic!("expected OkWithStats response"),
             WorkerResponse::Err(e) => panic!("unexpected error: {e}"),
+        }
+
+        // Dry-run explain_only returns Explain(stats) without scanning rows.
+        let req_explain = WorkerRequest::Query {
+            sql: "SELECT a.id AS id FROM a LEFT JOIN b ON a.id = b.id".into(),
+            table_name: String::new(),
+            part_dirs: Vec::new(),
+            tables: vec![
+                WorkerTableInput {
+                    table_name: "a".into(),
+                    part_dirs: vec![a_p0.to_string_lossy().into_owned()],
+                    table_id: 1,
+                },
+                WorkerTableInput {
+                    table_name: "b".into(),
+                    part_dirs: vec![b_p0.to_string_lossy().into_owned()],
+                    table_id: 2,
+                },
+            ],
+            workers: 2,
+            dialect: SqlDialect::Postgres,
+            generic_max_memory_mb: 256,
+            explain_only: true,
+        };
+        let payload_explain = serde_json::to_vec(&req_explain).unwrap();
+        match execute_request(&payload_explain, &cache) {
+            WorkerResponse::Explain(stats) => {
+                assert_eq!(stats.execution_path, exec_v2::ExecPath::Generic);
+                assert_eq!(stats.parts_total, 2);
+                assert_eq!(stats.granules_scanned, 2);
+                assert_eq!(stats.granules_pruned, 0);
+            }
+            _ => panic!("expected Explain response"),
         }
 
         // Empty part_dirs on any table triggers Fallback so backend resolves source_schema.
@@ -2293,6 +2499,8 @@ mod tests {
             ],
             workers: 2,
             dialect: SqlDialect::Postgres,
+            generic_max_memory_mb: 256,
+            explain_only: false,
         };
         let payload_empty = serde_json::to_vec(&req_empty).unwrap();
         assert!(matches!(

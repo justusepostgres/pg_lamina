@@ -10,6 +10,7 @@
 //! run in parallel on the persistent `rayon` worker pool before merging.
 
 pub(crate) mod agg;
+pub(crate) mod budget;
 pub(crate) mod expr;
 pub(crate) mod join;
 pub(crate) mod time;
@@ -17,7 +18,10 @@ pub(crate) mod window;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomOrd},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -44,6 +48,7 @@ use sqlparser::ast::{
 
 use self::{
     agg::{canon_args, make_acc, parse_agg, Acc, AggFn, AggSpec},
+    budget::{batch_mem_bytes, GenericTelemetry, MemGuard, MemoryBudget},
     expr::{
         ae, apply_str_cast, bool_mask, canonicalize_float_array, cast_arr, common_str_kind,
         common_type, eval, field_with_str_kind, find_col, ident_name, is_aggregate_call, is_str,
@@ -56,37 +61,46 @@ use crate::{
         filter::prune_granules_native,
         plan::{extract_prunable_filter, NativePred},
         pool::run_parallel,
-        serialize_batch_to_json, CatalogMap,
+        serialize_batch_to_json, CatalogMap, ExecStats,
     },
     format_v2::{ColType, ColTypeExt},
     provider_v2::V2TableDesc,
 };
 
 const GRANULES_PER_CHUNK: usize = 8;
+const TOPK_SUBSLICE_ROWS: usize = 2048;
 
-/// Execute a normalized `Query` against `catalog` (0, 1, or N tables) and serialize output rows to JSON.
-pub(crate) fn execute_query_multi(
+/// Execute a normalized `Query` against `catalog` (0, 1, or N tables), returning JSON rows
+/// and execution telemetry (`ExecStats`).
+pub(crate) fn execute_query_multi_with_stats(
     query: &Query,
     catalog: &CatalogMap,
     dialect: SqlDialect,
     workers: usize,
-) -> R<Vec<Value>> {
+    max_memory_bytes: Option<usize>,
+) -> R<(Vec<Value>, ExecStats)> {
     let now_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0);
+    let budget = Arc::new(MemoryBudget::new(max_memory_bytes));
+    let telemetry = Arc::new(GenericTelemetry::new());
     let cx = Ctx {
         dialect,
         now_us,
         subq: HashMap::new(),
+        budget: Arc::clone(&budget),
+        telemetry: Arc::clone(&telemetry),
+        explain_only: false,
     };
     let ctes = HashMap::new();
-    let batch = eval_query(
+    let batch = eval_query_inner(
         query,
         catalog,
         &ctes,
         &cx,
         workers.clamp(1, crate::MAX_QUERY_WORKERS),
+        true,
     )?;
     if batch.num_rows() > crate::exec_v2::MAX_RESULT_ROWS {
         return Err(format!(
@@ -95,7 +109,45 @@ pub(crate) fn execute_query_multi(
             crate::exec_v2::MAX_RESULT_ROWS
         ));
     }
-    serialize_batch_to_json(&batch)
+    let rows = serialize_batch_to_json(&batch)?;
+    let stats = telemetry.snapshot(budget.peak_bytes());
+    Ok((rows, stats))
+}
+
+/// Dry-run plan + granule pruning telemetry for `EXPLAIN` (reads zero `.bin` data blocks).
+pub(crate) fn explain_query_multi(
+    query: &Query,
+    catalog: &CatalogMap,
+    dialect: SqlDialect,
+) -> R<ExecStats> {
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    let budget = Arc::new(MemoryBudget::new(None));
+    let telemetry = Arc::new(GenericTelemetry::new());
+    let cx = Ctx {
+        dialect,
+        now_us,
+        subq: HashMap::new(),
+        budget,
+        telemetry: Arc::clone(&telemetry),
+        explain_only: true,
+    };
+    let ctes = HashMap::new();
+    let _ = eval_query_inner(query, catalog, &ctes, &cx, 1, false)?;
+    Ok(telemetry.snapshot(0))
+}
+
+/// Execute a normalized `Query` against `catalog` (0, 1, or N tables) and serialize output rows to JSON.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn execute_query_multi(
+    query: &Query,
+    catalog: &CatalogMap,
+    dialect: SqlDialect,
+    workers: usize,
+) -> R<Vec<Value>> {
+    execute_query_multi_with_stats(query, catalog, dialect, workers, None).map(|(rows, _)| rows)
 }
 
 /// Execute a normalized `Query` against a single `desc` and serialize the output rows to JSON.
@@ -113,11 +165,19 @@ pub(crate) fn execute_query(
     execute_query_multi(query, &catalog, dialect, workers)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LimitSpec {
+    pub(super) limit: Option<usize>,
+    pub(super) offset: usize,
+    pub(super) has_limit_by: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct SelectOutput {
     pub(super) batch: RecordBatch,
     pub(super) extra: Option<RecordBatch>,
     pub(super) totals: Option<RecordBatch>,
+    pub(super) already_sorted: bool,
 }
 
 #[derive(Clone)]
@@ -132,6 +192,7 @@ pub(super) struct GroupPlanSpec {
 pub(super) enum Input<'a> {
     Table(&'a V2TableDesc),
     Batch(RecordBatch),
+    Batches(Vec<RecordBatch>, SchemaRef),
 }
 
 impl Input<'_> {
@@ -139,6 +200,7 @@ impl Input<'_> {
         match self {
             Input::Table(d) => tagged_table_schema(d),
             Input::Batch(b) => b.schema(),
+            Input::Batches(_, s) => s.clone(),
         }
     }
 }
@@ -195,6 +257,58 @@ fn tag_batch_pg_oids(batch: RecordBatch, col_indices: &[usize], pg_oids: &[u32])
     .map_err(ae)
 }
 
+fn parse_limit_spec(query: &Query, cx: &Ctx) -> R<LimitSpec> {
+    let Some(lc) = &query.limit_clause else {
+        return Ok(LimitSpec::default());
+    };
+    match lc {
+        LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        } => {
+            let lim = match limit {
+                Some(e) => match const_usize(e, cx) {
+                    Ok(v) => Some(v),
+                    Err(_) if cx.explain_only => None,
+                    Err(err) => return Err(err),
+                },
+                None => None,
+            };
+            let off = match offset {
+                Some(o) => match const_usize(&o.value, cx) {
+                    Ok(v) => v,
+                    Err(_) if cx.explain_only => 0,
+                    Err(err) => return Err(err),
+                },
+                None => 0,
+            };
+            Ok(LimitSpec {
+                limit: lim,
+                offset: off,
+                has_limit_by: !limit_by.is_empty(),
+            })
+        }
+        LimitClause::OffsetCommaLimit { offset, limit } => {
+            let off = match const_usize(offset, cx) {
+                Ok(v) => v,
+                Err(_) if cx.explain_only => 0,
+                Err(err) => return Err(err),
+            };
+            let lim = match const_usize(limit, cx) {
+                Ok(v) => Some(v),
+                Err(_) if cx.explain_only => None,
+                Err(err) => return Err(err),
+            };
+            Ok(LimitSpec {
+                limit: lim,
+                offset: off,
+                has_limit_by: false,
+            })
+        }
+    }
+}
+
 pub(super) fn eval_query(
     query: &Query,
     catalog: &CatalogMap,
@@ -202,39 +316,78 @@ pub(super) fn eval_query(
     cx: &Ctx,
     workers: usize,
 ) -> R<RecordBatch> {
+    eval_query_inner(query, catalog, outer_ctes, cx, workers, false)
+}
+
+fn eval_query_inner(
+    query: &Query,
+    catalog: &CatalogMap,
+    outer_ctes: &HashMap<String, RecordBatch>,
+    cx: &Ctx,
+    workers: usize,
+    is_top_level: bool,
+) -> R<RecordBatch> {
     if query.fetch.is_some() || !query.locks.is_empty() {
         return Err("FETCH / locking clauses are not supported".into());
     }
+    cx.budget.check_not_cancelled()?;
     let mut ctes = outer_ctes.clone();
+    let mut _cte_guards: Vec<MemGuard<'_>> = Vec::new();
     if let Some(with) = &query.with {
         if with.recursive {
             return Err("WITH RECURSIVE is not supported".into());
         }
         for cte in &with.cte_tables {
             let name = cte.alias.name.value.to_ascii_lowercase();
-            let b = eval_query(&cte.query, catalog, &ctes, cx, workers)?;
+            let b = eval_query_inner(&cte.query, catalog, &ctes, cx, workers, false)?;
+            _cte_guards.push(MemGuard::from_batch(&cx.budget, &b)?);
             ctes.insert(name, b);
         }
     }
     // Pre-compute uncorrelated subqueries appearing in expressions at this query level.
     let mut subq = HashMap::new();
-    collect_subqueries(query, catalog, &ctes, cx, workers, &mut subq)?;
+    let mut _subq_guards: Vec<MemGuard<'_>> = Vec::new();
+    collect_subqueries(
+        query,
+        catalog,
+        &ctes,
+        cx,
+        workers,
+        &mut subq,
+        &mut _subq_guards,
+    )?;
     let local_cx = Ctx {
         dialect: cx.dialect,
         now_us: cx.now_us,
         subq,
+        budget: Arc::clone(&cx.budget),
+        telemetry: Arc::clone(&cx.telemetry),
+        explain_only: cx.explain_only,
     };
+
+    let limit_spec = parse_limit_spec(query, &local_cx)?;
 
     let SelectOutput {
         mut batch,
         extra,
         totals,
+        already_sorted,
     } = match query.body.as_ref() {
-        SetExpr::Select(s) => eval_select(s, query, catalog, &ctes, &local_cx, workers)?,
+        SetExpr::Select(s) => eval_select(
+            s,
+            query,
+            catalog,
+            &ctes,
+            &local_cx,
+            workers,
+            limit_spec,
+            is_top_level,
+        )?,
         SetExpr::Query(inner) => SelectOutput {
-            batch: eval_query(inner, catalog, &ctes, &local_cx, workers)?,
+            batch: eval_query_inner(inner, catalog, &ctes, &local_cx, workers, false)?,
             extra: None,
             totals: None,
+            already_sorted: false,
         },
         SetExpr::SetOperation {
             op,
@@ -246,60 +399,108 @@ pub(super) fn eval_query(
                 return Err(format!("set operator {op} is not supported yet"));
             }
             let l = eval_setexpr(left, catalog, &ctes, &local_cx, workers)?;
+            let l_guard = MemGuard::from_batch(&local_cx.budget, &l)?;
             let r = eval_setexpr(right, catalog, &ctes, &local_cx, workers)?;
+            let r_guard = MemGuard::from_batch(&local_cx.budget, &r)?;
             let mut combined = union_batches(l, r)?;
+            drop(l_guard);
+            drop(r_guard);
+            let mut comb_guard = MemGuard::from_batch(&local_cx.budget, &combined)?;
             if !matches!(
                 set_quantifier,
                 SetQuantifier::All | SetQuantifier::AllByName
             ) {
-                combined = distinct_batch(&combined)?;
+                combined = distinct_batch(&combined, &local_cx)?;
+                comb_guard.resize(batch_mem_bytes(&combined))?;
             }
+            drop(comb_guard);
             SelectOutput {
                 batch: combined,
                 extra: None,
                 totals: None,
+                already_sorted: false,
             }
         }
         other => return Err(format!("unsupported query body: {other}")),
     };
 
-    // For non-SELECT bodies (or SELECTs without pre-evaluated ORDER BY extras), handle
+    let mut _out_guard = MemGuard::from_batch(&local_cx.budget, &batch)?;
+    let mut _extra_guard = extra
+        .as_ref()
+        .map(|eb| MemGuard::from_batch(&local_cx.budget, eb))
+        .transpose()?;
+
+    if local_cx.explain_only {
+        // Validate ORDER BY / LIMIT BY expressions on the empty schema batch without materializing.
+        if let Some(ob) = &query.order_by {
+            let _ = sort_indices_limit(&batch, extra.as_ref(), ob, &local_cx, None)?;
+        }
+        if !limit_by_exprs(query).is_empty() {
+            let per = limit_spec
+                .limit
+                .ok_or("LIMIT ... BY requires a numeric limit")?;
+            let _ = apply_limit_by(
+                &batch,
+                extra.as_ref(),
+                limit_by_exprs(query),
+                per,
+                limit_spec.offset,
+                &local_cx,
+            )?;
+        }
+        return Ok(batch);
+    }
+
+    // For non-SELECT bodies (or SELECTs without pre-sorted streaming Top-K), handle
     // ORDER BY / LIMIT BY / LIMIT / OFFSET here.
     let mut extra = extra;
     if let Some(ob) = &query.order_by {
-        let idx = sort_indices(&batch, extra.as_ref(), ob, &local_cx)?;
-        batch = take_batch(&batch, &idx)?;
-        if let Some(eb) = extra {
-            extra = Some(take_batch(&eb, &idx)?);
+        if !already_sorted {
+            let top_k_lim = match (limit_spec.limit, limit_spec.has_limit_by) {
+                (Some(l), false) => Some(l.saturating_add(limit_spec.offset)),
+                _ => None,
+            };
+            let idx = sort_indices_limit(&batch, extra.as_ref(), ob, &local_cx, top_k_lim)?;
+            let new_batch = take_batch(&batch, &idx)?;
+            let new_guard = MemGuard::from_batch(&local_cx.budget, &new_batch)?;
+            drop(_out_guard);
+            batch = new_batch;
+            _out_guard = new_guard;
+            if let Some(eb) = extra {
+                let new_eb = take_batch(&eb, &idx)?;
+                let new_eg = MemGuard::from_batch(&local_cx.budget, &new_eb)?;
+                drop(_extra_guard);
+                extra = Some(new_eb);
+                _extra_guard = Some(new_eg);
+            }
         }
     }
 
     if let Some(lc) = &query.limit_clause {
         match lc {
-            LimitClause::LimitOffset {
-                limit,
-                offset,
-                limit_by,
-            } => {
-                let lim = match limit {
-                    Some(e) => Some(const_usize(e, &local_cx)?),
-                    None => None,
-                };
-                let off = match offset {
-                    Some(o) => const_usize(&o.value, &local_cx)?,
-                    None => 0,
-                };
+            LimitClause::LimitOffset { limit_by, .. } => {
                 if !limit_by.is_empty() {
-                    let per = lim.ok_or("LIMIT ... BY requires a numeric limit")?;
-                    batch = apply_limit_by(&batch, extra.as_ref(), limit_by, per, off, &local_cx)?;
+                    let per = limit_spec
+                        .limit
+                        .ok_or("LIMIT ... BY requires a numeric limit")?;
+                    let new_batch = apply_limit_by(
+                        &batch,
+                        extra.as_ref(),
+                        limit_by,
+                        per,
+                        limit_spec.offset,
+                        &local_cx,
+                    )?;
+                    let new_guard = MemGuard::from_batch(&local_cx.budget, &new_batch)?;
+                    drop(_out_guard);
+                    batch = new_batch;
+                    _out_guard = new_guard;
                 } else {
-                    batch = slice_batch(&batch, off, lim);
+                    batch = slice_batch(&batch, limit_spec.offset, limit_spec.limit);
                 }
             }
-            LimitClause::OffsetCommaLimit { offset, limit } => {
-                let off = const_usize(offset, &local_cx)?;
-                let lim = const_usize(limit, &local_cx)?;
-                batch = slice_batch(&batch, off, Some(lim));
+            LimitClause::OffsetCommaLimit { .. } => {
+                batch = slice_batch(&batch, limit_spec.offset, limit_spec.limit);
             }
         }
     }
@@ -396,13 +597,14 @@ fn collect_twj_join_subqueries(twj: &TableWithJoins, found: &mut Vec<(bool, Quer
     }
 }
 
-fn collect_subqueries(
+fn collect_subqueries<'a>(
     query: &Query,
     catalog: &CatalogMap,
     ctes: &HashMap<String, RecordBatch>,
-    cx: &Ctx,
+    cx: &'a Ctx,
     workers: usize,
     out: &mut HashMap<(bool, Query), SubqVal>,
+    guards: &mut Vec<MemGuard<'a>>,
 ) -> R<()> {
     let mut found: Vec<(bool, Query)> = Vec::new();
     if let SetExpr::Select(s) = query.body.as_ref() {
@@ -505,17 +707,16 @@ fn collect_subqueries(
         if out.contains_key(&key) {
             continue;
         }
-        let b = eval_query(&key.1, catalog, ctes, cx, workers)?;
+        let b = eval_query_inner(&key.1, catalog, ctes, cx, workers, false)?;
         if b.num_columns() != 1 {
             return Err("subquery must return exactly one column".into());
         }
         let col = b.column(0).clone();
         let sk = schema_str_kind(b.schema_ref(), 0);
         if is_set {
-            out.insert(
-                key,
-                SubqVal::Set(Arc::new(InSet::from_array_with_kind(&col, sk)?)),
-            );
+            let inset = Arc::new(InSet::from_array_with_kind(&col, sk)?);
+            guards.push(MemGuard::new(&cx.budget, inset.estimated_bytes())?);
+            out.insert(key, SubqVal::Set(inset));
         } else {
             if b.num_rows() > 1 {
                 return Err("scalar subquery returned more than one row".into());
@@ -525,6 +726,7 @@ fn collect_subqueries(
             } else {
                 col.slice(0, 1)
             };
+            guards.push(MemGuard::new(&cx.budget, val.get_array_memory_size())?);
             out.insert(key, SubqVal::Scalar(val, sk));
         }
     }
@@ -728,6 +930,7 @@ fn validate_select_qualifiers(select: &Select, query: &Query, scope: &QualScope)
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_select(
     select: &Select,
     query: &Query,
@@ -735,6 +938,8 @@ fn eval_select(
     ctes: &HashMap<String, RecordBatch>,
     cx: &Ctx,
     workers: usize,
+    limit_spec: LimitSpec,
+    is_top_level: bool,
 ) -> R<SelectOutput> {
     if select.top.is_some()
         || select.into.is_some()
@@ -749,10 +954,20 @@ fn eval_select(
             !twj.joins.is_empty() || matches!(twj.relation, TableFactor::NestedJoin { .. })
         });
     if needs_join {
-        return join::eval_joined_select(select, query, catalog, ctes, cx, workers);
+        return join::eval_joined_select(
+            select,
+            query,
+            catalog,
+            ctes,
+            cx,
+            workers,
+            limit_spec,
+            is_top_level,
+        );
     }
 
     // Resolve FROM source (optional -> 1 dummy row for `SELECT 1 + 1`).
+    let mut _derived_guard: Option<MemGuard<'_>> = None;
     let (input, qual_scope) = if select.from.is_empty() {
         let b = RecordBatch::try_new_with_options(
             Arc::new(Schema::empty()),
@@ -820,16 +1035,20 @@ fn eval_select(
             }
             TableFactor::Derived {
                 subquery, alias, ..
-            } => (
-                Input::Batch(eval_query(subquery, catalog, ctes, cx, workers)?),
-                QualScope {
-                    has_from: true,
-                    is_cte: true,
-                    from_schema: None,
-                    tbl_name: None,
-                    from_alias: alias.as_ref().map(|a| unquote_ident(&a.name)),
-                },
-            ),
+            } => {
+                let b = eval_query_inner(subquery, catalog, ctes, cx, workers, false)?;
+                _derived_guard = Some(MemGuard::from_batch(&cx.budget, &b)?);
+                (
+                    Input::Batch(b),
+                    QualScope {
+                        has_from: true,
+                        is_cte: true,
+                        from_schema: None,
+                        tbl_name: None,
+                        from_alias: alias.as_ref().map(|a| unquote_ident(&a.name)),
+                    },
+                )
+            }
             other => return Err(format!("unsupported FROM clause: {other}")),
         }
     };
@@ -987,6 +1206,8 @@ fn eval_select(
                 &order_aliases,
                 is_distinct,
                 true,
+                limit_spec,
+                is_top_level,
                 cx,
                 workers,
             )
@@ -2968,7 +3189,7 @@ pub(super) fn referenced_columns(exprs: &[&Expr], schema: &Schema) -> Vec<usize>
     set.into_iter().collect()
 }
 
-fn try_prunable_pred(filter: Option<&Expr>, desc: &V2TableDesc) -> Option<NativePred> {
+pub(super) fn try_prunable_pred(filter: Option<&Expr>, desc: &V2TableDesc) -> Option<NativePred> {
     let f = filter?;
     let col_types: Vec<ColType> = desc
         .schema
@@ -2991,48 +3212,167 @@ pub(super) fn scan_parallel<T: Send>(
     make_state: impl Fn() -> T + Sync,
     step: impl Fn(&mut T, &RecordBatch) -> R<()> + Sync,
 ) -> R<Vec<T>> {
+    scan_parallel_with_stop(
+        input,
+        col_indices,
+        filter,
+        None,
+        cx,
+        workers,
+        make_state,
+        step,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_parallel_with_stop<T: Send>(
+    input: &Input<'_>,
+    col_indices: &[usize],
+    filter: Option<&Expr>,
+    stop: Option<&AtomicBool>,
+    cx: &Ctx,
+    workers: usize,
+    make_state: impl Fn() -> T + Sync,
+    step: impl Fn(&mut T, &RecordBatch) -> R<()> + Sync,
+) -> R<Vec<T>> {
     match input {
         Input::Batch(b) => {
+            cx.budget.check_not_cancelled()?;
             let mut st = make_state();
             let filtered = apply_filter(b, filter, cx)?;
+            let _flt_guard = if filter.is_some() {
+                Some(MemGuard::from_batch(&cx.budget, &filtered)?)
+            } else {
+                None
+            };
             if filtered.num_rows() > 0 {
                 step(&mut st, &filtered)?;
             }
             Ok(vec![st])
         }
+        Input::Batches(batches, _) => {
+            let mut st = make_state();
+            for b in batches {
+                if stop.is_some_and(|s| s.load(AtomOrd::Acquire)) {
+                    break;
+                }
+                cx.budget.check_not_cancelled()?;
+                let filtered = apply_filter(b, filter, cx)?;
+                let _flt_guard = if filter.is_some() {
+                    Some(MemGuard::from_batch(&cx.budget, &filtered)?)
+                } else {
+                    None
+                };
+                if filtered.num_rows() > 0 {
+                    step(&mut st, &filtered)?;
+                }
+            }
+            Ok(vec![st])
+        }
         Input::Table(desc) => {
             let pred = try_prunable_pred(filter, desc);
+            let p_total = desc.parts.len();
+            let g_total: usize = desc
+                .parts
+                .iter()
+                .map(|p| p.meta().granule_count as usize)
+                .sum();
+            if cx.explain_only {
+                let mut p_pruned = 0usize;
+                let mut g_scanned = 0usize;
+                for part in &desc.parts {
+                    let surviving = prune_granules_native(part, pred.as_ref())?.len();
+                    if surviving == 0 {
+                        p_pruned += 1;
+                    } else {
+                        g_scanned += surviving;
+                    }
+                }
+                cx.telemetry
+                    .record_scan(p_total, p_pruned, g_total, g_scanned, 0);
+                return Ok(vec![make_state()]);
+            }
+
             let pg_oids = desc.pg_oids_from_parts();
+            let granules_per_chunk =
+                if stop.is_some() || cx.budget.limit_bytes() <= 32 * 1024 * 1024 {
+                    1
+                } else {
+                    GRANULES_PER_CHUNK
+                };
             let mut chunks: Vec<(usize, Vec<usize>)> = Vec::new();
             for (p_idx, part) in desc.parts.iter().enumerate() {
                 let granules = prune_granules_native(part, pred.as_ref())?;
-                for ch in granules.chunks(GRANULES_PER_CHUNK) {
+                for ch in granules.chunks(granules_per_chunk) {
                     chunks.push((p_idx, ch.to_vec()));
                 }
             }
             if chunks.is_empty() {
+                cx.telemetry.record_scan(p_total, p_total, g_total, 0, 0);
                 return Ok(vec![make_state()]);
             }
+            let scanned_in_part: Vec<AtomicUsize> =
+                (0..p_total).map(|_| AtomicUsize::new(0)).collect();
+            let rows_scanned_acc = AtomicU64::new(0);
             let n_workers = workers.min(chunks.len()).max(1);
-            let next = std::sync::atomic::AtomicUsize::new(0);
+            let next = AtomicUsize::new(0);
             let results: Vec<R<T>> = run_parallel(n_workers, |_| {
                 let mut st = make_state();
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cx.budget.is_cancelled() {
+                        return Err(cx
+                            .budget
+                            .budget_exceeded_error(0, cx.budget.current_bytes()));
+                    }
+                    if stop.is_some_and(|s| s.load(AtomOrd::Acquire)) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, AtomOrd::Relaxed);
                     if i >= chunks.len() {
                         break;
                     }
                     let (p_idx, ref grans) = chunks[i];
+                    let grans_rows: u64 = grans
+                        .iter()
+                        .map(|&g| desc.parts[p_idx].meta().granule_row_count(g) as u64)
+                        .sum();
+                    scanned_in_part[p_idx].fetch_add(grans.len(), AtomOrd::Relaxed);
+                    rows_scanned_acc.fetch_add(grans_rows, AtomOrd::Relaxed);
                     let raw = desc.parts[p_idx].read_granules_batch(col_indices, grans)?;
                     let raw = tag_batch_pg_oids(raw, col_indices, &pg_oids)?;
-                    let filtered = apply_filter(&raw, filter, cx)?;
-                    if filtered.num_rows() > 0 {
-                        step(&mut st, &filtered)?;
+                    let raw_guard = MemGuard::from_batch(&cx.budget, &raw)?;
+                    if filter.is_some() {
+                        let filtered = apply_filter(&raw, filter, cx)?;
+                        drop(raw);
+                        drop(raw_guard);
+                        let _flt_guard = MemGuard::from_batch(&cx.budget, &filtered)?;
+                        if filtered.num_rows() > 0 {
+                            step(&mut st, &filtered)?;
+                        }
+                    } else if raw.num_rows() > 0 {
+                        step(&mut st, &raw)?;
                     }
                 }
                 Ok(st)
             });
-            results.into_iter().collect()
+            let collected_res = results.into_iter().collect::<R<Vec<T>>>()?;
+            let p_scanned = scanned_in_part
+                .iter()
+                .filter(|c| c.load(AtomOrd::Relaxed) > 0)
+                .count();
+            let p_pruned = p_total.saturating_sub(p_scanned);
+            let g_scanned: usize = scanned_in_part
+                .iter()
+                .map(|c| c.load(AtomOrd::Relaxed))
+                .sum();
+            cx.telemetry.record_scan(
+                p_total,
+                p_pruned,
+                g_total,
+                g_scanned,
+                rows_scanned_acc.load(AtomOrd::Relaxed),
+            );
+            Ok(collected_res)
         }
     }
 }
@@ -3080,6 +3420,67 @@ fn classify_order_or_limit_item(
     Ok(OrderRoute::NeedsExtra)
 }
 
+struct TopKAcc<'a> {
+    out: Vec<RecordBatch>,
+    ext: Vec<RecordBatch>,
+    total_rows: usize,
+    guard: MemGuard<'a>,
+}
+
+impl<'a> TopKAcc<'a> {
+    fn new(cx: &'a Ctx) -> Self {
+        Self {
+            out: Vec::new(),
+            ext: Vec::new(),
+            total_rows: 0,
+            guard: MemGuard::empty(&cx.budget),
+        }
+    }
+
+    fn push(&mut self, out_b: RecordBatch, ext_b: Option<RecordBatch>) -> R<()> {
+        let bytes = batch_mem_bytes(&out_b) + ext_b.as_ref().map_or(0, batch_mem_bytes);
+        self.guard.add(bytes)?;
+        self.total_rows += out_b.num_rows();
+        self.out.push(out_b);
+        if let Some(eb) = ext_b {
+            self.ext.push(eb);
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self, ob: &sqlparser::ast::OrderBy, top_n: usize, cx: &Ctx) -> R<()> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        let out_cat = concat_all(&self.out)?;
+        let ext_cat = if self.ext.is_empty() {
+            None
+        } else {
+            Some(concat_all(&self.ext)?)
+        };
+        self.out.clear();
+        self.ext.clear();
+        self.guard
+            .resize(batch_mem_bytes(&out_cat) + ext_cat.as_ref().map_or(0, batch_mem_bytes))?;
+        let idx = sort_indices_limit(&out_cat, ext_cat.as_ref(), ob, cx, Some(top_n))?;
+        let out_top = take_batch(&out_cat, &idx)?;
+        let ext_top = ext_cat
+            .as_ref()
+            .map(|eb| take_batch(eb, &idx))
+            .transpose()?;
+        drop(out_cat);
+        drop(ext_cat);
+        self.guard
+            .resize(batch_mem_bytes(&out_top) + ext_top.as_ref().map_or(0, batch_mem_bytes))?;
+        self.total_rows = out_top.num_rows();
+        self.out.push(out_top);
+        if let Some(et) = ext_top {
+            self.ext.push(et);
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exec_project(
     input: &Input<'_>,
@@ -3090,6 +3491,8 @@ pub(super) fn exec_project(
     aliases: &HashMap<String, Expr>,
     is_distinct: bool,
     single_table_scope: bool,
+    limit_spec: LimitSpec,
+    is_top_level: bool,
     cx: &Ctx,
     workers: usize,
 ) -> R<SelectOutput> {
@@ -3160,42 +3563,256 @@ pub(super) fn exec_project(
         all_exprs.push(f);
     }
     let cols = referenced_columns(&all_exprs, &schema);
+    let empty_in = || RecordBatch::new_empty(schema.clone());
 
-    let per_worker: Vec<Vec<(RecordBatch, Option<RecordBatch>)>> =
-        scan_parallel(input, &cols, filter, cx, workers, Vec::new, |acc, b| {
-            let out_b = eval_projection_batch(proj, b, cx)?;
-            let ext_b = if extra_exprs.is_empty() {
+    // Zero-scan LIMIT 0 fast path (still validates filter/proj/order expressions on empty batch).
+    if !is_distinct && !limit_spec.has_limit_by && limit_spec.limit == Some(0) {
+        if let Input::Table(desc) = input {
+            let p_total = desc.parts.len();
+            let g_total: usize = desc
+                .parts
+                .iter()
+                .map(|p| p.meta().granule_count as usize)
+                .sum();
+            cx.telemetry.record_scan(p_total, p_total, g_total, 0, 0);
+        }
+        let ei = empty_in();
+        if let Some(f) = filter {
+            let _ = apply_filter(&ei, Some(f), cx)?;
+        }
+        let out = eval_projection_batch(proj, &ei, cx)?;
+        let ext = if extra_exprs.is_empty() {
+            None
+        } else {
+            Some(eval_projection_batch(&extra_exprs, &ei, cx)?)
+        };
+        return Ok(SelectOutput {
+            batch: out,
+            extra: ext,
+            totals: None,
+            already_sorted: order_by.is_some(),
+        });
+    }
+
+    // Streaming bounded Top-K when `!is_distinct && !has_limit_by && order_by.is_some() && limit.is_some()`.
+    if !cx.explain_only && !is_distinct && !limit_spec.has_limit_by {
+        if let (Some(ob), Some(lim)) = (order_by, limit_spec.limit) {
+            let top_n = lim.saturating_add(limit_spec.offset);
+            let compact_threshold = top_n.saturating_mul(2).max(512);
+            let mut per_worker = scan_parallel_with_stop(
+                input,
+                &cols,
+                filter,
+                None,
+                cx,
+                workers,
+                || TopKAcc::new(cx),
+                |acc, b| {
+                    let n = b.num_rows();
+                    for off in (0..n).step_by(TOPK_SUBSLICE_ROWS) {
+                        let len = (n - off).min(TOPK_SUBSLICE_ROWS);
+                        let sub = b.slice(off, len);
+                        let out_sub = eval_projection_batch(proj, &sub, cx)?;
+                        let ext_sub = if extra_exprs.is_empty() {
+                            None
+                        } else {
+                            Some(eval_projection_batch(&extra_exprs, &sub, cx)?)
+                        };
+                        let _sub_guard = MemGuard::new(
+                            &cx.budget,
+                            batch_mem_bytes(&out_sub) + ext_sub.as_ref().map_or(0, batch_mem_bytes),
+                        )?;
+                        let idx =
+                            sort_indices_limit(&out_sub, ext_sub.as_ref(), ob, cx, Some(top_n))?;
+                        let out_k = take_batch(&out_sub, &idx)?;
+                        let ext_k = ext_sub
+                            .as_ref()
+                            .map(|eb| take_batch(eb, &idx))
+                            .transpose()?;
+                        drop(_sub_guard);
+                        drop(out_sub);
+                        drop(ext_sub);
+                        acc.push(out_k, ext_k)?;
+                        if acc.total_rows >= compact_threshold {
+                            acc.compact(ob, top_n, cx)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut merged_out = Vec::new();
+            let mut merged_ext = Vec::new();
+            let mut merged_guards = Vec::new();
+            for acc in &mut per_worker {
+                merged_out.append(&mut acc.out);
+                merged_ext.append(&mut acc.ext);
+                merged_guards.push(std::mem::replace(
+                    &mut acc.guard,
+                    MemGuard::empty(&cx.budget),
+                ));
+            }
+            if merged_out.is_empty() {
+                let ei = empty_in();
+                let out = eval_projection_batch(proj, &ei, cx)?;
+                let ext = if extra_exprs.is_empty() {
+                    None
+                } else {
+                    Some(eval_projection_batch(&extra_exprs, &ei, cx)?)
+                };
+                return Ok(SelectOutput {
+                    batch: out,
+                    extra: ext,
+                    totals: None,
+                    already_sorted: true,
+                });
+            }
+            let out_cat = concat_all(&merged_out)?;
+            let ext_cat = if merged_ext.is_empty() {
                 None
             } else {
-                Some(eval_projection_batch(&extra_exprs, b, cx)?)
+                Some(concat_all(&merged_ext)?)
             };
-            acc.push((out_b, ext_b));
-            Ok(())
-        })?;
+            drop(merged_out);
+            drop(merged_ext);
+            drop(merged_guards);
+            let _cat_guard = MemGuard::new(
+                &cx.budget,
+                batch_mem_bytes(&out_cat) + ext_cat.as_ref().map_or(0, batch_mem_bytes),
+            )?;
+            let idx = sort_indices_limit(&out_cat, ext_cat.as_ref(), ob, cx, Some(top_n))?;
+            let out_top = take_batch(&out_cat, &idx)?;
+            let ext_top = ext_cat
+                .as_ref()
+                .map(|eb| take_batch(eb, &idx))
+                .transpose()?;
+            return Ok(SelectOutput {
+                batch: out_top,
+                extra: ext_top,
+                totals: None,
+                already_sorted: true,
+            });
+        }
+    }
+
+    // Unordered early-stop LIMIT or top-level unbounded MAX_RESULT_ROWS early-abort.
+    let early_stop_limit =
+        if !cx.explain_only && !is_distinct && !limit_spec.has_limit_by && order_by.is_none() {
+            limit_spec
+                .limit
+                .map(|l| l.saturating_add(limit_spec.offset))
+        } else {
+            None
+        };
+    let abort_above = if !cx.explain_only
+        && is_top_level
+        && !is_distinct
+        && !limit_spec.has_limit_by
+        && limit_spec.limit.is_none()
+    {
+        Some(crate::exec_v2::MAX_RESULT_ROWS.saturating_add(limit_spec.offset))
+    } else {
+        None
+    };
+
+    let collected = AtomicUsize::new(0);
+    let stop_flag = AtomicBool::new(false);
+    let stop_opt = (early_stop_limit.is_some() || abort_above.is_some()).then_some(&stop_flag);
+
+    let per_worker: Vec<Vec<(RecordBatch, Option<RecordBatch>, MemGuard<'_>)>> =
+        scan_parallel_with_stop(
+            input,
+            &cols,
+            filter,
+            stop_opt,
+            cx,
+            workers,
+            Vec::new,
+            |acc, b| {
+                let mut take_n = b.num_rows();
+                if let Some(needed) = early_stop_limit {
+                    let prev = collected.load(AtomOrd::Acquire);
+                    if prev >= needed {
+                        stop_flag.store(true, AtomOrd::Release);
+                        return Ok(());
+                    }
+                    take_n = take_n.min(needed - prev);
+                }
+                let b_sliced;
+                let b_use = if take_n < b.num_rows() {
+                    b_sliced = b.slice(0, take_n);
+                    &b_sliced
+                } else {
+                    b
+                };
+                let mut out_b = eval_projection_batch(proj, b_use, cx)?;
+                let mut ext_b = if extra_exprs.is_empty() {
+                    None
+                } else {
+                    Some(eval_projection_batch(&extra_exprs, b_use, cx)?)
+                };
+                // Compact buffers if we sliced pass-through columns from a larger granule batch.
+                if take_n < b.num_rows() {
+                    let idx = UInt32Array::from_iter_values(0..take_n as u32);
+                    out_b = take_batch(&out_b, &idx)?;
+                    if let Some(eb) = ext_b {
+                        ext_b = Some(take_batch(&eb, &idx)?);
+                    }
+                }
+                let bytes = batch_mem_bytes(&out_b) + ext_b.as_ref().map_or(0, batch_mem_bytes);
+                let g = MemGuard::new(&cx.budget, bytes)?;
+                let new_total =
+                    collected.fetch_add(out_b.num_rows(), AtomOrd::AcqRel) + out_b.num_rows();
+                if let Some(needed) = early_stop_limit {
+                    if new_total >= needed {
+                        stop_flag.store(true, AtomOrd::Release);
+                    }
+                }
+                if let Some(max_rows) = abort_above {
+                    if new_total > max_rows {
+                        stop_flag.store(true, AtomOrd::Release);
+                        return Err(format!(
+                            "query returned more than {} rows, exceeding the {} row limit (add LIMIT or aggregate)",
+                            max_rows,
+                            crate::exec_v2::MAX_RESULT_ROWS
+                        ));
+                    }
+                }
+                acc.push((out_b, ext_b, g));
+                Ok(())
+            },
+        )?;
 
     let mut out_batches = Vec::new();
     let mut ext_batches = Vec::new();
+    let mut batch_guards = Vec::new();
     for v in per_worker {
-        for (o, e) in v {
+        for (o, e, g) in v {
             out_batches.push(o);
             if let Some(e) = e {
                 ext_batches.push(e);
             }
+            batch_guards.push(g);
         }
     }
-    let empty_in = || RecordBatch::new_empty(schema.clone());
     let out = if out_batches.is_empty() {
         eval_projection_batch(proj, &empty_in(), cx)?
     } else {
         concat_all(&out_batches)?
     };
+    let out_guard = MemGuard::from_batch(&cx.budget, &out)?;
+    drop(out_batches);
     if let Some(plan) = distinct_plan {
-        let out = distinct_batch(&out)?;
+        drop(ext_batches);
+        drop(batch_guards);
+        let out = distinct_batch(&out, cx)?;
+        drop(out_guard);
+        let _distinct_guard = MemGuard::from_batch(&cx.budget, &out)?;
         let ext = plan.eval(&out, cx)?;
         return Ok(SelectOutput {
             batch: out,
             extra: ext,
             totals: None,
+            already_sorted: false,
         });
     }
     let ext = if extra_exprs.is_empty() {
@@ -3205,10 +3822,13 @@ pub(super) fn exec_project(
     } else {
         Some(concat_all(&ext_batches)?)
     };
+    drop(ext_batches);
+    drop(batch_guards);
     Ok(SelectOutput {
         batch: out,
         extra: ext,
         totals: None,
+        already_sorted: false,
     })
 }
 
@@ -3312,41 +3932,60 @@ pub(super) fn exec_project_windowed(
     all_exprs.extend(win_extract.input_exprs());
     let cols = referenced_columns(&all_exprs, &schema);
 
-    let per_worker: Vec<Vec<RecordBatch>> =
+    let per_worker: Vec<Vec<(RecordBatch, MemGuard<'_>)>> =
         scan_parallel(input, &cols, filter, cx, workers, Vec::new, |acc, b| {
-            acc.push(b.clone());
+            let g = MemGuard::from_batch(&cx.budget, b)?;
+            acc.push((b.clone(), g));
             Ok(())
         })?;
     let mut batches = Vec::new();
+    let mut b_guards = Vec::new();
     for v in per_worker {
-        batches.extend(v);
+        for (b, g) in v {
+            batches.push(b);
+            b_guards.push(g);
+        }
     }
     let work_batch = if batches.is_empty() {
         RecordBatch::new_empty(schema)
     } else {
         concat_all(&batches)?
     };
+    let work_guard = MemGuard::from_batch(&cx.budget, &work_batch)?;
+    drop(batches);
+    drop(b_guards);
 
-    let work_batch = window::eval_windows(&work_batch, &win_extract.specs, cx)?;
-    let out = eval_projection_batch(&proj, &work_batch, cx)?;
+    let win_batch = window::eval_windows(&work_batch, &win_extract.specs, cx)?;
+    let win_guard = MemGuard::from_batch(&cx.budget, &win_batch)?;
+    drop(work_batch);
+    drop(work_guard);
+
+    let out = eval_projection_batch(&proj, &win_batch, cx)?;
+    let out_guard = MemGuard::from_batch(&cx.budget, &out)?;
     if let Some(plan) = distinct_plan {
-        let out = distinct_batch(&out)?;
+        drop(win_batch);
+        drop(win_guard);
+        let out = distinct_batch(&out, cx)?;
+        drop(out_guard);
+        let _d_guard = MemGuard::from_batch(&cx.budget, &out)?;
         let ext = plan.eval(&out, cx)?;
         return Ok(SelectOutput {
             batch: out,
             extra: ext,
             totals: None,
+            already_sorted: false,
         });
     }
     let ext = if extra_exprs.is_empty() {
         None
     } else {
-        Some(eval_projection_batch(&extra_exprs, &work_batch, cx)?)
+        Some(eval_projection_batch(&extra_exprs, &win_batch, cx)?)
     };
     Ok(SelectOutput {
         batch: out,
         extra: ext,
         totals: None,
+        already_sorted: false,
     })
 }
 
@@ -3368,29 +4007,47 @@ fn eval_projection_batch(proj: &[(Expr, String)], b: &RecordBatch, cx: &Ctx) -> 
 // Grouped / aggregated SELECT
 // ---------------------------------------------------------------------------------------
 
-struct GroupState {
+struct GroupState<'a> {
     /// Serialized group key bytes -> group id.
     index: hashbrown::HashMap<Vec<u8>, u32>,
     /// Key bytes in group-id order.
     keys: Vec<Vec<u8>>,
+    key_bytes: usize,
     /// Lazily-created `RowConverter` once the key data types are known from the first batch.
     key_types: Option<Vec<DataType>>,
     key_kinds: Option<Vec<StrKind>>,
     /// Longest untrimmed representative per group id for `Bpchar` group keys.
     key_reps: Vec<Vec<Option<String>>>,
+    rep_bytes: usize,
     accs: Option<Vec<Box<dyn Acc>>>,
+    guard: MemGuard<'a>,
 }
 
-impl GroupState {
-    fn new() -> Self {
+impl<'a> GroupState<'a> {
+    fn new(cx: &'a Ctx) -> Self {
         Self {
             index: hashbrown::HashMap::new(),
             keys: Vec::new(),
+            key_bytes: 0,
             key_types: None,
             key_kinds: None,
             key_reps: Vec::new(),
+            rep_bytes: 0,
             accs: None,
+            guard: MemGuard::empty(&cx.budget),
         }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let acc_bytes: usize = self
+            .accs
+            .as_ref()
+            .map_or(0, |a| a.iter().map(|x| x.estimated_bytes()).sum());
+        self.key_bytes * 2
+            + self.keys.capacity() * std::mem::size_of::<Vec<u8>>()
+            + self.index.capacity() * (std::mem::size_of::<(Vec<u8>, u32)>() + 1)
+            + self.rep_bytes
+            + acc_bytes
     }
 }
 
@@ -4002,18 +4659,18 @@ pub(super) fn exec_grouped(
     let cols = referenced_columns(&scan_exprs, &schema);
 
     // 4. Parallel scan + local hash aggregation per worker.
-    let states: Vec<GroupState> = scan_parallel(
+    let states: Vec<GroupState<'_>> = scan_parallel(
         input,
         &cols,
         filter,
         cx,
         workers,
-        GroupState::new,
+        || GroupState::new(cx),
         |st, b| update_group_state(st, b, &group_keys, &agg_specs, cx),
     )?;
 
     // 5. Merge worker states.
-    let mut merged = GroupState::new();
+    let mut merged = GroupState::new(cx);
     for st in states {
         if st.accs.is_none() {
             continue;
@@ -4031,6 +4688,7 @@ pub(super) fn exec_grouped(
         for (old_gid, k) in st.keys.into_iter().enumerate() {
             let next_id = merged.keys.len() as u32;
             let gid = *merged.index.entry(k.clone()).or_insert_with(|| {
+                merged.key_bytes += k.len();
                 merged.keys.push(k);
                 if has_bpchar_keys {
                     merged.key_reps.push(vec![None; nk]);
@@ -4043,6 +4701,8 @@ pub(super) fn exec_grouped(
                     for (dst, src) in dst_rep.iter_mut().zip(src_rep.iter()) {
                         if let Some(s) = src {
                             if dst.as_ref().is_none_or(|cur| s.len() > cur.len()) {
+                                let old_len = dst.as_ref().map_or(0, String::len);
+                                merged.rep_bytes = merged.rep_bytes + s.len() - old_len;
                                 *dst = Some(s.clone());
                             }
                         }
@@ -4053,9 +4713,14 @@ pub(super) fn exec_grouped(
         }
         let ng = merged.keys.len();
         let target_accs = merged.accs.as_mut().unwrap();
-        for (a, o) in target_accs.iter_mut().zip(st.accs.unwrap().into_iter()) {
+        for (a, o) in target_accs
+            .iter_mut()
+            .zip(st.accs.expect("accs checked").into_iter())
+        {
             a.merge(o, &map, ng)?;
         }
+        drop(st.guard);
+        merged.guard.resize(merged.estimated_bytes())?;
     }
 
     // 6. Decode detail keys and compute metadata.
@@ -4235,16 +4900,25 @@ pub(super) fn exec_grouped(
     };
 
     // 7. HAVING filter, followed by window evaluation.
+    let mut agg_guard = MemGuard::from_batch(&cx.budget, &agg_batch)?;
+    drop(detail_key_arrays);
+    drop(merged.guard);
+    drop(merged.index);
+    drop(merged.keys);
+    drop(merged.key_reps);
     if let Some(h) = &post_having {
         agg_batch = apply_filter(&agg_batch, Some(h), cx)?;
+        agg_guard.resize(batch_mem_bytes(&agg_batch))?;
     }
     let pre_win_cols = agg_batch.num_columns();
     if !win_extract.specs.is_empty() {
         agg_batch = window::eval_windows(&agg_batch, &win_extract.specs, cx)?;
+        agg_guard.resize(batch_mem_bytes(&agg_batch))?;
     }
 
     // 8. Final SELECT projection (+ any extra ORDER BY expressions + WITH TOTALS projection).
     let out = eval_projection_batch(&post_proj, &agg_batch, cx)?;
+    let out_guard = MemGuard::from_batch(&cx.budget, &out)?;
     let totals = if let Some(mut tot_agg) = totals_agg_batch {
         if !win_extract.specs.is_empty() {
             let mut fields = tot_agg.schema().fields().to_vec();
@@ -4267,12 +4941,17 @@ pub(super) fn exec_grouped(
     };
 
     if let Some(plan) = distinct_plan {
-        let out = distinct_batch(&out)?;
+        drop(agg_batch);
+        drop(agg_guard);
+        let out = distinct_batch(&out, cx)?;
+        drop(out_guard);
+        let _d_guard = MemGuard::from_batch(&cx.budget, &out)?;
         let ext = plan.eval(&out, cx)?;
         return Ok(SelectOutput {
             batch: out,
             extra: ext,
             totals,
+            already_sorted: false,
         });
     }
     let extra = if post_order_extras.is_empty() {
@@ -4284,16 +4963,18 @@ pub(super) fn exec_grouped(
         batch: out,
         extra,
         totals,
+        already_sorted: false,
     })
 }
 
 fn update_group_state(
-    st: &mut GroupState,
+    st: &mut GroupState<'_>,
     b: &RecordBatch,
     group_keys: &[Expr],
     agg_specs: &[AggSpec],
     cx: &Ctx,
 ) -> R<()> {
+    cx.budget.check_not_cancelled()?;
     let n = b.num_rows();
     if n == 0 {
         return Ok(());
@@ -4354,6 +5035,7 @@ fn update_group_state(
                 .collect();
             let conv = RowConverter::new(fields).map_err(ae)?;
             let rows = conv.convert_columns(&active_conv_cols).map_err(ae)?;
+            let _rows_guard = MemGuard::new(&cx.budget, rows.size())?;
             let mut gids = Vec::with_capacity(n);
             for i in 0..n {
                 let row = rows.row(i);
@@ -4365,6 +5047,8 @@ fn update_group_state(
                             if k == StrKind::Bpchar && !cols[ci].is_null(i) {
                                 let val = cols[ci].as_string::<i32>().value(i);
                                 if rep[ci].as_ref().is_none_or(|cur| val.len() > cur.len()) {
+                                    let old_len = rep[ci].as_ref().map_or(0, String::len);
+                                    st.rep_bytes = st.rep_bytes + val.len() - old_len;
                                     rep[ci] = Some(val.to_string());
                                 }
                             }
@@ -4374,13 +5058,16 @@ fn update_group_state(
                 } else {
                     let id = st.keys.len() as u32;
                     let owned = bytes.to_vec();
+                    st.key_bytes += owned.len();
                     st.index.insert(owned.clone(), id);
                     st.keys.push(owned);
                     if has_bpchar {
                         let mut rep = vec![None; cols.len()];
                         for (ci, &k) in kinds.iter().enumerate() {
                             if k == StrKind::Bpchar && !cols[ci].is_null(i) {
-                                rep[ci] = Some(cols[ci].as_string::<i32>().value(i).to_string());
+                                let s = cols[ci].as_string::<i32>().value(i).to_string();
+                                st.rep_bytes += s.len();
+                                rep[ci] = Some(s);
                             }
                         }
                         st.key_reps.push(rep);
@@ -4397,6 +5084,7 @@ fn update_group_state(
     // Evaluate all aggregate inputs before mutating accumulators.
     let mut evaluated: Vec<(Vec<ArrayRef>, Vec<bool>, Option<BooleanArray>)> =
         Vec::with_capacity(agg_specs.len());
+    let mut _eval_guard = MemGuard::empty(&cx.budget);
     for sp in agg_specs {
         let arg_cvs: Vec<CV> = sp.args.iter().map(|a| eval(a, b, cx)).collect::<R<_>>()?;
         let arg_bpchar: Vec<bool> = arg_cvs
@@ -4408,10 +5096,16 @@ fn update_group_state(
             .map(|c| c.to_array(n))
             .collect::<R<_>>()?;
         let args = canon_args(&raw_args)?;
+        for a in &args {
+            _eval_guard.add(a.get_array_memory_size())?;
+        }
         let mask = match &sp.cond {
             Some(c) => Some(bool_mask(&eval(c, b, cx)?, n)?),
             None => None,
         };
+        if let Some(m) = &mask {
+            _eval_guard.add(m.get_array_memory_size())?;
+        }
         evaluated.push((args, arg_bpchar, mask));
     }
 
@@ -4427,6 +5121,9 @@ fn update_group_state(
     for (acc, (args, _, mask)) in st.accs.as_mut().unwrap().iter_mut().zip(&evaluated) {
         acc.update(&gids, ng, args, mask.as_ref())?;
     }
+    drop(_eval_guard);
+    drop(evaluated);
+    st.guard.resize(st.estimated_bytes())?;
     Ok(())
 }
 
@@ -4434,13 +5131,16 @@ fn update_group_state(
 // ORDER BY, LIMIT BY, DISTINCT, UNION, slicing
 // ---------------------------------------------------------------------------------------
 
-fn sort_indices(
+fn sort_indices_limit(
     out: &RecordBatch,
     extra: Option<&RecordBatch>,
     ob: &sqlparser::ast::OrderBy,
     cx: &Ctx,
+    limit: Option<usize>,
 ) -> R<UInt32Array> {
+    cx.budget.check_not_cancelled()?;
     let mut cols = Vec::new();
+    let mut _norm_guard = MemGuard::empty(&cx.budget);
     match &ob.kind {
         OrderByKind::All(opts) => {
             let descending = opts.asc == Some(false);
@@ -4455,6 +5155,9 @@ fn sort_indices(
                 } else {
                     canonicalize_float_array(c)?
                 };
+                if !Arc::ptr_eq(&values, c) {
+                    _norm_guard.add(values.get_array_memory_size())?;
+                }
                 cols.push(sort::SortColumn {
                     values,
                     options: Some(sort::SortOptions {
@@ -4466,12 +5169,13 @@ fn sort_indices(
         }
         OrderByKind::Expressions(exprs) => {
             for (i, o) in exprs.iter().enumerate() {
-                let (arr, sk) = if let Some(ord) =
+                let (arr, sk, freshly_evaled) = if let Some(ord) =
                     parse_positional_ordinal(&o.expr, out.num_columns(), "ORDER BY")?
                 {
                     (
                         out.column(ord - 1).clone(),
                         schema_str_kind(out.schema_ref(), ord - 1),
+                        false,
                     )
                 } else if let Some((eb, idx)) = extra.and_then(|eb| {
                     find_col(eb.schema_ref(), &format!("__ord_{i}")).map(|idx| (eb, idx))
@@ -4479,16 +5183,23 @@ fn sort_indices(
                     (
                         eb.column(idx).clone(),
                         schema_str_kind(eb.schema_ref(), idx),
+                        false,
                     )
                 } else {
                     let cv = eval(&o.expr, out, cx)?;
-                    (cv.to_array(out.num_rows())?, cv.str_kind())
+                    (cv.to_array(out.num_rows())?, cv.str_kind(), true)
                 };
+                if freshly_evaled {
+                    _norm_guard.add(arr.get_array_memory_size())?;
+                }
                 let values = if sk == StrKind::Bpchar {
                     trim_bpchar_array(&arr)?
                 } else {
                     canonicalize_float_array(&arr)?
                 };
+                if !Arc::ptr_eq(&values, &arr) {
+                    _norm_guard.add(values.get_array_memory_size())?;
+                }
                 let descending = o.options.asc == Some(false);
                 let nulls_first = o
                     .options
@@ -4509,12 +5220,20 @@ fn sort_indices(
         }
     }
     if cols.is_empty() {
-        return Ok(UInt32Array::from_iter_values(0..out.num_rows() as u32));
+        let len = match limit {
+            Some(l) => out.num_rows().min(l),
+            None => out.num_rows(),
+        };
+        return Ok(UInt32Array::from_iter_values(0..len as u32));
     }
-    sort::lexsort_to_indices(&cols, None).map_err(ae)
+    let idx_len = limit.map_or(out.num_rows(), |l| l.min(out.num_rows()));
+    let sort_overhead =
+        idx_len * std::mem::size_of::<u32>() + out.num_rows() * std::mem::size_of::<u32>();
+    _norm_guard.add(sort_overhead)?;
+    sort::lexsort_to_indices(&cols, limit).map_err(ae)
 }
 
-fn take_batch(b: &RecordBatch, idx: &UInt32Array) -> R<RecordBatch> {
+pub(super) fn take_batch(b: &RecordBatch, idx: &UInt32Array) -> R<RecordBatch> {
     let cols: Vec<ArrayRef> = b
         .columns()
         .iter()
@@ -4545,6 +5264,7 @@ fn apply_limit_by(
         return Ok(out.clone());
     }
     let mut key_cols = Vec::with_capacity(by_exprs.len());
+    let mut _lby_guard = MemGuard::empty(&cx.budget);
     for (i, e) in by_exprs.iter().enumerate() {
         let (arr, sk) = if let Some((eb, idx)) = extra
             .and_then(|eb| find_col(eb.schema_ref(), &format!("__lby_{i}")).map(|idx| (eb, idx)))
@@ -4562,6 +5282,7 @@ fn apply_limit_by(
         } else {
             canonicalize_float_array(&arr)?
         };
+        _lby_guard.add(arr.get_array_memory_size())?;
         key_cols.push(arr);
     }
     let fields: Vec<SortField> = key_cols
@@ -4570,34 +5291,50 @@ fn apply_limit_by(
         .collect();
     let conv = RowConverter::new(fields).map_err(ae)?;
     let rows = conv.convert_columns(&key_cols).map_err(ae)?;
+    _lby_guard.add(rows.size())?;
     let mut counts: hashbrown::HashMap<Vec<u8>, usize> = hashbrown::HashMap::new();
     let mut keep = Vec::new();
+    let mut key_bytes = 0usize;
     let max_count = offset.saturating_add(per_group);
     for i in 0..n {
-        let c = counts.entry(rows.row(i).as_ref().to_vec()).or_insert(0);
+        let row = rows.row(i);
+        let bytes = row.as_ref();
+        let c = if let Some(c) = counts.get_mut(bytes) {
+            c
+        } else {
+            key_bytes += bytes.len();
+            counts.entry(bytes.to_vec()).or_insert(0)
+        };
         *c += 1;
         if *c > offset && *c <= max_count {
             keep.push(i as u32);
         }
     }
+    _lby_guard
+        .add(key_bytes + counts.capacity() * (std::mem::size_of::<(Vec<u8>, usize)>() + 1))?;
     take_batch(out, &UInt32Array::from(keep))
 }
 
-pub(super) fn distinct_batch(b: &RecordBatch) -> R<RecordBatch> {
+pub(super) fn distinct_batch(b: &RecordBatch, cx: &Ctx) -> R<RecordBatch> {
     let n = b.num_rows();
     if n <= 1 || b.num_columns() == 0 {
         return Ok(b.clone());
     }
+    let mut _dist_guard = MemGuard::empty(&cx.budget);
     let cols: Vec<ArrayRef> = b
         .columns()
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            if schema_str_kind(b.schema_ref(), i) == StrKind::Bpchar {
-                trim_bpchar_array(c)
+            let norm = if schema_str_kind(b.schema_ref(), i) == StrKind::Bpchar {
+                trim_bpchar_array(c)?
             } else {
-                canonicalize_float_array(c)
+                canonicalize_float_array(c)?
+            };
+            if !Arc::ptr_eq(&norm, c) {
+                _dist_guard.add(norm.get_array_memory_size())?;
             }
+            Ok(norm)
         })
         .collect::<R<_>>()?;
     let fields: Vec<SortField> = cols
@@ -4606,13 +5343,21 @@ pub(super) fn distinct_batch(b: &RecordBatch) -> R<RecordBatch> {
         .collect();
     let conv = RowConverter::new(fields).map_err(ae)?;
     let rows = conv.convert_columns(&cols).map_err(ae)?;
+    _dist_guard.add(rows.size())?;
     let mut seen: hashbrown::HashSet<Vec<u8>> = hashbrown::HashSet::with_capacity(n);
+    _dist_guard.add(seen.capacity() * (std::mem::size_of::<Vec<u8>>() + 1))?;
     let mut keep = Vec::with_capacity(n);
+    let mut key_bytes = 0usize;
     for i in 0..n {
-        if seen.insert(rows.row(i).as_ref().to_vec()) {
+        let row = rows.row(i);
+        let kb = row.as_ref();
+        if !seen.contains(kb) {
+            key_bytes += kb.len();
+            seen.insert(kb.to_vec());
             keep.push(i as u32);
         }
     }
+    _dist_guard.add(key_bytes)?;
     take_batch(b, &UInt32Array::from(keep))
 }
 
@@ -10682,6 +11427,162 @@ mod window_tests {
                 "expected error for `{bad_2arg}`"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_budget_streaming_topk_early_limit_and_max_result_rows() {
+        let (dir, cat) = make_win_catalog("m3_budget_topk");
+        let exec_with_mem = |sql: &str, d: SqlDialect, mem: Option<usize>| {
+            let q = parse_query(sql, d).unwrap_or_else(|e| panic!("parse `{sql}`: {e}"));
+            execute_query_multi_with_stats(&q, &cat, d, 2, mem)
+        };
+
+        // 1. LIMIT 0: 0 granules scanned in both explain and execution.
+        let q0 = parse_query(
+            "SELECT id, v + 1 AS vp FROM big LIMIT 0",
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        let ex0 = explain_query_multi(&q0, &cat, SqlDialect::ClickHouse).unwrap();
+        assert_eq!(ex0.granules_scanned, 0);
+        assert_eq!(ex0.granules_pruned, ex0.granules_total);
+        let (rows0, st0) =
+            execute_query_multi_with_stats(&q0, &cat, SqlDialect::ClickHouse, 2, Some(64 * 1024))
+                .unwrap();
+        assert!(rows0.is_empty());
+        assert_eq!(st0.granules_scanned, 0);
+        assert_eq!(st0.rows_scanned, 0);
+
+        // 2. Early-stop LIMIT (unordered) scans fewer than total granules (3).
+        let (rows_early, st_early) = exec_with_mem(
+            "SELECT id, v + 1 AS vp FROM big LIMIT 5",
+            SqlDialect::ClickHouse,
+            Some(64 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(rows_early.len(), 5);
+        assert!(
+            st_early.granules_scanned < st_early.granules_total,
+            "expected early stop (< {}), got {}",
+            st_early.granules_total,
+            st_early.granules_scanned
+        );
+        assert_eq!(
+            st_early.granules_scanned + st_early.granules_pruned,
+            st_early.granules_total
+        );
+
+        // 3. OFFSET > total_rows returns empty cleanly.
+        let (rows_off, _) = exec_with_mem(
+            "SELECT id, v + 1 AS vp FROM big LIMIT 5 OFFSET 50000",
+            SqlDialect::ClickHouse,
+            Some(64 * 1024 * 1024),
+        )
+        .unwrap();
+        assert!(rows_off.is_empty());
+
+        // 4. Streaming Top-K matches full sort + slice and tracks peak_memory_bytes.
+        let (topk_rows, topk_st) = exec_with_mem(
+            "SELECT id, v + 1 AS vp FROM big ORDER BY v DESC LIMIT 5 OFFSET 2",
+            SqlDialect::ClickHouse,
+            Some(8 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(topk_rows.len(), 5);
+        assert!(topk_st.peak_memory_bytes > 0);
+        // `big` has `bn = GRANULE_ROWS * 2 + 37` rows where `v = id + 1`.
+        let bn = (crate::format_v2::GRANULE_ROWS * 2 + 37) as i64;
+        assert_eq!(topk_rows[0]["id"], bn - 3);
+        assert_eq!(topk_rows[4]["id"], bn - 7);
+
+        // 5. NaN / -0.0 / NULL Top-K parity, DISTINCT + LIMIT, WITH TOTALS / ROLLUP, LIMIT BY.
+        let topk_w = run(
+            "SELECT id, val FROM w ORDER BY val DESC NULLS LAST, id ASC LIMIT 5",
+            &cat,
+            SqlDialect::ClickHouse,
+        );
+        assert_eq!(topk_w.len(), 5);
+        let distinct_k = run(
+            "SELECT DISTINCT k FROM big ORDER BY k LIMIT 3",
+            &cat,
+            SqlDialect::ClickHouse,
+        );
+        assert_eq!(distinct_k.len(), 3);
+        let totals = run(
+            "SELECT k, count(*) AS cnt FROM big GROUP BY k WITH TOTALS ORDER BY k LIMIT 3",
+            &cat,
+            SqlDialect::ClickHouse,
+        );
+        assert_eq!(totals.len(), 4); // 3 groups + 1 totals row
+        let rollup = run(
+            "SELECT k, count(*) AS cnt FROM big GROUP BY ROLLUP(k) ORDER BY k NULLS LAST LIMIT 3",
+            &cat,
+            SqlDialect::Postgres,
+        );
+        assert_eq!(rollup.len(), 3);
+        let limit_by = run(
+            "SELECT id, k, v FROM big ORDER BY k ASC, id DESC LIMIT 2 BY k",
+            &cat,
+            SqlDialect::ClickHouse,
+        );
+        assert_eq!(limit_by.len(), 10); // 5 distinct k values * 2
+
+        // 6. MAX_RESULT_ROWS rejected on unbounded >10k top-level query, allowed in CTE with LIMIT 50.
+        let err_max = exec_with_mem(
+            "SELECT id, v + 1 AS vp FROM big",
+            SqlDialect::ClickHouse,
+            Some(64 * 1024 * 1024),
+        )
+        .unwrap_err();
+        assert!(
+            err_max.contains("10000") || err_max.contains("LIMIT"),
+            "unexpected MAX_RESULT_ROWS error: {err_max}"
+        );
+
+        let (cte_rows, _) = exec_with_mem(
+            "WITH c AS (SELECT id, v + 1 AS vp FROM big) SELECT id, vp FROM c ORDER BY id DESC LIMIT 50",
+            SqlDialect::ClickHouse,
+            Some(64 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(cte_rows.len(), 50);
+        assert_eq!(cte_rows[0]["id"], bn - 1);
+
+        // 7. Memory budget exceedance returns actionable error naming lamina.generic_max_memory_mb.
+        let err_gb = exec_with_mem(
+            "SELECT id, count(*) AS cnt FROM big GROUP BY id",
+            SqlDialect::ClickHouse,
+            Some(256 * 1024), // 256 KiB < 16k distinct group states
+        )
+        .unwrap_err();
+        assert!(
+            err_gb.contains("lamina.generic_max_memory_mb") && err_gb.contains("memory budget"),
+            "unexpected budget error for GROUP BY: {err_gb}"
+        );
+
+        let err_win = exec_with_mem(
+            "SELECT id, row_number() OVER (ORDER BY v DESC) AS rn FROM big LIMIT 5",
+            SqlDialect::ClickHouse,
+            Some(64 * 1024), // 64 KiB < 16k-row window buffer
+        )
+        .unwrap_err();
+        assert!(
+            err_win.contains("lamina.generic_max_memory_mb"),
+            "unexpected budget error for WINDOW: {err_win}"
+        );
+
+        let err_join = exec_with_mem(
+            "SELECT b.id, d.region_name FROM big AS b JOIN dim AS d ON b.k = d.ord LIMIT 5",
+            SqlDialect::ClickHouse,
+            Some(64 * 1024), // 64 KiB < scanned join build/probe batch
+        )
+        .unwrap_err();
+        assert!(
+            err_join.contains("lamina.generic_max_memory_mb"),
+            "unexpected budget error for JOIN: {err_join}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

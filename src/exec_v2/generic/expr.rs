@@ -27,7 +27,10 @@ use sqlparser::ast::{
     UnaryOperator, Value,
 };
 
-use super::time::{self, Unit, US_PER_DAY, US_PER_SEC};
+use super::{
+    budget::{GenericTelemetry, MemoryBudget},
+    time::{self, Unit, US_PER_DAY, US_PER_SEC},
+};
 use crate::{
     dialect::{func_name_lower, plain_args, SqlDialect},
     format_v2::index::{canonical_f64_bits, trim_bpchar_bytes},
@@ -302,12 +305,25 @@ impl InSet {
             has_null,
         })
     }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let keys_bytes: usize = self.keys.iter().map(|k| k.len()).sum::<usize>()
+            + self.keys.capacity() * (std::mem::size_of::<Vec<u8>>() + 1);
+        let trimmed_bytes: usize = self.trimmed_keys.as_ref().map_or(0, |tk| {
+            tk.iter().map(|k| k.len()).sum::<usize>()
+                + tk.capacity() * (std::mem::size_of::<Vec<u8>>() + 1)
+        });
+        keys_bytes + trimmed_bytes
+    }
 }
 
 pub(crate) struct Ctx {
     pub(crate) dialect: SqlDialect,
     pub(crate) now_us: i64,
     pub(crate) subq: HashMap<(bool, Query), SubqVal>,
+    pub(crate) budget: Arc<MemoryBudget>,
+    pub(crate) telemetry: Arc<GenericTelemetry>,
+    pub(crate) explain_only: bool,
 }
 
 impl Ctx {

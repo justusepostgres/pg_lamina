@@ -610,6 +610,13 @@ pub(crate) enum Val {
 }
 
 impl Val {
+    pub(crate) fn extra_heap_bytes(&self) -> usize {
+        match self {
+            Val::S(s) => s.len(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn cmp_bpchar(&self, o: &Val, is_bpchar: bool) -> std::cmp::Ordering {
         use std::cmp::Ordering::Equal;
         match (self, o) {
@@ -755,6 +762,7 @@ pub(crate) trait Acc: Send {
     fn finish(&mut self, ngroups: usize) -> R<ArrayRef>;
     fn clone_box(&self) -> Box<dyn Acc>;
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+    fn estimated_bytes(&self) -> usize;
 }
 
 fn downcast<T: 'static>(b: Box<dyn Acc>) -> R<Box<T>> {
@@ -846,6 +854,7 @@ pub(crate) fn make_acc(
                     AggFn::Any => 2,
                     _ => 3,
                 },
+                str_bytes: 0,
             })
         }
         AggFn::ArgMin | AggFn::ArgMax => Box::new(ArgAcc {
@@ -853,20 +862,24 @@ pub(crate) fn make_acc(
             arg_dt: t0,
             by_is_bpchar: arg_is_bpchar.get(1).copied().unwrap_or(false),
             max: spec.func == AggFn::ArgMax,
+            str_bytes: 0,
         }),
         AggFn::UniqExact => Box::new(UniqExactAcc {
             v: vec![],
             arg_is_bpchar: arg_is_bpchar.to_vec(),
+            total_entries: 0,
         }),
         AggFn::Uniq => Box::new(HllAcc {
             v: vec![],
             arg_is_bpchar: arg_is_bpchar.to_vec(),
+            extra_bytes: 0,
         }),
         AggFn::Quantile { level, kind } => Box::new(QuantileAcc {
             v: vec![],
             level: *level,
             kind: *kind,
             dt: t0,
+            total_vals: 0,
         }),
         AggFn::BoolAnd | AggFn::BoolOr => Box::new(BoolAcc {
             v: vec![],
@@ -926,6 +939,9 @@ impl Acc for CountAcc {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<i64>()
     }
 }
 
@@ -1013,6 +1029,9 @@ impl Acc for SumAcc {
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
+    fn estimated_bytes(&self) -> usize {
+        self.i.capacity() * 8 + self.f.capacity() * 8 + self.seen.capacity()
+    }
 }
 
 // ---- avg --------------------------------------------------------------------------------
@@ -1066,6 +1085,9 @@ impl Acc for AvgAcc {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.s.capacity() * 8 + self.c.capacity() * 8
     }
 }
 
@@ -1149,6 +1171,9 @@ impl Acc for VarAcc {
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
+    fn estimated_bytes(&self) -> usize {
+        (self.n.capacity() + self.mean.capacity() + self.m2.capacity()) * 8
+    }
 }
 
 // ---- min / max / any / anyLast --------------------------------------------------------------
@@ -1160,6 +1185,7 @@ struct ValAcc {
     is_bpchar: bool,
     /// 0 = min, 1 = max, 2 = any (first), 3 = anyLast
     mode: u8,
+    str_bytes: usize,
 }
 
 impl ValAcc {
@@ -1173,6 +1199,10 @@ impl ValAcc {
             _ => true,
         };
         if replace {
+            if let Some(old) = slot.as_ref() {
+                self.str_bytes = self.str_bytes.saturating_sub(old.extra_heap_bytes());
+            }
+            self.str_bytes += x.extra_heap_bytes();
             *slot = Some(x);
         }
     }
@@ -1211,6 +1241,7 @@ impl Acc for ValAcc {
     }
     fn finish(&mut self, ng: usize) -> R<ArrayRef> {
         self.v.resize(ng, None);
+        self.str_bytes = 0;
         Ok(build_vals(&self.dt, std::mem::take(&mut self.v)))
     }
     fn clone_box(&self) -> Box<dyn Acc> {
@@ -1218,6 +1249,9 @@ impl Acc for ValAcc {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<Option<Val>>() + self.str_bytes
     }
 }
 
@@ -1229,6 +1263,7 @@ struct ArgAcc {
     arg_dt: DataType,
     by_is_bpchar: bool,
     max: bool,
+    str_bytes: usize,
 }
 
 impl ArgAcc {
@@ -1244,6 +1279,12 @@ impl ArgAcc {
             }
         };
         if better {
+            if let Some((old_by, old_arg)) = self.v[g].as_ref() {
+                self.str_bytes = self
+                    .str_bytes
+                    .saturating_sub(old_by.extra_heap_bytes() + old_arg.extra_heap_bytes());
+            }
+            self.str_bytes += by.extra_heap_bytes() + arg.extra_heap_bytes();
             self.v[g] = Some((by, arg));
         }
     }
@@ -1279,6 +1320,7 @@ impl Acc for ArgAcc {
     }
     fn finish(&mut self, ng: usize) -> R<ArrayRef> {
         self.v.resize(ng, None);
+        self.str_bytes = 0;
         let vals = std::mem::take(&mut self.v)
             .into_iter()
             .map(|x| x.map(|(_, a)| a))
@@ -1291,6 +1333,9 @@ impl Acc for ArgAcc {
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<Option<(Val, Val)>>() + self.str_bytes
+    }
 }
 
 // ---- uniqExact / count(DISTINCT) ---------------------------------------------------------
@@ -1299,6 +1344,7 @@ impl Acc for ArgAcc {
 struct UniqExactAcc {
     v: Vec<HashSet<u64, ahash::RandomState>>,
     arg_is_bpchar: Vec<bool>,
+    total_entries: usize,
 }
 
 impl Acc for UniqExactAcc {
@@ -1313,8 +1359,8 @@ impl Acc for UniqExactAcc {
             .resize_with(ng, || HashSet::with_hasher(ahash::RandomState::new()));
         let h = row_hashes(args, &self.arg_is_bpchar, gids.len());
         for (r, &g) in gids.iter().enumerate() {
-            if row_ok(r, args, mask) {
-                self.v[g as usize].insert(h[r]);
+            if row_ok(r, args, mask) && self.v[g as usize].insert(h[r]) {
+                self.total_entries += 1;
             }
         }
         Ok(())
@@ -1326,9 +1372,12 @@ impl Acc for UniqExactAcc {
         for (k, s) in o.v.into_iter().enumerate() {
             let g = map[k] as usize;
             if self.v[g].is_empty() {
+                self.total_entries += s.len();
                 self.v[g] = s;
             } else {
+                let before = self.v[g].len();
                 self.v[g].extend(s);
+                self.total_entries += self.v[g].len() - before;
             }
         }
         Ok(())
@@ -1346,6 +1395,10 @@ impl Acc for UniqExactAcc {
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<HashSet<u64, ahash::RandomState>>()
+            + self.total_entries * 16
+    }
 }
 
 // ---- uniq (HyperLogLog) ---------------------------------------------------------------------
@@ -1361,6 +1414,12 @@ enum Hll {
 }
 
 impl Hll {
+    fn extra_bytes(&self) -> usize {
+        match self {
+            Hll::Small(v) => v.capacity() * 8,
+            Hll::Dense(_) => HLL_M,
+        }
+    }
     fn new() -> Self {
         Hll::Small(Vec::new())
     }
@@ -1445,6 +1504,7 @@ impl Hll {
 struct HllAcc {
     v: Vec<Hll>,
     arg_is_bpchar: Vec<bool>,
+    extra_bytes: usize,
 }
 
 impl Acc for HllAcc {
@@ -1459,7 +1519,11 @@ impl Acc for HllAcc {
         let h = row_hashes(args, &self.arg_is_bpchar, gids.len());
         for (r, &g) in gids.iter().enumerate() {
             if row_ok(r, args, mask) {
-                self.v[g as usize].add(h[r]);
+                let slot = &mut self.v[g as usize];
+                let before = slot.extra_bytes();
+                slot.add(h[r]);
+                let after = slot.extra_bytes();
+                self.extra_bytes = self.extra_bytes + after - before;
             }
         }
         Ok(())
@@ -1468,7 +1532,11 @@ impl Acc for HllAcc {
         let o = downcast::<Self>(other)?;
         self.v.resize_with(ng, Hll::new);
         for (k, s) in o.v.into_iter().enumerate() {
-            self.v[map[k] as usize].merge(s);
+            let slot = &mut self.v[map[k] as usize];
+            let before = slot.extra_bytes();
+            slot.merge(s);
+            let after = slot.extra_bytes();
+            self.extra_bytes = self.extra_bytes + after - before;
         }
         Ok(())
     }
@@ -1483,6 +1551,9 @@ impl Acc for HllAcc {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<Hll>() + self.extra_bytes
     }
 }
 
@@ -1622,6 +1693,7 @@ struct QuantileAcc {
     level: Option<f64>,
     kind: QuantileKind,
     dt: DataType,
+    total_vals: usize,
 }
 
 impl Acc for QuantileAcc {
@@ -1653,7 +1725,11 @@ impl Acc for QuantileAcc {
             if row_ok(r, args, mask) {
                 let x = p.value(r);
                 if !skip_nan || !x.is_nan() {
-                    self.v[g as usize].add(x, exact);
+                    let slot = &mut self.v[g as usize];
+                    let before = slot.vals.capacity();
+                    slot.add(x, exact);
+                    let after = slot.vals.capacity();
+                    self.total_vals = self.total_vals + after - before;
                 }
             }
         }
@@ -1667,7 +1743,11 @@ impl Acc for QuantileAcc {
         }
         let exact = self.kind.is_exact();
         for (k, s) in o.v.into_iter().enumerate() {
-            self.v[map[k] as usize].merge(s, exact);
+            let slot = &mut self.v[map[k] as usize];
+            let before = slot.vals.capacity();
+            slot.merge(s, exact);
+            let after = slot.vals.capacity();
+            self.total_vals = self.total_vals + after - before;
         }
         Ok(())
     }
@@ -1693,6 +1773,9 @@ impl Acc for QuantileAcc {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<Reservoir>() + self.total_vals * 8
     }
 }
 
@@ -1762,6 +1845,9 @@ impl Acc for BoolAcc {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.v.capacity() * std::mem::size_of::<Option<bool>>()
     }
 }
 

@@ -972,6 +972,48 @@ pub(crate) fn pred_cost(pred: &NativePred, part: &PartReader) -> u8 {
     }
 }
 
+fn bounds_contradict(
+    ct: ColType,
+    is_bpchar: bool,
+    lv: &KeyValue,
+    l_inc: bool,
+    hv: &KeyValue,
+    h_inc: bool,
+) -> bool {
+    match ct {
+        ColType::F64 => {
+            if let (KeyValue::F64(l), KeyValue::F64(h)) = (lv, hv) {
+                if !l.is_nan() && !h.is_nan() {
+                    return *l > *h || (*l == *h && (!l_inc || !h_inc));
+                }
+            }
+            false
+        }
+        ColType::Utf8 => {
+            if let (KeyValue::Utf8(l), KeyValue::Utf8(h)) = (lv, hv) {
+                let lb = if is_bpchar {
+                    trim_bpchar_bytes(l.as_bytes())
+                } else {
+                    l.as_bytes()
+                };
+                let hb = if is_bpchar {
+                    trim_bpchar_bytes(h.as_bytes())
+                } else {
+                    h.as_bytes()
+                };
+                return lb > hb || (lb == hb && (!l_inc || !h_inc));
+            }
+            false
+        }
+        _ => {
+            if let (Some(l), Some(h)) = (lv.to_raw_i64(), hv.to_raw_i64()) {
+                return l > h || (l == h && (!l_inc || !h_inc));
+            }
+            false
+        }
+    }
+}
+
 /// Prune granules of `part` using `primary.idx` + `.mm` zone maps.
 /// Conservative: never returns a false negative.
 pub(crate) fn prune_granules_native(
@@ -989,6 +1031,53 @@ pub(crate) fn prune_granules_native(
 
     let mut conjuncts = Vec::new();
     split_conjuncts(pred, &mut conjuncts);
+
+    // 0. Cross-conjunct range emptiness check per column (e.g. `x > 100 AND x < 50`,
+    // `x = 1 AND x = 2`, `x BETWEEN 10 AND 20 AND x < 5`).
+    let mut col_lowers: BTreeMap<usize, Vec<(&KeyValue, bool)>> = BTreeMap::new();
+    let mut col_uppers: BTreeMap<usize, Vec<(&KeyValue, bool)>> = BTreeMap::new();
+    for c in &conjuncts {
+        match c {
+            NativePred::Unknown => return Ok(Vec::new()),
+            NativePred::Cmp { col, op, val } => match op {
+                CmpOp::Eq => {
+                    col_lowers.entry(*col).or_default().push((val, true));
+                    col_uppers.entry(*col).or_default().push((val, true));
+                }
+                CmpOp::Gt => col_lowers.entry(*col).or_default().push((val, false)),
+                CmpOp::GtEq => col_lowers.entry(*col).or_default().push((val, true)),
+                CmpOp::Lt => col_uppers.entry(*col).or_default().push((val, false)),
+                CmpOp::LtEq => col_uppers.entry(*col).or_default().push((val, true)),
+                CmpOp::Neq => {}
+            },
+            NativePred::Between {
+                col,
+                lo,
+                hi,
+                negated: false,
+            } => {
+                col_lowers.entry(*col).or_default().push((lo, true));
+                col_uppers.entry(*col).or_default().push((hi, true));
+            }
+            _ => {}
+        }
+    }
+    for (&col, lowers) in &col_lowers {
+        if let Some(uppers) = col_uppers.get(&col) {
+            if col < meta.columns.len() {
+                let cm = &meta.columns[col];
+                let ct = cm.col_type;
+                let is_bpchar = cm.pg_oid == 1042;
+                for &(lv, l_inc) in lowers {
+                    for &(hv, h_inc) in uppers {
+                        if bounds_contradict(ct, is_bpchar, lv, l_inc, hv, h_inc) {
+                            return Ok(Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Primary-key equality prefix binary search.
     let mut eq_map: BTreeMap<usize, &KeyValue> = BTreeMap::new();

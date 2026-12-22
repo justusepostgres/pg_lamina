@@ -117,6 +117,11 @@ static STORAGE_FORMAT: GucSetting<StorageFormat> =
 static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static BLOCK_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(0);
+static GENERIC_MAX_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
+
+pub(crate) fn generic_max_memory_mb() -> usize {
+    GENERIC_MAX_MEMORY_MB.get().max(0) as usize
+}
 
 /// Decompressed block cache budget for the native engine (`lamina.block_cache_mb`).
 pub(crate) fn block_cache_budget_bytes() -> u64 {
@@ -260,6 +265,16 @@ pub extern "C-unwind" fn _PG_init() {
         c"SQL dialect for lamina.query (clickhouse or postgres)",
         c"Controls SQL parsing and function/NULL-ordering semantics in lamina.query.",
         &SQL_DIALECT,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"lamina.generic_max_memory_mb",
+        c"Maximum memory budget in MiB for generic analytical queries (0 = unlimited)",
+        c"Caps in-memory operator buffers in exec_v2::generic without OOM or backend crashes.",
+        &GENERIC_MAX_MEMORY_MB,
+        0,
+        262_144,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -458,4 +473,11 @@ fn profile_query(sql: &str) -> JsonB {
             .unwrap_or_else(|e| error!("analytical query failed: {e}"))
             .profile(),
     )
+}
+
+#[pg_extern]
+fn explain(sql: &str) -> SetOfIterator<'static, String> {
+    require_superuser();
+    let lines = engine::explain(sql).unwrap_or_else(|e| error!("analytical explain failed: {e}"));
+    SetOfIterator::new(lines.into_iter())
 }

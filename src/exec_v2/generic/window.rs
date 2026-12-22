@@ -32,6 +32,7 @@ use sqlparser::ast::{
 
 use super::{
     agg::{self, canon, canon_type, val_at, AggFn, AggSpec, Val},
+    budget::MemGuard,
     expr::{
         ae, bool_mask, canonicalize_float_array, cast_arr, coerce_pair, days_of_array, eval,
         field_with_str_kind, interval_parts, is_aggregate_call, is_float, is_int, is_str, is_uint,
@@ -739,8 +740,10 @@ pub(crate) fn eval_windows(
     if specs.is_empty() {
         return Ok(batch.clone());
     }
+    cx.budget.check_not_cancelled()?;
     let n = batch.num_rows();
     let mut out_cols: Vec<Option<(ArrayRef, StrKind)>> = vec![None; specs.len()];
+    let mut out_guards: Vec<MemGuard<'_>> = Vec::with_capacity(specs.len());
 
     let mut groups: BTreeMap<WindowGroupKey, Vec<usize>> = BTreeMap::new();
     for (idx, sp) in specs.iter().enumerate() {
@@ -750,7 +753,16 @@ pub(crate) fn eval_windows(
 
     for spec_indices in groups.into_values() {
         let rep = &specs[spec_indices[0]];
-        eval_window_group(batch, n, rep, &spec_indices, specs, cx, &mut out_cols)?;
+        eval_window_group(
+            batch,
+            n,
+            rep,
+            &spec_indices,
+            specs,
+            cx,
+            &mut out_cols,
+            &mut out_guards,
+        )?;
     }
 
     let mut fields = batch.schema().fields().iter().cloned().collect::<Vec<_>>();
@@ -779,21 +791,27 @@ fn normalize_key_array(cv: &CV, n: usize) -> R<(ArrayRef, ArrayRef)> {
     Ok((raw, norm))
 }
 
-fn eval_window_group(
+#[allow(clippy::too_many_arguments)]
+fn eval_window_group<'a>(
     batch: &RecordBatch,
     n: usize,
     rep: &WindowCallSpec,
     spec_indices: &[usize],
     specs: &[WindowCallSpec],
-    cx: &Ctx,
+    cx: &'a Ctx,
     out_cols: &mut [Option<(ArrayRef, StrKind)>],
+    out_guards: &mut Vec<MemGuard<'a>>,
 ) -> R<()> {
+    cx.budget.check_not_cancelled()?;
+    let mut grp_guard = MemGuard::empty(&cx.budget);
+
     // 1. Evaluate PARTITION BY and ORDER BY expressions (even when n == 0 to validate types/cols).
     let mut part_norm = Vec::with_capacity(rep.partition_by.len());
     for e in &rep.partition_by {
         let cv = eval(e, batch, cx)?;
         let (_, norm) = normalize_key_array(&cv, n)?;
         if *norm.data_type() != DataType::Null {
+            grp_guard.add(norm.get_array_memory_size())?;
             part_norm.push(norm);
         }
     }
@@ -804,14 +822,18 @@ fn eval_window_group(
     for o in &rep.order_by {
         let cv = eval(&o.expr, batch, cx)?;
         let (raw, norm) = normalize_key_array(&cv, n)?;
-        ord_raw.push(raw);
+        grp_guard.add(raw.get_array_memory_size())?;
         if *norm.data_type() != DataType::Null {
+            if !Arc::ptr_eq(&raw, &norm) {
+                grp_guard.add(norm.get_array_memory_size())?;
+            }
             ord_norm.push(norm);
             ord_opts.push(sort::SortOptions {
                 descending: o.options.asc == Some(false),
                 nulls_first: order_nulls_first(o, cx.dialect),
             });
         }
+        ord_raw.push(raw);
     }
 
     // 2. Compute deterministic sort permutation + inverse scatter permutation.
@@ -834,6 +856,7 @@ fn eval_window_group(
 
     let (perm, inv_perm): (Option<UInt32Array>, Option<UInt32Array>) =
         if n > 1 && !sort_cols.is_empty() {
+            let _sort_tmp = MemGuard::new(&cx.budget, n * 12)?;
             sort_cols.push(sort::SortColumn {
                 values: Arc::new(UInt32Array::from_iter_values(0..n as u32)),
                 options: Some(sort::SortOptions {
@@ -846,6 +869,7 @@ fn eval_window_group(
             for (pos, &orig) in p.values().iter().enumerate() {
                 inv[orig as usize] = pos as u32;
             }
+            grp_guard.add(p.get_array_memory_size() + n * std::mem::size_of::<u32>())?;
             (Some(p), Some(UInt32Array::from(inv)))
         } else {
             (None, None)
@@ -863,6 +887,7 @@ fn eval_window_group(
             .collect();
         let conv = RowConverter::new(fields).map_err(ae)?;
         let rows = conv.convert_columns(&part_norm).map_err(ae)?;
+        let _rows_guard = MemGuard::new(&cx.budget, rows.size())?;
         let mut out = Vec::new();
         let mut start = 0usize;
         let idx_of =
@@ -895,6 +920,7 @@ fn eval_window_group(
             .collect();
         let conv = RowConverter::new(fields).map_err(ae)?;
         let rows = conv.convert_columns(&ord_norm).map_err(ae)?;
+        let _rows_guard = MemGuard::new(&cx.budget, rows.size())?;
         let idx_of =
             |pos: usize| -> usize { perm.as_ref().map(|p| p.value(pos) as usize).unwrap_or(pos) };
         partitions
@@ -921,9 +947,11 @@ fn eval_window_group(
             })
             .collect()
     };
+    grp_guard.add(n * 2 * std::mem::size_of::<usize>())?;
 
     // 5. Evaluate each window call in this group.
     for &spec_idx in spec_indices {
+        cx.budget.check_not_cancelled()?;
         let sp = &specs[spec_idx];
         let (sorted_arr, sk) = eval_single_window(
             batch,
@@ -935,6 +963,7 @@ fn eval_window_group(
             &peer_bounds,
             cx,
         )?;
+        let _sorted_guard = MemGuard::new(&cx.budget, sorted_arr.get_array_memory_size())?;
         let final_arr = if n > 1 {
             if let Some(inv) = &inv_perm {
                 kernels::take::take(sorted_arr.as_ref(), inv, None).map_err(ae)?
@@ -944,6 +973,8 @@ fn eval_window_group(
         } else {
             sorted_arr
         };
+        let final_guard = MemGuard::new(&cx.budget, final_arr.get_array_memory_size())?;
+        out_guards.push(final_guard);
         out_cols[spec_idx] = Some((final_arr, sk));
     }
     Ok(())
@@ -2262,6 +2293,7 @@ fn eval_window_agg(
     };
 
     let mut results: Vec<WinAggVal> = Vec::with_capacity(n);
+    let _res_guard = MemGuard::new(&cx.budget, n * std::mem::size_of::<WinAggVal>())?;
     let full_part = frame.is_full_partition();
 
     for (part_idx, &(p_start, p_end)) in partitions.iter().enumerate() {

@@ -25,7 +25,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
     sync::{
-        atomic::{AtomicUsize, Ordering as AtomOrd},
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd},
         Arc, Mutex,
     },
 };
@@ -75,26 +75,137 @@ const DISTINCT_BUCKETS: usize = 256;
 /// keyed by lowercased table name.
 pub(crate) type CatalogMap = HashMap<String, Arc<V2TableDesc>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecPath {
+    FastPath,
+    MetadataOnly,
+    #[default]
+    Generic,
+}
+
+impl ExecPath {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ExecPath::FastPath => "fast_path",
+            ExecPath::MetadataOnly => "metadata_only",
+            ExecPath::Generic => "generic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ExecStats {
+    pub execution_path: ExecPath,
+    pub mode: &'static str,
+    pub parts_total: usize,
+    pub parts_pruned: usize,
+    pub granules_total: usize,
+    pub granules_scanned: usize,
+    pub granules_pruned: usize,
+    pub rows_scanned: u64,
+    pub peak_memory_bytes: usize,
+}
+
+impl ExecStats {
+    pub(crate) fn parts_scanned(&self) -> usize {
+        self.parts_total.saturating_sub(self.parts_pruned)
+    }
+
+    pub(crate) fn format_explain_lines(&self) -> Vec<String> {
+        vec![
+            format!("Execution Path: {}", self.execution_path.as_str()),
+            format!("Execution Mode: {}", self.mode),
+            format!("Parts Total: {}", self.parts_total),
+            format!("Parts Scanned: {}", self.parts_scanned()),
+            format!("Parts Pruned: {}", self.parts_pruned),
+            format!("Granules Total: {}", self.granules_total),
+            format!("Granules Scanned: {}", self.granules_scanned),
+            format!("Granules Pruned: {}", self.granules_pruned),
+            format!("Rows Scanned: {}", self.rows_scanned),
+        ]
+    }
+}
+
+fn max_memory_bytes_from_mb(max_memory_mb: usize) -> Option<usize> {
+    if max_memory_mb == 0 {
+        None
+    } else {
+        Some(max_memory_mb.saturating_mul(1024 * 1024))
+    }
+}
+
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for 0, 1, or N Format v2 tables,
+/// returning execution rows alongside `ExecStats`.
+pub(crate) fn try_execute_native_multi_with_stats(
+    sql: &str,
+    catalog: &CatalogMap,
+    workers: usize,
+    dialect: SqlDialect,
+    max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
+    let query = parse_query(sql, dialect)?;
+    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    if catalog.len() == 1 {
+        if let Some(desc) = catalog.values().next() {
+            if let Some(res) =
+                try_execute_fast_path_with_stats(&query, desc, workers, max_memory_mb)?
+            {
+                return Ok(Some(res));
+            }
+        }
+    }
+    let res = generic::execute_query_multi_with_stats(
+        &query,
+        catalog,
+        dialect,
+        workers,
+        max_memory_bytes_from_mb(max_memory_mb),
+    )?;
+    Ok(Some(res))
+}
+
 /// Entrypoint called by `engine.rs` (or `bgworker.rs`) for 0, 1, or N Format v2 tables.
 /// Preserves the specialized 1-table SIMD fast-path when `catalog.len() == 1` and
 /// `try_lower_query_with_oids` matches, and delegates everything else to `generic::execute_query_multi`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_execute_native_multi(
     sql: &str,
     catalog: &CatalogMap,
     workers: usize,
     dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
+    try_execute_native_multi_with_stats(sql, catalog, workers, dialect, 256)
+        .map(|opt| opt.map(|(rows, _)| rows))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn try_execute_native_with_stats(
+    sql: &str,
+    desc: &V2TableDesc,
+    workers: usize,
+    dialect: SqlDialect,
+    max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
     let query = parse_query(sql, dialect)?;
     let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
-    if catalog.len() == 1 {
-        if let Some(desc) = catalog.values().next() {
-            if let Some(rows) = try_execute_fast_path(&query, desc, workers)? {
-                return Ok(Some(rows));
-            }
+    if !desc.name.is_empty() {
+        if let Some(res) = try_execute_fast_path_with_stats(&query, desc, workers, max_memory_mb)? {
+            return Ok(Some(res));
         }
     }
-    let rows = generic::execute_query_multi(&query, catalog, dialect, workers)?;
-    Ok(Some(rows))
+    let mut catalog = CatalogMap::new();
+    if !desc.name.is_empty() {
+        catalog.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
+    }
+    let res = generic::execute_query_multi_with_stats(
+        &query,
+        &catalog,
+        dialect,
+        workers,
+        max_memory_bytes_from_mb(max_memory_mb),
+    )?;
+    Ok(Some(res))
 }
 
 /// Entrypoint called by `engine.rs` (or `bgworker.rs`) for a single Format v2 table.
@@ -108,26 +219,204 @@ pub(crate) fn try_execute_native(
     workers: usize,
     dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
-    let query = parse_query(sql, dialect)?;
-    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
-    if !desc.name.is_empty() {
-        if let Some(rows) = try_execute_fast_path(&query, desc, workers)? {
-            return Ok(Some(rows));
-        }
-    }
+    try_execute_native_with_stats(sql, desc, workers, dialect, 256)
+        .map(|opt| opt.map(|(rows, _)| rows))
+}
+
+/// Dry-run `EXPLAIN` planner for a single table (zero `.bin` data reads).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn plan_explain(
+    sql: &str,
+    desc: &V2TableDesc,
+    dialect: SqlDialect,
+) -> Result<ExecStats, String> {
     let mut catalog = CatalogMap::new();
     if !desc.name.is_empty() {
         catalog.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
     }
-    let rows = generic::execute_query_multi(&query, &catalog, dialect, workers)?;
-    Ok(Some(rows))
+    plan_explain_multi(sql, &catalog, dialect)
 }
 
-fn try_execute_fast_path(
+/// Dry-run `EXPLAIN` planner for 0, 1, or N tables (zero `.bin` data reads).
+pub(crate) fn plan_explain_multi(
+    sql: &str,
+    catalog: &CatalogMap,
+    dialect: SqlDialect,
+) -> Result<ExecStats, String> {
+    let query = parse_query(sql, dialect)?;
+    if catalog.len() == 1 {
+        if let Some(desc) = catalog.values().next() {
+            if !desc.name.is_empty() {
+                if let Some(stats) = try_plan_fast_path(&query, desc)? {
+                    return Ok(stats);
+                }
+            }
+        }
+    }
+    generic::explain_query_multi(&query, catalog, dialect)
+}
+
+fn try_plan_fast_path(
+    query: &sqlparser::ast::Query,
+    desc: &V2TableDesc,
+) -> Result<Option<ExecStats>, String> {
+    let pg_oids = desc.pg_oids_from_parts();
+    let Some(mut plan) = try_lower_query_with_oids(query, &desc.name, &desc.schema, &pg_oids)
+    else {
+        return Ok(None);
+    };
+    let bounded_ordered_scan = matches!(
+        &plan.kind,
+        NativePlanKind::ScanSelect { order_by, limit: Some(l), offset, .. }
+            if !order_by.is_empty() && l.saturating_add(*offset) <= 1024
+    );
+    if let Some(f) = plan.filter.as_mut() {
+        if bounded_ordered_scan {
+            filter::attach_token_like_masks(f, &desc.parts, 1)?;
+        } else {
+            filter::attach_dict_like_masks(f, &desc.parts, 1)?;
+        }
+    }
+    let parts_total = desc.parts.len();
+    let granules_total: usize = desc
+        .parts
+        .iter()
+        .map(|p| p.meta().granule_count as usize)
+        .sum();
+    let zero_stats = |execution_path: ExecPath, mode: &'static str| ExecStats {
+        execution_path,
+        mode,
+        parts_total,
+        parts_pruned: parts_total,
+        granules_total,
+        granules_scanned: 0,
+        granules_pruned: granules_total,
+        rows_scanned: 0,
+        peak_memory_bytes: 0,
+    };
+
+    let stats = match &mut plan.kind {
+        NativePlanKind::UngroupedAgg { aggs } => {
+            let col_types: Vec<ColType> = desc
+                .schema
+                .fields()
+                .iter()
+                .map(|f| ColType::from_arrow(f.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if plan.filter.is_none()
+                && aggs.iter().all(|a| match a.kind {
+                    AggKind::CountStar | AggKind::CountNull => true,
+                    AggKind::CountCol(c)
+                    | AggKind::MinCol(c)
+                    | AggKind::MaxCol(c)
+                    | AggKind::SumCol { col: c, .. }
+                    | AggKind::AvgCol { col: c, .. } => col_types[c].is_fixed_width(),
+                    _ => false,
+                })
+            {
+                zero_stats(ExecPath::MetadataOnly, "metadata_only")
+            } else if plan.filter.as_ref().is_some_and(|f| {
+                !aggs.is_empty()
+                    && aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar))
+                    && !pred_has_bpchar(desc, f)
+            }) && dict_fast::can_count_star_from_code_counts(
+                desc,
+                plan.filter.as_ref().unwrap(),
+            )? {
+                zero_stats(ExecPath::FastPath, "dict_fast_count")
+            } else if matches!((aggs.as_slice(), plan.filter.as_ref()), ([agg], None)
+            if matches!(agg.kind, AggKind::CountDistinct(c) if if col_types[c] == ColType::Utf8 {
+                !desc.is_bpchar(c) && dict_fast::can_count_distinct_dict(desc, c)?
+            } else {
+                dict_header::can_count_distinct_int_dict(desc, c)?
+            })) {
+                zero_stats(ExecPath::MetadataOnly, "dict_distinct")
+            } else {
+                let (_, mut st) =
+                    build_pruned_chunks_with_stats(&desc.parts, plan.filter.as_ref(), 1)?;
+                st.execution_path = ExecPath::FastPath;
+                st.mode = "ungrouped_agg";
+                st.rows_scanned = 0;
+                st
+            }
+        }
+        NativePlanKind::GroupBy {
+            group_keys,
+            aggs,
+            outputs,
+            having,
+            order_by,
+            limit,
+            offset,
+        } => group_by::plan_explain_group_by(
+            desc,
+            plan.filter.as_ref(),
+            group_keys,
+            aggs,
+            outputs,
+            *having,
+            order_by,
+            *limit,
+            *offset,
+        )?,
+        NativePlanKind::ScanSelect {
+            projections,
+            order_by,
+            limit,
+            offset,
+        } => {
+            for spec in order_by.iter_mut() {
+                spec.is_bpchar = desc.is_bpchar(spec.col);
+            }
+            if *limit == Some(0) {
+                zero_stats(ExecPath::FastPath, "scan_limit_zero")
+            } else {
+                let filter_bpchar = plan
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| pred_has_bpchar(desc, f));
+                let order_bpchar = order_by.iter().any(|s| s.is_bpchar);
+                if !filter_bpchar
+                    && dict_header::can_scan_eq_from_code_counts(
+                        desc,
+                        plan.filter.as_ref(),
+                        projections,
+                        order_by,
+                    )?
+                {
+                    zero_stats(ExecPath::FastPath, "dict_eq_lookup")
+                } else if !filter_bpchar
+                    && !order_bpchar
+                    && dict_header::can_scan_order_by_dict(
+                        desc,
+                        plan.filter.as_ref(),
+                        projections,
+                        order_by,
+                        *limit,
+                        *offset,
+                    )?
+                {
+                    zero_stats(ExecPath::FastPath, "dict_order_by")
+                } else {
+                    let (_, mut st) =
+                        build_pruned_chunks_with_stats(&desc.parts, plan.filter.as_ref(), 1)?;
+                    st.execution_path = ExecPath::FastPath;
+                    st.mode = "scan_select";
+                    st.rows_scanned = 0;
+                    st
+                }
+            }
+        }
+    };
+    Ok(Some(stats))
+}
+
+fn try_execute_fast_path_with_stats(
     query: &sqlparser::ast::Query,
     desc: &V2TableDesc,
     workers: usize,
-) -> Result<Option<Vec<Value>>, String> {
+    max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
     let pg_oids = desc.pg_oids_from_parts();
     let Some(mut plan) = try_lower_query_with_oids(query, &desc.name, &desc.schema, &pg_oids)
     else {
@@ -148,9 +437,9 @@ fn try_execute_fast_path(
             filter::attach_dict_like_masks(f, &desc.parts, workers)?;
         }
     }
-    let rows = match &mut plan.kind {
+    let res = match &mut plan.kind {
         NativePlanKind::UngroupedAgg { aggs } => {
-            exec_ungrouped_agg(desc, plan.filter.as_ref(), aggs, workers)?
+            exec_ungrouped_agg_with_stats(desc, plan.filter.as_ref(), aggs, workers)?
         }
         NativePlanKind::GroupBy {
             group_keys,
@@ -160,7 +449,7 @@ fn try_execute_fast_path(
             order_by,
             limit,
             offset,
-        } => group_by::exec_group_by(
+        } => group_by::exec_group_by_with_stats(
             desc,
             plan.filter.as_ref(),
             group_keys,
@@ -171,6 +460,7 @@ fn try_execute_fast_path(
             *limit,
             *offset,
             workers,
+            max_memory_mb,
         )?,
         NativePlanKind::ScanSelect {
             projections,
@@ -181,7 +471,7 @@ fn try_execute_fast_path(
             for spec in order_by.iter_mut() {
                 spec.is_bpchar = desc.is_bpchar(spec.col);
             }
-            exec_scan_select(
+            exec_scan_select_with_stats(
                 desc,
                 plan.filter.as_ref(),
                 projections,
@@ -192,7 +482,7 @@ fn try_execute_fast_path(
             )?
         }
     };
-    Ok(Some(rows))
+    Ok(Some(res))
 }
 
 fn patch_non_finite_json<I>(rows: &mut [Value], col_name: &str, values: I)
@@ -270,24 +560,59 @@ fn hash_u64_bucket(v: i64) -> usize {
 ///
 /// Chunks hold up to `GRANULE_CHUNK` granules, shrinking when few granules survive pruning so
 /// every worker still gets ~4 work units (selective queries don't starve threads).
-fn build_pruned_chunks(
+pub(crate) fn build_pruned_chunks_with_stats(
     parts: &[Arc<PartReader>],
     filter: Option<&NativePred>,
     workers: usize,
-) -> Result<Vec<(usize, Vec<usize>)>, String> {
+) -> Result<(Vec<(usize, Vec<usize>)>, ExecStats), String> {
     let pruned: Vec<Vec<usize>> = parts
         .iter()
         .map(|part| prune_granules_native(part, filter))
         .collect::<Result<_, _>>()?;
-    let total: usize = pruned.iter().map(Vec::len).sum();
-    let chunk_size = adaptive_chunk_size(total, workers);
-    let mut chunks = Vec::with_capacity(total.div_ceil(chunk_size) + parts.len());
+    let parts_total = parts.len();
+    let parts_pruned = pruned.iter().filter(|g| g.is_empty()).count();
+    let granules_total: usize = parts.iter().map(|p| p.meta().granule_count as usize).sum();
+    let granules_scanned: usize = pruned.iter().map(Vec::len).sum();
+    let granules_scanned = granules_scanned.min(granules_total);
+    let granules_pruned = granules_total.saturating_sub(granules_scanned);
+    let rows_scanned: u64 = pruned
+        .iter()
+        .enumerate()
+        .map(|(p_idx, gs)| {
+            let meta = parts[p_idx].meta();
+            gs.iter()
+                .map(|&g| meta.granule_row_count(g) as u64)
+                .sum::<u64>()
+        })
+        .sum();
+    let chunk_size = adaptive_chunk_size(granules_scanned, workers);
+    let mut chunks = Vec::with_capacity(granules_scanned.div_ceil(chunk_size) + parts.len());
     for (p_idx, granules) in pruned.iter().enumerate() {
         for ch in granules.chunks(chunk_size) {
             chunks.push((p_idx, ch.to_vec()));
         }
     }
-    Ok(chunks)
+    let stats = ExecStats {
+        execution_path: ExecPath::FastPath,
+        mode: "fast_path",
+        parts_total,
+        parts_pruned,
+        granules_total,
+        granules_scanned,
+        granules_pruned,
+        rows_scanned,
+        peak_memory_bytes: 0,
+    };
+    Ok((chunks, stats))
+}
+
+#[allow(dead_code)]
+fn build_pruned_chunks(
+    parts: &[Arc<PartReader>],
+    filter: Option<&NativePred>,
+    workers: usize,
+) -> Result<Vec<(usize, Vec<usize>)>, String> {
+    build_pruned_chunks_with_stats(parts, filter, workers).map(|(c, _)| c)
 }
 
 #[inline]
@@ -449,12 +774,29 @@ impl DistinctState {
     }
 }
 
-fn exec_ungrouped_agg(
+fn exec_ungrouped_agg_with_stats(
     desc: &V2TableDesc,
     filter: Option<&NativePred>,
     aggs: &[AggItem],
     workers: usize,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, ExecStats), String> {
+    let parts_total = desc.parts.len();
+    let granules_total: usize = desc
+        .parts
+        .iter()
+        .map(|p| p.meta().granule_count as usize)
+        .sum();
+    let zero_stats = |execution_path: ExecPath, mode: &'static str| ExecStats {
+        execution_path,
+        mode,
+        parts_total,
+        parts_pruned: parts_total,
+        granules_total,
+        granules_scanned: 0,
+        granules_pruned: granules_total,
+        rows_scanned: 0,
+        peak_memory_bytes: 0,
+    };
     let col_types: Vec<ColType> = desc
         .schema
         .fields()
@@ -533,7 +875,9 @@ fn exec_ungrouped_agg(
                 col_states.insert(c, st);
             }
         }
-        return build_agg_result_json(aggs, &col_types, total_rows, &col_states, &BTreeMap::new());
+        let rows =
+            build_agg_result_json(aggs, &col_types, total_rows, &col_states, &BTreeMap::new())?;
+        return Ok((rows, zero_stats(ExecPath::MetadataOnly, "metadata_only")));
     }
 
     // `COUNT(*)` under predicates on one dictionary column: summed from `LDK3` per-code
@@ -545,13 +889,9 @@ fn exec_ungrouped_agg(
             && !pred_has_bpchar(desc, f)
         {
             if let Some(n) = dict_fast::count_star_from_code_counts(desc, f, workers)? {
-                return build_agg_result_json(
-                    aggs,
-                    &col_types,
-                    n,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                );
+                let rows =
+                    build_agg_result_json(aggs, &col_types, n, &BTreeMap::new(), &BTreeMap::new())?;
+                return Ok((rows, zero_stats(ExecPath::FastPath, "dict_fast_count")));
             }
         }
     }
@@ -572,13 +912,14 @@ fn exec_ungrouped_agg(
             };
             if let Some(n) = from_dicts {
                 let total_rows: u64 = desc.parts.iter().map(|p| p.meta().row_count).sum();
-                return build_agg_result_json(
+                let rows = build_agg_result_json(
                     aggs,
                     &col_types,
                     total_rows,
                     &BTreeMap::new(),
                     &BTreeMap::from([(c, n)]),
-                );
+                )?;
+                return Ok((rows, zero_stats(ExecPath::MetadataOnly, "dict_distinct")));
             }
         }
     }
@@ -608,7 +949,9 @@ fn exec_ungrouped_agg(
     let agg_col_list: Vec<usize> = agg_cols.into_iter().collect();
     let distinct_col_list: Vec<usize> = distinct_cols.into_iter().collect();
 
-    let chunks = build_pruned_chunks(&desc.parts, filter, workers)?;
+    let (chunks, mut scan_stats) = build_pruned_chunks_with_stats(&desc.parts, filter, workers)?;
+    scan_stats.execution_path = ExecPath::FastPath;
+    scan_stats.mode = "ungrouped_agg";
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
     struct ThreadAgg {
@@ -883,13 +1226,14 @@ fn exec_ungrouped_agg(
         }
     }
 
-    build_agg_result_json(
+    let rows = build_agg_result_json(
         aggs,
         &col_types,
         total_count_star,
         &merged_cols,
         &distinct_counts,
-    )
+    )?;
+    Ok((rows, scan_stats))
 }
 
 fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut ColAggState) {
@@ -1537,6 +1881,9 @@ fn can_prune_topk_granule(
             }
             match (col_type, cutoff) {
                 (ColType::F64, KeyValue::F64(c)) => {
+                    if m.f64_has_nan() {
+                        return false;
+                    }
                     if spec0.descending {
                         pg_f64_cmp(m.max_f64(), *c) == Ordering::Less
                     } else {
@@ -1691,7 +2038,7 @@ fn cutoff_is_tighter(candidate: &KeyValue, current: &KeyValue, spec0: &OrderKeyS
     }
 }
 
-fn exec_scan_select(
+fn exec_scan_select_with_stats(
     desc: &V2TableDesc,
     filter: Option<&NativePred>,
     projections: &[(usize, String)],
@@ -1699,13 +2046,30 @@ fn exec_scan_select(
     limit: Option<usize>,
     offset: usize,
     workers: usize,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, ExecStats), String> {
+    let parts_total = desc.parts.len();
+    let granules_total: usize = desc
+        .parts
+        .iter()
+        .map(|p| p.meta().granule_count as usize)
+        .sum();
+    let zero_stats = |mode: &'static str| ExecStats {
+        execution_path: ExecPath::FastPath,
+        mode,
+        parts_total,
+        parts_pruned: parts_total,
+        granules_total,
+        granules_scanned: 0,
+        granules_pruned: granules_total,
+        rows_scanned: 0,
+        peak_memory_bytes: 0,
+    };
     let cap_k = match limit {
         Some(l) => l.min(MAX_RESULT_ROWS + 1).saturating_add(offset),
         None => (MAX_RESULT_ROWS + 1).saturating_add(offset),
     };
     if limit == Some(0) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), zero_stats("scan_limit_zero")));
     }
     // `SELECT col WHERE col = const`: counted from dictionary statistics, no row reads.
     let filter_bpchar = filter.is_some_and(|f| pred_has_bpchar(desc, f));
@@ -1719,7 +2083,7 @@ fn exec_scan_select(
             limit,
             offset,
         )? {
-            return Ok(rows);
+            return Ok((rows, zero_stats("dict_eq_lookup")));
         }
     }
     // `SELECT col [WHERE col <> ''] ORDER BY col LIMIT n`: walked from sorted dictionaries.
@@ -1727,7 +2091,7 @@ fn exec_scan_select(
         if let Some(rows) =
             dict_header::scan_order_by_dict(desc, filter, projections, order_by, limit, offset)?
         {
-            return Ok(rows);
+            return Ok((rows, zero_stats("dict_order_by")));
         }
     }
 
@@ -1844,6 +2208,9 @@ fn exec_scan_select(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let global_cutoff: Mutex<Option<KeyValue>> = Mutex::new(None);
+    let scanned_in_part: Vec<AtomicUsize> =
+        (0..desc.parts.len()).map(|_| AtomicUsize::new(0)).collect();
+    let rows_scanned_acc = AtomicU64::new(0);
     // With a cutoff on a fixed-width first order key, rows that cannot beat it are dropped
     // before an expensive (string) predicate runs.
     let cutoff_first_type = order0_type.is_some_and(|ct| ct.is_fixed_width() && ct != ColType::F64);
@@ -1857,6 +2224,8 @@ fn exec_scan_select(
         let specs_ref = specs_arc.clone();
         let err_ref = &first_err;
         let cutoff_ref = &global_cutoff;
+        let scanned_in_part_ref = &scanned_in_part;
+        let rows_scanned_ref = &rows_scanned_acc;
 
         let mut heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(cap_k.min(1024));
         let mut plain_rows: Vec<TopKCandidate> = Vec::new();
@@ -1930,6 +2299,8 @@ fn exec_scan_select(
                         }
                     }
                     let g_rows = part.meta().granule_row_count(g);
+                    scanned_in_part_ref[p_idx].fetch_add(1, AtomOrd::Relaxed);
+                    rows_scanned_ref.fetch_add(g_rows as u64, AtomOrd::Relaxed);
                     if specs_ref.is_empty() {
                         let sel = if ordered_preds.is_empty() {
                             Selection::All
@@ -2198,16 +2569,38 @@ fn exec_scan_select(
     if out_len > MAX_RESULT_ROWS {
         return Err("prototype output limit is 10000 rows; use aggregation or LIMIT".into());
     }
+    let parts_scanned = scanned_in_part
+        .iter()
+        .filter(|c| c.load(AtomOrd::Relaxed) > 0)
+        .count();
+    let granules_scanned: usize = scanned_in_part
+        .iter()
+        .map(|c| c.load(AtomOrd::Relaxed))
+        .sum();
+    let granules_scanned = granules_scanned.min(granules_total);
+    let stats = ExecStats {
+        execution_path: ExecPath::FastPath,
+        mode: "scan_select",
+        parts_total,
+        parts_pruned: parts_total.saturating_sub(parts_scanned),
+        granules_total,
+        granules_scanned,
+        granules_pruned: granules_total.saturating_sub(granules_scanned),
+        rows_scanned: rows_scanned_acc.load(AtomOrd::Relaxed),
+        peak_memory_bytes: 0,
+    };
+
     let sliced: Vec<TopKCandidate> = match limit {
         Some(l) => all_winners.into_iter().skip(offset).take(l).collect(),
         None => all_winners.into_iter().skip(offset).collect(),
     };
     if sliced.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), stats));
     }
 
     // Late-materialize ONLY the final winning rows across projected columns!
-    materialize_winners(&desc.parts, &desc.schema, projections, &sliced, workers)
+    let rows = materialize_winners(&desc.parts, &desc.schema, projections, &sliced, workers)?;
+    Ok((rows, stats))
 }
 
 /// Projected columns from which [`materialize_winners`] builds columns in parallel.
@@ -5115,5 +5508,373 @@ mod tests {
             assert_eq!(seq, par, "workers={workers}");
         }
         assert_eq!(seq.len(), winners.len());
+    }
+
+    #[test]
+    fn exec_stats_invariants_format_and_explain_parity() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        let n = GRANULE_ROWS * 3; // 3 granules per part across 2 parts = 6 granules total
+        let t = TestTable::new(
+            &["k", "s", "v"],
+            vec![
+                vec![
+                    Col::I64((0..n as i64).collect()),
+                    Col::Str((0..n).map(|i| format!("c{:04}", i % 4500)).collect()),
+                    Col::I32((0..n as i32).map(|i| i * 2).collect()),
+                ],
+                vec![
+                    Col::I64((n as i64..(n * 2) as i64).collect()),
+                    Col::Str((0..n).map(|i| format!("c{:04}", i % 4500)).collect()),
+                    Col::I32((0..n as i32).map(|i| i * 3).collect()),
+                ],
+            ],
+        );
+        let mut catalog = HashMap::new();
+        catalog.insert("t".to_string(), Arc::new(t.desc.clone()));
+
+        // Verify format_explain_lines invariants on constructed ExecStats.
+        let sample = ExecStats {
+            execution_path: ExecPath::Generic,
+            mode: "generic_scan",
+            parts_total: 4,
+            parts_pruned: 1,
+            granules_total: 12,
+            granules_scanned: 5,
+            granules_pruned: 7,
+            rows_scanned: 40_000,
+            peak_memory_bytes: 123_456,
+        };
+        assert_eq!(sample.parts_scanned(), 3);
+        let lines = sample.format_explain_lines();
+        assert_eq!(
+            lines,
+            vec![
+                "Execution Path: generic",
+                "Execution Mode: generic_scan",
+                "Parts Total: 4",
+                "Parts Scanned: 3",
+                "Parts Pruned: 1",
+                "Granules Total: 12",
+                "Granules Scanned: 5",
+                "Granules Pruned: 7",
+                "Rows Scanned: 40000",
+            ]
+        );
+
+        let check_parity = |sql: &str, expected_path: ExecPath| {
+            let plan = plan_explain_multi(sql, &catalog, SqlDialect::ClickHouse)
+                .unwrap_or_else(|e| panic!("plan_explain_multi `{sql}` failed: {e}"));
+            let (rows, exec) =
+                try_execute_native_multi_with_stats(sql, &catalog, 2, SqlDialect::ClickHouse, 256)
+                    .unwrap_or_else(|e| panic!("exec `{sql}` failed: {e}"))
+                    .expect("expected native execution");
+
+            assert_eq!(plan.execution_path, expected_path, "{sql}");
+            assert_eq!(exec.execution_path, expected_path, "{sql}");
+            assert_eq!(plan.mode, exec.mode, "{sql}");
+            assert_eq!(plan.parts_total, exec.parts_total, "{sql}");
+            assert_eq!(plan.parts_pruned, exec.parts_pruned, "{sql}");
+            assert_eq!(plan.granules_total, exec.granules_total, "{sql}");
+            assert_eq!(
+                plan.rows_scanned, 0,
+                "dry-run explain must not scan rows: {sql}"
+            );
+            assert_eq!(
+                exec.parts_scanned() + exec.parts_pruned,
+                exec.parts_total,
+                "{sql}"
+            );
+            assert_eq!(
+                exec.granules_scanned + exec.granules_pruned,
+                exec.granules_total,
+                "{sql}"
+            );
+            assert_eq!(
+                plan.granules_scanned + plan.granules_pruned,
+                plan.granules_total,
+                "{sql}"
+            );
+            // For exhaustive plans (no early stop), plan and exec granule counts match.
+            (rows, plan, exec)
+        };
+
+        // 1. MetadataOnly (A1 .mm): 0 granules scanned.
+        let (_, plan, exec) = check_parity(
+            "SELECT count(*), min(k), max(k) FROM t",
+            ExecPath::MetadataOnly,
+        );
+        assert_eq!(plan.granules_total, 6);
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+        assert_eq!(exec.granules_pruned, 6);
+
+        // 2. FastPath metadata-only distinct count (A3).
+        let (_, plan, exec) =
+            check_parity("SELECT count(DISTINCT s) FROM t", ExecPath::MetadataOnly);
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+
+        // 3. FastPath GroupBy dict header Top-K (0 granules scanned).
+        let (_, plan, exec) = check_parity(
+            "SELECT s, count(*) AS cnt FROM t GROUP BY s ORDER BY cnt DESC LIMIT 3",
+            ExecPath::FastPath,
+        );
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+
+        // 4. FastPath chunk scan with zone-map pruning (prunes part 0).
+        let filter_val = n as i64 + 100;
+        let sql_pruned = format!("SELECT sum(v) FROM t WHERE k >= {filter_val}");
+        let single_plan = plan_explain(&sql_pruned, &t.desc, SqlDialect::ClickHouse).unwrap();
+        let (_, plan, exec) = check_parity(&sql_pruned, ExecPath::FastPath);
+        assert_eq!(single_plan.parts_pruned, plan.parts_pruned);
+        assert_eq!(single_plan.granules_scanned, plan.granules_scanned);
+        assert_eq!(plan.parts_total, 2);
+        assert_eq!(plan.parts_pruned, 1);
+        assert_eq!(plan.granules_scanned, exec.granules_scanned);
+        assert!(exec.granules_pruned >= 3);
+        assert!(exec.granules_scanned > 0);
+        assert!(exec.rows_scanned > 0);
+
+        // 5. FastPath unordered LIMIT early-stop scans fewer than static plan granules.
+        let sql_early = "SELECT k, s FROM t LIMIT 5";
+        let plan = plan_explain_multi(sql_early, &catalog, SqlDialect::ClickHouse).unwrap();
+        let (rows, exec) = try_execute_native_multi_with_stats(
+            sql_early,
+            &catalog,
+            2,
+            SqlDialect::ClickHouse,
+            256,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(plan.execution_path, ExecPath::FastPath);
+        assert_eq!(exec.execution_path, ExecPath::FastPath);
+        assert_eq!(plan.parts_pruned, 0);
+        assert_eq!(plan.granules_scanned, 6);
+        assert!(exec.granules_scanned <= 2);
+        assert!(exec.granules_scanned < plan.granules_scanned);
+        assert!(exec.granules_pruned >= 4);
+        assert!(exec.parts_pruned >= plan.parts_pruned);
+        assert_eq!(exec.parts_scanned() + exec.parts_pruned, exec.parts_total);
+        assert_eq!(
+            exec.granules_scanned + exec.granules_pruned,
+            exec.granules_total
+        );
+
+        // 6. Generic execution + explain parity (window + filter).
+        let sql_gen = format!(
+            "SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS rn FROM t WHERE k >= {filter_val} LIMIT 5"
+        );
+        let (rows, plan, exec) = check_parity(&sql_gen, ExecPath::Generic);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(plan.parts_pruned, 1);
+        assert_eq!(plan.granules_scanned, exec.granules_scanned);
+        assert_eq!(plan.granules_pruned, exec.granules_pruned);
+
+        // 7. Contradictory cross-conjunct predicate prunes ALL granules.
+        let (rows, plan, exec) = check_parity(
+            "SELECT k, s FROM t WHERE k > 100 AND k < 50",
+            ExecPath::FastPath,
+        );
+        assert!(rows.is_empty());
+        assert_eq!(plan.parts_pruned, 2);
+        assert_eq!(exec.parts_pruned, 2);
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+    }
+
+    #[test]
+    fn m3_r2_explain_parity_like_dict_fast_count_and_group_by_limit_zero() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        // Multi-part, multi-granule LDK4 dictionary table (>4096 distinct strings) with token index.
+        let n = GRANULE_ROWS * 3;
+        let make_part = |offset: usize| {
+            let ids: Vec<i64> = (0..n).map(|i| (offset + i) as i64).collect();
+            let strs: Vec<String> = (0..n)
+                .map(|i| {
+                    let k = i % 4_500;
+                    if k % 50 == 0 {
+                        format!("prefix_{k:04}_12345_suffix")
+                    } else if k % 17 == 0 {
+                        format!("mid_{k:04}_suffix")
+                    } else if k % 19 == 0 {
+                        format!("prefix_{k:04}_tail")
+                    } else {
+                        format!("other_{k:04}_body")
+                    }
+                })
+                .collect();
+            vec![Col::I64(ids), Col::Str(strs)]
+        };
+
+        let t2 = TestTable::new(&["id", "s"], vec![make_part(0), make_part(n)]);
+        for p in &t2.desc.parts {
+            let d = p.dict(1).unwrap().unwrap();
+            assert!(d.is_sorted() && d.has_code_counts() && d.len() >= 4500);
+            assert!(p.token_index(1).unwrap().is_some());
+        }
+
+        for sql in [
+            "SELECT COUNT(*) AS c FROM t WHERE s LIKE 'prefix%'",
+            "SELECT COUNT(*) AS c FROM t WHERE s LIKE '%suffix'",
+            "SELECT COUNT(*) AS c FROM t WHERE s LIKE '%12345%'",
+            "SELECT COUNT(*) AS c FROM t WHERE s NOT LIKE 'prefix%'",
+        ] {
+            let plan = plan_explain(sql, &t2.desc, SqlDialect::Postgres).unwrap();
+            let (rows, exec) =
+                try_execute_native_with_stats(sql, &t2.desc, 2, SqlDialect::Postgres, 256)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(plan.execution_path, ExecPath::FastPath, "{sql}");
+            assert_eq!(exec.execution_path, ExecPath::FastPath, "{sql}");
+            assert_eq!(plan.mode, "dict_fast_count", "{sql}");
+            assert_eq!(exec.mode, "dict_fast_count", "{sql}");
+            assert_eq!(plan.parts_pruned, 2, "{sql}");
+            assert_eq!(exec.parts_pruned, 2, "{sql}");
+            assert_eq!(plan.granules_scanned, 0, "{sql}");
+            assert_eq!(exec.granules_scanned, 0, "{sql}");
+            assert_eq!(plan.granules_pruned, plan.granules_total, "{sql}");
+            assert_eq!(exec.granules_pruned, exec.granules_total, "{sql}");
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert!(rows[0]["c"].as_u64().unwrap() > 0, "{sql}");
+        }
+
+        // Single-part & multi-part GroupBy LIMIT 0 parity across ordered/unordered/offset variants.
+        let t1 = TestTable::new(&["id", "s"], vec![make_part(0)]);
+        for (tbl, expected_parts, expected_granules) in
+            [(&t1, 1usize, 3usize), (&t2, 2usize, 6usize)]
+        {
+            for sql in [
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC LIMIT 0",
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC LIMIT 0 OFFSET 2",
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY s ASC LIMIT 0",
+                "SELECT id, COUNT(*) AS c FROM t GROUP BY id LIMIT 0",
+            ] {
+                let plan = plan_explain(sql, &tbl.desc, SqlDialect::Postgres).unwrap();
+                let (rows, exec) =
+                    try_execute_native_with_stats(sql, &tbl.desc, 2, SqlDialect::Postgres, 256)
+                        .unwrap()
+                        .unwrap();
+                assert!(rows.is_empty(), "{sql}");
+                assert_eq!(plan.execution_path, ExecPath::FastPath, "{sql}");
+                assert_eq!(exec.execution_path, ExecPath::FastPath, "{sql}");
+                assert_eq!(plan.mode, "group_by", "{sql}");
+                assert_eq!(exec.mode, "group_by", "{sql}");
+                assert_eq!(plan.parts_total, expected_parts, "{sql}");
+                assert_eq!(exec.parts_total, expected_parts, "{sql}");
+                assert_eq!(plan.parts_pruned, expected_parts, "{sql}");
+                assert_eq!(exec.parts_pruned, expected_parts, "{sql}");
+                assert_eq!(plan.granules_total, expected_granules, "{sql}");
+                assert_eq!(exec.granules_total, expected_granules, "{sql}");
+                assert_eq!(plan.granules_scanned, 0, "{sql}");
+                assert_eq!(exec.granules_scanned, 0, "{sql}");
+                assert_eq!(plan.granules_pruned, expected_granules, "{sql}");
+                assert_eq!(exec.granules_pruned, expected_granules, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn m3_r2_topk_f64_nan_and_nulls_matches_generic() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        // 3 granules:
+        // - Granule 0 has high finite values (100.0, 99.0, ...), filling a Top-K heap immediately.
+        // - Granule 1 has negative/zero values (-0.0, 0.0, -Inf).
+        // - Granule 2 has NaN (which ranks BEFORE finite floats in PG DESC), +Inf, and NULLs.
+        let n = GRANULE_ROWS * 3;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let mut f_non_null = Vec::with_capacity(n);
+        let mut f_nullable = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = i / GRANULE_ROWS;
+            let row = i % GRANULE_ROWS;
+            let v = if g == 0 {
+                Some(100.0 - (row as f64) * 0.001)
+            } else if g == 1 {
+                match row {
+                    0 => Some(-0.0),
+                    1 => Some(0.0),
+                    2 => Some(f64::NEG_INFINITY),
+                    _ => Some(-10.0 - (row as f64) * 0.001),
+                }
+            } else {
+                match row {
+                    0 => None,
+                    1 => Some(f64::NAN),
+                    2 => Some(f64::INFINITY),
+                    _ => Some(1.0 + (row as f64) * 0.0001),
+                }
+            };
+            f_nullable.push(v);
+            f_non_null.push(v.unwrap_or(1.0));
+        }
+
+        let t_nn = TestTable::new(
+            &["id", "f"],
+            vec![vec![Col::I64(ids.clone()), Col::F64(f_non_null)]],
+        );
+        let t_null = TestTable::new(
+            &["id", "f"],
+            vec![vec![Col::I64(ids), Col::F64N(f_nullable)]],
+        );
+
+        let cases = [
+            (
+                "SELECT id, f FROM t ORDER BY f DESC LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f DESC LIMIT 2",
+            ),
+            (
+                "SELECT id, f FROM t ORDER BY f DESC NULLS LAST LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f DESC NULLS LAST LIMIT 2",
+            ),
+            (
+                "SELECT id, f FROM t ORDER BY f ASC LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f ASC LIMIT 2",
+            ),
+            (
+                "SELECT id, f FROM t ORDER BY f ASC NULLS FIRST LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f ASC NULLS FIRST LIMIT 2",
+            ),
+        ];
+
+        for (tbl, label) in [(&t_nn, "non_null"), (&t_null, "nullable")] {
+            for (fast_sql, gen_sql) in &cases {
+                let (fast_rows, fast_stats) = try_execute_native_with_stats(
+                    fast_sql,
+                    &tbl.desc,
+                    2,
+                    SqlDialect::Postgres,
+                    256,
+                )
+                .unwrap()
+                .unwrap();
+                let (gen_rows, gen_stats) =
+                    try_execute_native_with_stats(gen_sql, &tbl.desc, 2, SqlDialect::Postgres, 256)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    fast_stats.execution_path,
+                    ExecPath::FastPath,
+                    "{label}: {fast_sql}"
+                );
+                assert_eq!(
+                    gen_stats.execution_path,
+                    ExecPath::Generic,
+                    "{label}: {gen_sql}"
+                );
+                assert_eq!(
+                    fast_rows, gen_rows,
+                    "{label}: fast_path vs generic mismatch for {fast_sql}"
+                );
+            }
+        }
     }
 }

@@ -544,3 +544,99 @@ DO $$ BEGIN
     END;
 END $$;
 RESET lamina.sql_dialect;
+
+-- =============================================================================
+-- M3 (R4): Observability (lamina.explain, profile_query ExecStats) & Memory Safety
+-- =============================================================================
+CREATE TABLE src_m3_big AS
+SELECT
+    i AS id,
+    (i % 7)::integer AS grp,
+    repeat('m3_payload_' || i::text || '_', 8) AS payload
+FROM generate_series(1, 20000) AS i;
+SELECT lamina.convert_table_sorted('src_m3_big', 'm3_big', ARRAY['id']);
+
+DO $$
+DECLARE
+    exp_lines text[];
+    prof jsonb;
+    guc_val text;
+    mem_err text;
+BEGIN
+    SELECT array_agg(line) INTO exp_lines FROM lamina.explain('SELECT count(*) FROM m3_big') AS line;
+    ASSERT exp_lines[1] = 'Execution Path: metadata_only', format('unexpected explain path: %s', exp_lines[1]);
+    ASSERT 'Granules Scanned: 0' = ANY(exp_lines), format('expected Granules Scanned: 0 in %s', exp_lines::text);
+    ASSERT 'Rows Scanned: 0' = ANY(exp_lines), format('expected Rows Scanned: 0 in %s', exp_lines::text);
+
+    SELECT array_agg(line) INTO exp_lines FROM lamina.explain('SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m3_big WHERE id > 17000 LIMIT 5') AS line;
+    ASSERT exp_lines[1] = 'Execution Path: generic', format('unexpected generic explain path: %s', exp_lines[1]);
+
+    prof := lamina.profile_query('SELECT id, payload || '''' AS p FROM m3_big ORDER BY id DESC LIMIT 5');
+    ASSERT prof ? 'execution_path'
+       AND prof ? 'exec_mode'
+       AND prof ? 'parts_total'
+       AND prof ? 'parts_pruned'
+       AND prof ? 'parts_scanned'
+       AND prof ? 'granules_total'
+       AND prof ? 'granules_scanned'
+       AND prof ? 'granules_pruned'
+       AND prof ? 'rows_scanned'
+       AND prof ? 'peak_memory_bytes',
+        format('profile_query missing M3 telemetry keys: %s', prof::text);
+    ASSERT (prof->>'granules_scanned')::int + (prof->>'granules_pruned')::int = (prof->>'granules_total')::int,
+        format('granule invariant failed: %s', prof::text);
+    ASSERT (prof->>'parts_scanned')::int + (prof->>'parts_pruned')::int = (prof->>'parts_total')::int,
+        format('part invariant failed: %s', prof::text);
+    ASSERT (prof->>'peak_memory_bytes')::bigint > 0,
+        format('expected peak_memory_bytes > 0: %s', prof::text);
+
+    -- EXPLAIN / EXPLAIN ANALYZE via lamina.query
+    ASSERT (SELECT count(*) FROM lamina.query('EXPLAIN SELECT count(*) FROM m3_big')) >= 8,
+        'lamina.query EXPLAIN returned too few lines';
+    ASSERT (SELECT count(*) FROM lamina.query('EXPLAIN ANALYZE SELECT count(*) FROM m3_big')) >= 8,
+        'lamina.query EXPLAIN ANALYZE returned too few lines';
+    ASSERT (SELECT (q->>'c')::bigint = 20000 FROM lamina.query('SELECT count(*) AS c FROM m3_big') q),
+        'unexpected m3_big count';
+
+    -- Streaming Top-K & early LIMIT on >10k table
+    ASSERT (SELECT count(*) FROM lamina.query('SELECT id, payload || '''' AS p FROM m3_big ORDER BY id DESC LIMIT 10 OFFSET 5') q) = 10,
+        'streaming Top-K mismatch';
+    ASSERT (SELECT count(*) FROM lamina.query('SELECT id, payload || '''' AS p FROM m3_big LIMIT 5') q) = 5,
+        'early-stop LIMIT mismatch';
+
+    -- GUC default & budget enforcement + clean recovery
+    guc_val := current_setting('lamina.generic_max_memory_mb');
+    ASSERT guc_val = '256', format('expected default 256, got %s', guc_val);
+
+    EXECUTE 'SET lamina.generic_max_memory_mb = 1';
+    BEGIN
+        PERFORM lamina.query('SELECT id, payload || ''_x'' AS p FROM m3_big GROUP BY id, payload');
+        RAISE EXCEPTION 'expected memory budget error under 1 MB limit';
+    EXCEPTION WHEN others THEN
+        mem_err := SQLERRM;
+        ASSERT position('lamina.generic_max_memory_mb' in mem_err) > 0,
+            format('unexpected memory budget error: %s', mem_err);
+    END;
+    EXECUTE 'RESET lamina.generic_max_memory_mb';
+    ASSERT current_setting('lamina.generic_max_memory_mb') = '256', 'RESET generic_max_memory_mb failed';
+    ASSERT (SELECT (q->>'c')::bigint = 20000 FROM lamina.query('SELECT count(*) AS c FROM m3_big') q),
+        'post-budget-error recovery query failed';
+END $$;
+
+-- Non-superuser must be denied lamina.explain
+CREATE ROLE lamina_m3_nonsuper;
+DO $$
+BEGIN
+    SET LOCAL ROLE lamina_m3_nonsuper;
+    BEGIN
+        PERFORM * FROM lamina.explain('SELECT count(*) FROM m3_big');
+        RAISE EXCEPTION 'expected non-superuser lamina.explain to fail';
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    RESET ROLE;
+END $$;
+DROP ROLE lamina_m3_nonsuper;
+
+DELETE FROM lamina.tables WHERE name = 'm3_big';
+DROP TABLE src_m3_big;

@@ -25,8 +25,8 @@ use crate::{
         index::KeyValue,
         reader::PartReader,
         writer::{
-            finalize_part_dir, write_i16_column, write_i32_column, write_i64_column,
-            write_ts_micro_column, write_utf8_column, WrittenColumn,
+            finalize_part_dir, write_f64_column, write_i16_column, write_i32_column,
+            write_i64_column, write_ts_micro_column, write_utf8_column, WrittenColumn,
         },
         ColEncoding, ColType, ColumnMeta, CompressionCodec, PartMetaExt,
     },
@@ -41,10 +41,13 @@ pub(super) enum Col {
     I16(Vec<i16>),
     I32(Vec<i32>),
     I64(Vec<i64>),
+    F64(Vec<f64>),
     /// Nullable `I32`.
     I32N(Vec<Option<i32>>),
     /// Nullable `I64`.
     I64N(Vec<Option<i64>>),
+    /// Nullable `F64`.
+    F64N(Vec<Option<f64>>),
     /// Microsecond timestamps.
     Ts(Vec<i64>),
     Str(Vec<String>),
@@ -58,8 +61,10 @@ impl Col {
             Col::I16(v) => v.len(),
             Col::I32(v) => v.len(),
             Col::I64(v) | Col::Ts(v) => v.len(),
+            Col::F64(v) => v.len(),
             Col::I32N(v) => v.len(),
             Col::I64N(v) => v.len(),
+            Col::F64N(v) => v.len(),
             Col::Str(v) => v.len(),
             Col::StrN(v) => v.len(),
         }
@@ -110,6 +115,10 @@ impl TestTable {
                         write_i64_column(&pdir, c, v, None, z).unwrap(),
                         ColType::I64,
                     ),
+                    Col::F64(v) => (
+                        write_f64_column(&pdir, c, v, None, z).unwrap(),
+                        ColType::F64,
+                    ),
                     Col::I32N(v) => {
                         let (vals, valid) = split_nulls(v);
                         (
@@ -122,6 +131,13 @@ impl TestTable {
                         (
                             write_i64_column(&pdir, c, &vals, Some(&valid), z).unwrap(),
                             ColType::I64,
+                        )
+                    }
+                    Col::F64N(v) => {
+                        let (vals, valid) = split_nulls(v);
+                        (
+                            write_f64_column(&pdir, c, &vals, Some(&valid), z).unwrap(),
+                            ColType::F64,
                         )
                     }
                     Col::Ts(v) => (
