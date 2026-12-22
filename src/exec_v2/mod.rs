@@ -59,7 +59,7 @@ use crate::{
         },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColType, ColTypeExt, PartMetaExt,
+        ColType, ColTypeExt,
     },
     provider_v2::V2TableDesc,
 };
@@ -2827,7 +2827,7 @@ mod tests {
             finalize_part_dir, write_f64_column, write_i16_column, write_i32_column,
             write_i64_column, write_utf8_column,
         },
-        ColumnMeta, CompressionCodec, GRANULE_ROWS,
+        ColumnMeta, CompressionCodec, PartMetaExt, GRANULE_ROWS,
     };
 
     #[test]

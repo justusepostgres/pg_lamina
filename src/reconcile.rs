@@ -21,7 +21,7 @@ use crate::{
     format_v2::{
         index::{pg_f64_cmp, trim_bpchar_bytes},
         reader::PartReader,
-        ColType, ColTypeExt, PartMetaExt,
+        ColType, ColTypeExt,
     },
     ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     native_store,
@@ -539,13 +539,13 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
     })
 }
 
-struct SecCtxGuard {
+pub(crate) struct SecCtxGuard {
     saved_uid: pg_sys::Oid,
     saved_sec_ctx: std::ffi::c_int,
 }
 
 impl SecCtxGuard {
-    unsafe fn enter_superuser() -> Self {
+    pub(crate) unsafe fn enter_superuser() -> Self {
         let mut saved_uid = pg_sys::InvalidOid;
         let mut saved_sec_ctx: std::ffi::c_int = 0;
         pg_sys::GetUserIdAndSecContext(&mut saved_uid, &mut saved_sec_ctx);

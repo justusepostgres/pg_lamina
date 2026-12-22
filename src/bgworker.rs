@@ -31,7 +31,7 @@ use serde_json::Value;
 use crate::{
     dialect::SqlDialect,
     exec_v2,
-    format_v2::{block_cache, raw::FileStamp, reader::PartReader, PartMetaExt},
+    format_v2::{block_cache, raw::FileStamp, reader::PartReader},
     native_store,
     provider_v2::V2TableDesc,
 };

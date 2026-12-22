@@ -22,6 +22,17 @@ DO $$ BEGIN
         WHERE attrelid = 'lamina.parts'::regclass AND attname = 'is_appended'
           AND atttypid = 'boolean'::regtype AND attnotnull AND NOT attisdropped
     );
+    ASSERT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_foreign_data_wrapper WHERE fdwname = 'lamina_fdw'
+    ), 'upgraded 0.4.1 missing lamina_fdw';
+    ASSERT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_foreign_server WHERE srvname = 'lamina_server'
+    ), 'upgraded 0.4.1 missing lamina_server';
+    ASSERT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'lamina' AND p.proname = 'create_foreign_table'
+    ), 'upgraded 0.4.1 missing lamina.create_foreign_table';
 END $$;
 
 -- Fresh 0.4.1 install and upgraded 0.4.1 must expose the same lamina.parts shape.

@@ -52,7 +52,7 @@ use crate::{
         },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColEncoding, ColType, ColTypeExt, PartMetaExt,
+        ColEncoding, ColType, ColTypeExt,
     },
     provider_v2::V2TableDesc,
 };

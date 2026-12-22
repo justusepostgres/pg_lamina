@@ -1577,6 +1577,7 @@ pub(crate) fn ingest_parquet_v2(
     native_store::prepare_table_dir(table_id)?;
 
     if total_rows == 0 {
+        crate::fdw::auto_create_foreign_table_if_unoccupied(destination, &target_cols)?;
         return Ok(0);
     }
 
@@ -1798,6 +1799,8 @@ pub(crate) fn ingest_parquet_v2(
         }
         Ok(())
     })?;
+
+    crate::fdw::auto_create_foreign_table_if_unoccupied(destination, &target_cols)?;
 
     Ok(total_rows as i64)
 }

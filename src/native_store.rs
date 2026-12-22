@@ -15,6 +15,7 @@ use std::{
 use pgrx::pg_sys;
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_PIN_ID: AtomicU64 = AtomicU64::new(1);
 const LAMINA_QUERY_LOCK_TAG: u16 = 0x4C4D; // "LM"
 
 fn next_seq() -> u64 {
@@ -37,14 +38,42 @@ unsafe fn table_lock_tag(db_oid: u32, table_id: i64) -> pg_sys::LOCKTAG {
 /// so concurrent `compact_table` / `reconcile_table` / `DELETE FROM lamina.tables` commits
 /// defer unlinking part files until all active readers finish.
 pub(crate) struct QueryTablePin {
+    pin_id: u64,
     db_oid: u32,
     table_id: i64,
     active: bool,
 }
 
+fn register_active_query_pin(pin_id: u64, subid: u32, db_oid: u32, table_id: i64) {
+    ACTIVE_QUERY_PINS.with(|cell| cell.borrow_mut().push((pin_id, subid, db_oid, table_id)));
+}
+
+fn take_active_query_pin(pin_id: u64) -> bool {
+    ACTIVE_QUERY_PINS.with(|cell| {
+        let mut pins = cell.borrow_mut();
+        if let Some(pos) = pins.iter().rposition(|&(pid, _, _, _)| pid == pin_id) {
+            pins.remove(pos);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+fn active_query_pin_count(db_oid: u32, table_id: i64) -> usize {
+    ACTIVE_QUERY_PINS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .filter(|&&(_, _, d, t)| d == db_oid && t == table_id)
+            .count()
+    })
+}
+
 impl QueryTablePin {
     pub(crate) fn acquire(table_id: i64) -> Result<Self, String> {
         ensure_xact_callback();
+        let pin_id = NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed);
         let db_oid = current_db_oid();
         let subid = current_subid();
         if !unsafe { pg_sys::MyProc.is_null() } {
@@ -61,13 +90,26 @@ impl QueryTablePin {
                     "failed to acquire shared query pin for table_id {table_id}"
                 ));
             }
-            ACTIVE_QUERY_PINS.with(|cell| cell.borrow_mut().push((subid, db_oid, table_id)));
+            register_active_query_pin(pin_id, subid, db_oid, table_id);
         }
         Ok(Self {
+            pin_id,
             db_oid,
             table_id,
             active: true,
         })
+    }
+
+    #[cfg(test)]
+    fn acquire_test(subid: u32, db_oid: u32, table_id: i64) -> Self {
+        let pin_id = NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed);
+        register_active_query_pin(pin_id, subid, db_oid, table_id);
+        Self {
+            pin_id,
+            db_oid,
+            table_id,
+            active: true,
+        }
     }
 }
 
@@ -77,38 +119,32 @@ impl Drop for QueryTablePin {
             return;
         }
         self.active = false;
-        if !unsafe { pg_sys::MyProc.is_null() } {
-            ACTIVE_QUERY_PINS.with(|cell| {
-                let mut pins = cell.borrow_mut();
-                if let Some(pos) = pins
-                    .iter()
-                    .rposition(|&(_, d, t)| d == self.db_oid && t == self.table_id)
-                {
-                    pins.remove(pos);
+        let removed = take_active_query_pin(self.pin_id);
+        if removed {
+            #[cfg(not(test))]
+            if !unsafe { pg_sys::MyProc.is_null() } {
+                unsafe {
+                    let tag = table_lock_tag(self.db_oid, self.table_id);
+                    pg_sys::LockRelease(&tag, pg_sys::ShareLock as pg_sys::LOCKMODE, true);
                 }
-            });
-            unsafe {
-                let tag = table_lock_tag(self.db_oid, self.table_id);
-                pg_sys::LockRelease(&tag, pg_sys::ShareLock as pg_sys::LOCKMODE, true);
             }
+            #[cfg(test)]
+            TEST_PIN_RELEASES.with(|cell| cell.borrow_mut().push((self.db_oid, self.table_id)));
         }
     }
 }
 
-fn release_leaked_query_pins(only_subid: Option<u32>) {
-    if unsafe { pg_sys::MyProc.is_null() } {
-        return;
-    }
-    let drained: Vec<(u32, i64)> = ACTIVE_QUERY_PINS.with(|cell| {
+fn drain_leaked_query_pins(only_subid: Option<u32>) -> Vec<(u32, i64)> {
+    ACTIVE_QUERY_PINS.with(|cell| {
         let mut pins = cell.borrow_mut();
         match only_subid {
-            None => pins.drain(..).map(|(_, d, t)| (d, t)).collect(),
+            None => pins.drain(..).map(|(_, _, d, t)| (d, t)).collect(),
             Some(target_sub) => {
                 let mut out = Vec::new();
                 let mut i = 0;
                 while i < pins.len() {
-                    if pins[i].0 == target_sub {
-                        let (_, d, t) = pins.remove(i);
+                    if pins[i].1 == target_sub {
+                        let (_, _, d, t) = pins.remove(i);
                         out.push((d, t));
                     } else {
                         i += 1;
@@ -117,7 +153,14 @@ fn release_leaked_query_pins(only_subid: Option<u32>) {
                 out
             }
         }
-    });
+    })
+}
+
+fn release_leaked_query_pins(only_subid: Option<u32>) {
+    if unsafe { pg_sys::MyProc.is_null() } {
+        return;
+    }
+    let drained = drain_leaked_query_pins(only_subid);
     for (db_oid, table_id) in drained {
         unsafe {
             let tag = table_lock_tag(db_oid, table_id);
@@ -129,8 +172,8 @@ fn release_leaked_query_pins(only_subid: Option<u32>) {
 fn promote_leaked_query_pins(my_subid: u32, parent_subid: u32) {
     ACTIVE_QUERY_PINS.with(|cell| {
         for entry in cell.borrow_mut().iter_mut() {
-            if entry.0 == my_subid {
-                entry.0 = parent_subid;
+            if entry.1 == my_subid {
+                entry.1 = parent_subid;
             }
         }
     });
@@ -143,7 +186,7 @@ fn try_acquire_table_exclusive(db_oid: u32, table_id: i64) -> bool {
     if ACTIVE_QUERY_PINS.with(|cell| {
         cell.borrow()
             .iter()
-            .any(|&(_, d, t)| d == db_oid && t == table_id)
+            .any(|&(_, _, d, t)| d == db_oid && t == table_id)
     }) {
         return false;
     }
@@ -744,7 +787,9 @@ struct CommitActions {
 
 thread_local! {
     static TX_CLEANUP: RefCell<TxCleanupState> = RefCell::new(TxCleanupState::default());
-    static ACTIVE_QUERY_PINS: RefCell<Vec<(u32, u32, i64)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_QUERY_PINS: RefCell<Vec<(u64, u32, u32, i64)>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static TEST_PIN_RELEASES: RefCell<Vec<(u32, i64)>> = const { RefCell::new(Vec::new()) };
 }
 
 static CALLBACK_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -2531,5 +2576,68 @@ mod tests {
         sweep_stale_inflight_markers_in(&dirty_dir);
         assert!(!inflight_marker_path_in(&dirty_dir, live_oid).exists());
         assert!(dirty_dir.join(live_oid.to_string()).exists());
+    }
+
+    #[test]
+    fn query_table_pin_drop_uses_unique_pin_id_across_subtransactions() {
+        let db_oid = 16384u32;
+        let table_id = 10i64;
+        // Clear any leftover thread-local state on this test thread.
+        let _ = drain_leaked_query_pins(None);
+        TEST_PIN_RELEASES.with(|cell| cell.borrow_mut().clear());
+
+        // Case 1: Subxact abort drains inner pin (subid=2); subsequent drop(pin2) must NOT
+        // steal outer pin (subid=1) for the same (db_oid, table_id).
+        let pin1 = QueryTablePin::acquire_test(1, db_oid, table_id);
+        let pin2 = QueryTablePin::acquire_test(2, db_oid, table_id);
+        assert_eq!(active_query_pin_count(db_oid, table_id), 2);
+
+        let drained = drain_leaked_query_pins(Some(2));
+        assert_eq!(drained, vec![(db_oid, table_id)]);
+        assert_eq!(active_query_pin_count(db_oid, table_id), 1);
+
+        drop(pin2);
+        assert_eq!(
+            active_query_pin_count(db_oid, table_id),
+            1,
+            "dropping aborted inner pin must not release outer pin"
+        );
+        assert!(
+            TEST_PIN_RELEASES.with(|cell| cell.borrow().is_empty()),
+            "dropping already-drained inner pin must not trigger LockRelease"
+        );
+
+        drop(pin1);
+        assert_eq!(active_query_pin_count(db_oid, table_id), 0);
+        assert_eq!(
+            TEST_PIN_RELEASES.with(|cell| cell.borrow().clone()),
+            vec![(db_oid, table_id)]
+        );
+
+        // Case 2: Subxact commit promotes inner pin (subid=2 -> 1), and out-of-order drops
+        // each remove only their own pin_id.
+        TEST_PIN_RELEASES.with(|cell| cell.borrow_mut().clear());
+        let outer = QueryTablePin::acquire_test(1, db_oid, table_id);
+        let inner = QueryTablePin::acquire_test(2, db_oid, table_id);
+        promote_leaked_query_pins(2, 1);
+        assert_eq!(active_query_pin_count(db_oid, table_id), 2);
+
+        drop(outer);
+        assert_eq!(
+            active_query_pin_count(db_oid, table_id),
+            1,
+            "dropping outer pin must keep inner pin active"
+        );
+        assert_eq!(
+            TEST_PIN_RELEASES.with(|cell| cell.borrow().clone()),
+            vec![(db_oid, table_id)]
+        );
+
+        drop(inner);
+        assert_eq!(active_query_pin_count(db_oid, table_id), 0);
+        assert_eq!(
+            TEST_PIN_RELEASES.with(|cell| cell.borrow().clone()),
+            vec![(db_oid, table_id), (db_oid, table_id)]
+        );
     }
 }

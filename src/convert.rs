@@ -325,6 +325,7 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
     })?;
 
     reconcile::attach_source_triggers(&inspected.qualified_name, table_id)?;
+    crate::fdw::auto_create_foreign_table_if_unoccupied(destination, &inspected.columns)?;
     Ok(total_rows)
 }
 

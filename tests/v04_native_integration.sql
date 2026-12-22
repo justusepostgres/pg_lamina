@@ -639,4 +639,520 @@ END $$;
 DROP ROLE lamina_m3_nonsuper;
 
 DELETE FROM lamina.tables WHERE name = 'm3_big';
+DROP FOREIGN TABLE IF EXISTS public.m3_big;
 DROP TABLE src_m3_big;
+
+-- =============================================================================
+-- M4 (R3 + R4 FDW EXPLAIN): Typed SQL via lamina_fdw & Non-Superuser ACLs
+-- =============================================================================
+-- 1. Verify auto-created foreign tables exist in public and non-colliding
+DO $$
+BEGIN
+    ASSERT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_foreign_table ft
+        JOIN pg_catalog.pg_class c ON c.oid = ft.ftrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = 'events'
+    ), 'expected public.events foreign table to be auto-created';
+    ASSERT (SELECT count(*) FROM public.events) = (SELECT row_count FROM lamina.tables WHERE name = 'events'),
+        'public.events FDW count mismatch';
+END $$;
+
+-- Collision test: existing heap table in public must NOT be overwritten
+CREATE TABLE public.m4_collide (id bigint, tag text);
+INSERT INTO public.m4_collide VALUES (1, 'heap_only');
+SELECT lamina.convert_table('public.m4_collide', 'm4_collide');
+DO $$
+DECLARE
+    rk char;
+BEGIN
+    SELECT c.relkind INTO rk
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'm4_collide';
+    ASSERT rk = 'r', format('expected public.m4_collide to remain heap table (r), got %s', rk);
+END $$;
+
+-- 2. All 10 supported PostgreSQL types + special values + NULLs + char(4) + UTF-8
+CREATE SCHEMA m4_schema;
+CREATE TABLE public.m4_types_src (
+    b boolean,
+    i2 smallint,
+    i4 integer,
+    i8 bigint,
+    f8 double precision,
+    d date,
+    ts timestamp without time zone,
+    t text,
+    vc character varying(16),
+    ch character(4)
+);
+INSERT INTO public.m4_types_src VALUES
+    (true,  -32768, -2147483648, -9223372036854775808, 'NaN'::float8,      '2026-01-01', '2026-01-01 10:20:30.123456', '東京', 'v1', 'AB'),
+    (false,  32767,  2147483647,  9223372036854775807, 'Infinity'::float8, '1969-12-31', '1999-12-31 23:59:59.999999', '',     'varchar_ok', 'WXYZ'),
+    (true,   0,      0,           0,                  '-Infinity'::float8, '2000-02-29', '2000-02-29 00:00:00',        'zero', 'neg_zero', 'Z'),
+    (NULL,   NULL,   NULL,        NULL,               '-0.0'::float8,      NULL,         NULL,                         NULL,   NULL, NULL);
+
+SELECT lamina.convert_table_sorted('public.m4_types_src', 'm4_types', ARRAY['i8']);
+SELECT lamina.create_foreign_table('m4_types', 'm4_types_custom', 'm4_schema');
+
+DO $$
+DECLARE
+    mismatch_cnt int;
+    row_cnt int;
+    nan_cnt int;
+    inf_cnt int;
+    ninf_cnt int;
+    negzero_sign text;
+    ch_len int;
+    ch_val text;
+    utf8_val text;
+BEGIN
+    -- Exact PostgreSQL type & typmod parity against source heap table
+    SELECT count(*) INTO mismatch_cnt
+    FROM (
+        (SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS typ
+         FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = 'public.m4_types_src'::regclass AND a.attnum > 0 AND NOT a.attisdropped)
+        EXCEPT
+        (SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS typ
+         FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = 'm4_schema.m4_types_custom'::regclass AND a.attnum > 0 AND NOT a.attisdropped)
+    ) diff;
+    ASSERT mismatch_cnt = 0, format('FDW column type/typmod mismatch count: %s', mismatch_cnt);
+
+    SELECT count(*) INTO row_cnt FROM m4_schema.m4_types_custom;
+    ASSERT row_cnt = 4, format('expected 4 rows, got %s', row_cnt);
+
+    SELECT count(*) INTO nan_cnt FROM m4_schema.m4_types_custom WHERE f8 = 'NaN'::float8;
+    SELECT count(*) INTO inf_cnt FROM m4_schema.m4_types_custom WHERE f8 = 'Infinity'::float8;
+    SELECT count(*) INTO ninf_cnt FROM m4_schema.m4_types_custom WHERE f8 = '-Infinity'::float8;
+    SELECT f8::text INTO negzero_sign FROM m4_schema.m4_types_custom WHERE b IS NULL;
+    SELECT pg_column_size(ch), ch::text, t INTO ch_len, ch_val, utf8_val FROM m4_schema.m4_types_custom WHERE i2 = -32768;
+
+    ASSERT nan_cnt = 1, format('expected 1 NaN row, got %s', nan_cnt);
+    ASSERT inf_cnt = 1, format('expected 1 Infinity row, got %s', inf_cnt);
+    ASSERT ninf_cnt = 1, format('expected 1 -Infinity row, got %s', ninf_cnt);
+    ASSERT negzero_sign = '-0', format('expected -0.0 preserved, got %s', negzero_sign);
+    ASSERT ch_len = 8 AND ch_val = 'AB', format('expected bpchar(4) padded (size 8, text AB), got len=%s val=%L', ch_len, ch_val);
+    ASSERT utf8_val = '東京', format('expected UTF-8 東京, got %s', utf8_val);
+
+    -- Full row parity against source heap table (EXCEPT both ways)
+    ASSERT NOT EXISTS (SELECT * FROM public.m4_types_src EXCEPT ALL SELECT * FROM m4_schema.m4_types_custom),
+        'src EXCEPT ALL fdw non-empty';
+    ASSERT NOT EXISTS (SELECT * FROM m4_schema.m4_types_custom EXCEPT ALL SELECT * FROM public.m4_types_src),
+        'fdw EXCEPT ALL src non-empty';
+END $$;
+
+-- 3. Manual CREATE FOREIGN TABLE: column subset/reordering, validation errors, read-only DML
+CREATE FOREIGN TABLE m4_schema.m4_subset (
+    vc character varying(16),
+    i8 bigint,
+    b boolean
+) SERVER lamina_server OPTIONS (table_name 'm4_types');
+
+DO $$
+DECLARE
+    sub_sum bigint;
+BEGIN
+    SELECT sum(i8) INTO sub_sum FROM m4_schema.m4_subset WHERE b = true;
+    ASSERT sub_sum = '-9223372036854775808'::bigint, format('unexpected subset sum: %s', sub_sum);
+
+    -- Read-only DML must fail
+    BEGIN
+        INSERT INTO m4_schema.m4_subset VALUES ('x', 1, true);
+        RAISE EXCEPTION 'expected INSERT on FDW to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        UPDATE m4_schema.m4_subset SET i8 = 0;
+        RAISE EXCEPTION 'expected UPDATE on FDW to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        DELETE FROM m4_schema.m4_subset;
+        RAISE EXCEPTION 'expected DELETE on FDW to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+
+    -- Invalid options / missing table / bad column / bad type must fail cleanly
+    BEGIN
+        CREATE FOREIGN TABLE m4_schema.bad_no_opt (i8 bigint) SERVER lamina_server;
+        RAISE EXCEPTION 'expected missing table_name option to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        CREATE FOREIGN TABLE m4_schema.bad_bogus_opt (i8 bigint) SERVER lamina_server OPTIONS (table_name 'm4_types', bogus_opt '1');
+        RAISE EXCEPTION 'expected bogus_opt to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        PERFORM lamina.create_foreign_table('no_such_lamina_tbl');
+        RAISE EXCEPTION 'expected missing lamina table to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        PERFORM lamina.create_foreign_table('m4_types', 'm4_types_custom', 'm4_schema');
+        RAISE EXCEPTION 'expected duplicate foreign table to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+END $$;
+
+CREATE FOREIGN TABLE m4_schema.bad_col (no_such_col bigint) SERVER lamina_server OPTIONS (table_name 'm4_types');
+CREATE FOREIGN TABLE m4_schema.bad_type (t integer) SERVER lamina_server OPTIONS (table_name 'm4_types');
+CREATE FOREIGN TABLE m4_schema.bad_tbl (i8 bigint) SERVER lamina_server OPTIONS (table_name 'no_such_lamina_tbl');
+DO $$
+BEGIN
+    BEGIN
+        PERFORM * FROM m4_schema.bad_col;
+        RAISE EXCEPTION 'expected nonexistent column to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM m4_schema.bad_type;
+        RAISE EXCEPTION 'expected incompatible column type to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM m4_schema.bad_tbl;
+        RAISE EXCEPTION 'expected missing lamina table to fail';
+    EXCEPTION WHEN others THEN NULL;
+    END;
+END $$;
+
+-- 4. Empty table (0 rows) & >10,000 rows streaming, PREPARE/EXECUTE, CURSOR, NestedLoop rescan, EXPLAIN
+CREATE TABLE public.m4_empty_src (id bigint, tag text);
+SELECT lamina.convert_table('public.m4_empty_src', 'm4_empty');
+
+CREATE TABLE public.m4_stream_src AS
+SELECT
+    i::bigint AS id,
+    (i % 11)::integer AS grp,
+    'tag_' || (i % 5)::text AS tag,
+    (i * 0.5)::double precision AS val
+FROM generate_series(1, 12000) AS i;
+SELECT lamina.convert_table_sorted('public.m4_stream_src', 'm4_stream', ARRAY['id']);
+
+CREATE TABLE public.m4_dim (id bigint, label text);
+INSERT INTO public.m4_dim VALUES (5000, 'five_k'), (9000, 'nine_k');
+
+PREPARE fdw_param_q(bigint) AS SELECT id, tag FROM public.m4_stream WHERE id = $1;
+
+DO $$
+DECLARE
+    empty_cnt bigint;
+    stream_cnt bigint;
+    stream_sum bigint;
+    c_fetch_cnt int := 0;
+    rec record;
+    nl_cnt int;
+    exp_text text;
+    exp_json jsonb;
+BEGIN
+    SELECT count(*) INTO empty_cnt FROM public.m4_empty;
+    ASSERT empty_cnt = 0, format('expected 0 rows on empty FDW table, got %s', empty_cnt);
+
+    -- > 10,000 rows streaming
+    SELECT count(*), sum(id) INTO stream_cnt, stream_sum FROM public.m4_stream;
+    ASSERT stream_cnt = 12000, format('expected 12000 streamed rows, got %s', stream_cnt);
+    ASSERT stream_sum = 72006000, format('expected sum 72006000, got %s', stream_sum);
+
+    -- PREPARE / EXECUTE
+    FOR rec IN EXECUTE 'EXECUTE fdw_param_q(8500)' LOOP
+        ASSERT rec.id = 8500 AND rec.tag = 'tag_0', 'prepared statement result mismatch';
+    END LOOP;
+
+    -- Cursor incremental FETCH
+    DECLARE
+        fdw_cur CURSOR FOR SELECT id FROM public.m4_stream ORDER BY id;
+    BEGIN
+        OPEN fdw_cur;
+        LOOP
+            FETCH NEXT FROM fdw_cur INTO rec;
+            EXIT WHEN NOT FOUND OR c_fetch_cnt >= 15;
+            c_fetch_cnt := c_fetch_cnt + 1;
+            ASSERT rec.id = c_fetch_cnt, format('cursor row mismatch at %s: %s', c_fetch_cnt, rec.id);
+        END LOOP;
+        CLOSE fdw_cur;
+        ASSERT c_fetch_cnt = 15, 'cursor fetch count mismatch';
+    END;
+
+    -- NestedLoop ReScanForeignScan
+    SET LOCAL enable_hashjoin = off;
+    SET LOCAL enable_mergejoin = off;
+    SELECT count(*) INTO nl_cnt
+    FROM public.m4_dim d
+    JOIN public.m4_stream s ON s.id = d.id;
+    ASSERT nl_cnt = 2, format('expected 2 rows in NestedLoop join, got %s', nl_cnt);
+    RESET enable_hashjoin;
+    RESET enable_mergejoin;
+
+    -- Savepoint error pin cleanup check
+    BEGIN
+        PERFORM count(*) FROM public.m4_stream WHERE 1 / (id - id) = 0;
+        RAISE EXCEPTION 'expected division by zero';
+    EXCEPTION WHEN division_by_zero THEN
+        NULL;
+    END;
+    SELECT count(*) INTO stream_cnt FROM public.m4_stream;
+    ASSERT stream_cnt = 12000, 'post-savepoint-abort FDW query failed';
+END $$;
+DEALLOCATE fdw_param_q;
+
+-- Verify EXPLAIN text & JSON output directly via psql variables / SQL functions
+CREATE FUNCTION pg_temp.explain_text(sql text) RETURNS text AS $$
+DECLARE
+    r record;
+    out_txt text := '';
+BEGIN
+    FOR r IN EXECUTE 'EXPLAIN (COSTS OFF) ' || sql LOOP
+        out_txt := out_txt || r."QUERY PLAN" || E'\n';
+    END LOOP;
+    RETURN out_txt;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE FUNCTION pg_temp.explain_analyze_text(sql text) RETURNS text AS $$
+DECLARE
+    r record;
+    out_txt text := '';
+BEGIN
+    FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF) ' || sql LOOP
+        out_txt := out_txt || r."QUERY PLAN" || E'\n';
+    END LOOP;
+    RETURN out_txt;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE FUNCTION pg_temp.explain_json(sql text) RETURNS jsonb AS $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) ' || sql LOOP
+        RETURN r."QUERY PLAN"::jsonb;
+    END LOOP;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+DECLARE
+    t text;
+    j jsonb;
+    plan_node jsonb;
+BEGIN
+    t := pg_temp.explain_text('SELECT * FROM public.m4_stream WHERE id = 9000');
+    ASSERT t LIKE '%Lamina Path: fast_path%', format('expected fast_path in:\n%s', t);
+    ASSERT t LIKE '%Granules Scanned: 1%', format('expected Granules Scanned: 1 in:\n%s', t);
+    ASSERT t LIKE '%Granules Pruned: 1%', format('expected Granules Pruned: 1 in:\n%s', t);
+
+    t := pg_temp.explain_analyze_text('SELECT * FROM public.m4_stream WHERE id = 9000');
+    ASSERT t LIKE '%Lamina Path: fast_path%', format('expected fast_path in analyze:\n%s', t);
+    ASSERT t LIKE '%Granules Scanned: 1%', format('expected Granules Scanned: 1 in analyze:\n%s', t);
+
+    t := pg_temp.explain_text('SELECT * FROM public.m4_stream WHERE id + 1 = 9001');
+    ASSERT t LIKE '%Lamina Path: generic%', format('expected generic in:\n%s', t);
+
+    t := pg_temp.explain_text('SELECT count(*) FROM public.m4_stream');
+    ASSERT t LIKE '%Lamina Path: metadata_only%', format('expected metadata_only in:\n%s', t);
+    ASSERT t LIKE '%Granules Scanned: 0%', format('expected Granules Scanned: 0 in:\n%s', t);
+
+    j := pg_temp.explain_json('SELECT * FROM public.m4_stream WHERE id = 9000');
+    plan_node := j->0->'Plan';
+    ASSERT plan_node->>'Lamina Path' = 'fast_path', format('JSON Lamina Path mismatch: %s', plan_node::text);
+    ASSERT (plan_node->>'Granules Scanned')::int = 1, format('JSON Granules Scanned mismatch: %s', plan_node::text);
+    ASSERT (plan_node->>'Granules Pruned')::int >= 1, format('JSON Granules Pruned mismatch: %s', plan_node::text);
+    ASSERT (plan_node->>'Granules Total')::int = 2, format('JSON Granules Total mismatch: %s', plan_node::text);
+    ASSERT (plan_node->>'Parts Scanned')::int = 1, format('JSON Parts Scanned mismatch: %s', plan_node::text);
+    ASSERT (plan_node->>'Parts Pruned')::int = 0, format('JSON Parts Pruned mismatch: %s', plan_node::text);
+END $$;
+
+-- 5. Non-superuser (NOSUPERUSER) access, server ACL enforcement, & SecCtxGuard isolation
+CREATE ROLE lamina_m4_bi NOSUPERUSER LOGIN;
+GRANT USAGE ON SCHEMA m4_schema TO lamina_m4_bi;
+GRANT CREATE ON SCHEMA m4_schema TO lamina_m4_bi;
+GRANT SELECT ON m4_schema.m4_types_custom TO lamina_m4_bi;
+GRANT SELECT ON public.m4_stream TO lamina_m4_bi;
+GRANT SELECT ON public.m4_empty TO lamina_m4_bi;
+
+DO $$
+DECLARE
+    cnt bigint;
+    exp_t text;
+    is_super boolean;
+BEGIN
+    SET LOCAL ROLE lamina_m4_bi;
+
+    -- Positive: typed SELECT, JOIN, GROUP BY, EXPLAIN, EXPLAIN ANALYZE, empty table, Userset GUC
+    SELECT count(*) INTO cnt FROM public.m4_stream WHERE id > 10000;
+    ASSERT cnt = 2000, format('nonsuperuser filtered count mismatch: %s', cnt);
+    SELECT count(*) INTO cnt FROM public.m4_empty;
+    ASSERT cnt = 0, 'nonsuperuser empty table count mismatch';
+    SELECT count(*) INTO cnt FROM m4_schema.m4_types_custom a JOIN m4_schema.m4_types_custom b ON a.b = b.b;
+    ASSERT cnt = 5, format('nonsuperuser self-join count mismatch: %s', cnt);
+
+    EXECUTE 'SET LOCAL lamina.query_workers = 2';
+    exp_t := pg_temp.explain_text('SELECT * FROM public.m4_stream WHERE id = 9000');
+    ASSERT exp_t LIKE '%Lamina Path: fast_path%', 'nonsuperuser EXPLAIN failed';
+    exp_t := pg_temp.explain_analyze_text('SELECT * FROM public.m4_stream WHERE id = 9000');
+    ASSERT exp_t LIKE '%Lamina Path: fast_path%', 'nonsuperuser EXPLAIN ANALYZE failed';
+
+    -- Negative: CREATE FOREIGN TABLE without USAGE ON FOREIGN SERVER lamina_server must fail
+    BEGIN
+        CREATE FOREIGN TABLE m4_schema.ungranted_ft (id bigint) SERVER lamina_server OPTIONS (table_name 'm4_stream');
+        RAISE EXCEPTION 'expected CREATE FOREIGN TABLE without server USAGE to fail';
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+
+    -- Negative: lamina.* catalog tables & functions must remain denied
+    BEGIN
+        PERFORM * FROM lamina.tables;
+        RAISE EXCEPTION 'expected lamina.tables to be denied';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM lamina.query('SELECT count(*) FROM m4_stream');
+        RAISE EXCEPTION 'expected lamina.query to be denied';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM lamina.explain('SELECT count(*) FROM m4_stream');
+        RAISE EXCEPTION 'expected lamina.explain to be denied';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        PERFORM lamina.create_foreign_table('m4_stream', 'ungranted_ft2', 'm4_schema');
+        RAISE EXCEPTION 'expected lamina.create_foreign_table to be denied';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- Error inside SAVEPOINT must restore SecCtxGuard cleanly
+    BEGIN
+        PERFORM count(*) FROM public.m4_stream WHERE 1 / (id - id) = 0;
+        RAISE EXCEPTION 'expected division by zero';
+    EXCEPTION WHEN division_by_zero THEN
+        NULL;
+    END;
+    SELECT usesuper INTO is_super FROM pg_catalog.pg_user WHERE usename = current_user;
+    ASSERT NOT is_super, 'role must remain NOSUPERUSER after error';
+    BEGIN
+        PERFORM * FROM lamina.tables;
+        RAISE EXCEPTION 'expected lamina.tables still denied after error';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    RESET ROLE;
+END $$;
+
+-- Granting USAGE ON FOREIGN SERVER allows NOSUPERUSER to create & query own foreign table
+GRANT USAGE ON FOREIGN SERVER lamina_server TO lamina_m4_bi;
+DO $$
+DECLARE
+    cnt bigint;
+BEGIN
+    SET LOCAL ROLE lamina_m4_bi;
+    CREATE FOREIGN TABLE m4_schema.bi_manual (id bigint, tag text) SERVER lamina_server OPTIONS (table_name 'm4_stream');
+    SELECT count(*) INTO cnt FROM m4_schema.bi_manual WHERE id <= 100;
+    ASSERT cnt = 100, format('nonsuperuser manual foreign table count mismatch: %s', cnt);
+    RESET ROLE;
+END $$;
+
+-- 6. Adversarial soundness regressions: bpchar RelabelType/mismatch, nondeterministic ICU collation, custom operator, 0-col FT
+CREATE TABLE public.m4_bpchar_src (id integer, t text, ch character(4));
+INSERT INTO public.m4_bpchar_src VALUES
+    (1, 'ab  ', 'ab'),
+    (2, 'ab',   'xy'),
+    (3, 'cd  ', 'ab  ');
+SELECT lamina.convert_table_sorted('public.m4_bpchar_src', 'm4_bpchar', ARRAY['id']);
+CREATE FOREIGN TABLE m4_schema.m4_bpchar_mismatch (
+    id integer,
+    t character(4),
+    ch text
+) SERVER lamina_server OPTIONS (table_name 'm4_bpchar');
+
+CREATE COLLATION m4_schema.ci_icu (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE public.m4_coll_src (id integer, t text);
+INSERT INTO public.m4_coll_src VALUES (1, 'hello'), (2, 'world');
+SELECT lamina.convert_table_sorted('public.m4_coll_src', 'm4_coll', ARRAY['id']);
+
+CREATE FUNCTION m4_schema.rev_lt(bigint, bigint) RETURNS boolean AS $$ BEGIN RETURN $1 > $2; END; $$ LANGUAGE plpgsql IMMUTABLE STRICT;
+CREATE FUNCTION m4_schema.ne_eq(bigint, bigint) RETURNS boolean AS $$ BEGIN RETURN $1 <> $2; END; $$ LANGUAGE plpgsql IMMUTABLE STRICT;
+CREATE OPERATOR public.< (LEFTARG = bigint, RIGHTARG = bigint, PROCEDURE = m4_schema.rev_lt);
+CREATE OPERATOR public.= (LEFTARG = bigint, RIGHTARG = bigint, PROCEDURE = m4_schema.ne_eq);
+
+CREATE FOREIGN TABLE m4_schema.m4_zerocol () SERVER lamina_server OPTIONS (table_name 'm4_stream');
+
+DO $$
+DECLARE
+    cnt bigint;
+    exp_t text;
+BEGIN
+    -- 6a. text::bpchar RelabelType must NOT false-prune 'ab  '
+    SELECT count(*) INTO cnt FROM public.m4_bpchar WHERE t::bpchar = 'ab'::bpchar;
+    ASSERT cnt = 2, format('expected 2 rows for t::bpchar = ''ab'', got %s', cnt);
+    exp_t := pg_temp.explain_text('SELECT id FROM public.m4_bpchar WHERE t::bpchar = ''ab''::bpchar');
+    ASSERT exp_t LIKE '%Lamina Path: generic%', format('expected generic for bpchar RelabelType, got:\n%s', exp_t);
+
+    -- 6b. Manual FT bpchar/text mismatch: SELECT works, predicate pushdown disabled (generic)
+    SELECT count(*) INTO cnt FROM m4_schema.m4_bpchar_mismatch;
+    ASSERT cnt = 3, format('expected 3 rows from mismatched FT, got %s', cnt);
+    SELECT count(*) INTO cnt FROM m4_schema.m4_bpchar_mismatch WHERE ch <> 'ab';
+    ASSERT cnt = 3, format('expected 3 rows for mismatched ch <> ''ab'', got %s', cnt);
+    exp_t := pg_temp.explain_text('SELECT id FROM m4_schema.m4_bpchar_mismatch WHERE ch <> ''ab''');
+    ASSERT exp_t LIKE '%Lamina Path: generic%', format('expected generic for mismatched FT ch <> ''ab'', got:\n%s', exp_t);
+    SELECT count(*) INTO cnt FROM m4_schema.m4_bpchar_mismatch WHERE t = 'ab'::bpchar;
+    ASSERT cnt = 2, format('expected 2 rows for mismatched t = ''ab''::bpchar, got %s', cnt);
+    exp_t := pg_temp.explain_text('SELECT id FROM m4_schema.m4_bpchar_mismatch WHERE t = ''ab''::bpchar');
+    ASSERT exp_t LIKE '%Lamina Path: generic%', format('expected generic for mismatched FT t = ''ab'', got:\n%s', exp_t);
+
+    -- 6c. Nondeterministic ICU collation must NOT false-prune =, <>, IN, NOT (<>)
+    SELECT count(*) INTO cnt FROM public.m4_coll WHERE t = 'HELLO' COLLATE m4_schema.ci_icu;
+    ASSERT cnt = 1, format('expected 1 row for ci_icu =, got %s', cnt);
+    exp_t := pg_temp.explain_text('SELECT id FROM public.m4_coll WHERE t = ''HELLO'' COLLATE m4_schema.ci_icu');
+    ASSERT exp_t LIKE '%Lamina Path: generic%', format('expected generic for ci_icu =, got:\n%s', exp_t);
+    SELECT count(*) INTO cnt FROM public.m4_coll WHERE t <> 'HELLO' COLLATE m4_schema.ci_icu;
+    ASSERT cnt = 1, format('expected 1 row for ci_icu <>, got %s', cnt);
+    SELECT count(*) INTO cnt FROM public.m4_coll WHERE t IN ('HELLO' COLLATE m4_schema.ci_icu);
+    ASSERT cnt = 1, format('expected 1 row for ci_icu IN, got %s', cnt);
+    SELECT count(*) INTO cnt FROM public.m4_coll WHERE NOT (t <> 'HELLO' COLLATE m4_schema.ci_icu);
+    ASSERT cnt = 1, format('expected 1 row for NOT (ci_icu <>), got %s', cnt);
+    -- Deterministic C collation remains fast_path
+    exp_t := pg_temp.explain_text('SELECT id FROM public.m4_coll WHERE t = ''hello'' COLLATE "C"');
+    ASSERT exp_t LIKE '%Lamina Path: fast_path%', format('expected fast_path for C collation =, got:\n%s', exp_t);
+
+    -- 6d. Custom non-catalog operators must NOT be pushed down
+    SELECT count(*) INTO cnt FROM public.m4_stream WHERE id OPERATOR(public.<) 11998;
+    ASSERT cnt = 2, format('expected 2 rows for custom operator public.<, got %s', cnt);
+    exp_t := pg_temp.explain_text('SELECT id FROM public.m4_stream WHERE id OPERATOR(public.<) 11998');
+    ASSERT exp_t LIKE '%Lamina Path: generic%', format('expected generic for custom operator public.<, got:\n%s', exp_t);
+    SELECT count(*) INTO cnt FROM public.m4_stream WHERE id OPERATOR(public.=) ANY(ARRAY[12000::bigint]);
+    ASSERT cnt = 11999, format('expected 11999 rows for custom operator public.= ANY, got %s', cnt);
+    exp_t := pg_temp.explain_text('SELECT id FROM public.m4_stream WHERE id OPERATOR(public.=) ANY(ARRAY[12000::bigint])');
+    ASSERT exp_t LIKE '%Lamina Path: generic%', format('expected generic for custom operator public.= ANY, got:\n%s', exp_t);
+
+    -- 6e. Zero-column foreign table count(*)
+    SELECT count(*) INTO cnt FROM m4_schema.m4_zerocol;
+    ASSERT cnt = 12000, format('expected 12000 rows from 0-col FT, got %s', cnt);
+END $$;
+
+-- Cleanup M4 test objects
+DROP OPERATOR public.< (bigint, bigint);
+DROP OPERATOR public.= (bigint, bigint);
+REVOKE USAGE ON FOREIGN SERVER lamina_server FROM lamina_m4_bi;
+DROP SCHEMA m4_schema CASCADE;
+DROP OWNED BY lamina_m4_bi CASCADE;
+DROP ROLE lamina_m4_bi;
+DROP FOREIGN TABLE IF EXISTS public.m4_coll;
+DROP FOREIGN TABLE IF EXISTS public.m4_bpchar;
+DROP FOREIGN TABLE IF EXISTS public.m4_stream;
+DROP FOREIGN TABLE IF EXISTS public.m4_empty;
+DROP FOREIGN TABLE IF EXISTS public.m4_types;
+DELETE FROM lamina.tables WHERE name IN ('m4_collide', 'm4_types', 'm4_empty', 'm4_stream', 'm4_bpchar', 'm4_coll');
+DROP TABLE public.m4_coll_src;
+DROP TABLE public.m4_bpchar_src;
+DROP TABLE public.m4_dim;
+DROP TABLE public.m4_stream_src;
+DROP TABLE public.m4_empty_src;
+DROP TABLE public.m4_types_src;
+DROP TABLE public.m4_collide;

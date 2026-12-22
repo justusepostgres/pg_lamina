@@ -5,6 +5,7 @@ mod dialect;
 mod direct_ingest;
 mod engine;
 mod exec_v2;
+mod fdw;
 mod format_v2;
 mod ingest_v2;
 mod native_store;
@@ -480,4 +481,28 @@ fn explain(sql: &str) -> SetOfIterator<'static, String> {
     require_superuser();
     let lines = engine::explain(sql).unwrap_or_else(|e| error!("analytical explain failed: {e}"));
     SetOfIterator::new(lines.into_iter())
+}
+
+#[pg_extern]
+fn fdw_handler() -> PgBox<pg_sys::FdwRoutine, pgrx::AllocatedByRust> {
+    fdw::build_fdw_routine()
+}
+
+#[pg_extern]
+fn fdw_validator(options: Option<Vec<Option<String>>>, catalog: pg_sys::Oid) {
+    fdw::validate_fdw_options(options, catalog).unwrap_or_else(|e| error!("{e}"));
+}
+
+#[pg_extern]
+fn create_foreign_table(
+    lamina_table: Option<&str>,
+    foreign_table: Option<&str>,
+    schema_name: Option<&str>,
+) -> String {
+    require_superuser();
+    let lamina_table = lamina_table.unwrap_or_else(|| error!("lamina_table cannot be NULL"));
+    let target_table = foreign_table.unwrap_or(lamina_table);
+    let target_schema = schema_name.unwrap_or("public");
+    fdw::create_foreign_table(lamina_table, target_table, target_schema)
+        .unwrap_or_else(|e| error!("create_foreign_table failed: {e}"))
 }

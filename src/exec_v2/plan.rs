@@ -873,7 +873,7 @@ fn parse_literal_for_col(
     }
 }
 
-fn parse_like_pattern(pat: &str) -> Option<LikePattern> {
+pub(crate) fn parse_like_pattern(pat: &str) -> Option<LikePattern> {
     // Reject `_` single-char wildcard or escaped wildcards -> fall back.
     if pat.contains('_') || pat.contains('\\') {
         return None;

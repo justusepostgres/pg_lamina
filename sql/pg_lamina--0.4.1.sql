@@ -202,3 +202,29 @@ CREATE FUNCTION lamina.explain(sql text)
 RETURNS SETOF text AS 'MODULE_PATHNAME', 'explain_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.explain(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.fdw_handler()
+RETURNS fdw_handler AS 'MODULE_PATHNAME', 'fdw_handler_wrapper'
+LANGUAGE c STRICT;
+REVOKE ALL ON FUNCTION lamina.fdw_handler() FROM PUBLIC;
+
+CREATE FUNCTION lamina.fdw_validator(text[], oid)
+RETURNS void AS 'MODULE_PATHNAME', 'fdw_validator_wrapper'
+LANGUAGE c STRICT;
+REVOKE ALL ON FUNCTION lamina.fdw_validator(text[], oid) FROM PUBLIC;
+
+CREATE FOREIGN DATA WRAPPER lamina_fdw
+    HANDLER lamina.fdw_handler
+    VALIDATOR lamina.fdw_validator;
+
+CREATE SERVER lamina_server
+    FOREIGN DATA WRAPPER lamina_fdw;
+
+CREATE FUNCTION lamina.create_foreign_table(
+    lamina_table text,
+    foreign_table text DEFAULT NULL,
+    schema_name text DEFAULT 'public'
+)
+RETURNS text AS 'MODULE_PATHNAME', 'create_foreign_table_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.create_foreign_table(text, text, text) FROM PUBLIC;

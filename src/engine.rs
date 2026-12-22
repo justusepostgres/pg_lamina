@@ -18,7 +18,7 @@ use crate::{
     convert::Result,
     dialect::{parse_query, SqlDialect},
     exec_v2,
-    format_v2::{reader::PartReader, PartMetaExt},
+    format_v2::reader::PartReader,
     provider_v2::V2TableDesc,
 };
 
@@ -559,10 +559,10 @@ fn fast_single_table_name(sql: &str) -> Option<String> {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedV2Table {
-    id: i64,
-    name: String,
-    rel_paths: Vec<String>,
+pub(crate) struct ResolvedV2Table {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) rel_paths: Vec<String>,
 }
 
 fn sorted_unique_table_ids(tables: &[ResolvedV2Table]) -> Vec<i64> {
@@ -624,7 +624,7 @@ fn lookup_v2_tables(
 }
 
 /// Metadata the in-process fallback needs: `(row_count, sort_keys, source_schema)`.
-fn lookup_v2_table_fallback_meta(
+pub(crate) fn lookup_v2_table_fallback_meta(
     table_id: i64,
     latest_snapshot: bool,
 ) -> Result<(u64, Vec<String>, Option<String>)> {
@@ -658,7 +658,7 @@ impl Drop for BackendBinCacheGuard {
     }
 }
 
-fn pin_resolved_tables(
+pub(crate) fn pin_resolved_tables(
     names: &[String],
 ) -> Result<(
     Vec<ResolvedV2Table>,
@@ -715,7 +715,9 @@ fn build_worker_table_inputs(
     Ok(worker_tables)
 }
 
-fn build_in_process_catalog(resolved: &[ResolvedV2Table]) -> Result<exec_v2::CatalogMap> {
+pub(crate) fn build_in_process_catalog(
+    resolved: &[ResolvedV2Table],
+) -> Result<exec_v2::CatalogMap> {
     let mut catalog = exec_v2::CatalogMap::with_capacity(resolved.len());
     for t in resolved {
         let mut parts = Vec::with_capacity(t.rel_paths.len());

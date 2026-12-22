@@ -33,7 +33,6 @@ use crate::{
     },
     format_v2::{
         dict::DictBlockCursor, index::KeyValue, raw::RawGranule, reader::StringDictionary, ColType,
-        PartMetaExt,
     },
     provider_v2::V2TableDesc,
 };
