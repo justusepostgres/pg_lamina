@@ -1489,6 +1489,9 @@ mod tests {
             sort_keys: vec![],
             row_count: values.len() as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         let rows = try_execute_native(
             "SELECT id FROM t",

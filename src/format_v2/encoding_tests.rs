@@ -260,6 +260,9 @@ fn frame_of_ref_roundtrips_every_int_type() {
         sort_keys: vec![],
         row_count: n as u64,
         parts: vec![Arc::new(part)],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     let want_cnt = i16v.iter().filter(|v| v.is_some_and(|x| x < 0)).count();
     let got = try_execute_native(
@@ -486,6 +489,9 @@ fn dict32_fixture() -> Dict32Fixture {
             sort_keys: vec![],
             row_count: rows.len() as u64,
             parts,
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         },
         rows,
     }
@@ -756,6 +762,9 @@ fn lbin_serves_char_and_byte_lengths_for_dict_and_plain_columns() {
         sort_keys: vec![],
         row_count: n as u64,
         parts: vec![part],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     let rows: Vec<(i32, Option<String>)> = ks.into_iter().zip(us).collect();
     for (func, char_len) in [("length", true), ("octet_length", false)] {
@@ -1046,6 +1055,9 @@ fn int_dict_columns_answer_sql() {
         sort_keys: vec![],
         row_count: W6_ROWS as u64,
         parts: vec![Arc::new(fx.part)],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     let run = |sql: &str| {
         try_execute_native(sql, &desc, 4, crate::dialect::SqlDialect::Postgres)
@@ -1287,6 +1299,9 @@ fn string_ldk4_dictionary_has_code_stats_and_heavy_postings() {
         sort_keys: vec![],
         row_count: n as u64,
         parts: vec![Arc::new(part)],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     assert_eq!(
         count(&desc, "SELECT COUNT(*) AS c FROM t WHERE s = 'hot'"),

@@ -1859,11 +1859,28 @@ pub(crate) fn part_rel_path(db_oid: u32, table_id: i64, part_id: i64) -> String 
     format!("pg_lamina/{db_oid}/{table_id}/{part_id}")
 }
 
+pub(crate) fn projection_rel_path(
+    db_oid: u32,
+    table_id: i64,
+    proj_id: i64,
+    part_id: i64,
+) -> String {
+    format!("pg_lamina/{db_oid}/{table_id}/_projections/{proj_id}/{part_id}")
+}
+
 pub(crate) fn table_dir(table_id: i64) -> Result<PathBuf, String> {
     Ok(pg_data_dir()?
         .join("pg_lamina")
         .join(current_db_oid().to_string())
         .join(table_id.to_string()))
+}
+
+pub(crate) fn projections_root_dir(table_id: i64) -> Result<PathBuf, String> {
+    Ok(table_dir(table_id)?.join("_projections"))
+}
+
+pub(crate) fn projection_dir(table_id: i64, proj_id: i64) -> Result<PathBuf, String> {
+    Ok(projections_root_dir(table_id)?.join(proj_id.to_string()))
 }
 
 pub(crate) fn resolve_part_dir(rel_path: &str) -> Result<PathBuf, String> {
@@ -1889,6 +1906,35 @@ pub(crate) fn staging_part_dir(table_id: i64, part_id: i64) -> Result<PathBuf, S
             Ok(()) => return Ok(dir),
             Err(e) if attempt < 3 && is_transient_rmdir_race(&e) => continue,
             Err(e) => return Err(format!("create staging dir {}: {e}", dir.display())),
+        }
+    }
+    Ok(dir)
+}
+
+pub(crate) fn staging_projection_part_dir(
+    table_id: i64,
+    proj_id: i64,
+    part_id: i64,
+) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let dir = pg_data_dir()?
+        .join("pg_lamina")
+        .join(current_db_oid().to_string())
+        .join("_tmp")
+        .join(format!("t{table_id}_j{proj_id}p{part_id}_{pid}"));
+    for attempt in 0..4 {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        match fs::create_dir_all(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if attempt < 3 && is_transient_rmdir_race(&e) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create projection staging dir {}: {e}",
+                    dir.display()
+                ))
+            }
         }
     }
     Ok(dir)
@@ -2639,5 +2685,12 @@ mod tests {
             TEST_PIN_RELEASES.with(|cell| cell.borrow().clone()),
             vec![(db_oid, table_id), (db_oid, table_id)]
         );
+    }
+
+    #[test]
+    fn parse_tmp_entry_os_pid_handles_projection_staging_names() {
+        assert_eq!(parse_tmp_entry_os_pid("t12_p4_9876"), Some(9876));
+        assert_eq!(parse_tmp_entry_os_pid("t12_j3p4_9876"), Some(9876));
+        assert_eq!(parse_tmp_entry_os_pid("_stash_t12_9876_1"), Some(9876));
     }
 }

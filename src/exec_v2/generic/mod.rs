@@ -139,6 +139,38 @@ pub(crate) fn explain_query_multi(
     Ok(telemetry.snapshot(0))
 }
 
+/// Internal batch execution entrypoint (used by projection materialization / incremental deltas).
+pub(crate) fn execute_query_to_batch(
+    query: &Query,
+    catalog: &CatalogMap,
+    dialect: SqlDialect,
+    workers: usize,
+) -> R<RecordBatch> {
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    let budget = Arc::new(MemoryBudget::new(None));
+    let telemetry = Arc::new(GenericTelemetry::new());
+    let cx = Ctx {
+        dialect,
+        now_us,
+        subq: HashMap::new(),
+        budget,
+        telemetry,
+        explain_only: false,
+    };
+    let ctes = HashMap::new();
+    eval_query_inner(
+        query,
+        catalog,
+        &ctes,
+        &cx,
+        workers.clamp(1, crate::MAX_QUERY_WORKERS),
+        false,
+    )
+}
+
 /// Execute a normalized `Query` against `catalog` (0, 1, or N tables) and serialize output rows to JSON.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn execute_query_multi(
@@ -1311,7 +1343,7 @@ pub(super) fn unwrap_nested(mut e: &Expr) -> &Expr {
 /// `sqlparser::ast::Expr` ignore `Span` and `AttachedToken` while preserving full
 /// tree structure and operator precedence).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(super) struct CanonicalExpr(Expr);
+pub(crate) struct CanonicalExpr(Expr);
 
 pub(super) fn norm_expr_dialect(e: &Expr, is_ch: Option<bool>) -> CanonicalExpr {
     norm_expr_for_dialect(e, None, is_ch)
@@ -1322,7 +1354,7 @@ pub(super) fn norm_expr(e: &Expr) -> CanonicalExpr {
     norm_expr_for_dialect(e, None, None)
 }
 
-fn norm_expr_for_dialect(
+pub(crate) fn norm_expr_for_dialect(
     e: &Expr,
     source_schema: Option<&Schema>,
     is_ch: Option<bool>,
@@ -3271,14 +3303,10 @@ pub(super) fn scan_parallel_with_stop<T: Send>(
         }
         Input::Table(desc) => {
             let pred = try_prunable_pred(filter, desc);
-            let p_total = desc.parts.len();
-            let g_total: usize = desc
-                .parts
-                .iter()
-                .map(|p| p.meta().granule_count as usize)
-                .sum();
+            let p_total = desc.total_parts();
+            let g_total = desc.total_granules();
             if cx.explain_only {
-                let mut p_pruned = 0usize;
+                let mut p_pruned = desc.pruned_parts;
                 let mut g_scanned = 0usize;
                 for part in &desc.parts {
                     let surviving = prune_granules_native(part, pred.as_ref())?.len();
@@ -3312,7 +3340,7 @@ pub(super) fn scan_parallel_with_stop<T: Send>(
                 return Ok(vec![make_state()]);
             }
             let scanned_in_part: Vec<AtomicUsize> =
-                (0..p_total).map(|_| AtomicUsize::new(0)).collect();
+                (0..desc.parts.len()).map(|_| AtomicUsize::new(0)).collect();
             let rows_scanned_acc = AtomicU64::new(0);
             let n_workers = workers.min(chunks.len()).max(1);
             let next = AtomicUsize::new(0);
@@ -3568,12 +3596,8 @@ pub(super) fn exec_project(
     // Zero-scan LIMIT 0 fast path (still validates filter/proj/order expressions on empty batch).
     if !is_distinct && !limit_spec.has_limit_by && limit_spec.limit == Some(0) {
         if let Input::Table(desc) = input {
-            let p_total = desc.parts.len();
-            let g_total: usize = desc
-                .parts
-                .iter()
-                .map(|p| p.meta().granule_count as usize)
-                .sum();
+            let p_total = desc.total_parts();
+            let g_total = desc.total_granules();
             cx.telemetry.record_scan(p_total, p_total, g_total, 0, 0);
         }
         let ei = empty_in();
@@ -5507,6 +5531,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         (dir, desc)
     }
@@ -5870,6 +5897,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for dialect in [SqlDialect::Postgres, SqlDialect::ClickHouse] {
@@ -6236,6 +6266,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         let run_ids = |sql: &str, dialect: SqlDialect| -> Vec<i64> {
@@ -6601,6 +6634,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         let run_ids = |sql: &str, dialect: SqlDialect| -> Vec<i64> {
@@ -6902,6 +6938,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         let pg = q_pg(
@@ -7083,6 +7122,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for dialect in [SqlDialect::Postgres, SqlDialect::ClickHouse] {
@@ -7386,6 +7428,9 @@ mod join_tests {
             sort_keys: part.meta().sort_keys.clone(),
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         })
     }
 
@@ -7415,6 +7460,9 @@ mod join_tests {
             sort_keys: vec![],
             row_count: 0,
             parts: vec![],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         })
     }
 
@@ -8565,6 +8613,9 @@ mod window_tests {
                     sort_keys: vec![],
                     row_count: rc,
                     parts: vec![part],
+                    pg_oids: Vec::new(),
+                    pruned_parts: 0,
+                    pruned_granules: 0,
                 }),
             );
         }

@@ -1911,12 +1911,8 @@ fn record_zero_scan_for_plan(plan: &FromPlan, cx: &Ctx) {
     match plan {
         FromPlan::Leaf { source, .. } => {
             if let LeafSource::Table(desc) = source {
-                let p_total = desc.parts.len();
-                let g_total: usize = desc
-                    .parts
-                    .iter()
-                    .map(|p| p.meta().granule_count as usize)
-                    .sum();
+                let p_total = desc.total_parts();
+                let g_total = desc.total_granules();
                 cx.telemetry.record_scan(p_total, p_total, g_total, 0, 0);
             }
         }
@@ -1963,9 +1959,9 @@ fn explain_from_plan(plan: &FromPlan, record_scans: bool, cx: &Ctx) -> R<RecordB
                     let real_filter = combine_and(pushed_filters.to_vec())
                         .map(|f| rewrite_jcols_to_real(&f, *col_offset, schema));
                     let pred = try_prunable_pred(real_filter.as_ref(), desc);
-                    let p_total = desc.parts.len();
-                    let mut p_pruned = 0usize;
-                    let mut g_total = 0usize;
+                    let p_total = desc.total_parts();
+                    let mut p_pruned = desc.pruned_parts;
+                    let mut g_total = desc.pruned_granules;
                     let mut g_scanned = 0usize;
                     for part in &desc.parts {
                         let gc = part.meta().granule_count as usize;

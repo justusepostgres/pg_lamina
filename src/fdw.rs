@@ -537,37 +537,15 @@ fn resolve_lamina_meta_for_planner(
         }
         None => fallback_columns_from_parts(table_id).map_err(|e| e.to_string())?,
     };
-    let lamina_cols = cols
-        .into_iter()
-        .enumerate()
-        .map(|(idx, c)| {
-            let ct = col_type_for_oid(c.type_oid)?;
-            Ok(LaminaColMeta {
-                idx,
-                name: c.name,
-                col_type: ct,
-                pg_oid: Some(c.type_oid),
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
+    let lamina_cols = lamina_cols_from_source_cols(&cols)?;
     Ok((row_count, lamina_cols))
 }
 
-fn lamina_cols_from_desc(desc: &V2TableDesc) -> std::result::Result<Vec<LaminaColMeta>, String> {
-    desc.schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| {
-            let col_type = ColType::from_arrow(f.data_type())?;
-            Ok(LaminaColMeta {
-                idx,
-                name: f.name().clone(),
-                col_type,
-                pg_oid: desc.pg_oid(idx),
-            })
-        })
-        .collect()
+#[pg_guard]
+unsafe extern "C-unwind" fn fdw_numeric_out_call(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    pg_sys::numeric_out(fcinfo)
 }
 
 #[pg_guard]
@@ -1320,6 +1298,308 @@ unsafe fn lower_expr(
     }
 }
 
+unsafe fn expr_may_have_param_exec(expr: *mut pg_sys::Expr) -> bool {
+    if expr.is_null() {
+        return false;
+    }
+    let tag = (*(expr as *mut pg_sys::Node)).type_;
+    match tag {
+        pg_sys::NodeTag::T_Var | pg_sys::NodeTag::T_Const => false,
+        pg_sys::NodeTag::T_Param => {
+            let p = &*(expr as *const pg_sys::Param);
+            p.paramkind == pg_sys::ParamKind::PARAM_EXEC
+        }
+        pg_sys::NodeTag::T_RelabelType => {
+            let r = &*(expr as *const pg_sys::RelabelType);
+            expr_may_have_param_exec(r.arg)
+        }
+        pg_sys::NodeTag::T_NullTest => {
+            let nt = &*(expr as *const pg_sys::NullTest);
+            expr_may_have_param_exec(nt.arg)
+        }
+        pg_sys::NodeTag::T_BooleanTest => {
+            let bt = &*(expr as *const pg_sys::BooleanTest);
+            expr_may_have_param_exec(bt.arg)
+        }
+        pg_sys::NodeTag::T_OpExpr => {
+            let op = &*(expr as *const pg_sys::OpExpr);
+            qual_has_param_exec(op.args)
+        }
+        pg_sys::NodeTag::T_FuncExpr => {
+            let fe = &*(expr as *const pg_sys::FuncExpr);
+            qual_has_param_exec(fe.args)
+        }
+        pg_sys::NodeTag::T_BoolExpr => {
+            let be = &*(expr as *const pg_sys::BoolExpr);
+            qual_has_param_exec(be.args)
+        }
+        pg_sys::NodeTag::T_ScalarArrayOpExpr => {
+            let saop = &*(expr as *const pg_sys::ScalarArrayOpExpr);
+            qual_has_param_exec(saop.args)
+        }
+        pg_sys::NodeTag::T_ArrayExpr => {
+            let arr = &*(expr as *const pg_sys::ArrayExpr);
+            qual_has_param_exec(arr.elements)
+        }
+        _ => true,
+    }
+}
+
+unsafe fn qual_has_param_exec(quals: *mut pg_sys::List) -> bool {
+    let n = list_len(quals);
+    for i in 0..n {
+        let elem = list_nth_ptr(quals, i) as *mut pg_sys::Expr;
+        if expr_may_have_param_exec(elem) {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn get_catalog_proname(funcid: pg_sys::Oid) -> Option<String> {
+    let tup = pg_sys::SearchSysCache1(
+        pg_sys::SysCacheIdentifier::PROCOID as std::ffi::c_int,
+        pg_sys::ObjectIdGetDatum(funcid),
+    );
+    if tup.is_null() {
+        return None;
+    }
+    let out = if !(*tup).t_data.is_null() {
+        let procform = ((*tup).t_data as *const u8).add((*(*tup).t_data).t_hoff as usize)
+            as pg_sys::Form_pg_proc;
+        if (*procform).pronamespace == pg_sys::Oid::from(pg_sys::PG_CATALOG_NAMESPACE) {
+            Some(pgrx::name_data_to_str(&(*procform).proname).to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    pg_sys::ReleaseSysCache(tup);
+    out
+}
+
+unsafe fn extract_var_attnum_through_date_cast(
+    expr: *mut pg_sys::Expr,
+    scan_relid: pg_sys::Index,
+) -> Option<(i16, pg_sys::Oid)> {
+    if let Some(res) = extract_var_attnum(expr, scan_relid) {
+        return Some(res);
+    }
+    let inner = unwrap_relabel(expr);
+    if inner.is_null() || (*(inner as *mut pg_sys::Node)).type_ != pg_sys::NodeTag::T_FuncExpr {
+        return None;
+    }
+    let fe = &*(inner as *const pg_sys::FuncExpr);
+    // Unwrap lossless `pg_catalog.timestamp(date)` casts (both implicit casts like
+    // `date_trunc('month', date_col)` and explicit casts inlined from SQL `date_part(text, date)`).
+    // Never unwrap `timestamptz` casts.
+    if list_len(fe.args) == 1 && fe.funcresulttype.to_u32() == 1114 {
+        if let Some(pname) = get_catalog_proname(fe.funcid) {
+            if pname == "timestamp" {
+                let arg0 = list_nth_ptr(fe.args, 0) as *mut pg_sys::Expr;
+                if let Some((attnum, oid)) = extract_var_attnum(arg0, scan_relid) {
+                    if oid.to_u32() == 1082 {
+                        return Some((attnum, oid));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn extract_part_expr_pred_from_op(
+    op: &pg_sys::OpExpr,
+    scan_relid: pg_sys::Index,
+    attnum_map: &HashMap<i16, ValidatedCol>,
+    pexpr: &crate::partition::PartitionExpr,
+    param_list_info: pg_sys::ParamListInfo,
+    econtext: *mut pg_sys::ExprContext,
+) -> Option<crate::partition::PartExprPred> {
+    if list_len(op.args) != 2 {
+        return None;
+    }
+    let lhs = list_nth_ptr(op.args, 0) as *mut pg_sys::Expr;
+    let rhs = list_nth_ptr(op.args, 1) as *mut pg_sys::Expr;
+    let opname = get_catalog_opname(op.opno)?;
+    let base_cmp = match opname.as_str() {
+        "=" => CmpOp::Eq,
+        "<>" => CmpOp::Neq,
+        "<" => CmpOp::Lt,
+        "<=" => CmpOp::LtEq,
+        ">" => CmpOp::Gt,
+        ">=" => CmpOp::GtEq,
+        _ => return None,
+    };
+
+    let try_match_func =
+        |f_expr: *mut pg_sys::Expr| -> Option<(crate::partition::PartitionExprKind, usize)> {
+            let inner = unwrap_relabel(f_expr);
+            if inner.is_null()
+                || (*(inner as *mut pg_sys::Node)).type_ != pg_sys::NodeTag::T_FuncExpr
+            {
+                return None;
+            }
+            let fe = &*(inner as *const pg_sys::FuncExpr);
+            let proname = get_catalog_proname(fe.funcid)?;
+            let n = list_len(fe.args);
+            match (proname.as_str(), n) {
+                ("date_trunc", 2) => {
+                    let unit_arg = list_nth_ptr(fe.args, 0) as *mut pg_sys::Expr;
+                    let (u_oid, u_null, u_datum) =
+                        extract_const_or_param_datum(unit_arg, param_list_info, econtext)?;
+                    if u_null || !matches!(u_oid.to_u32(), 25 | 1042 | 1043) {
+                        return None;
+                    }
+                    let unit_s = datum_to_string(u_datum);
+                    let unit = match unit_s.trim().to_ascii_lowercase().as_str() {
+                        "year" | "years" => crate::partition::TruncUnit::Year,
+                        "month" | "months" => crate::partition::TruncUnit::Month,
+                        "day" | "days" => crate::partition::TruncUnit::Day,
+                        _ => return None,
+                    };
+                    let col_arg = list_nth_ptr(fe.args, 1) as *mut pg_sys::Expr;
+                    let (attnum, _) = extract_var_attnum_through_date_cast(col_arg, scan_relid)?;
+                    let vc = attnum_map.get(&attnum)?;
+                    Some((
+                        crate::partition::PartitionExprKind::DateTrunc(unit),
+                        vc.lamina_idx,
+                    ))
+                }
+                ("date_part" | "extract", 2) => {
+                    let field_arg = list_nth_ptr(fe.args, 0) as *mut pg_sys::Expr;
+                    let (f_oid, f_null, f_datum) =
+                        extract_const_or_param_datum(field_arg, param_list_info, econtext)?;
+                    if f_null || !matches!(f_oid.to_u32(), 25 | 1042 | 1043) {
+                        return None;
+                    }
+                    let field_s = datum_to_string(f_datum);
+                    if !field_s.trim().eq_ignore_ascii_case("year") {
+                        return None;
+                    }
+                    let col_arg = list_nth_ptr(fe.args, 1) as *mut pg_sys::Expr;
+                    let (attnum, _) = extract_var_attnum_through_date_cast(col_arg, scan_relid)?;
+                    let vc = attnum_map.get(&attnum)?;
+                    Some((crate::partition::PartitionExprKind::ToYear, vc.lamina_idx))
+                }
+                _ => None,
+            }
+        };
+
+    let ((kind, col_idx), cmp_op, const_expr) = if let Some(m) = try_match_func(lhs) {
+        (m, base_cmp, rhs)
+    } else if let Some(m) = try_match_func(rhs) {
+        (m, flip_cmp_op(base_cmp), lhs)
+    } else {
+        return None;
+    };
+
+    if kind != pexpr.kind || col_idx != pexpr.col_idx {
+        return None;
+    }
+
+    let (c_oid, isnull, datum) =
+        extract_const_or_param_datum(const_expr, param_list_info, econtext)?;
+    if isnull {
+        return None;
+    }
+    let val = match kind {
+        crate::partition::PartitionExprKind::DateTrunc(_) => match c_oid.to_u32() {
+            1114 => datum_to_key_value(c_oid, datum, ColType::TsMicro)?,
+            1082 => {
+                let KeyValue::Date32(d) = datum_to_key_value(c_oid, datum, ColType::Date32)? else {
+                    return None;
+                };
+                KeyValue::TsMicro((d as i64).checked_mul(86_400_000_000)?)
+            }
+            25 | 1042 | 1043 => {
+                let s = datum_to_string(datum);
+                let us = crate::exec_v2::generic::time::parse_timestamp(&s)?;
+                KeyValue::TsMicro(us)
+            }
+            _ => return None,
+        },
+        crate::partition::PartitionExprKind::ToYear
+        | crate::partition::PartitionExprKind::ToYYYYMM
+        | crate::partition::PartitionExprKind::ToYYYYMMDD => match c_oid.to_u32() {
+            20 | 21 | 23 => datum_to_key_value(c_oid, datum, ColType::I64)?,
+            701 => {
+                let f = pg_sys::DatumGetFloat8(datum);
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
+                {
+                    KeyValue::I64(f as i64)
+                } else {
+                    return None;
+                }
+            }
+            1700 => {
+                let out_datum = pg_sys::DirectFunctionCall1Coll(
+                    Some(fdw_numeric_out_call),
+                    pg_sys::InvalidOid,
+                    datum,
+                );
+                let cptr = pg_sys::DatumGetPointer(out_datum) as *mut std::ffi::c_char;
+                if cptr.is_null() {
+                    return None;
+                }
+                let s = CStr::from_ptr(cptr).to_string_lossy().into_owned();
+                pg_sys::pfree(cptr.cast());
+                let trimmed = s.trim();
+                let int_str = trimmed.strip_suffix(".0").unwrap_or(trimmed);
+                let v = int_str.parse::<i64>().ok()?;
+                KeyValue::I64(v)
+            }
+            25 | 1042 | 1043 => {
+                let s = datum_to_string(datum);
+                let v = s.trim().parse::<i64>().ok()?;
+                KeyValue::I64(v)
+            }
+            _ => return None,
+        },
+        crate::partition::PartitionExprKind::Column => return None,
+    };
+
+    Some(crate::partition::PartExprPred {
+        kind,
+        col_idx,
+        op: cmp_op,
+        val,
+    })
+}
+
+unsafe fn extract_part_expr_preds_for_fdw(
+    quals: *mut pg_sys::List,
+    scan_relid: pg_sys::Index,
+    attnum_map: &HashMap<i16, ValidatedCol>,
+    pexpr: &crate::partition::PartitionExpr,
+    param_list_info: pg_sys::ParamListInfo,
+    econtext: *mut pg_sys::ExprContext,
+) -> Vec<crate::partition::PartExprPred> {
+    let mut out = Vec::new();
+    let n = list_len(quals);
+    for i in 0..n {
+        let expr = unwrap_relabel(list_nth_ptr(quals, i) as *mut pg_sys::Expr);
+        if expr.is_null() {
+            continue;
+        }
+        if (*(expr as *mut pg_sys::Node)).type_ == pg_sys::NodeTag::T_OpExpr {
+            let op = &*(expr as *const pg_sys::OpExpr);
+            if let Some(ep) = extract_part_expr_pred_from_op(
+                op,
+                scan_relid,
+                attnum_map,
+                pexpr,
+                param_list_info,
+                econtext,
+            ) {
+                out.push(ep);
+            }
+        }
+    }
+    out
+}
+
 unsafe fn lower_qual_list(
     quals: *mut pg_sys::List,
     scan_relid: pg_sys::Index,
@@ -1377,9 +1657,34 @@ struct LaminaFdwScanState {
     cur_batch: Option<RecordBatch>,
     cur_row: usize,
     stats: ExecStats,
+    projection_used: Option<String>,
     per_tuple_cxt: pg_sys::MemoryContext,
     // Declared last so pins drop after `desc` / `ActiveFdwScanGuard` cleanup.
     _pins: Vec<QueryTablePin>,
+}
+
+fn collect_pred_col_names(
+    pred: &NativePred,
+    cols: &[SourceColumn],
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    match pred {
+        NativePred::Unknown => {}
+        NativePred::And(l, r) | NativePred::Or(l, r) => {
+            collect_pred_col_names(l, cols, out);
+            collect_pred_col_names(r, cols, out);
+        }
+        NativePred::Not(inner) => collect_pred_col_names(inner, cols, out),
+        NativePred::Cmp { col, .. }
+        | NativePred::Between { col, .. }
+        | NativePred::InList { col, .. }
+        | NativePred::IsNull { col, .. }
+        | NativePred::Like { col, .. } => {
+            if let Some(c) = cols.get(*col) {
+                out.insert(c.name.to_ascii_lowercase());
+            }
+        }
+    }
 }
 
 unsafe fn extract_plan_private(node: *mut pg_sys::ForeignScanState) -> FdwPlanPrivate {
@@ -1401,12 +1706,8 @@ unsafe fn compute_pruning_for_parts(
     projected_empty: bool,
     attach_full_dict: bool,
 ) -> std::result::Result<(Vec<SurvivingGranule>, ExecStats), String> {
-    let parts_total = desc.parts.len();
-    let granules_total: usize = desc
-        .parts
-        .iter()
-        .map(|p| p.meta().granule_count as usize)
-        .sum();
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
 
     if projected_empty && pred.is_none() && all_quals_lowered {
         let mut surviving = Vec::with_capacity(granules_total);
@@ -1433,6 +1734,7 @@ unsafe fn compute_pruning_for_parts(
             granules_pruned: granules_total,
             rows_scanned: 0,
             peak_memory_bytes: 0,
+            projection_used: None,
         };
         return Ok((surviving, stats));
     }
@@ -1444,7 +1746,7 @@ unsafe fn compute_pruning_for_parts(
             attach_token_like_masks(p, &desc.parts, crate::effective_query_workers())?;
         }
         let mut surviving = Vec::new();
-        let mut parts_pruned = 0usize;
+        let mut parts_pruned = desc.pruned_parts;
         let mut granules_scanned = 0usize;
         for (part_idx, part) in desc.parts.iter().enumerate() {
             let gran_list = prune_granules_native(part, Some(p))?;
@@ -1481,12 +1783,15 @@ unsafe fn compute_pruning_for_parts(
             granules_pruned,
             rows_scanned: 0,
             peak_memory_bytes: 0,
+            projection_used: None,
         };
         Ok((surviving, stats))
     } else {
-        let mut surviving = Vec::with_capacity(granules_total);
+        let mut surviving = Vec::with_capacity(granules_total.saturating_sub(desc.pruned_granules));
+        let mut granules_scanned = 0usize;
         for (part_idx, part) in desc.parts.iter().enumerate() {
             let meta = part.meta();
+            granules_scanned += meta.granule_count as usize;
             for granule_idx in 0..(meta.granule_count as usize) {
                 let row_count = meta.granule_row_count(granule_idx);
                 if row_count > 0 {
@@ -1507,15 +1812,33 @@ unsafe fn compute_pruning_for_parts(
             execution_path,
             mode: "fdw_scan",
             parts_total,
-            parts_pruned: 0,
+            parts_pruned: desc.pruned_parts,
             granules_total,
-            granules_scanned: granules_total,
-            granules_pruned: 0,
+            granules_scanned,
+            granules_pruned: desc.pruned_granules,
             rows_scanned: 0,
             peak_memory_bytes: 0,
+            projection_used: None,
         };
         Ok((surviving, stats))
     }
+}
+
+fn lamina_cols_from_source_cols(
+    cols: &[SourceColumn],
+) -> std::result::Result<Vec<LaminaColMeta>, String> {
+    cols.iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let col_type = col_type_for_oid(c.type_oid)?;
+            Ok(LaminaColMeta {
+                idx,
+                name: c.name.clone(),
+                col_type,
+                pg_oid: Some(c.type_oid),
+            })
+        })
+        .collect()
 }
 
 unsafe fn build_scan_state(
@@ -1526,30 +1849,33 @@ unsafe fn build_scan_state(
     let priv_data = extract_plan_private(node);
     let (natts, ft_cols) = inspect_open_relation_cols((*node).ss.ss_currentRelation)?;
 
-    let (desc, pins) = {
+    let (mut resolved, pins, lamina_cols) = {
         let _sec = SecCtxGuard::enter_superuser();
         let (resolved, pins) = crate::engine::pin_resolved_tables(&[priv_data.table_name.clone()])
             .map_err(|e| e.to_string())?;
-        let catalog = match crate::engine::build_in_process_catalog(&resolved) {
-            Ok(cat) => cat,
-            Err(e) => {
-                drop(pins);
-                return Err(e.to_string());
-            }
+        let cols = if !resolved[0].columns.is_empty() {
+            lamina_cols_from_source_cols(&resolved[0].columns)?
+        } else {
+            let fb = match fallback_columns_from_parts(resolved[0].id) {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(pins);
+                    return Err(e.to_string());
+                }
+            };
+            lamina_cols_from_source_cols(&fb)?
         };
-        let key = priv_data.table_name.to_ascii_lowercase();
-        let Some(desc) = catalog.get(&key).cloned() else {
-            drop(pins);
-            return Err(format!(
-                "lamina v2 table '{}' not found",
-                priv_data.table_name
-            ));
-        };
-        (desc, pins)
+        (resolved, pins, cols)
     };
 
-    let lamina_cols = lamina_cols_from_desc(&desc)?;
-    let attnum_map = validate_foreign_cols(&priv_data.table_name, &ft_cols, &lamina_cols)?;
+    let mut attnum_map = match validate_foreign_cols(&priv_data.table_name, &ft_cols, &lamina_cols)
+    {
+        Ok(m) => m,
+        Err(e) => {
+            drop(pins);
+            return Err(e);
+        }
+    };
 
     let ft_by_attnum: HashMap<i16, &ForeignColMeta> =
         ft_cols.iter().map(|c| (c.attnum, c)).collect();
@@ -1557,9 +1883,11 @@ unsafe fn build_scan_state(
     let mut lamina_proj_indices = Vec::with_capacity(priv_data.projected_attnums.len());
     for (batch_col_idx, &attnum) in priv_data.projected_attnums.iter().enumerate() {
         let Some(&fc) = ft_by_attnum.get(&attnum) else {
+            drop(pins);
             return Err(format!("invalid projected attnum {attnum}"));
         };
         let Some(&vc) = attnum_map.get(&attnum) else {
+            drop(pins);
             return Err(format!("missing mapping for attnum {attnum}"));
         };
         projected_cols.push(ProjectedCol {
@@ -1577,7 +1905,7 @@ unsafe fn build_scan_state(
     let plan_qual = (*fscan).scan.plan.qual;
     let param_list_info = (*(*node).ss.ps.state).es_param_list_info;
     let econtext = (*node).ss.ps.ps_ExprContext;
-    let (mut pred, all_quals_lowered) = lower_qual_list(
+    let (mut pred, mut all_quals_lowered) = lower_qual_list(
         plan_qual,
         scan_relid,
         &attnum_map,
@@ -1585,13 +1913,144 @@ unsafe fn build_scan_state(
         econtext,
     );
 
-    let (surviving, stats) = compute_pruning_for_parts(
+    if let Some(ref part_by) = resolved[0].partition_by.clone() {
+        if !resolved[0].parts.is_empty() && !qual_has_param_exec(plan_qual) {
+            if let Ok(pexpr) = crate::partition::parse_partition_expr(part_by, &resolved[0].columns)
+            {
+                let expr_preds = extract_part_expr_preds_for_fdw(
+                    plan_qual,
+                    scan_relid,
+                    &attnum_map,
+                    &pexpr,
+                    param_list_info,
+                    econtext,
+                );
+                if pred.is_some() || !expr_preds.is_empty() {
+                    let (surv, pruned_parts, pruned_granules) =
+                        crate::partition::prune_part_metas_fdw(
+                            &resolved[0].parts,
+                            &pexpr,
+                            pred.as_ref(),
+                            &expr_preds,
+                        );
+                    resolved[0].rel_paths = surv.iter().map(|p| p.rel_path.clone()).collect();
+                    resolved[0].parts = surv;
+                    resolved[0].pruned_parts = pruned_parts;
+                    resolved[0].pruned_granules = pruned_granules;
+                }
+            }
+        }
+    }
+
+    let base_sort_keys = {
+        let _sec = SecCtxGuard::enter_superuser();
+        Spi::connect(
+            |client| -> std::result::Result<Vec<String>, pgrx::spi::Error> {
+                let mut rows = client.select(
+                    "SELECT sort_keys FROM lamina.tables WHERE id = $1",
+                    None,
+                    &[resolved[0].id.into()],
+                )?;
+                Ok(rows
+                    .next()
+                    .and_then(|r| r.get::<Vec<String>>(1).ok().flatten())
+                    .unwrap_or_default())
+            },
+        )
+        .unwrap_or_default()
+    };
+    let mut needed_col_names = std::collections::BTreeSet::new();
+    for &attnum in &priv_data.projected_attnums {
+        if let Some(vc) = attnum_map.get(&attnum) {
+            if let Some(col) = resolved[0].columns.get(vc.lamina_idx) {
+                needed_col_names.insert(col.name.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(ref p) = pred {
+        collect_pred_col_names(p, &resolved[0].columns, &mut needed_col_names);
+    }
+    let switched_to_proj = {
+        let _sec = SecCtxGuard::enter_superuser();
+        crate::projection::maybe_select_sorted_projection_for_fdw(
+            &mut resolved[0],
+            &needed_col_names,
+            pred.as_ref(),
+            &base_sort_keys,
+        )
+    };
+    if switched_to_proj {
+        let new_lamina_cols = match lamina_cols_from_source_cols(&resolved[0].columns) {
+            Ok(c) => c,
+            Err(e) => {
+                drop(pins);
+                return Err(e);
+            }
+        };
+        let new_by_name: HashMap<String, usize> = new_lamina_cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.to_ascii_lowercase(), i))
+            .collect();
+        let mut remapped = HashMap::new();
+        for (&attnum, &vc) in &attnum_map {
+            if let Some(old_c) = lamina_cols.get(vc.lamina_idx) {
+                if let Some(&new_idx) = new_by_name.get(&old_c.name.to_ascii_lowercase()) {
+                    let mut nvc = vc;
+                    nvc.lamina_idx = new_idx;
+                    remapped.insert(attnum, nvc);
+                }
+            }
+        }
+        attnum_map = remapped;
+        lamina_proj_indices.clear();
+        for &attnum in &priv_data.projected_attnums {
+            let Some(&vc) = attnum_map.get(&attnum) else {
+                drop(pins);
+                return Err(format!("missing remapped attnum {attnum}"));
+            };
+            lamina_proj_indices.push(vc.lamina_idx);
+        }
+        let (new_pred, new_all) = lower_qual_list(
+            plan_qual,
+            scan_relid,
+            &attnum_map,
+            param_list_info,
+            econtext,
+        );
+        pred = new_pred;
+        all_quals_lowered = new_all;
+    }
+
+    let desc = {
+        let _sec = SecCtxGuard::enter_superuser();
+        let catalog = match crate::engine::build_in_process_catalog(&resolved) {
+            Ok(cat) => cat,
+            Err(e) => {
+                drop(pins);
+                return Err(e.to_string());
+            }
+        };
+        let key = priv_data.table_name.to_ascii_lowercase();
+        let Some(desc) = catalog.get(&key).cloned() else {
+            drop(pins);
+            return Err(format!(
+                "lamina v2 table '{}' not found",
+                priv_data.table_name
+            ));
+        };
+        desc
+    };
+
+    let (surviving, mut stats) = compute_pruning_for_parts(
         &desc,
         pred.as_mut(),
         all_quals_lowered,
         projected_cols.is_empty(),
         attach_full_dict,
     )?;
+    let projection_used = resolved[0].projection_used.clone();
+    stats.projection_used = projection_used.clone();
 
     let query_cxt = (*(*node).ss.ps.state).es_query_cxt;
     let per_tuple_cxt = pg_sys::AllocSetContextCreateInternal(
@@ -1617,6 +2076,7 @@ unsafe fn build_scan_state(
         cur_batch: None,
         cur_row: 0,
         stats,
+        projection_used,
         per_tuple_cxt,
         _pins: pins,
     })
@@ -1872,7 +2332,7 @@ unsafe extern "C-unwind" fn lamina_rescan_foreign_scan(node: *mut pg_sys::Foreig
             param_list_info,
             econtext,
         );
-        let (surviving, stats) = compute_pruning_for_parts(
+        let (surviving, mut stats) = compute_pruning_for_parts(
             &state.desc,
             pred.as_mut(),
             all_quals_lowered,
@@ -1880,6 +2340,7 @@ unsafe extern "C-unwind" fn lamina_rescan_foreign_scan(node: *mut pg_sys::Foreig
             true,
         )
         .unwrap_or_else(|e| pgrx::error!("{e}"));
+        stats.projection_used = state.projection_used.clone();
         state.all_quals_lowered = all_quals_lowered;
         state.surviving = surviving;
         state.stats = stats;
@@ -1960,6 +2421,10 @@ unsafe extern "C-unwind" fn lamina_explain_foreign_scan(
         stats.parts_pruned as i64,
         es,
     );
+    if let Some(ref proj) = stats.projection_used {
+        let proj_cstr = CString::new(proj.as_str()).unwrap();
+        pg_sys::ExplainPropertyText(c"Projection Used".as_ptr(), proj_cstr.as_ptr(), es);
+    }
 }
 
 #[cfg(test)]

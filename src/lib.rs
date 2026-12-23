@@ -9,6 +9,8 @@ mod fdw;
 mod format_v2;
 mod ingest_v2;
 mod native_store;
+mod partition;
+mod projection;
 mod provider_v2;
 mod reconcile;
 mod simd;
@@ -505,4 +507,126 @@ fn create_foreign_table(
     let target_schema = schema_name.unwrap_or("public");
     fdw::create_foreign_table(lamina_table, target_table, target_schema)
         .unwrap_or_else(|e| error!("create_foreign_table failed: {e}"))
+}
+
+#[pg_extern]
+fn set_partition_by(table_name: Option<&str>, partition_expr: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    let partition_expr = partition_expr.unwrap_or_else(|| error!("partition_expr cannot be NULL"));
+    partition::set_partition_by(table_name, partition_expr)
+        .unwrap_or_else(|e| error!("set_partition_by failed: {e}"))
+}
+
+#[pg_extern]
+fn list_partitions(
+    table_name: &str,
+) -> TableIterator<
+    'static,
+    (
+        name!(partition_key, Option<String>),
+        name!(part_count, i64),
+        name!(row_count, i64),
+        name!(byte_size, i64),
+    ),
+> {
+    require_superuser();
+    let rows = partition::list_partitions(table_name)
+        .unwrap_or_else(|e| error!("list_partitions failed: {e}"));
+    TableIterator::new(rows.into_iter())
+}
+
+#[pg_extern]
+fn drop_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::drop_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("drop_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn detach_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::detach_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("detach_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn truncate_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::truncate_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("truncate_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn compact_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::compact_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("compact_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn create_projection(
+    table_name: Option<&str>,
+    projection_name: Option<&str>,
+    query_sql: Option<&str>,
+    sort_keys: Option<Vec<Option<String>>>,
+) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    let projection_name =
+        projection_name.unwrap_or_else(|| error!("projection_name cannot be NULL"));
+    let query_sql = query_sql.unwrap_or_else(|| error!("query_sql cannot be NULL"));
+    let sk_opt = sort_keys.map(|keys| {
+        keys.into_iter()
+            .map(|k| k.unwrap_or_else(|| error!("sort keys cannot contain NULL")))
+            .collect::<Vec<String>>()
+    });
+    projection::create_projection(table_name, projection_name, query_sql, sk_opt)
+        .unwrap_or_else(|e| error!("create_projection failed: {e}"))
+}
+
+#[pg_extern]
+fn drop_projection(table_name: &str, projection_name: &str) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    projection::drop_projection(table_name, projection_name)
+        .unwrap_or_else(|e| error!("drop_projection failed: {e}"))
+}
+
+#[pg_extern]
+fn list_projections(
+    table_name: &str,
+) -> TableIterator<
+    'static,
+    (
+        name!(name, String),
+        name!(kind, String),
+        name!(query_sql, String),
+        name!(sort_keys, Option<Vec<String>>),
+        name!(row_count, i64),
+        name!(status, String),
+    ),
+> {
+    require_superuser();
+    let rows = projection::list_projections(table_name)
+        .unwrap_or_else(|e| error!("list_projections failed: {e}"));
+    TableIterator::new(rows.into_iter())
+}
+
+#[pg_extern]
+fn refresh_projection(table_name: &str, projection_name: &str) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    projection::refresh_projection(table_name, projection_name)
+        .unwrap_or_else(|e| error!("refresh_projection failed: {e}"))
 }

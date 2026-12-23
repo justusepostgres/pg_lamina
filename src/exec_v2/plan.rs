@@ -506,14 +506,14 @@ fn parse_pg_f64(s: &str) -> Option<f64> {
     parse_finite_f64_checked(t)
 }
 
-fn unwrap_nested(mut expr: &SqlExpr) -> &SqlExpr {
+pub(crate) fn unwrap_nested(mut expr: &SqlExpr) -> &SqlExpr {
     while let SqlExpr::Nested(inner) = expr {
         expr = inner;
     }
     expr
 }
 
-fn is_null_literal_expr(expr: &SqlExpr) -> bool {
+pub(crate) fn is_null_literal_expr(expr: &SqlExpr) -> bool {
     match unwrap_nested(expr) {
         SqlExpr::Value(v) => matches!(v.value, SqlValue::Null),
         SqlExpr::Cast { expr: inner, .. } => is_null_literal_expr(inner),
@@ -655,7 +655,7 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
     parse_literal_for_col(expr, col_type, false, false)
 }
 
-fn parse_literal_for_col(
+pub(crate) fn parse_literal_for_col(
     expr: &SqlExpr,
     col_type: ColType,
     col_is_bpchar: bool,

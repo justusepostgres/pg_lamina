@@ -1156,3 +1156,747 @@ DROP TABLE public.m4_stream_src;
 DROP TABLE public.m4_empty_src;
 DROP TABLE public.m4_types_src;
 DROP TABLE public.m4_collide;
+
+-- ---------------------------------------------------------------------------
+-- 7. M5.1 Partitioning: routing, pruning, ExecStats, FDW, lifecycle & safety
+-- ---------------------------------------------------------------------------
+
+-- 7a. Basic partitioning with toYYYYMM + pre-open pruning + ExecStats parity
+CREATE TABLE public.m5_events_src (
+    id bigint,
+    event_date date,
+    ts timestamp,
+    region text,
+    val bigint
+);
+INSERT INTO public.m5_events_src
+SELECT
+    g,
+    DATE '2024-01-01' + (((g - 1) % 3) * 31)::int,
+    TIMESTAMP '2024-01-01 00:00:00' + ((((g - 1) % 3) * 31)::text || ' days')::interval,
+    CASE WHEN g % 2 = 0 THEN 'us' ELSE 'eu' END,
+    g * 10
+FROM generate_series(1, 300) AS g;
+
+SELECT lamina.convert_table_sorted('public.m5_events_src', 'm5_events', ARRAY['id']);
+SELECT lamina.set_partition_by('m5_events', 'toYYYYMM(event_date)');
+
+DO $$
+DECLARE
+    p_cnt bigint;
+    r_sum bigint;
+    exp_lines text;
+    prof jsonb;
+    fdw_exp text;
+    cnt bigint;
+    s_val bigint;
+BEGIN
+    SELECT count(*), COALESCE(sum(row_count), 0)
+    INTO p_cnt, r_sum
+    FROM lamina.list_partitions('m5_events');
+    ASSERT p_cnt = 3 AND r_sum = 300,
+        format('expected 3 partitions / 300 rows, got %s / %s', p_cnt, r_sum);
+
+    -- All parts must match single-partition layout in lamina.parts
+    ASSERT (SELECT count(DISTINCT partition_key) FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id WHERE t.name = 'm5_events') = 3;
+
+    -- lamina.explain & lamina.profile_query parity with pre-open pruning on date range
+    SELECT string_agg(line, E'\n') INTO exp_lines
+    FROM lamina.explain('SELECT count(*) AS c FROM m5_events WHERE event_date >= DATE ''2024-02-01'' AND event_date < DATE ''2024-03-01''') AS line;
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_events WHERE event_date >= DATE ''2024-02-01'' AND event_date < DATE ''2024-03-01''');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 100, format('expected 100 rows in Feb, got %s', prof);
+    ASSERT (prof->>'parts_total')::bigint = 3, format('expected parts_total=3, got %s', prof);
+    ASSERT (prof->>'parts_pruned')::bigint = 2, format('expected parts_pruned=2, got %s', prof);
+    ASSERT (prof->>'parts_scanned')::bigint = 1, format('expected parts_scanned=1, got %s', prof);
+    ASSERT (prof->>'granules_pruned')::bigint = 2 AND (prof->>'granules_total')::bigint = 3,
+        format('expected 2/3 granules pruned, got %s', prof);
+    ASSERT exp_lines LIKE '%Parts Pruned: 2%' AND exp_lines LIKE '%Granules Pruned: 2%',
+        format('lamina.explain mismatch:\n%s', exp_lines);
+
+    -- Full pruning (all 3 parts pruned before PartReader::open, metadata-only & generic agree)
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_events WHERE event_date >= DATE ''2025-01-01''');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 0, format('expected 0 rows in 2025, got %s', prof);
+    ASSERT (prof->>'parts_pruned')::bigint = 3 AND (prof->>'granules_pruned')::bigint = 3,
+        format('expected full pre-open prune, got %s', prof);
+
+    -- FDW query & EXPLAIN pruning
+    SELECT count(*), sum(val) INTO cnt, s_val
+    FROM public.m5_events
+    WHERE event_date >= DATE '2024-02-01' AND event_date < DATE '2024-03-01';
+    ASSERT cnt = 100, format('FDW Feb count mismatch: %s', cnt);
+    fdw_exp := pg_temp.explain_text('SELECT id, val FROM public.m5_events WHERE event_date >= DATE ''2024-02-01'' AND event_date < DATE ''2024-03-01''');
+    ASSERT fdw_exp LIKE '%Parts Pruned: 2%' AND fdw_exp LIKE '%Granules Pruned: 2%',
+        format('FDW EXPLAIN pruning mismatch:\n%s', fdw_exp);
+END $$;
+
+-- 7b. date_trunc('month', ts) and EXTRACT(YEAR FROM event_date) FDW + native pruning
+SELECT lamina.set_partition_by('m5_events', 'date_trunc(''month'', ts)');
+DO $$
+DECLARE
+    fdw_exp text;
+    prof jsonb;
+    cnt bigint;
+BEGIN
+    SELECT count(*) INTO cnt FROM public.m5_events WHERE date_trunc('month', ts) = TIMESTAMP '2024-03-01 00:00:00';
+    ASSERT cnt = 100, format('FDW date_trunc count mismatch: %s', cnt);
+    fdw_exp := pg_temp.explain_text('SELECT id FROM public.m5_events WHERE date_trunc(''month'', ts) = TIMESTAMP ''2024-03-01 00:00:00''');
+    ASSERT fdw_exp LIKE '%Parts Pruned: 2%' AND fdw_exp LIKE '%Granules Pruned: 2%',
+        format('FDW date_trunc EXPLAIN mismatch:\n%s', fdw_exp);
+
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_events WHERE date_trunc(''month'', ts) = ''2024-01-01''');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 100 AND (prof->>'parts_pruned')::bigint = 2,
+        format('native date_trunc prune mismatch: %s', prof);
+END $$;
+
+-- 7c. NULL vs '' partition keys, empty table partitioning, and repartitioning
+CREATE TABLE public.m5_null_src (id bigint, tag text);
+SELECT lamina.convert_table('public.m5_null_src', 'm5_null_tbl');
+SELECT lamina.set_partition_by('m5_null_tbl', 'tag');
+DO $$
+DECLARE
+    p_cnt bigint;
+BEGIN
+    SELECT count(*) INTO p_cnt FROM lamina.list_partitions('m5_null_tbl');
+    ASSERT p_cnt = 0, format('expected 0 partitions on empty table, got %s', p_cnt);
+END $$;
+
+INSERT INTO public.m5_null_src VALUES (1, ''), (2, NULL), (3, 'alpha'), (4, NULL);
+SELECT lamina.reconcile_table('m5_null_tbl');
+
+DO $$
+DECLARE
+    null_rows bigint;
+    empty_rows bigint;
+    alpha_rows bigint;
+    prof jsonb;
+    fdw_exp text;
+BEGIN
+    SELECT row_count INTO null_rows FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key IS NULL;
+    SELECT row_count INTO empty_rows FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = '';
+    SELECT row_count INTO alpha_rows FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'alpha';
+    ASSERT null_rows = 2 AND empty_rows = 1 AND alpha_rows = 1,
+        format('NULL/empty/alpha mismatch: %s / %s / %s', null_rows, empty_rows, alpha_rows);
+
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_null_tbl WHERE tag IS NULL');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 2 AND (prof->>'parts_pruned')::bigint = 2,
+        format('IS NULL pruning mismatch: %s', prof);
+
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_null_tbl WHERE tag = ''''');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 1 AND (prof->>'parts_pruned')::bigint = 2,
+        format('empty string pruning mismatch: %s', prof);
+
+    fdw_exp := pg_temp.explain_text('SELECT id FROM public.m5_null_tbl WHERE tag IS NULL');
+    ASSERT fdw_exp LIKE '%Parts Pruned: 2%', format('FDW IS NULL prune mismatch:\n%s', fdw_exp);
+END $$;
+
+-- 7d. append_table + heap DML (delta flush, UPDATE/DELETE rebuild preserving is_appended, per-partition auto-compact)
+CREATE TABLE public.m5_app_src (id bigint, tag text);
+INSERT INTO public.m5_app_src VALUES (5, ''), (6, 'beta');
+SELECT lamina.append_table('public.m5_app_src', 'm5_null_tbl', 'drop');
+UPDATE public.m5_null_src SET tag = 'alpha2' WHERE id = 3;
+SELECT lamina.reconcile_table('m5_null_tbl');
+
+DO $$
+DECLARE
+    total_rc bigint;
+    beta_rc bigint;
+    a2_rc bigint;
+BEGIN
+    SELECT row_count INTO total_rc FROM lamina.tables WHERE name = 'm5_null_tbl';
+    SELECT row_count INTO beta_rc FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'beta';
+    SELECT row_count INTO a2_rc FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'alpha2';
+    ASSERT total_rc = 6 AND beta_rc = 1 AND a2_rc = 1,
+        format('reconcile rebuild/append mismatch: total=%s beta=%s a2=%s', total_rc, beta_rc, a2_rc);
+END $$;
+
+-- Per-partition auto-compaction (>= 16 existing parts in 'hot' partition + pending_inserts > 0)
+DO $$
+DECLARE
+    i int;
+    hot_parts bigint;
+    other_parts bigint;
+BEGIN
+    FOR i IN 1..17 LOOP
+        INSERT INTO public.m5_null_src VALUES (100 + i, 'hot');
+        PERFORM lamina.reconcile_table('m5_null_tbl');
+    END LOOP;
+    SELECT part_count INTO hot_parts FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'hot';
+    SELECT part_count INTO other_parts FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'beta';
+    ASSERT hot_parts = 1 AND other_parts = 1,
+        format('expected hot_parts=1 after per-partition auto-compact, got hot=%s other=%s', hot_parts, other_parts);
+END $$;
+
+-- 7e. compact_partition, drop_partition, detach_partition, truncate_partition + savepoint safety + delta flush
+INSERT INTO public.m5_null_src VALUES (200, 'drop_me');
+BEGIN;
+SAVEPOINT m5_sp1;
+SELECT lamina.drop_partition('m5_null_tbl', 'drop_me');
+DO $$
+DECLARE
+    cnt bigint;
+BEGIN
+    SELECT count(*) INTO cnt FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'drop_me';
+    ASSERT cnt = 0, 'drop_me should be gone before rollback';
+END $$;
+ROLLBACK TO SAVEPOINT m5_sp1;
+RELEASE SAVEPOINT m5_sp1;
+COMMIT;
+
+DO $$
+DECLARE
+    cnt bigint;
+    rc bigint;
+    detached_cnt bigint;
+BEGIN
+    -- After savepoint rollback, 'drop_me' is still in _delta or parts; drop it for real.
+    PERFORM lamina.drop_partition('m5_null_tbl', 'drop_me');
+    SELECT count(*) INTO cnt FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'drop_me';
+    ASSERT cnt = 0, 'drop_me should be gone after drop_partition';
+
+    -- Detach NULL partition and verify row_count & metadata consistency
+    detached_cnt := lamina.detach_partition('m5_null_tbl', NULL);
+    ASSERT detached_cnt = 2, format('expected 2 rows detached for NULL partition, got %s', detached_cnt);
+    SELECT row_count INTO rc FROM lamina.tables WHERE name = 'm5_null_tbl';
+    ASSERT rc = 21, format('expected table row_count=21 after detach, got %s', rc);
+    SELECT count(*) INTO cnt FROM public.m5_null_tbl;
+    ASSERT cnt = 21, format('expected FDW count(*)=21 after detach, got %s', cnt);
+
+    -- Truncate '' partition
+    PERFORM lamina.truncate_partition('m5_null_tbl', '');
+    SELECT count(*) INTO cnt FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = '';
+    ASSERT cnt = 0, 'empty-string partition should have 0 parts after truncate_partition';
+
+    -- Compact 'hot' partition explicitly
+    PERFORM lamina.compact_partition('m5_null_tbl', 'hot');
+    SELECT part_count INTO cnt FROM lamina.list_partitions('m5_null_tbl') WHERE partition_key = 'hot';
+    ASSERT cnt = 1, format('expected 1 part after compact_partition, got %s', cnt);
+END $$;
+
+-- 7f. Multi-table LEFT JOIN soundness & NestedLoop PARAM_EXEC FDW rescan
+CREATE TABLE public.m5_dim_src (region text, label text);
+INSERT INTO public.m5_dim_src VALUES ('us', 'US'), ('eu', 'EU');
+SELECT lamina.convert_table('public.m5_dim_src', 'm5_dim');
+SELECT lamina.set_partition_by('m5_dim', 'region');
+
+DO $$
+DECLARE
+    prof jsonb;
+    cnt bigint;
+BEGIN
+    -- LEFT JOIN with WHERE right.region IS NULL must NOT prune m5_dim!
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_events e LEFT JOIN m5_dim d ON e.region = d.region AND d.region = ''none'' WHERE d.region IS NULL');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 300, format('LEFT JOIN IS NULL mismatch: %s', prof);
+
+    -- INNER JOIN with WHERE e.ts + d.region prunes both tables cleanly
+    prof := lamina.profile_query('SELECT count(*) AS c FROM m5_events e JOIN m5_dim d ON e.region = d.region WHERE d.region = ''us'' AND e.ts >= ''2024-02-01'' AND e.ts < ''2024-03-01''');
+    ASSERT (prof->'rows'->0->>'c')::bigint = 50, format('JOIN pruned count mismatch: %s', prof);
+    ASSERT (prof->>'parts_pruned')::bigint = 3, format('expected 3 total pruned parts across join (2+1), got %s', prof);
+
+    -- NestedLoop PARAM_EXEC rescan over partitioned FDW table
+    SET LOCAL enable_hashjoin = off;
+    SET LOCAL enable_mergejoin = off;
+    SELECT count(*) INTO cnt
+    FROM (VALUES ('us'), ('eu')) AS v(r)
+    JOIN public.m5_dim d ON d.region = v.r;
+    ASSERT cnt = 2, format('expected 2 rows from NestedLoop FDW rescan, got %s', cnt);
+END $$;
+
+-- 7g. Invalid partition expressions & non-superuser permission boundary
+CREATE ROLE lamina_m5_user NOLOGIN;
+GRANT USAGE ON FOREIGN SERVER lamina_server TO lamina_m5_user;
+GRANT SELECT ON public.m5_events TO lamina_m5_user;
+DO $$
+DECLARE
+    raised boolean;
+    cnt bigint;
+BEGIN
+    FOR raised IN SELECT false LOOP END LOOP;
+    BEGIN
+        PERFORM lamina.set_partition_by('m5_events', 'no_such_col');
+        RAISE EXCEPTION 'expected error for missing column';
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+    BEGIN
+        PERFORM lamina.set_partition_by('m5_events', 'toYYYYMM((');
+        RAISE EXCEPTION 'expected error for malformed expr';
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+    BEGIN
+        PERFORM lamina.drop_partition('m5_events', '999999');
+        RAISE EXCEPTION 'expected error for missing partition';
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+
+    SET LOCAL ROLE lamina_m5_user;
+    SELECT count(*) INTO cnt FROM public.m5_events WHERE date_trunc('month', ts) = TIMESTAMP '2024-02-01 00:00:00';
+    ASSERT cnt = 100, format('non-superuser partitioned FDW count mismatch: %s', cnt);
+    BEGIN
+        PERFORM lamina.list_partitions('m5_events');
+        RAISE EXCEPTION 'expected permission denied for non-superuser list_partitions';
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    RESET ROLE;
+END $$;
+
+-- 7h. Regression tests: ALTER TABLE ADD/DROP COLUMN + compact_partition, multi-col sort_keys, and NULL partition pruning parity
+CREATE TABLE public.m5_sc_src (id int, dt date, v int);
+INSERT INTO public.m5_sc_src VALUES (1, '2024-01-10', 10), (2, '2024-01-20', 20), (3, '2024-02-05', 30);
+SELECT lamina.convert_table('public.m5_sc_src', 'm5_sc');
+SELECT lamina.set_partition_by('m5_sc', 'toYYYYMM(dt)');
+
+ALTER TABLE public.m5_sc_src ADD COLUMN extra int DEFAULT 77;
+SELECT lamina.compact_partition('m5_sc', '202401');
+SELECT lamina.create_foreign_table('m5_sc', 'm5_sc_ft');
+INSERT INTO public.m5_sc_src VALUES (4, '2024-02-15', 40, 88);
+SELECT lamina.reconcile_table('m5_sc');
+
+DO $$
+DECLARE
+    s_len int;
+    sum_extra bigint;
+    cnt bigint;
+BEGIN
+    SELECT jsonb_array_length(source_schema) INTO s_len FROM lamina.tables WHERE name = 'm5_sc';
+    ASSERT s_len = 4, format('expected 4 cols in source_schema after ADD COLUMN + compact_partition, got %s', s_len);
+    SELECT count(*), sum(extra) INTO cnt, sum_extra FROM public.m5_sc_ft;
+    ASSERT cnt = 4 AND sum_extra = 77 * 3 + 88,
+        format('ADD COLUMN + compact_partition FDW mismatch: cnt=%s sum_extra=%s', cnt, sum_extra);
+END $$;
+
+DROP FOREIGN TABLE public.m5_sc_ft;
+ALTER TABLE public.m5_sc_src DROP COLUMN v;
+SELECT lamina.compact_partition('m5_sc', '202401');
+SELECT lamina.create_foreign_table('m5_sc', 'm5_sc_ft2');
+
+DO $$
+DECLARE
+    s_len int;
+    cnt bigint;
+    sum_extra bigint;
+BEGIN
+    SELECT jsonb_array_length(source_schema) INTO s_len FROM lamina.tables WHERE name = 'm5_sc';
+    ASSERT s_len = 3, format('expected 3 cols in source_schema after DROP COLUMN + compact_partition, got %s', s_len);
+    SELECT count(*), sum(extra) INTO cnt, sum_extra FROM public.m5_sc_ft2;
+    ASSERT cnt = 4 AND sum_extra = 77 * 3 + 88,
+        format('DROP COLUMN + compact_partition FDW mismatch: cnt=%s sum_extra=%s', cnt, sum_extra);
+END $$;
+
+-- Multi-column sort_keys + ADD/DROP sort_key column + compact_partition
+CREATE TABLE public.m5_sk_src (k1 int, k2 int, dt date, val int);
+INSERT INTO public.m5_sk_src VALUES (1, 10, '2024-01-10', 100), (2, 20, '2024-02-10', 200);
+SELECT lamina.convert_table_sorted('public.m5_sk_src', 'm5_sk', ARRAY['k1', 'k2']);
+SELECT lamina.set_partition_by('m5_sk', 'toYYYYMM(dt)');
+ALTER TABLE public.m5_sk_src ADD COLUMN note text DEFAULT 'ok';
+ALTER TABLE public.m5_sk_src DROP COLUMN k1;
+SELECT lamina.compact_partition('m5_sk', '202401');
+SELECT lamina.create_foreign_table('m5_sk', 'm5_sk_ft');
+
+DO $$
+DECLARE
+    sk text[];
+    cnt bigint;
+    vsum bigint;
+BEGIN
+    SELECT sort_keys INTO sk FROM lamina.tables WHERE name = 'm5_sk';
+    ASSERT sk = ARRAY['k2'], format('expected sort_keys={k2} after dropping k1, got %s', sk);
+    SELECT count(*), sum(val) INTO cnt, vsum FROM public.m5_sk_ft WHERE note = 'ok';
+    ASSERT cnt = 2 AND vsum = 300, format('multi-col sort_keys schema_changed FDW mismatch: cnt=%s vsum=%s', cnt, vsum);
+END $$;
+
+-- FDW PartExprPred + NULL partition pruning parity with lamina.explain (date_trunc, EXTRACT, date_part)
+CREATE TABLE public.m5_ts_null_src (id int, d date, ts timestamp);
+INSERT INTO public.m5_ts_null_src VALUES
+    (1, '2024-01-15', '2024-01-15 10:00:00'),
+    (2, '2024-02-15', '2024-02-15 10:00:00'),
+    (3, '2025-01-15', '2025-01-15 10:00:00'),
+    (4, NULL, NULL);
+SELECT lamina.convert_table('public.m5_ts_null_src', 'm5_ts_null');
+SELECT lamina.set_partition_by('m5_ts_null', 'date_trunc(''month'', ts)');
+SELECT lamina.create_foreign_table('m5_ts_null', 'm5_ts_null_ft');
+
+DO $$
+DECLARE
+    fdw_exp text;
+    nat_exp text;
+BEGIN
+    SELECT string_agg(line, E'\n') INTO nat_exp
+    FROM lamina.explain('SELECT * FROM m5_ts_null WHERE date_trunc(''month'', ts) = TIMESTAMP ''2024-02-01 00:00:00''') AS line;
+    fdw_exp := pg_temp.explain_text('SELECT * FROM public.m5_ts_null_ft WHERE date_trunc(''month'', ts) = TIMESTAMP ''2024-02-01 00:00:00''');
+    ASSERT nat_exp LIKE '%Parts Scanned: 1%' AND nat_exp LIKE '%Parts Pruned: 3%',
+        format('lamina.explain date_trunc NULL prune mismatch:\n%s', nat_exp);
+    ASSERT fdw_exp LIKE '%Parts Scanned: 1%' AND fdw_exp LIKE '%Parts Pruned: 3%',
+        format('FDW EXPLAIN date_trunc NULL prune mismatch:\n%s', fdw_exp);
+
+    fdw_exp := pg_temp.explain_text('SELECT * FROM public.m5_ts_null_ft WHERE id >= 1 AND date_trunc(''month'', ts) = TIMESTAMP ''2024-02-01 00:00:00''');
+    ASSERT fdw_exp LIKE '%Parts Scanned: 1%' AND fdw_exp LIKE '%Parts Pruned: 3%',
+        format('FDW EXPLAIN id>=1 AND date_trunc NULL prune mismatch:\n%s', fdw_exp);
+
+    fdw_exp := pg_temp.explain_text('SELECT * FROM public.m5_ts_null_ft WHERE date_trunc(''month'', ts) = TIMESTAMP ''2099-01-01 00:00:00''');
+    ASSERT fdw_exp LIKE '%Parts Scanned: 0%' AND fdw_exp LIKE '%Parts Pruned: 4%',
+        format('FDW EXPLAIN 0-match NULL prune mismatch:\n%s', fdw_exp);
+END $$;
+
+SELECT lamina.set_partition_by('m5_ts_null', 'EXTRACT(YEAR FROM d)');
+DO $$
+DECLARE
+    fdw_exp text;
+    nat_exp text;
+    cnt bigint;
+BEGIN
+    SELECT string_agg(line, E'\n') INTO nat_exp
+    FROM lamina.explain('SELECT * FROM m5_ts_null WHERE EXTRACT(YEAR FROM d) = 2025') AS line;
+    fdw_exp := pg_temp.explain_text('SELECT * FROM public.m5_ts_null_ft WHERE EXTRACT(YEAR FROM d) = 2025');
+    ASSERT nat_exp LIKE '%Parts Scanned: 1%' AND nat_exp LIKE '%Parts Pruned: 2%',
+        format('lamina.explain EXTRACT(YEAR FROM d) mismatch:\n%s', nat_exp);
+    ASSERT fdw_exp LIKE '%Parts Scanned: 1%' AND fdw_exp LIKE '%Parts Pruned: 2%',
+        format('FDW EXPLAIN EXTRACT(YEAR FROM d) mismatch:\n%s', fdw_exp);
+
+    fdw_exp := pg_temp.explain_text('SELECT * FROM public.m5_ts_null_ft WHERE date_part(''year'', d) = 2025');
+    ASSERT fdw_exp LIKE '%Parts Scanned: 1%' AND fdw_exp LIKE '%Parts Pruned: 2%',
+        format('FDW EXPLAIN date_part(year, d) mismatch:\n%s', fdw_exp);
+    SELECT count(*) INTO cnt FROM public.m5_ts_null_ft WHERE date_part('year', d) = 2025;
+    ASSERT cnt = 1, format('FDW date_part(year, d) count mismatch: %s', cnt);
+END $$;
+
+-- Cleanup M5.1 test objects
+DROP FOREIGN TABLE IF EXISTS public.m5_ts_null_ft;
+DROP FOREIGN TABLE IF EXISTS public.m5_sk_ft;
+DROP FOREIGN TABLE IF EXISTS public.m5_sc_ft2;
+DROP FOREIGN TABLE IF EXISTS public.m5_dim;
+DROP FOREIGN TABLE IF EXISTS public.m5_null_tbl;
+DROP FOREIGN TABLE IF EXISTS public.m5_events;
+REVOKE USAGE ON FOREIGN SERVER lamina_server FROM lamina_m5_user;
+DROP ROLE lamina_m5_user;
+DELETE FROM lamina.tables WHERE name IN ('m5_events', 'm5_null_tbl', 'm5_dim', 'm5_sc', 'm5_sk', 'm5_ts_null');
+DROP TABLE public.m5_ts_null_src;
+DROP TABLE public.m5_sk_src;
+DROP TABLE public.m5_sc_src;
+DROP TABLE public.m5_dim_src;
+DROP TABLE public.m5_null_src;
+DROP TABLE public.m5_events_src;
+
+-- =======================================================================================
+-- 8. M5.2 Incremental Rollups / Projections, Query Rewrite, FDW & Lifecycle Consistency
+-- =======================================================================================
+CREATE TABLE public.m5_proj_src (
+    id bigint,
+    event_date date,
+    month_key text,
+    service text,
+    status_code integer,
+    latency_ms double precision
+);
+INSERT INTO public.m5_proj_src
+SELECT
+    i,
+    DATE '2024-01-01' + (((i - 1) % 120)::int),
+    to_char(DATE '2024-01-01' + (((i - 1) % 120)::int), 'YYYY-MM'),
+    (ARRAY['api', 'ingest', 'query', 'worker'])[1 + ((i - 1) % 4)],
+    CASE WHEN i % 10 = 0 THEN 500 ELSE 200 END,
+    ((i % 100) + 1)::double precision * 1.5
+FROM generate_series(1, 20000) AS g(i);
+
+SELECT lamina.convert_table_sorted('public.m5_proj_src', 'm5_proj', ARRAY['id']);
+SELECT lamina.create_foreign_table('m5_proj', 'm5_proj_ft');
+
+-- 8a. Create rollup and sorted projections + list_projections + validation errors + security
+SELECT lamina.create_projection(
+    'm5_proj',
+    'rollup_svc_mo',
+    'SELECT service, month_key, count(*) AS cnt, count(latency_ms) AS c_lat, sum(latency_ms) AS sum_lat, min(latency_ms) AS min_lat, max(latency_ms) AS max_lat FROM m5_proj GROUP BY service, month_key'
+);
+SELECT lamina.create_projection(
+    'm5_proj',
+    'by_svc_date',
+    'SELECT id, service, event_date, latency_ms FROM m5_proj',
+    ARRAY['service', 'event_date']
+);
+
+DO $$
+DECLARE
+    cnt bigint;
+    st text;
+    err text;
+BEGIN
+    SELECT count(*) INTO cnt FROM lamina.list_projections('m5_proj');
+    ASSERT cnt = 2, format('expected 2 projections, got %s', cnt);
+    SELECT status INTO st FROM lamina.list_projections('m5_proj') WHERE name = 'rollup_svc_mo';
+    ASSERT st = 'ready', format('expected rollup status ready, got %s', st);
+
+    -- Duplicate projection rejected
+    BEGIN
+        PERFORM lamina.create_projection('m5_proj', 'rollup_svc_mo', 'SELECT service, count(*) FROM m5_proj GROUP BY service');
+        RAISE EXCEPTION 'duplicate projection should have failed';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS err = MESSAGE_TEXT;
+        ASSERT err LIKE '%already exists%', format('unexpected duplicate err: %s', err);
+    END;
+
+    -- Invalid SQL / missing col / wrong table / JOIN rejected
+    BEGIN
+        PERFORM lamina.create_projection('m5_proj', 'bad_col', 'SELECT no_col, count(*) FROM m5_proj GROUP BY no_col');
+        RAISE EXCEPTION 'bad col should have failed';
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    BEGIN
+        PERFORM lamina.create_projection('m5_proj', 'bad_tbl', 'SELECT service, count(*) FROM nonexistent GROUP BY service');
+        RAISE EXCEPTION 'wrong table should have failed';
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    BEGIN
+        PERFORM lamina.create_projection('m5_proj', 'bad_join', 'SELECT a.service, count(*) FROM m5_proj a JOIN m5_proj b ON a.id = b.id GROUP BY a.service');
+        RAISE EXCEPTION 'JOIN should have failed';
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+END $$;
+
+CREATE ROLE lamina_m5_proj_user NOSUPERUSER LOGIN;
+DO $$
+BEGIN
+    SET LOCAL ROLE lamina_m5_proj_user;
+    BEGIN
+        PERFORM lamina.create_projection('m5_proj', 'unpriv', 'SELECT service, count(*) FROM m5_proj GROUP BY service');
+        RAISE EXCEPTION 'non-superuser create_projection should fail';
+    EXCEPTION WHEN OTHERS THEN
+        RESET ROLE;
+    END;
+    RESET ROLE;
+END $$;
+DROP ROLE lamina_m5_proj_user;
+
+-- 8b. Transparent rollup rewrite (exact, coarser, avg, ROLLUP, EXPLAIN, profile_query, fallback)
+DO $$
+DECLARE
+    exp_lines text[];
+    exp_joined text;
+    prof jsonb;
+    lam_val double precision;
+    pg_val double precision;
+    lam_cnt bigint;
+    pg_cnt bigint;
+BEGIN
+    SELECT array_agg(line) INTO exp_lines
+    FROM lamina.explain('SELECT service, month_key, count(*) AS cnt, sum(latency_ms) AS sum_lat FROM m5_proj GROUP BY service, month_key ORDER BY service, month_key') AS line;
+    ASSERT exp_lines[1] LIKE 'Execution Path:%', format('line 1 changed: %s', exp_lines[1]);
+    exp_joined := array_to_string(exp_lines, E'\n');
+    ASSERT exp_joined LIKE '%Projection Used: rollup_svc_mo%', format('expected rollup_svc_mo in explain:\n%s', exp_joined);
+
+    SELECT lamina.profile_query('SELECT service, avg(latency_ms) AS avg_lat FROM m5_proj GROUP BY service ORDER BY service') INTO prof;
+    ASSERT prof->>'projection_used' = 'rollup_svc_mo', format('expected projection_used in profile: %s', prof);
+
+    -- Check avg rewrite matches PG heap
+    SELECT (r->>'avg_lat')::double precision INTO lam_val
+    FROM lamina.query('SELECT service, avg(latency_ms) AS avg_lat FROM m5_proj WHERE month_key = ''2024-02'' GROUP BY service ORDER BY service LIMIT 1') AS r;
+    SELECT avg(latency_ms) INTO pg_val FROM public.m5_proj_src WHERE month_key = '2024-02' AND service = 'api';
+    ASSERT abs(lam_val - pg_val) < 1e-6, format('coarser avg mismatch: %s vs %s', lam_val, pg_val);
+
+    -- Check ROLLUP rewrite via rollup_svc_mo matches PG heap total
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT service, count(*) AS cnt FROM m5_proj GROUP BY ROLLUP(service) ORDER BY service NULLS LAST') AS line;
+    ASSERT exp_joined LIKE '%Projection Used: rollup_svc_mo%', format('expected rollup_svc_mo on ROLLUP:\n%s', exp_joined);
+    SELECT (r->>'cnt')::bigint INTO lam_cnt
+    FROM lamina.query('SELECT service, count(*) AS cnt FROM m5_proj GROUP BY ROLLUP(service) ORDER BY service NULLS LAST') AS r
+    WHERE r->>'service' IS NULL;
+    ASSERT lam_cnt = 20000, format('ROLLUP total mismatch: %s', lam_cnt);
+
+    -- Non-matching query (uses unprojected status_code) must NOT use rollup_svc_mo
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT service, count(*) AS cnt FROM m5_proj WHERE status_code = 500 GROUP BY service') AS line;
+    ASSERT exp_joined NOT LIKE '%rollup_svc_mo%', format('should not rewrite status_code query:\n%s', exp_joined);
+    SELECT (r->>'cnt')::bigint INTO lam_cnt
+    FROM lamina.query('SELECT service, count(*) AS cnt FROM m5_proj WHERE status_code = 500 AND service = ''ingest'' GROUP BY service') AS r;
+    SELECT count(*) INTO pg_cnt FROM public.m5_proj_src WHERE status_code = 500 AND service = 'ingest';
+    ASSERT lam_cnt = pg_cnt AND lam_cnt = 1000, format('non-matching fallback mismatch: %s vs %s', lam_cnt, pg_cnt);
+
+    -- Filtered ungrouped non-aggregate row-level SELECT must NOT use rollup_svc_mo and must return exact base row counts
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT service FROM m5_proj WHERE service = ''api''') AS line;
+    ASSERT exp_joined NOT LIKE '%rollup_svc_mo%', format('row-level SELECT service should not use rollup_svc_mo:\n%s', exp_joined);
+    SELECT count(*) INTO lam_cnt
+    FROM lamina.query('SELECT service FROM m5_proj WHERE service = ''api''');
+    SELECT count(*) INTO pg_cnt FROM public.m5_proj_src WHERE service = 'api';
+    ASSERT lam_cnt = pg_cnt AND lam_cnt = 5000, format('filtered row-level service count mismatch: %s vs %s', lam_cnt, pg_cnt);
+
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT month_key FROM m5_proj WHERE month_key = ''2024-01''') AS line;
+    ASSERT exp_joined NOT LIKE '%Projection Used%', format('row-level SELECT month_key should not use projection:\n%s', exp_joined);
+    SELECT count(*) INTO lam_cnt
+    FROM lamina.query('SELECT month_key FROM m5_proj WHERE month_key = ''2024-01''');
+    SELECT count(*) INTO pg_cnt FROM public.m5_proj_src WHERE month_key = '2024-01';
+    ASSERT lam_cnt = pg_cnt, format('filtered row-level month_key count mismatch: %s vs %s', lam_cnt, pg_cnt);
+
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT 1 FROM m5_proj WHERE month_key = ''2024-01''') AS line;
+    ASSERT exp_joined NOT LIKE '%Projection Used%', format('row-level SELECT 1 should not use projection:\n%s', exp_joined);
+    SELECT count(*) INTO lam_cnt
+    FROM lamina.query('SELECT 1 FROM m5_proj WHERE month_key = ''2024-01''');
+    SELECT count(*) INTO pg_cnt FROM public.m5_proj_src WHERE month_key = '2024-01';
+    ASSERT lam_cnt = pg_cnt, format('filtered row-level SELECT 1 count mismatch: %s vs %s', lam_cnt, pg_cnt);
+
+    -- Filtered ungrouped aggregate query DOES still use rollup_svc_mo and matches PG heap
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT count(*) AS cnt, sum(latency_ms) AS sum_lat FROM m5_proj WHERE service = ''api''') AS line;
+    ASSERT exp_joined LIKE '%Projection Used: rollup_svc_mo%', format('filtered ungrouped agg should use rollup_svc_mo:\n%s', exp_joined);
+    SELECT (r->>'cnt')::bigint, (r->>'sum_lat')::double precision INTO lam_cnt, lam_val
+    FROM lamina.query('SELECT count(*) AS cnt, sum(latency_ms) AS sum_lat FROM m5_proj WHERE service = ''api''') AS r;
+    SELECT count(*), sum(latency_ms) INTO pg_cnt, pg_val FROM public.m5_proj_src WHERE service = 'api';
+    ASSERT lam_cnt = pg_cnt AND abs(lam_val - pg_val) < 1e-6, format('filtered ungrouped agg mismatch: %s/%s vs %s/%s', lam_cnt, lam_val, pg_cnt, pg_val);
+
+    -- Sorting projection pruning on native & FDW
+    SELECT string_agg(line, E'\n') INTO exp_joined
+    FROM lamina.explain('SELECT id, latency_ms FROM m5_proj WHERE service = ''api'' AND event_date >= DATE ''2024-04-01'' ORDER BY id') AS line;
+    ASSERT exp_joined LIKE '%Projection Used: by_svc_date%', format('expected by_svc_date in native explain:\n%s', exp_joined);
+
+    exp_joined := pg_temp.explain_text('SELECT id, latency_ms FROM public.m5_proj_ft WHERE service = ''api'' AND event_date >= DATE ''2024-04-01''');
+    ASSERT exp_joined LIKE '%Projection Used: by_svc_date%', format('expected by_svc_date in FDW explain:\n%s', exp_joined);
+END $$;
+
+-- 8c. Incremental append_table, INSERT + reconcile_table, UPDATE/DELETE -> stale -> ready, compact_table
+CREATE TABLE public.m5_proj_stage (LIKE public.m5_proj_src);
+INSERT INTO public.m5_proj_stage VALUES
+    (20001, DATE '2024-05-05', '2024-05', 'api', 200, 50.0),
+    (20002, DATE '2024-01-05', '2024-01', 'worker', 200, 25.0);
+SELECT lamina.append_table('public.m5_proj_stage', 'm5_proj', 'keep');
+
+INSERT INTO public.m5_proj_src VALUES
+    (20003, DATE '2024-05-06', '2024-05', 'query', 200, 75.0),
+    (20005, DATE '2024-05-06', '2024-05', 'api', 200, 10.0);
+SELECT lamina.reconcile_table('m5_proj');
+
+-- Verify UPDATE marks projection stale, then reconcile_table rebuilds to ready (preserving appended rows)
+UPDATE public.m5_proj_src SET latency_ms = latency_ms + 2.0 WHERE id = 20005;
+DO $$
+DECLARE
+    st text;
+BEGIN
+    SELECT status INTO st FROM lamina.list_projections('m5_proj') WHERE name = 'rollup_svc_mo';
+    ASSERT st = 'stale', format('expected stale after UPDATE, got %s', st);
+END $$;
+SELECT lamina.reconcile_table('m5_proj');
+DO $$
+DECLARE
+    st text;
+    lam_sum double precision;
+    pg_sum double precision;
+    lam_cnt bigint;
+    pg_cnt bigint;
+BEGIN
+    SELECT status INTO st FROM lamina.list_projections('m5_proj') WHERE name = 'rollup_svc_mo';
+    ASSERT st = 'ready', format('expected ready after reconcile_table, got %s', st);
+
+    SELECT (r->>'sum_lat')::double precision, (r->>'cnt')::bigint INTO lam_sum, lam_cnt
+    FROM lamina.query('SELECT sum(latency_ms) AS sum_lat, count(*) AS cnt FROM m5_proj WHERE service = ''api'' AND month_key = ''2024-05''') AS r;
+    SELECT sum(latency_ms), count(*) INTO pg_sum, pg_cnt
+    FROM (SELECT * FROM public.m5_proj_src UNION ALL SELECT * FROM public.m5_proj_stage) o
+    WHERE service = 'api' AND month_key = '2024-05';
+    ASSERT lam_cnt = pg_cnt AND abs(lam_sum - pg_sum) < 1e-6,
+        format('post-UPDATE reconcile mismatch: %s/%s vs %s/%s', lam_cnt, lam_sum, pg_cnt, pg_sum);
+END $$;
+
+-- compact_table with pending_inserts > 0 updates projections
+INSERT INTO public.m5_proj_src VALUES (20004, DATE '2024-05-07', '2024-05', 'ingest', 200, 30.0);
+SELECT lamina.compact_table('m5_proj');
+DO $$
+DECLARE
+    lam_cnt bigint;
+    pg_cnt bigint;
+BEGIN
+    SELECT (r->>'cnt')::bigint INTO lam_cnt
+    FROM lamina.query('SELECT count(*) AS cnt FROM m5_proj WHERE service = ''ingest'' AND month_key = ''2024-05''') AS r;
+    SELECT count(*) INTO pg_cnt FROM public.m5_proj_src WHERE service = 'ingest' AND month_key = '2024-05';
+    ASSERT lam_cnt = pg_cnt, format('post-compact_table mismatch: %s vs %s', lam_cnt, pg_cnt);
+END $$;
+
+-- 8d. Empty table + all-NULL sum() parity across clickhouse & postgres dialects
+CREATE TABLE public.m5_null_proj_src (id bigint, service text, latency_ms double precision);
+SELECT lamina.convert_table('public.m5_null_proj_src', 'm5_null_proj');
+SELECT lamina.create_projection(
+    'm5_null_proj',
+    'r_null',
+    'SELECT service, count(*) AS cnt, count(latency_ms) AS c_lat, sum(latency_ms) AS s_lat, min(latency_ms) AS mn, max(latency_ms) AS mx FROM m5_null_proj GROUP BY service'
+);
+CREATE TABLE public.m5_null_proj_stage (id bigint, service text, latency_ms double precision);
+INSERT INTO public.m5_null_proj_stage VALUES
+    (1, NULL, 10.0),
+    (2, NULL, NULL),
+    (3, 'all_null', NULL),
+    (4, 'all_null', NULL),
+    (5, 'api', 5.0);
+SELECT lamina.append_table('public.m5_null_proj_stage', 'm5_null_proj', 'keep');
+
+DO $$
+DECLARE
+    r jsonb;
+BEGIN
+    SET LOCAL lamina.sql_dialect = 'postgres';
+    SELECT q INTO r FROM lamina.query(
+        'SELECT service, count(*) AS cnt, count(latency_ms) AS c_lat, sum(latency_ms) AS s_lat, min(latency_ms) AS mn, max(latency_ms) AS mx FROM m5_null_proj WHERE service = ''all_null'' GROUP BY service'
+    ) AS q;
+    ASSERT (r->>'cnt')::bigint = 2 AND (r->>'c_lat')::bigint = 0, format('unexpected counts: %s', r);
+    ASSERT (r->'s_lat') = 'null'::jsonb AND (r->'mn') = 'null'::jsonb AND (r->'mx') = 'null'::jsonb,
+        format('Postgres NULL rollup sum/min/max failed: %s', r);
+
+    SET LOCAL lamina.sql_dialect = 'clickhouse';
+    SELECT q INTO r FROM lamina.query(
+        'SELECT service, count(*) AS cnt, sum(latency_ms) AS s_lat FROM m5_null_proj WHERE service = ''all_null'' GROUP BY service WITH TOTALS'
+    ) AS q LIMIT 1;
+    ASSERT (r->>'cnt')::bigint = 2 AND (r->>'s_lat')::double precision = 0.0,
+        format('ClickHouse generic rollup sum failed: %s', r);
+    RESET lamina.sql_dialect;
+END $$;
+
+-- 8e. Partitioned table + projection + SAVEPOINT + cascade cleanup
+SELECT lamina.set_partition_by('m5_proj', 'month_key');
+SELECT lamina.compact_partition('m5_proj', '2024-01');
+SELECT lamina.truncate_partition('m5_proj', '2024-02');
+SELECT lamina.drop_partition('m5_proj', '2024-03');
+SELECT lamina.refresh_projection('m5_proj', 'rollup_svc_mo');
+DELETE FROM public.m5_proj_src WHERE month_key IN ('2024-02', '2024-03');
+SELECT lamina.reconcile_table('m5_proj');
+DO $$
+DECLARE
+    lam_sum double precision;
+    pg_sum double precision;
+BEGIN
+    SELECT (r->>'sum_lat')::double precision INTO lam_sum
+    FROM lamina.query('SELECT sum(latency_ms) AS sum_lat FROM m5_proj WHERE service = ''api'' AND month_key = ''2024-04''') AS r;
+    SELECT sum(latency_ms) INTO pg_sum
+    FROM (SELECT * FROM public.m5_proj_src UNION ALL SELECT * FROM public.m5_proj_stage) o
+    WHERE service = 'api' AND month_key = '2024-04';
+    ASSERT abs(lam_sum - pg_sum) < 1e-6, format('post-partition-drop projection mismatch: %s vs %s', lam_sum, pg_sum);
+END $$;
+
+-- SAVEPOINT rollback of drop_projection and create_projection
+BEGIN;
+SAVEPOINT sp_proj_1;
+SELECT lamina.create_projection('m5_proj', 'sp_temp', 'SELECT service, count(*) AS cnt FROM m5_proj GROUP BY service');
+ROLLBACK TO SAVEPOINT sp_proj_1;
+SAVEPOINT sp_proj_2;
+SELECT lamina.drop_projection('m5_proj', 'rollup_svc_mo');
+ROLLBACK TO SAVEPOINT sp_proj_2;
+COMMIT;
+
+DO $$
+DECLARE
+    cnt bigint;
+    tid bigint;
+    orphans bigint;
+BEGIN
+    SELECT count(*) INTO cnt FROM lamina.list_projections('m5_proj');
+    ASSERT cnt = 2, format('expected 2 projections after savepoint rollbacks, got %s', cnt);
+    SELECT id INTO tid FROM lamina.tables WHERE name = 'm5_proj';
+    DELETE FROM lamina.tables WHERE id = tid;
+    SELECT count(*) INTO orphans FROM lamina.projections WHERE table_id = tid;
+    ASSERT orphans = 0, format('expected 0 orphan projections after delete, got %s', orphans);
+END $$;
+
+DROP FOREIGN TABLE IF EXISTS public.m5_proj_ft;
+DELETE FROM lamina.tables WHERE name = 'm5_null_proj';
+DROP TABLE public.m5_null_proj_stage;
+DROP TABLE public.m5_null_proj_src;
+DROP TABLE public.m5_proj_stage;
+DROP TABLE public.m5_proj_src;

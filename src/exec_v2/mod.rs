@@ -105,6 +105,7 @@ pub(crate) struct ExecStats {
     pub granules_pruned: usize,
     pub rows_scanned: u64,
     pub peak_memory_bytes: usize,
+    pub projection_used: Option<String>,
 }
 
 impl ExecStats {
@@ -112,8 +113,15 @@ impl ExecStats {
         self.parts_total.saturating_sub(self.parts_pruned)
     }
 
+    pub(crate) fn add_pre_pruned(&mut self, pruned_parts: usize, pruned_granules: usize) {
+        self.parts_total += pruned_parts;
+        self.parts_pruned += pruned_parts;
+        self.granules_total += pruned_granules;
+        self.granules_pruned += pruned_granules;
+    }
+
     pub(crate) fn format_explain_lines(&self) -> Vec<String> {
-        vec![
+        let mut lines = vec![
             format!("Execution Path: {}", self.execution_path.as_str()),
             format!("Execution Mode: {}", self.mode),
             format!("Parts Total: {}", self.parts_total),
@@ -123,7 +131,11 @@ impl ExecStats {
             format!("Granules Scanned: {}", self.granules_scanned),
             format!("Granules Pruned: {}", self.granules_pruned),
             format!("Rows Scanned: {}", self.rows_scanned),
-        ]
+        ];
+        if let Some(ref proj) = self.projection_used {
+            lines.push(format!("Projection Used: {proj}"));
+        }
+        lines
     }
 }
 
@@ -277,12 +289,8 @@ fn try_plan_fast_path(
             filter::attach_dict_like_masks(f, &desc.parts, 1)?;
         }
     }
-    let parts_total = desc.parts.len();
-    let granules_total: usize = desc
-        .parts
-        .iter()
-        .map(|p| p.meta().granule_count as usize)
-        .sum();
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
     let zero_stats = |execution_path: ExecPath, mode: &'static str| ExecStats {
         execution_path,
         mode,
@@ -293,6 +301,7 @@ fn try_plan_fast_path(
         granules_pruned: granules_total,
         rows_scanned: 0,
         peak_memory_bytes: 0,
+        projection_used: None,
     };
 
     let stats = match &mut plan.kind {
@@ -334,6 +343,7 @@ fn try_plan_fast_path(
             } else {
                 let (_, mut st) =
                     build_pruned_chunks_with_stats(&desc.parts, plan.filter.as_ref(), 1)?;
+                st.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
                 st.execution_path = ExecPath::FastPath;
                 st.mode = "ungrouped_agg";
                 st.rows_scanned = 0;
@@ -400,6 +410,7 @@ fn try_plan_fast_path(
                 } else {
                     let (_, mut st) =
                         build_pruned_chunks_with_stats(&desc.parts, plan.filter.as_ref(), 1)?;
+                    st.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
                     st.execution_path = ExecPath::FastPath;
                     st.mode = "scan_select";
                     st.rows_scanned = 0;
@@ -602,6 +613,7 @@ pub(crate) fn build_pruned_chunks_with_stats(
         granules_pruned,
         rows_scanned,
         peak_memory_bytes: 0,
+        projection_used: None,
     };
     Ok((chunks, stats))
 }
@@ -780,12 +792,8 @@ fn exec_ungrouped_agg_with_stats(
     aggs: &[AggItem],
     workers: usize,
 ) -> Result<(Vec<Value>, ExecStats), String> {
-    let parts_total = desc.parts.len();
-    let granules_total: usize = desc
-        .parts
-        .iter()
-        .map(|p| p.meta().granule_count as usize)
-        .sum();
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
     let zero_stats = |execution_path: ExecPath, mode: &'static str| ExecStats {
         execution_path,
         mode,
@@ -796,6 +804,7 @@ fn exec_ungrouped_agg_with_stats(
         granules_pruned: granules_total,
         rows_scanned: 0,
         peak_memory_bytes: 0,
+        projection_used: None,
     };
     let col_types: Vec<ColType> = desc
         .schema
@@ -950,6 +959,7 @@ fn exec_ungrouped_agg_with_stats(
     let distinct_col_list: Vec<usize> = distinct_cols.into_iter().collect();
 
     let (chunks, mut scan_stats) = build_pruned_chunks_with_stats(&desc.parts, filter, workers)?;
+    scan_stats.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
     scan_stats.execution_path = ExecPath::FastPath;
     scan_stats.mode = "ungrouped_agg";
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
@@ -2047,12 +2057,8 @@ fn exec_scan_select_with_stats(
     offset: usize,
     workers: usize,
 ) -> Result<(Vec<Value>, ExecStats), String> {
-    let parts_total = desc.parts.len();
-    let granules_total: usize = desc
-        .parts
-        .iter()
-        .map(|p| p.meta().granule_count as usize)
-        .sum();
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
     let zero_stats = |mode: &'static str| ExecStats {
         execution_path: ExecPath::FastPath,
         mode,
@@ -2063,6 +2069,7 @@ fn exec_scan_select_with_stats(
         granules_pruned: granules_total,
         rows_scanned: 0,
         peak_memory_bytes: 0,
+        projection_used: None,
     };
     let cap_k = match limit {
         Some(l) => l.min(MAX_RESULT_ROWS + 1).saturating_add(offset),
@@ -2588,6 +2595,7 @@ fn exec_scan_select_with_stats(
         granules_pruned: granules_total.saturating_sub(granules_scanned),
         rows_scanned: rows_scanned_acc.load(AtomOrd::Relaxed),
         peak_memory_bytes: 0,
+        projection_used: None,
     };
 
     let sliced: Vec<TopKCandidate> = match limit {
@@ -2911,6 +2919,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         // Q0: COUNT(*)
@@ -3256,6 +3267,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3417,6 +3431,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3594,6 +3611,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3838,6 +3858,9 @@ mod tests {
                 sort_keys: vec![],
                 row_count: n_rows as u64,
                 parts: vec![part],
+                pg_oids: Vec::new(),
+                pruned_parts: 0,
+                pruned_granules: 0,
             };
             tables.push((dir, desc));
         }
@@ -3934,6 +3957,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -4104,6 +4130,9 @@ mod tests {
             sort_keys: vec![0, 1],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -4310,6 +4339,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         assert!(
@@ -4532,6 +4564,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -4588,6 +4623,9 @@ mod tests {
             sort_keys: vec![],
             row_count: 4,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for (sql, expected) in [
@@ -4709,6 +4747,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -4984,6 +5025,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -5129,6 +5173,9 @@ mod tests {
             sort_keys: vec![],
             row_count: 2,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         let pg_oids = desc.pg_oids_from_parts();
@@ -5545,6 +5592,7 @@ mod tests {
             granules_pruned: 7,
             rows_scanned: 40_000,
             peak_memory_bytes: 123_456,
+            projection_used: None,
         };
         assert_eq!(sample.parts_scanned(), 3);
         let lines = sample.format_explain_lines();
@@ -5876,5 +5924,119 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn m5_pre_open_pruned_parts_and_granules_propagate_to_exec_stats() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        let n = GRANULE_ROWS * 2;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let vals: Vec<i64> = (0..n as i64).map(|i| i % 5).collect();
+        let strs: Vec<String> = (0..n).map(|i| format!("k{}", i % 3)).collect();
+
+        let mut t_partial = TestTable::new(
+            &["id", "v", "s"],
+            vec![vec![
+                Col::I64(ids.clone()),
+                Col::I64(vals.clone()),
+                Col::Str(strs.clone()),
+            ]],
+        );
+        t_partial.desc.pruned_parts = 2;
+        t_partial.desc.pruned_granules = 5;
+        t_partial.desc.pg_oids = vec![20, 20, 1042];
+
+        for sql in [
+            "SELECT count(*) AS c FROM t",
+            "SELECT count(*) AS c FROM t WHERE id >= 0",
+            "SELECT id, v FROM t WHERE id < 5 ORDER BY id LIMIT 3",
+            "SELECT v, count(*) AS c FROM t GROUP BY v",
+            "SELECT id, v + 1 AS vp FROM t WHERE id < 4",
+        ] {
+            let plan = plan_explain(sql, &t_partial.desc, SqlDialect::Postgres).unwrap();
+            let (_rows, exec) =
+                try_execute_native_with_stats(sql, &t_partial.desc, 2, SqlDialect::Postgres, 256)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(plan.parts_total, 3, "{sql}");
+            assert_eq!(exec.parts_total, 3, "{sql}");
+            assert_eq!(plan.granules_total, 7, "{sql}");
+            assert_eq!(exec.granules_total, 7, "{sql}");
+            assert!(plan.parts_pruned >= 2, "{sql}");
+            assert!(exec.parts_pruned >= 2, "{sql}");
+            assert!(plan.granules_pruned >= 5, "{sql}");
+            assert!(exec.granules_pruned >= 5, "{sql}");
+            assert_eq!(plan.parts_scanned() + plan.parts_pruned, plan.parts_total);
+            assert_eq!(exec.parts_scanned() + exec.parts_pruned, exec.parts_total);
+            assert_eq!(
+                plan.granules_scanned + plan.granules_pruned,
+                plan.granules_total
+            );
+            assert_eq!(
+                exec.granules_scanned + exec.granules_pruned,
+                exec.granules_total
+            );
+        }
+
+        // All parts pre-open pruned (`parts.is_empty()`), `pg_oids` preserved from metadata.
+        let mut empty_desc = t_partial.desc.clone();
+        empty_desc.parts.clear();
+        empty_desc.row_count = 0;
+        empty_desc.pruned_parts = 3;
+        empty_desc.pruned_granules = 9;
+        empty_desc.pg_oids = vec![20, 20, 1042];
+        assert_eq!(empty_desc.pg_oid(2), Some(1042));
+        assert!(empty_desc.is_bpchar(2));
+
+        for sql in [
+            "SELECT count(*) AS c FROM t",
+            "SELECT id, v FROM t WHERE id = 1",
+            "SELECT v, count(*) AS c FROM t GROUP BY v",
+            "SELECT id, v + 1 AS vp FROM t",
+        ] {
+            let plan = plan_explain(sql, &empty_desc, SqlDialect::Postgres).unwrap();
+            let (_rows, exec) =
+                try_execute_native_with_stats(sql, &empty_desc, 2, SqlDialect::Postgres, 256)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(plan.parts_total, 3, "{sql}");
+            assert_eq!(exec.parts_total, 3, "{sql}");
+            assert_eq!(plan.parts_pruned, 3, "{sql}");
+            assert_eq!(exec.parts_pruned, 3, "{sql}");
+            assert_eq!(plan.granules_total, 9, "{sql}");
+            assert_eq!(exec.granules_total, 9, "{sql}");
+            assert_eq!(plan.granules_scanned, 0, "{sql}");
+            assert_eq!(exec.granules_scanned, 0, "{sql}");
+            assert_eq!(plan.granules_pruned, 9, "{sql}");
+            assert_eq!(exec.granules_pruned, 9, "{sql}");
+        }
+
+        // Multi-table JOIN telemetry with pre-open pruned parts.
+        let mut cat = CatalogMap::new();
+        cat.insert("a".into(), Arc::new(t_partial.desc.clone()));
+        cat.insert("b".into(), Arc::new(empty_desc));
+        let join_sql = "SELECT a.id FROM a JOIN b ON a.id = b.id";
+        let j_plan = plan_explain_multi(join_sql, &cat, SqlDialect::Postgres).unwrap();
+        let (j_rows, j_exec) =
+            try_execute_native_multi_with_stats(join_sql, &cat, 2, SqlDialect::Postgres, 256)
+                .unwrap()
+                .unwrap();
+        assert!(j_rows.is_empty());
+        assert_eq!(j_plan.parts_total, 6);
+        assert_eq!(j_exec.parts_total, 6);
+        assert_eq!(j_plan.granules_total, 16);
+        assert_eq!(j_exec.granules_total, 16);
+        assert!(j_exec.parts_pruned >= 5);
+        assert!(j_exec.granules_pruned >= 14);
+        assert_eq!(
+            j_exec.parts_scanned() + j_exec.parts_pruned,
+            j_exec.parts_total
+        );
+        assert_eq!(
+            j_exec.granules_scanned + j_exec.granules_pruned,
+            j_exec.granules_total
+        );
     }
 }

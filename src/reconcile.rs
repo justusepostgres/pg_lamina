@@ -27,7 +27,7 @@ use crate::{
     native_store,
 };
 
-const COMPACT_PART_THRESHOLD: i64 = 16;
+pub(crate) const COMPACT_PART_THRESHOLD: i64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileMode {
@@ -68,7 +68,7 @@ pub(crate) fn delta_table_name(table_id: i64) -> String {
     format!("_delta_{table_id}")
 }
 
-fn qualified_delta_table(delta_name: &str) -> String {
+pub(crate) fn qualified_delta_table(delta_name: &str) -> String {
     format!("lamina.{}", identifier(delta_name))
 }
 
@@ -317,6 +317,22 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
                             None,
                             &[table_id.into()],
                         )?;
+                        let has_proj = client
+                            .update(
+                                "SELECT pg_catalog.to_regclass('lamina.projections') IS NOT NULL",
+                                None,
+                                &[],
+                            )?
+                            .next()
+                            .and_then(|r| r.get::<bool>(1).ok().flatten())
+                            .unwrap_or(false);
+                        if has_proj {
+                            client.update(
+                                "UPDATE lamina.projections SET status = 'stale' WHERE table_id = $1 AND status = 'ready'",
+                                None,
+                                &[table_id.into()],
+                            )?;
+                        }
                         Ok(())
                     })?;
                 } else {
@@ -382,6 +398,22 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
                     None,
                     &[table_id.into()],
                 )?;
+                let has_proj = client
+                    .update(
+                        "SELECT pg_catalog.to_regclass('lamina.projections') IS NOT NULL",
+                        None,
+                        &[],
+                    )?
+                    .next()
+                    .and_then(|r| r.get::<bool>(1).ok().flatten())
+                    .unwrap_or(false);
+                if has_proj {
+                    client.update(
+                        "UPDATE lamina.projections SET status = 'stale' WHERE table_id = $1 AND status = 'ready'",
+                        None,
+                        &[table_id.into()],
+                    )?;
+                }
                 Ok(())
             })?;
         }
@@ -493,21 +525,23 @@ pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
     Ok(())
 }
 
-struct TableSyncMeta {
-    source_name: String,
-    source_relid: Option<pg_sys::Oid>,
-    delta_table: Option<String>,
-    sort_keys: Vec<String>,
-    columns: Vec<SourceColumn>,
-    row_count: i64,
-    part_count: i64,
+pub(crate) struct TableSyncMeta {
+    pub(crate) source_name: String,
+    pub(crate) source_relid: Option<pg_sys::Oid>,
+    pub(crate) delta_table: Option<String>,
+    pub(crate) sort_keys: Vec<String>,
+    pub(crate) columns: Vec<SourceColumn>,
+    pub(crate) row_count: i64,
+    pub(crate) part_count: i64,
+    pub(crate) partition_by: Option<String>,
 }
 
 fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
     Spi::connect_mut(|client| -> Result<Option<TableSyncMeta>> {
         let mut rows = client.update(
             "SELECT t.source_name, t.source_relid, t.delta_table, t.sort_keys, t.source_schema::text, t.row_count,
-                    (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id)
+                    (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id),
+                    t.partition_by
              FROM lamina.tables t
              WHERE t.id = $1 AND t.format_version = 2",
             None,
@@ -525,6 +559,7 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
             .ok_or("missing source_schema on lamina v2 table")?;
         let row_count = row.get::<i64>(6)?.unwrap_or(0);
         let part_count = row.get::<i64>(7)?.unwrap_or(0);
+        let partition_by = row.get::<String>(8)?;
         let val: serde_json::Value = serde_json::from_str(&schema_str)?;
         let columns = schema::source_schema_from_json(&val)?;
         Ok(Some(TableSyncMeta {
@@ -535,6 +570,7 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
             columns,
             row_count,
             part_count,
+            partition_by,
         }))
     })
 }
@@ -645,15 +681,15 @@ pub(crate) fn handle_source_relation_drop(relid: pg_sys::Oid) -> Result<()> {
     Ok(())
 }
 
-trait BatchStream {
+pub(crate) trait BatchStream {
     fn next_batch(&mut self) -> Result<Option<RecordBatch>>;
 }
 
-struct PartGranuleStream {
-    reader: Arc<PartReader>,
-    col_map: Vec<usize>,
-    next_granule: usize,
-    granule_count: usize,
+pub(crate) struct PartGranuleStream {
+    pub(crate) reader: Arc<PartReader>,
+    pub(crate) col_map: Vec<usize>,
+    pub(crate) next_granule: usize,
+    pub(crate) granule_count: usize,
 }
 
 impl BatchStream for PartGranuleStream {
@@ -834,7 +870,7 @@ fn next_non_empty_batch(stream: &mut dyn BatchStream) -> Result<Option<RecordBat
 }
 
 #[allow(clippy::too_many_arguments)]
-fn merge_streams_into_parts<'a, F>(
+pub(crate) fn merge_streams_into_parts<'a, F>(
     streams: Vec<Box<dyn BatchStream + 'a>>,
     col_types: &[ColType],
     col_is_bpchar: &[bool],
@@ -1261,6 +1297,7 @@ fn compact_parts_and_delta(
     convert::insert_part_records_typed(table_id, &new_parts, false)?;
     convert::insert_part_records_typed(table_id, &new_appended_parts, true)?;
 
+    let had_delta = delta_info.is_some();
     if let Some((qdelta, _)) = delta_info {
         Spi::run(&format!("DELETE FROM {qdelta}"))?;
     }
@@ -1292,7 +1329,879 @@ fn compact_parts_and_delta(
         }
     }
 
+    if had_delta {
+        crate::partition::on_base_rebuilt(table_id);
+    }
+
     Ok(ReconcileOutcome::Rebuilt { total: new_total })
+}
+
+fn compact_single_partition_locked(
+    table_id: i64,
+    next_part_id: i64,
+    meta: &TableSyncMeta,
+    effective_columns: &[SourceColumn],
+    pk: &crate::partition::PartitionKey,
+    is_parquet: bool,
+) -> Result<(i64, i64)> {
+    let codec = crate::configured_storage_compression();
+    let arrow_schema = schema::source_arrow_schema(effective_columns)?;
+    let col_types: Vec<ColType> = arrow_schema
+        .fields()
+        .iter()
+        .map(|f| ColType::from_arrow(f.data_type()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let effective_sort_keys: Vec<String> = meta
+        .sort_keys
+        .iter()
+        .filter(|k| effective_columns.iter().any(|c| c.name == **k))
+        .cloned()
+        .collect();
+    let sort_key_ordinals: Vec<usize> = effective_sort_keys
+        .iter()
+        .filter_map(|k| arrow_schema.index_of(k).ok())
+        .collect();
+    let col_is_bpchar: Vec<bool> = effective_columns
+        .iter()
+        .map(|c| c.type_oid == 1042)
+        .collect();
+
+    let old_parts: Vec<(String, bool)> =
+        Spi::connect_mut(|client| -> Result<Vec<(String, bool)>> {
+            let rows = client.update(
+                "SELECT rel_path, is_appended
+                 FROM lamina.parts
+                 WHERE table_id = $1 AND partition_is_null = $2 AND partition_key = $3
+                 ORDER BY part_id",
+                None,
+                &[table_id.into(), pk.is_null.into(), pk.key.as_str().into()],
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                if let Some(p) = r.get::<String>(1)? {
+                    out.push((p, r.get::<bool>(2)?.unwrap_or(false)));
+                }
+            }
+            Ok(out)
+        })?;
+    if old_parts.is_empty() {
+        return Ok((0, next_part_id));
+    }
+    let old_rel_paths: Vec<String> = old_parts.iter().map(|(p, _)| p.clone()).collect();
+
+    let mut part_sources: Vec<(Arc<PartReader>, Vec<usize>)> = Vec::with_capacity(old_parts.len());
+    let mut appended_sources: Vec<(Arc<PartReader>, Vec<usize>)> = Vec::new();
+    for (rel, is_app) in &old_parts {
+        let dir = native_store::resolve_part_dir(rel)?;
+        let reader = Arc::new(PartReader::open(&dir)?);
+        if reader.meta().row_count == 0 {
+            continue;
+        }
+        let mut col_map = Vec::with_capacity(effective_columns.len());
+        for (c, col) in effective_columns.iter().enumerate() {
+            let idx = reader
+                .meta()
+                .columns
+                .iter()
+                .position(|pc| pc.name == col.name)
+                .ok_or_else(|| {
+                    format!(
+                        "part {} missing column '{}' during partition compaction",
+                        dir.display(),
+                        col.name
+                    )
+                })?;
+            if reader.meta().columns[idx].col_type != col_types[c] {
+                return Err(format!(
+                    "part {} column '{}' type mismatch during partition compaction",
+                    dir.display(),
+                    col.name
+                )
+                .into());
+            }
+            col_map.push(idx);
+        }
+        if !is_parquet && *is_app {
+            appended_sources.push((reader, col_map));
+        } else {
+            part_sources.push((reader, col_map));
+        }
+    }
+
+    let check_sorted = |srcs: &[(Arc<PartReader>, Vec<usize>)]| {
+        srcs.iter().all(|(p, col_map)| {
+            let p_sk = &p.meta().sort_keys;
+            p_sk.len() == sort_key_ordinals.len()
+                && sort_key_ordinals
+                    .iter()
+                    .zip(p_sk.iter())
+                    .all(|(&t_ord, &p_ord)| col_map[t_ord] == p_ord)
+        })
+    };
+    let all_parts_sorted = check_sorted(&part_sources);
+    let all_appended_sorted = check_sorted(&appended_sources);
+
+    let (heap_total, new_parts, mid_next_part_id) = if part_sources.is_empty() {
+        (0i64, Vec::new(), next_part_id)
+    } else {
+        let mut streams: Vec<Box<dyn BatchStream>> = Vec::with_capacity(part_sources.len());
+        for (reader, col_map) in &part_sources {
+            let granule_count = reader.meta().granule_count as usize;
+            streams.push(Box::new(PartGranuleStream {
+                reader: reader.clone(),
+                col_map: col_map.clone(),
+                next_granule: 0,
+                granule_count,
+            }));
+        }
+        merge_streams_into_parts(
+            streams,
+            &col_types,
+            &col_is_bpchar,
+            &sort_key_ordinals,
+            all_parts_sorted,
+            next_part_id,
+            TARGET_PART_ROWS,
+            |pid, flat_cols, rows, already_sorted| {
+                ingest_v2::write_flat_columns_as_part(
+                    table_id,
+                    pid,
+                    effective_columns,
+                    &col_types,
+                    &sort_key_ordinals,
+                    flat_cols,
+                    rows,
+                    already_sorted,
+                    codec,
+                )
+            },
+        )?
+    };
+
+    let (appended_total, new_appended_parts, new_next_part_id) = if appended_sources.is_empty() {
+        (0i64, Vec::new(), mid_next_part_id)
+    } else {
+        let mut streams: Vec<Box<dyn BatchStream>> = Vec::with_capacity(appended_sources.len());
+        for (reader, col_map) in &appended_sources {
+            let granule_count = reader.meta().granule_count as usize;
+            streams.push(Box::new(PartGranuleStream {
+                reader: reader.clone(),
+                col_map: col_map.clone(),
+                next_granule: 0,
+                granule_count,
+            }));
+        }
+        merge_streams_into_parts(
+            streams,
+            &col_types,
+            &col_is_bpchar,
+            &sort_key_ordinals,
+            all_appended_sorted,
+            mid_next_part_id,
+            TARGET_PART_ROWS,
+            |pid, flat_cols, rows, already_sorted| {
+                ingest_v2::write_flat_columns_as_part(
+                    table_id,
+                    pid,
+                    effective_columns,
+                    &col_types,
+                    &sort_key_ordinals,
+                    flat_cols,
+                    rows,
+                    already_sorted,
+                    codec,
+                )
+            },
+        )?
+    };
+
+    let part_total = heap_total + appended_total;
+
+    Spi::connect_mut(|client| -> Result<()> {
+        client.update(
+            "DELETE FROM lamina.parts
+             WHERE table_id = $1 AND partition_is_null = $2 AND partition_key = $3",
+            None,
+            &[table_id.into(), pk.is_null.into(), pk.key.as_str().into()],
+        )?;
+        Ok(())
+    })?;
+
+    let wrap_parts =
+        |recs: Vec<WrittenPartRecord>| -> Vec<crate::partition::PartitionedWrittenPart> {
+            recs.into_iter()
+                .map(|record| crate::partition::PartitionedWrittenPart {
+                    record,
+                    key: pk.clone(),
+                })
+                .collect()
+        };
+    crate::partition::insert_part_records_partitioned(table_id, &wrap_parts(new_parts), false)?;
+    crate::partition::insert_part_records_partitioned(
+        table_id,
+        &wrap_parts(new_appended_parts),
+        true,
+    )?;
+
+    for rel in old_rel_paths {
+        if let Ok(dir) = native_store::resolve_part_dir(&rel) {
+            native_store::schedule_retire_on_commit(table_id, dir);
+        }
+    }
+
+    Ok((part_total, new_next_part_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_partitioned_table(
+    table_id: i64,
+    mut next_part_id: i64,
+    meta: &TableSyncMeta,
+    pending_inserts: i64,
+    is_parquet: bool,
+    only_over_threshold: bool,
+) -> Result<ReconcileOutcome> {
+    let part_by = meta
+        .partition_by
+        .as_deref()
+        .ok_or("missing partition_by during partitioned compaction")?;
+    let pexpr = crate::partition::parse_partition_expr(part_by, &meta.columns)?;
+
+    let mut flushed_rel_paths: Vec<String> = Vec::new();
+    if pending_inserts > 0 && !is_parquet {
+        let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
+        let sort_key_ordinals: Vec<usize> = meta
+            .sort_keys
+            .iter()
+            .filter_map(|k| arrow_schema.index_of(k).ok())
+            .collect();
+        let delta_name = meta
+            .delta_table
+            .as_deref()
+            .ok_or("missing delta_table for compaction flush")?;
+        let qdelta = qualified_delta_table(delta_name);
+        let select_sql = convert::build_select_sql(&qdelta, &meta.columns, &meta.sort_keys);
+        let (added, flushed_parts, new_next) = crate::partition::stream_query_to_parts_partitioned(
+            &select_sql,
+            table_id,
+            next_part_id,
+            &meta.columns,
+            &arrow_schema,
+            &sort_key_ordinals,
+            !meta.sort_keys.is_empty(),
+            Some(&pexpr),
+        )?;
+        flushed_rel_paths = flushed_parts
+            .iter()
+            .map(|p| p.record.rel_path.clone())
+            .collect();
+        crate::partition::insert_part_records_partitioned(table_id, &flushed_parts, false)?;
+        Spi::run(&format!("DELETE FROM {qdelta}"))?;
+        next_part_id = new_next;
+        let _ = added;
+    }
+
+    let target_pks: Vec<(crate::partition::PartitionKey, i64)> =
+        Spi::connect_mut(|client| -> Result<_> {
+            let rows = client.update(
+                "SELECT partition_key, partition_is_null, count(*)::bigint
+                 FROM lamina.parts
+                 WHERE table_id = $1
+                 GROUP BY partition_is_null, partition_key
+                 ORDER BY partition_is_null ASC, partition_key ASC",
+                None,
+                &[table_id.into()],
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                let key = r.get::<String>(1)?.unwrap_or_default();
+                let is_null = r.get::<bool>(2)?.unwrap_or(false);
+                let cnt = r.get::<i64>(3)?.unwrap_or(0);
+                if !only_over_threshold || cnt >= COMPACT_PART_THRESHOLD {
+                    out.push((crate::partition::PartitionKey::from_db(key, is_null), cnt));
+                }
+            }
+            Ok(out)
+        })?;
+
+    for (pk, cnt) in target_pks {
+        if only_over_threshold && cnt < COMPACT_PART_THRESHOLD {
+            continue;
+        }
+        let (_ptot, new_next) = compact_single_partition_locked(
+            table_id,
+            next_part_id,
+            meta,
+            &meta.columns,
+            &pk,
+            is_parquet,
+        )?;
+        next_part_id = new_next;
+    }
+
+    let new_total = Spi::connect_mut(|client| -> Result<i64> {
+        let mut rows = client.update(
+            "UPDATE lamina.tables
+             SET row_count = COALESCE((SELECT sum(row_count)::bigint FROM lamina.parts WHERE table_id = $1), 0)
+             WHERE id = $1
+             RETURNING row_count",
+            None,
+            &[table_id.into()],
+        )?;
+        let total = rows
+            .next()
+            .and_then(|r| r.get::<i64>(1).ok().flatten())
+            .unwrap_or(0);
+        client.update(
+            "UPDATE lamina.sync_state
+             SET pending_inserts = 0,
+                 needs_rebuild = false,
+                 dirty_since = NULL,
+                 next_part_id = $1,
+                 last_reconciled_at = now(),
+                 last_error = NULL
+             WHERE table_id = $2",
+            None,
+            &[next_part_id.into(), table_id.into()],
+        )?;
+        Ok(total)
+    })?;
+
+    if !flushed_rel_paths.is_empty() {
+        crate::partition::on_base_rows_appended(table_id, &flushed_rel_paths);
+    }
+
+    Ok(ReconcileOutcome::Rebuilt { total: new_total })
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn lock_table_for_partition_op(
+    table_id: i64,
+) -> Result<(
+    Option<pg_sys::Oid>,
+    i64,
+    bool,
+    i64,
+    TableSyncMeta,
+    bool,
+    Option<String>,
+    Option<Vec<SourceColumn>>,
+)> {
+    let lockmode = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+    let mut lock_wait_iters: u32 = 0;
+    let mut locked_source_relid: Option<pg_sys::Oid> = None;
+    let locked_tbl: (i64, Option<pg_sys::Oid>, String);
+
+    loop {
+        let peek = Spi::connect_mut(|client| -> Result<Option<(Option<pg_sys::Oid>, String)>> {
+            let mut rows = client.update(
+                "SELECT source_relid, source_name
+                 FROM lamina.tables
+                 WHERE id = $1 AND format_version = 2",
+                None,
+                &[table_id.into()],
+            )?;
+            let Some(row) = rows.next() else {
+                return Ok(None);
+            };
+            Ok(Some((
+                row.get::<pg_sys::Oid>(1)?,
+                row.get::<String>(2)?.unwrap_or_default(),
+            )))
+        })?;
+
+        let Some((peek_relid, peek_source_name)) = peek else {
+            return Err(format!("lamina v2 table id {table_id} not found").into());
+        };
+        let peek_is_parquet = peek_source_name.starts_with("parquet:");
+
+        let mut acquired_relid: Option<pg_sys::Oid> = None;
+        if !peek_is_parquet {
+            if let Some(relid) = peek_relid {
+                if relid != pg_sys::InvalidOid {
+                    let got = if unsafe { pg_sys::ConditionalLockRelationOid(relid, lockmode) } {
+                        true
+                    } else if lock_wait_iters < 200 {
+                        lock_wait_iters += 1;
+                        unsafe {
+                            pg_sys::CHECK_FOR_INTERRUPTS!();
+                            pg_sys::pg_usleep(1000);
+                        }
+                        continue;
+                    } else {
+                        unsafe {
+                            pg_sys::LockRelationOid(relid, lockmode);
+                        }
+                        true
+                    };
+                    if got {
+                        acquired_relid = Some(relid);
+                    }
+                }
+            }
+        }
+
+        let tbl_row = Spi::connect_mut(
+            |client| -> Result<Option<(i64, Option<pg_sys::Oid>, String)>> {
+                let mut rows = client.update(
+                    "SELECT id, source_relid, source_name
+                     FROM lamina.tables
+                     WHERE id = $1 AND format_version = 2
+                     FOR UPDATE SKIP LOCKED",
+                    None,
+                    &[table_id.into()],
+                )?;
+                let Some(row) = rows.next() else {
+                    return Ok(None);
+                };
+                let Some(id) = row.get::<i64>(1)? else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    id,
+                    row.get::<pg_sys::Oid>(2)?,
+                    row.get::<String>(3)?.unwrap_or_default(),
+                )))
+            },
+        )?;
+
+        let Some(row_tuple) = tbl_row else {
+            if let Some(relid) = acquired_relid {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+            }
+            let still_exists = Spi::connect_mut(|client| -> Result<bool> {
+                let mut rows = client.update(
+                    "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1 AND format_version = 2)",
+                    None,
+                    &[table_id.into()],
+                )?;
+                Ok(rows
+                    .next()
+                    .and_then(|r| r.get::<bool>(1).ok().flatten())
+                    .unwrap_or(false))
+            })?;
+            if !still_exists {
+                return Err(format!("lamina v2 table id {table_id} not found").into());
+            }
+            if pg_sys::IsolationUsesXactSnapshot!() || lock_wait_iters >= 200 {
+                let fallback_row = Spi::connect_mut(
+                    |client| -> Result<Option<(i64, Option<pg_sys::Oid>, String)>> {
+                        let mut rows = client.update(
+                            "SELECT id, source_relid, source_name
+                             FROM lamina.tables
+                             WHERE id = $1 AND format_version = 2
+                             FOR UPDATE",
+                            None,
+                            &[table_id.into()],
+                        )?;
+                        let Some(row) = rows.next() else {
+                            return Ok(None);
+                        };
+                        let Some(id) = row.get::<i64>(1)? else {
+                            return Ok(None);
+                        };
+                        Ok(Some((
+                            id,
+                            row.get::<pg_sys::Oid>(2)?,
+                            row.get::<String>(3)?.unwrap_or_default(),
+                        )))
+                    },
+                )?;
+                let Some(row_tuple) = fallback_row else {
+                    return Err(format!("lamina v2 table id {table_id} not found").into());
+                };
+                if let Some(new_relid) = row_tuple.1 {
+                    if new_relid != pg_sys::InvalidOid && !row_tuple.2.starts_with("parquet:") {
+                        if unsafe { pg_sys::ConditionalLockRelationOid(new_relid, lockmode) } {
+                            locked_source_relid = Some(new_relid);
+                        } else {
+                            return Err(
+                                "source table is locked concurrently; retry operation".into()
+                            );
+                        }
+                    }
+                }
+                locked_tbl = row_tuple;
+                break;
+            }
+            lock_wait_iters += 1;
+            unsafe {
+                pg_sys::CHECK_FOR_INTERRUPTS!();
+                pg_sys::pg_usleep(1000);
+            }
+            continue;
+        };
+
+        if row_tuple.1 != acquired_relid {
+            if let Some(relid) = acquired_relid {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+                acquired_relid = None;
+            }
+            if let Some(new_relid) = row_tuple.1 {
+                if new_relid != pg_sys::InvalidOid && !row_tuple.2.starts_with("parquet:") {
+                    if unsafe { pg_sys::ConditionalLockRelationOid(new_relid, lockmode) } {
+                        acquired_relid = Some(new_relid);
+                    } else {
+                        return Err("source table is locked concurrently; retry operation".into());
+                    }
+                }
+            }
+        }
+        locked_source_relid = acquired_relid;
+        locked_tbl = row_tuple;
+        break;
+    }
+
+    if let Some(relid) = locked_source_relid {
+        if relid != pg_sys::InvalidOid {
+            let rel_ptr =
+                unsafe { pg_sys::try_relation_open(relid, pg_sys::NoLock as pg_sys::LOCKMODE) };
+            if rel_ptr.is_null() {
+                unsafe {
+                    pg_sys::UnlockRelationOid(relid, lockmode);
+                }
+                locked_source_relid = None;
+            } else {
+                unsafe {
+                    pg_sys::relation_close(rel_ptr, pg_sys::NoLock as pg_sys::LOCKMODE);
+                }
+            }
+        }
+    }
+
+    let (pending_inserts, needs_rebuild, next_part_id) = Spi::connect_mut(
+        |client| -> Result<(i64, bool, i64)> {
+            client.update(
+                "INSERT INTO lamina.sync_state (table_id, next_part_id)
+                 VALUES ($1, COALESCE((SELECT MAX(part_id) + 1 FROM lamina.parts WHERE table_id = $1), 0))
+                 ON CONFLICT (table_id) DO NOTHING",
+                None,
+                &[table_id.into()],
+            )?;
+            let mut rows = client.update(
+                "SELECT pending_inserts, needs_rebuild, next_part_id
+                 FROM lamina.sync_state
+                 WHERE table_id = $1
+                 FOR UPDATE",
+                None,
+                &[table_id.into()],
+            )?;
+            let row = rows.next().ok_or("missing sync_state row")?;
+            Ok((
+                row.get::<i64>(1)?.unwrap_or(0),
+                row.get::<bool>(2)?.unwrap_or(false),
+                row.get::<i64>(3)?.unwrap_or(0),
+            ))
+        },
+    )?;
+
+    let committed_parts: HashSet<i64> = Spi::connect_mut(|client| -> Result<HashSet<i64>> {
+        let rows = client.update(
+            "SELECT part_id FROM lamina.parts WHERE table_id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        let mut set = HashSet::new();
+        for r in rows {
+            if let Some(pid) = r.get::<i64>(1)? {
+                set.insert(pid);
+            }
+        }
+        Ok(set)
+    })?;
+    native_store::cleanup_uncommitted_parts_in_table_dir(table_id, next_part_id, &committed_parts)?;
+
+    let meta = load_table_sync_meta(table_id)?
+        .ok_or_else(|| format!("lamina v2 table id {table_id} not found"))?;
+    let is_parquet =
+        locked_tbl.2.starts_with("parquet:") || meta.source_name.starts_with("parquet:");
+
+    let (qualified_source, live_columns) = if is_parquet || meta.source_relid.is_none() {
+        (None, None)
+    } else {
+        match meta.source_relid {
+            Some(relid) => match schema::inspect_open_source(relid)? {
+                Some((q, cols)) => (Some(q), Some(cols)),
+                None => (None, None),
+            },
+            None => (None, None),
+        }
+    };
+
+    Ok((
+        locked_source_relid,
+        pending_inserts,
+        needs_rebuild,
+        next_part_id,
+        meta,
+        is_parquet,
+        qualified_source,
+        live_columns,
+    ))
+}
+
+pub(crate) fn compact_partition_by_id(
+    table_id: i64,
+    table_name: &str,
+    partition_key: Option<&str>,
+) -> Result<i64> {
+    let (
+        _source_relid,
+        pending_inserts,
+        needs_rebuild,
+        mut next_part_id,
+        mut meta,
+        is_parquet,
+        qualified_source,
+        live_columns,
+    ) = lock_table_for_partition_op(table_id)?;
+
+    let Some(ref part_by) = meta.partition_by else {
+        return Err(format!("lamina table '{table_name}' is not partitioned").into());
+    };
+    let effective_columns: Vec<SourceColumn> = if !is_parquet {
+        live_columns.clone().unwrap_or_else(|| meta.columns.clone())
+    } else {
+        meta.columns.clone()
+    };
+    if effective_columns.is_empty() {
+        return Err("zero-column tables are unsupported".into());
+    }
+    let pexpr = crate::partition::parse_partition_expr(part_by, &effective_columns)?;
+    let target_pk = crate::partition::PartitionKey::from_user_arg(partition_key, &pexpr);
+
+    let schema_changed = !is_parquet
+        && live_columns
+            .as_ref()
+            .is_some_and(|live| !schema::heap_schema_matches(&meta.columns, live));
+
+    let mut did_rebuild = false;
+    let mut flushed_rel_paths: Vec<String> = Vec::new();
+
+    if !is_parquet && (needs_rebuild || schema_changed) {
+        let qsrc = qualified_source.ok_or("linked source heap table was dropped or is missing")?;
+        let effective_sort_keys: Vec<String> = meta
+            .sort_keys
+            .iter()
+            .filter(|k| effective_columns.iter().any(|c| c.name == **k))
+            .cloned()
+            .collect();
+        let arrow_schema = schema::source_arrow_schema(&effective_columns)?;
+        let sort_key_ordinals: Vec<usize> = effective_sort_keys
+            .iter()
+            .filter_map(|k| arrow_schema.index_of(k).ok())
+            .collect();
+        let old_rel_paths: Vec<String> = Spi::connect_mut(|client| -> Result<Vec<String>> {
+            let rows = client.update(
+                "SELECT rel_path, is_appended FROM lamina.parts WHERE table_id = $1",
+                None,
+                &[table_id.into()],
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                let p = r.get::<String>(1)?;
+                let is_app = r.get::<bool>(2)?.unwrap_or(false);
+                if (schema_changed || !is_app) && p.is_some() {
+                    out.push(p.unwrap());
+                }
+            }
+            Ok(out)
+        })?;
+        let select_sql = convert::build_select_sql(&qsrc, &effective_columns, &effective_sort_keys);
+        let (_rebuilt_rows, new_parts, new_next) =
+            crate::partition::stream_query_to_parts_partitioned(
+                &select_sql,
+                table_id,
+                next_part_id,
+                &effective_columns,
+                &arrow_schema,
+                &sort_key_ordinals,
+                !effective_sort_keys.is_empty(),
+                Some(&pexpr),
+            )?;
+        Spi::connect_mut(|client| -> Result<()> {
+            if schema_changed {
+                client.update(
+                    "DELETE FROM lamina.parts WHERE table_id = $1",
+                    None,
+                    &[table_id.into()],
+                )?;
+            } else {
+                client.update(
+                    "DELETE FROM lamina.parts WHERE table_id = $1 AND NOT is_appended",
+                    None,
+                    &[table_id.into()],
+                )?;
+            }
+            Ok(())
+        })?;
+        crate::partition::insert_part_records_partitioned(table_id, &new_parts, false)?;
+
+        if schema_changed {
+            let new_delta_name = if let Some(ref old_delta) = meta.delta_table {
+                let qold = qualified_delta_table(old_delta);
+                Spi::run(&format!("DROP TABLE IF EXISTS {qold}"))?;
+                Some(create_delta_table(table_id, &effective_columns)?)
+            } else {
+                None
+            };
+            let schema_json = schema::source_schema_to_json(&effective_columns);
+            let sort_keys_opt: Option<Vec<String>> = if effective_sort_keys.is_empty() {
+                None
+            } else {
+                Some(effective_sort_keys.clone())
+            };
+            Spi::connect_mut(|client| -> Result<()> {
+                client.update(
+                    "UPDATE lamina.tables
+                     SET source_schema = $1::jsonb,
+                         sort_keys = $2,
+                         delta_table = $3
+                     WHERE id = $4",
+                    None,
+                    &[
+                        pgrx::JsonB(schema_json).into(),
+                        sort_keys_opt.into(),
+                        new_delta_name.as_deref().into(),
+                        table_id.into(),
+                    ],
+                )?;
+                Ok(())
+            })?;
+            meta.columns = effective_columns.clone();
+            meta.sort_keys = effective_sort_keys;
+            meta.delta_table = new_delta_name;
+        } else {
+            if let Some(ref delta_name) = meta.delta_table {
+                let qdelta = qualified_delta_table(delta_name);
+                Spi::run(&format!("DELETE FROM {qdelta}"))?;
+            }
+            if meta.columns != effective_columns {
+                let schema_json = schema::source_schema_to_json(&effective_columns);
+                Spi::connect_mut(|client| -> Result<()> {
+                    client.update(
+                        "UPDATE lamina.tables
+                         SET source_schema = $1::jsonb
+                         WHERE id = $2",
+                        None,
+                        &[pgrx::JsonB(schema_json).into(), table_id.into()],
+                    )?;
+                    Ok(())
+                })?;
+                meta.columns = effective_columns.clone();
+            }
+        }
+
+        for rel in old_rel_paths {
+            if let Ok(dir) = native_store::resolve_part_dir(&rel) {
+                native_store::schedule_retire_on_commit(table_id, dir);
+            }
+        }
+        next_part_id = new_next;
+        did_rebuild = true;
+    } else if pending_inserts > 0 && !is_parquet {
+        let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
+        let sort_key_ordinals: Vec<usize> = meta
+            .sort_keys
+            .iter()
+            .filter_map(|k| arrow_schema.index_of(k).ok())
+            .collect();
+        let delta_name = meta
+            .delta_table
+            .as_deref()
+            .ok_or("missing delta_table during compact_partition")?;
+        let qdelta = qualified_delta_table(delta_name);
+        let select_sql = convert::build_select_sql(&qdelta, &meta.columns, &meta.sort_keys);
+        let (added, new_parts, new_next) = crate::partition::stream_query_to_parts_partitioned(
+            &select_sql,
+            table_id,
+            next_part_id,
+            &meta.columns,
+            &arrow_schema,
+            &sort_key_ordinals,
+            !meta.sort_keys.is_empty(),
+            Some(&pexpr),
+        )?;
+        flushed_rel_paths = new_parts
+            .iter()
+            .map(|p| p.record.rel_path.clone())
+            .collect();
+        crate::partition::insert_part_records_partitioned(table_id, &new_parts, false)?;
+        Spi::run(&format!("DELETE FROM {qdelta}"))?;
+        next_part_id = new_next;
+        let _ = added;
+    }
+
+    let has_target: bool = Spi::connect_mut(|client| -> Result<bool> {
+        let mut rows = client.update(
+            "SELECT EXISTS (
+                SELECT 1 FROM lamina.parts
+                WHERE table_id = $1 AND partition_is_null = $2 AND partition_key = $3
+             )",
+            None,
+            &[
+                table_id.into(),
+                target_pk.is_null.into(),
+                target_pk.key.as_str().into(),
+            ],
+        )?;
+        Ok(rows
+            .next()
+            .and_then(|r| r.get::<bool>(1).ok().flatten())
+            .unwrap_or(false))
+    })?;
+    if !has_target {
+        return Err(format!(
+            "partition {} not found on table '{table_name}'",
+            target_pk.display_label()
+        )
+        .into());
+    }
+
+    let (part_rows, final_next_part_id) = compact_single_partition_locked(
+        table_id,
+        next_part_id,
+        &meta,
+        &effective_columns,
+        &target_pk,
+        is_parquet,
+    )?;
+
+    Spi::connect_mut(|client| -> Result<()> {
+        client.update(
+            "UPDATE lamina.tables
+             SET row_count = COALESCE((SELECT sum(row_count)::bigint FROM lamina.parts WHERE table_id = $1), 0)
+             WHERE id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        client.update(
+            "UPDATE lamina.sync_state
+             SET pending_inserts = 0,
+                 needs_rebuild = false,
+                 dirty_since = NULL,
+                 next_part_id = $1,
+                 last_reconciled_at = now(),
+                 last_error = NULL
+             WHERE table_id = $2",
+            None,
+            &[final_next_part_id.into(), table_id.into()],
+        )?;
+        Ok(())
+    })?;
+
+    if did_rebuild {
+        crate::partition::on_base_rebuilt(table_id);
+    } else if !flushed_rel_paths.is_empty() {
+        crate::partition::on_base_rows_appended(table_id, &flushed_rel_paths);
+    }
+
+    native_store::try_reap_trash_for_db(native_store::current_db_oid());
+    Ok(part_rows)
 }
 
 /// Reconcile or compact a single Format v2 table by `table_id`.
@@ -1673,9 +2582,30 @@ pub(crate) fn reconcile_table_by_id(
         .is_some_and(|live| !schema::heap_schema_matches(&meta.columns, live));
 
     let should_rebuild = !is_parquet && (needs_rebuild || schema_changed);
+    let max_parts_in_scope: i64 = if meta.partition_by.is_some() {
+        Spi::connect_mut(|client| -> Result<i64> {
+            let mut rows = client.update(
+                "SELECT COALESCE(MAX(cnt), 0)::bigint
+                 FROM (
+                     SELECT count(*) AS cnt
+                     FROM lamina.parts
+                     WHERE table_id = $1
+                     GROUP BY partition_is_null, partition_key
+                 ) sub",
+                None,
+                &[table_id.into()],
+            )?;
+            Ok(rows
+                .next()
+                .and_then(|r| r.get::<i64>(1).ok().flatten())
+                .unwrap_or(0))
+        })?
+    } else {
+        meta.part_count
+    };
     let should_compact = !should_rebuild
         && (mode == ReconcileMode::Compact
-            || (pending_inserts > 0 && meta.part_count >= COMPACT_PART_THRESHOLD));
+            || (pending_inserts > 0 && max_parts_in_scope >= COMPACT_PART_THRESHOLD));
 
     if !should_rebuild && !should_compact && pending_inserts <= 0 {
         return Ok(ReconcileOutcome::UpToDate(meta.row_count));
@@ -1688,6 +2618,11 @@ pub(crate) fn reconcile_table_by_id(
         if effective_columns.is_empty() {
             return Err("zero-column tables are unsupported".into());
         }
+        let pexpr_opt = meta
+            .partition_by
+            .as_deref()
+            .map(|expr| crate::partition::parse_partition_expr(expr, &effective_columns))
+            .transpose()?;
         let effective_sort_keys: Vec<String> = meta
             .sort_keys
             .iter()
@@ -1727,15 +2662,31 @@ pub(crate) fn reconcile_table_by_id(
 
         let select_sql =
             convert::build_select_sql(&qualified_source, &effective_columns, &effective_sort_keys);
-        let (rebuilt_heap_rows, new_parts, new_next_part_id) = convert::stream_query_to_parts(
-            &select_sql,
-            table_id,
-            next_part_id,
-            &effective_columns,
-            &arrow_schema,
-            &sort_key_ordinals,
-            !effective_sort_keys.is_empty(),
-        )?;
+        let (rebuilt_heap_rows, new_next_part_id, partitioned_parts, plain_parts) =
+            if let Some(ref pexpr) = pexpr_opt {
+                let (rows, parts, next_pid) = crate::partition::stream_query_to_parts_partitioned(
+                    &select_sql,
+                    table_id,
+                    next_part_id,
+                    &effective_columns,
+                    &arrow_schema,
+                    &sort_key_ordinals,
+                    !effective_sort_keys.is_empty(),
+                    Some(pexpr),
+                )?;
+                (rows, next_pid, Some(parts), None)
+            } else {
+                let (rows, parts, next_pid) = convert::stream_query_to_parts(
+                    &select_sql,
+                    table_id,
+                    next_part_id,
+                    &effective_columns,
+                    &arrow_schema,
+                    &sort_key_ordinals,
+                    !effective_sort_keys.is_empty(),
+                )?;
+                (rows, next_pid, None, Some(parts))
+            };
         let new_total = rebuilt_heap_rows + appended_rows;
 
         Spi::connect_mut(|client| -> Result<()> {
@@ -1754,7 +2705,11 @@ pub(crate) fn reconcile_table_by_id(
             }
             Ok(())
         })?;
-        convert::insert_part_records(table_id, &new_parts)?;
+        if let Some(ref parts) = partitioned_parts {
+            crate::partition::insert_part_records_partitioned(table_id, parts, false)?;
+        } else if let Some(ref parts) = plain_parts {
+            convert::insert_part_records(table_id, parts)?;
+        }
 
         if schema_changed {
             let new_delta_name = if let Some(ref old_delta) = meta.delta_table {
@@ -1844,10 +2799,22 @@ pub(crate) fn reconcile_table_by_id(
                 native_store::schedule_retire_on_commit(table_id, dir);
             }
         }
+        crate::partition::on_base_rebuilt(table_id);
 
         Ok(ReconcileOutcome::Rebuilt { total: new_total })
     } else if should_compact {
-        compact_parts_and_delta(table_id, next_part_id, &meta, pending_inserts, is_parquet)
+        if meta.partition_by.is_some() {
+            compact_partitioned_table(
+                table_id,
+                next_part_id,
+                &meta,
+                pending_inserts,
+                is_parquet,
+                mode == ReconcileMode::Reconcile,
+            )
+        } else {
+            compact_parts_and_delta(table_id, next_part_id, &meta, pending_inserts, is_parquet)
+        }
     } else {
         let arrow_schema = schema::source_arrow_schema(&meta.columns)?;
         let sort_key_ordinals: Vec<usize> = meta
@@ -1855,6 +2822,11 @@ pub(crate) fn reconcile_table_by_id(
             .iter()
             .filter_map(|k| arrow_schema.index_of(k).ok())
             .collect();
+        let pexpr_opt = meta
+            .partition_by
+            .as_deref()
+            .map(|expr| crate::partition::parse_partition_expr(expr, &meta.columns))
+            .transpose()?;
 
         // Fast incremental insert flush from `lamina._delta_<table_id>`.
         let delta_name = meta
@@ -1862,17 +2834,37 @@ pub(crate) fn reconcile_table_by_id(
             .ok_or("missing delta_table for incremental flush")?;
         let qdelta = qualified_delta_table(&delta_name);
         let select_sql = convert::build_select_sql(&qdelta, &meta.columns, &meta.sort_keys);
-        let (added_rows, new_parts, new_next_part_id) = convert::stream_query_to_parts(
-            &select_sql,
-            table_id,
-            next_part_id,
-            &meta.columns,
-            &arrow_schema,
-            &sort_key_ordinals,
-            !meta.sort_keys.is_empty(),
-        )?;
-
-        convert::insert_part_records(table_id, &new_parts)?;
+        let (added_rows, new_next_part_id, new_rel_paths) = if let Some(ref pexpr) = pexpr_opt {
+            let (added, new_parts, next_pid) = crate::partition::stream_query_to_parts_partitioned(
+                &select_sql,
+                table_id,
+                next_part_id,
+                &meta.columns,
+                &arrow_schema,
+                &sort_key_ordinals,
+                !meta.sort_keys.is_empty(),
+                Some(pexpr),
+            )?;
+            let rels: Vec<String> = new_parts
+                .iter()
+                .map(|p| p.record.rel_path.clone())
+                .collect();
+            crate::partition::insert_part_records_partitioned(table_id, &new_parts, false)?;
+            (added, next_pid, rels)
+        } else {
+            let (added, new_parts, next_pid) = convert::stream_query_to_parts(
+                &select_sql,
+                table_id,
+                next_part_id,
+                &meta.columns,
+                &arrow_schema,
+                &sort_key_ordinals,
+                !meta.sort_keys.is_empty(),
+            )?;
+            let rels: Vec<String> = new_parts.iter().map(|p| p.rel_path.clone()).collect();
+            convert::insert_part_records(table_id, &new_parts)?;
+            (added, next_pid, rels)
+        };
         Spi::run(&format!("DELETE FROM {qdelta}"))?;
 
         let new_total = meta.row_count + added_rows;
@@ -1895,6 +2887,7 @@ pub(crate) fn reconcile_table_by_id(
             )?;
             Ok(())
         })?;
+        crate::partition::on_base_rows_appended(table_id, &new_rel_paths);
 
         Ok(ReconcileOutcome::Flushed {
             added: added_rows,
@@ -2233,6 +3226,95 @@ pub(crate) fn recover_db_crash_artifacts(pg_start: Option<SystemTime>) -> Result
                     if should_remove {
                         let _ = fs::remove_dir_all(&part_path);
                     }
+                }
+            }
+
+            let proj_root = table_path.join("_projections");
+            if proj_root.is_dir() {
+                let has_projs = client
+                    .update(
+                        "SELECT pg_catalog.to_regclass('lamina.projections') IS NOT NULL
+                         AND pg_catalog.to_regclass('lamina.projection_parts') IS NOT NULL",
+                        None,
+                        &[],
+                    )?
+                    .next()
+                    .and_then(|r| r.get::<bool>(1).ok().flatten())
+                    .unwrap_or(false);
+                if has_projs {
+                    let mut proj_next_ids: std::collections::HashMap<i64, i64> =
+                        std::collections::HashMap::new();
+                    for r in client.update(
+                        "SELECT id, next_part_id FROM lamina.projections WHERE table_id = $1",
+                        None,
+                        &[table_id.into()],
+                    )? {
+                        if let Some(pid) = r.get::<i64>(1)? {
+                            proj_next_ids.insert(pid, r.get::<i64>(2)?.unwrap_or(0));
+                        }
+                    }
+                    let mut committed_proj_parts: HashSet<(i64, i64)> = HashSet::new();
+                    for r in client.update(
+                        "SELECT pp.projection_id, pp.part_id
+                         FROM lamina.projection_parts pp
+                         JOIN lamina.projections p ON p.id = pp.projection_id
+                         WHERE p.table_id = $1",
+                        None,
+                        &[table_id.into()],
+                    )? {
+                        if let (Some(jid), Some(pid)) = (r.get::<i64>(1)?, r.get::<i64>(2)?) {
+                            committed_proj_parts.insert((jid, pid));
+                        }
+                    }
+                    if let Ok(proj_entries) = fs::read_dir(&proj_root) {
+                        for proj_entry in proj_entries.flatten() {
+                            let proj_dir = proj_entry.path();
+                            if !proj_dir.is_dir() {
+                                continue;
+                            }
+                            let Some(proj_id) = proj_entry
+                                .file_name()
+                                .to_str()
+                                .and_then(|s| s.parse::<i64>().ok())
+                            else {
+                                continue;
+                            };
+                            let Some(&proj_next) = proj_next_ids.get(&proj_id) else {
+                                if pg_start.is_none_or(|start| is_modified_before(&proj_dir, start))
+                                {
+                                    let _ = fs::remove_dir_all(&proj_dir);
+                                }
+                                continue;
+                            };
+                            if let Ok(part_entries) = fs::read_dir(&proj_dir) {
+                                for pe in part_entries.flatten() {
+                                    let pdir = pe.path();
+                                    if !pdir.is_dir() {
+                                        continue;
+                                    }
+                                    let Some(part_id) =
+                                        pe.file_name().to_str().and_then(|s| s.parse::<i64>().ok())
+                                    else {
+                                        continue;
+                                    };
+                                    if committed_proj_parts.contains(&(proj_id, part_id)) {
+                                        continue;
+                                    }
+                                    let pre_crash = pg_start
+                                        .is_some_and(|start| is_modified_before(&pdir, start));
+                                    let should_remove = if pg_start.is_some() {
+                                        pre_crash && part_id >= proj_next
+                                    } else {
+                                        part_id >= proj_next
+                                    };
+                                    if should_remove {
+                                        let _ = fs::remove_dir_all(&pdir);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = fs::remove_dir(&proj_root);
                 }
             }
 

@@ -2380,6 +2380,9 @@ mod tests {
             sort_keys: vec![],
             row_count: 2,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         let rows = crate::exec_v2::try_execute_native(
             "SELECT count(*) AS c FROM nan_neq WHERE f <> 1.0",

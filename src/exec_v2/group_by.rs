@@ -1636,12 +1636,8 @@ pub(crate) fn plan_explain_group_by(
         .iter()
         .map(|f| ColType::from_arrow(f.data_type()))
         .collect::<Result<Vec<_>, _>>()?;
-    let parts_total = desc.parts.len();
-    let granules_total: usize = desc
-        .parts
-        .iter()
-        .map(|p| p.meta().granule_count as usize)
-        .sum();
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
     let has_bpchar_key = group_keys.iter().any(|gk| match gk {
         GroupKeyExpr::Col(c) => desc.is_bpchar(*c),
         GroupKeyExpr::CaseWhenZero { then_col, .. } => desc.is_bpchar(*then_col),
@@ -1661,6 +1657,7 @@ pub(crate) fn plan_explain_group_by(
             granules_pruned: granules_total,
             rows_scanned: 0,
             peak_memory_bytes: 0,
+            projection_used: None,
         });
     }
     let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, capped_limit, offset);
@@ -1677,10 +1674,12 @@ pub(crate) fn plan_explain_group_by(
                 granules_pruned: granules_total,
                 rows_scanned: 0,
                 peak_memory_bytes: 0,
+                projection_used: None,
             });
         }
     }
     let (_, mut stats) = build_pruned_chunks_with_stats(&desc.parts, filter, 1)?;
+    stats.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
     stats.execution_path = ExecPath::FastPath;
     stats.mode = "group_by";
     stats.rows_scanned = 0;
@@ -1722,12 +1721,8 @@ pub(crate) fn exec_group_by_with_stats(
 
     let capped_limit = limit.map(|l| l.min(MAX_RESULT_ROWS + 1));
     if capped_limit == Some(0) {
-        let parts_total = desc.parts.len();
-        let granules_total: usize = desc
-            .parts
-            .iter()
-            .map(|p| p.meta().granule_count as usize)
-            .sum();
+        let parts_total = desc.total_parts();
+        let granules_total = desc.total_granules();
         return Ok((
             Vec::new(),
             ExecStats {
@@ -1740,6 +1735,7 @@ pub(crate) fn exec_group_by_with_stats(
                 granules_pruned: granules_total,
                 rows_scanned: 0,
                 peak_memory_bytes: 0,
+                projection_used: None,
             },
         ));
     }
@@ -1797,6 +1793,7 @@ pub(crate) fn exec_group_by_with_stats(
     let count_only = aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar));
     let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, capped_limit, offset);
     let (chunks, mut scan_stats) = build_pruned_chunks_with_stats(&desc.parts, filter, workers)?;
+    scan_stats.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
     scan_stats.execution_path = ExecPath::FastPath;
     scan_stats.mode = "group_by";
     let budget = MemoryBudget::new(super::max_memory_bytes_from_mb(max_memory_mb));
@@ -6211,6 +6208,9 @@ mod tests {
             sort_keys: vec![],
             row_count: txts.len() as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {

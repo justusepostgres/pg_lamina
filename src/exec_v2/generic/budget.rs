@@ -218,6 +218,7 @@ impl GenericTelemetry {
             granules_pruned,
             rows_scanned,
             peak_memory_bytes,
+            projection_used: None,
         }
     }
 }

@@ -962,6 +962,9 @@ mod tests {
             sort_keys: vec![],
             row_count: rows.len() as u64,
             parts: readers,
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         Table { dir, desc, rows }
     }

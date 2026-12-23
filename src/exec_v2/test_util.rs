@@ -175,6 +175,9 @@ impl TestTable {
             sort_keys: vec![],
             row_count: total,
             parts: readers,
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         Self { dir, desc }
     }

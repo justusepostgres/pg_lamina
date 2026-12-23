@@ -4478,6 +4478,9 @@ mod tests {
             sort_keys: vec![],
             row_count: s_vals.len() as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {

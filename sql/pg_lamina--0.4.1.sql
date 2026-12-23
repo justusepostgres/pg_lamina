@@ -14,7 +14,8 @@ CREATE TABLE lamina.tables (
     source_relid oid,
     delta_table text,
     parquet_schema bytea,
-    schema_hash bigint
+    schema_hash bigint,
+    partition_by text
 );
 CREATE TABLE lamina.segments (
     table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
@@ -44,8 +45,12 @@ CREATE TABLE lamina.parts (
     min_key bytea,
     max_key bytea,
     is_appended boolean NOT NULL DEFAULT false,
+    partition_key text NOT NULL DEFAULT '',
+    partition_is_null boolean NOT NULL DEFAULT false,
     PRIMARY KEY (table_id, part_id)
 );
+CREATE INDEX lamina_parts_table_part_key_idx
+    ON lamina.parts (table_id, partition_is_null, partition_key, part_id);
 SELECT pg_catalog.pg_extension_config_dump('lamina.parts', '');
 
 CREATE TABLE lamina.sync_state (
@@ -228,3 +233,94 @@ CREATE FUNCTION lamina.create_foreign_table(
 RETURNS text AS 'MODULE_PATHNAME', 'create_foreign_table_wrapper'
 LANGUAGE c VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.create_foreign_table(text, text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.set_partition_by(table_name text, partition_expr text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'set_partition_by_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.set_partition_by(text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.list_partitions(table_name text)
+RETURNS TABLE(partition_key text, part_count bigint, row_count bigint, byte_size bigint)
+AS 'MODULE_PATHNAME', 'list_partitions_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.list_partitions(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.drop_partition(table_name text, partition_key text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'drop_partition_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.drop_partition(text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.detach_partition(table_name text, partition_key text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'detach_partition_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.detach_partition(text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.truncate_partition(table_name text, partition_key text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'truncate_partition_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.truncate_partition(text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.compact_partition(table_name text, partition_key text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'compact_partition_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.compact_partition(text, text) FROM PUBLIC;
+
+CREATE TABLE lamina.projections (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('rollup', 'sorted')),
+    query_sql text NOT NULL,
+    sort_keys text[],
+    row_count bigint NOT NULL DEFAULT 0,
+    status text NOT NULL DEFAULT 'ready' CHECK (status IN ('ready', 'stale', 'invalid')),
+    next_part_id bigint NOT NULL DEFAULT 0,
+    proj_schema jsonb NOT NULL,
+    rollup_spec jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (table_id, name)
+);
+CREATE INDEX lamina_projections_table_idx
+    ON lamina.projections (table_id, status);
+REVOKE ALL ON TABLE lamina.projections FROM PUBLIC;
+REVOKE ALL ON SEQUENCE lamina.projections_id_seq FROM PUBLIC;
+SELECT pg_catalog.pg_extension_config_dump('lamina.projections', '');
+SELECT pg_catalog.pg_extension_config_dump('lamina.projections_id_seq', '');
+
+CREATE TABLE lamina.projection_parts (
+    projection_id bigint NOT NULL REFERENCES lamina.projections(id) ON DELETE CASCADE,
+    part_id bigint NOT NULL,
+    rel_path text NOT NULL,
+    row_count bigint NOT NULL,
+    byte_size bigint NOT NULL,
+    granule_count integer NOT NULL,
+    PRIMARY KEY (projection_id, part_id)
+);
+REVOKE ALL ON TABLE lamina.projection_parts FROM PUBLIC;
+SELECT pg_catalog.pg_extension_config_dump('lamina.projection_parts', '');
+
+CREATE FUNCTION lamina.create_projection(
+    table_name text,
+    projection_name text,
+    query_sql text,
+    sort_keys text[] DEFAULT NULL
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'create_projection_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.create_projection(text, text, text, text[]) FROM PUBLIC;
+
+CREATE FUNCTION lamina.drop_projection(table_name text, projection_name text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'drop_projection_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.drop_projection(text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.list_projections(table_name text)
+RETURNS TABLE(name text, kind text, query_sql text, sort_keys text[], row_count bigint, status text)
+AS 'MODULE_PATHNAME', 'list_projections_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.list_projections(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.refresh_projection(table_name text, projection_name text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'refresh_projection_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.refresh_projection(text, text) FROM PUBLIC;

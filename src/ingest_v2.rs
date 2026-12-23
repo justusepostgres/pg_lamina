@@ -762,7 +762,7 @@ impl FlatColumn {
         Ok(())
     }
 
-    fn key_value_at(&self, row: usize) -> KeyValue {
+    pub(crate) fn key_value_at(&self, row: usize) -> KeyValue {
         match self {
             Self::Bool(v, val) => {
                 if val.as_ref().is_some_and(|b| !b[row]) {
@@ -1244,6 +1244,7 @@ fn sort_keys_and_build_indexes(
 }
 
 /// Metadata for a newly published Format v2 part, ready to insert into `lamina.parts`.
+#[derive(Debug, Clone)]
 pub(crate) struct WrittenPartRecord {
     pub(crate) part_id: i64,
     pub(crate) rel_path: String,
@@ -1256,6 +1257,36 @@ pub(crate) struct WrittenPartRecord {
 /// incremental insert flush, append, and rebuild/compaction).
 pub(crate) fn write_flat_columns_as_part(
     table_id: i64,
+    part_id: i64,
+    target_cols: &[schema::SourceColumn],
+    col_types: &[ColType],
+    sort_key_ordinals: &[usize],
+    flat_cols: &[FlatColumn],
+    row_count: usize,
+    already_sorted: bool,
+    codec: CompressionCodec,
+) -> Result<WrittenPartRecord> {
+    let staging_dir = native_store::staging_part_dir(table_id, part_id)?;
+    let db_oid = native_store::current_db_oid();
+    let rel_path = native_store::part_rel_path(db_oid, table_id, part_id);
+    write_flat_columns_as_part_at(
+        staging_dir,
+        rel_path,
+        part_id,
+        target_cols,
+        col_types,
+        sort_key_ordinals,
+        flat_cols,
+        row_count,
+        already_sorted,
+        codec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_flat_columns_as_part_at(
+    staging_dir: PathBuf,
+    rel_path: String,
     part_id: i64,
     target_cols: &[schema::SourceColumn],
     col_types: &[ColType],
@@ -1320,7 +1351,6 @@ pub(crate) fn write_flat_columns_as_part(
             (Some(row_ids), Some(PrimaryKeyIndex { key_types, entries }))
         };
 
-    let staging_dir = native_store::staging_part_dir(table_id, part_id)?;
     native_store::schedule_remove_on_abort(staging_dir.clone());
     let staging_dirs = [staging_dir.clone()];
 
@@ -1361,8 +1391,6 @@ pub(crate) fn write_flat_columns_as_part(
         col_metas,
         pk_index.as_ref(),
     )?;
-    let db_oid = native_store::current_db_oid();
-    let rel_path = native_store::part_rel_path(db_oid, table_id, part_id);
     let final_dir = native_store::resolve_part_dir(&rel_path)?;
     publish_part_dir(&staging_dir, &final_dir)?;
     native_store::schedule_remove_on_abort(final_dir);

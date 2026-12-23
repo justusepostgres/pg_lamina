@@ -245,12 +245,18 @@ pub(crate) fn is_native_engine_process() -> bool {
     IS_NATIVE_ENGINE_BGWORKER.load(Ordering::Relaxed)
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct WorkerTableInput {
     pub(crate) table_name: String,
     pub(crate) part_dirs: Vec<String>,
     #[serde(default)]
     pub(crate) table_id: i64,
+    #[serde(default)]
+    pub(crate) pruned_parts: usize,
+    #[serde(default)]
+    pub(crate) pruned_granules: usize,
+    #[serde(default)]
+    pub(crate) pg_oids: Vec<u32>,
 }
 
 fn default_generic_max_memory_mb() -> usize {
@@ -341,6 +347,7 @@ impl From<WireExecStats> for exec_v2::ExecStats {
             granules_pruned: w.granules_total.saturating_sub(granules_scanned),
             rows_scanned: w.rows_scanned,
             peak_memory_bytes: w.peak_memory_bytes,
+            projection_used: None,
         }
     }
 }
@@ -518,6 +525,7 @@ pub(crate) fn try_dispatch_native_paths(
             table_name: table_name.to_string(),
             part_dirs,
             table_id: 0,
+            ..Default::default()
         }],
         workers,
         dialect,
@@ -919,6 +927,7 @@ fn execute_request(
                     table_name,
                     part_dirs,
                     table_id: 0,
+                    ..Default::default()
                 }]
             } else {
                 Vec::new()
@@ -949,6 +958,9 @@ fn execute_request(
                     sort_keys: first.meta().sort_keys.clone(),
                     row_count: parts.iter().map(|p| p.meta().row_count).sum(),
                     parts,
+                    pg_oids: input.pg_oids,
+                    pruned_parts: input.pruned_parts,
+                    pruned_granules: input.pruned_granules,
                 };
                 catalog.insert(input.table_name.to_ascii_lowercase(), Arc::new(desc));
             }
@@ -1881,6 +1893,9 @@ mod tests {
             sort_keys: vec![],
             row_count: part.meta().row_count,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         let rows = exec_v2::try_execute_native("SELECT id FROM t", &desc, 2, SqlDialect::Postgres)
             .unwrap()
@@ -2417,11 +2432,13 @@ mod tests {
                     table_name: "a".into(),
                     part_dirs: vec![a_p0.to_string_lossy().into_owned()],
                     table_id: 1,
+                    ..Default::default()
                 },
                 WorkerTableInput {
                     table_name: "b".into(),
                     part_dirs: vec![b_p0.to_string_lossy().into_owned()],
                     table_id: 2,
+                    ..Default::default()
                 },
             ],
             workers: 2,
@@ -2457,11 +2474,13 @@ mod tests {
                     table_name: "a".into(),
                     part_dirs: vec![a_p0.to_string_lossy().into_owned()],
                     table_id: 1,
+                    ..Default::default()
                 },
                 WorkerTableInput {
                     table_name: "b".into(),
                     part_dirs: vec![b_p0.to_string_lossy().into_owned()],
                     table_id: 2,
+                    ..Default::default()
                 },
             ],
             workers: 2,
@@ -2490,11 +2509,13 @@ mod tests {
                     table_name: "a".into(),
                     part_dirs: vec![a_p0.to_string_lossy().into_owned()],
                     table_id: 1,
+                    ..Default::default()
                 },
                 WorkerTableInput {
                     table_name: "b".into(),
                     part_dirs: Vec::new(),
                     table_id: 2,
+                    ..Default::default()
                 },
             ],
             workers: 2,
