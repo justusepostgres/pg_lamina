@@ -722,7 +722,9 @@ fn get_or_open_part(
             Err(e) => {
                 let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
                 g.remove(&path);
-                return Err(format!("read {}: {e}", meta_path.display()));
+                return Err(crate::format_v2::reader::format_part_meta_open_error(
+                    &path, &e,
+                ));
             }
         };
         let disk_stamp = FileStamp::from_meta(&disk_meta);
@@ -1745,6 +1747,47 @@ pub extern "C-unwind" fn pg_lamina_recover_db_main(arg: pg_sys::Datum) {
     }
 }
 
+fn reconcile_dirty_tables_loop(
+    dirty_ids: &[i64],
+    mut sigterm_fn: impl FnMut() -> bool,
+    mut reconcile_fn: impl FnMut(i64) -> Result<crate::reconcile::ReconcileOutcome, String>,
+    mut record_error_fn: impl FnMut(i64, &str),
+    mut warn_fn: impl FnMut(i64, &str),
+) -> bool {
+    let mut needs_retry = false;
+    for &table_id in dirty_ids {
+        if sigterm_fn() {
+            needs_retry = true;
+            break;
+        }
+        match reconcile_fn(table_id) {
+            Ok(crate::reconcile::ReconcileOutcome::SkippedLocked) => {
+                needs_retry = true;
+            }
+            Ok(_) => {}
+            Err(err_msg) => {
+                needs_retry = true;
+                warn_fn(table_id, &err_msg);
+                record_error_fn(table_id, &err_msg);
+            }
+        }
+    }
+    needs_retry
+}
+
+fn finish_reconcile_db_markers_in(
+    dirty_dir: &Path,
+    db_oid: u32,
+    needs_retry: bool,
+    sigterm_received: bool,
+) {
+    if needs_retry || sigterm_received {
+        let _ = native_store::mark_db_dirty_now_in(dirty_dir, db_oid);
+    } else {
+        native_store::remove_inflight_marker_in(dirty_dir, db_oid);
+    }
+}
+
 /// Short-lived dynamic SPI worker that reconciles all dirty `lamina` tables in a single database.
 #[pg_guard]
 #[no_mangle]
@@ -1789,45 +1832,43 @@ pub extern "C-unwind" fn pg_lamina_reconcile_db_main(arg: pg_sys::Datum) {
         }
     };
 
-    let mut needs_retry = false;
-    for table_id in dirty_ids {
-        if BackgroundWorker::sigterm_received() {
-            needs_retry = true;
-            break;
-        }
-        let outcome = BackgroundWorker::transaction(|| {
-            crate::reconcile::reconcile_table_by_id(
-                table_id,
-                crate::reconcile::ReconcileMode::Reconcile,
-                crate::reconcile::LockWaitPolicy::SkipImmediate,
-            )
-            .map_err(|e| e.to_string())
-        });
-        match outcome {
-            Ok(crate::reconcile::ReconcileOutcome::SkippedLocked) => {
-                needs_retry = true;
-            }
-            Ok(_) => {}
-            Err(err_msg) => {
-                pgrx::warning!(
-                    "pg_lamina auto-reconcile failed for table_id {table_id} in db {db_oid_u32}: {err_msg}"
-                );
-                BackgroundWorker::transaction(|| {
-                    crate::reconcile::record_reconcile_error(table_id, &err_msg);
-                });
-            }
-        }
-    }
+    let needs_retry = reconcile_dirty_tables_loop(
+        &dirty_ids,
+        BackgroundWorker::sigterm_received,
+        |table_id| {
+            BackgroundWorker::transaction(|| {
+                crate::reconcile::reconcile_table_by_id(
+                    table_id,
+                    crate::reconcile::ReconcileMode::Reconcile,
+                    crate::reconcile::LockWaitPolicy::SkipImmediate,
+                )
+                .map_err(|e| e.to_string())
+            })
+        },
+        |table_id, err_msg| {
+            BackgroundWorker::transaction(|| {
+                crate::reconcile::record_reconcile_error(table_id, err_msg);
+            });
+        },
+        |table_id, err_msg| {
+            pgrx::warning!(
+                "pg_lamina auto-reconcile failed for table_id {table_id} in db {db_oid_u32}: {err_msg}"
+            );
+        },
+    );
 
     BackgroundWorker::transaction(|| {
         native_store::try_reap_trash_for_db(db_oid_u32);
         crate::reconcile::reap_pending_detaches_for_current_db();
     });
 
-    if needs_retry || BackgroundWorker::sigterm_received() {
-        let _ = native_store::mark_db_dirty_now(db_oid_u32);
-    } else {
-        native_store::remove_inflight_marker(db_oid_u32);
+    if let Ok(dirty_dir) = native_store::dirty_dir() {
+        finish_reconcile_db_markers_in(
+            &dirty_dir,
+            db_oid_u32,
+            needs_retry,
+            BackgroundWorker::sigterm_received(),
+        );
     }
 }
 
@@ -2564,5 +2605,113 @@ mod tests {
             assert!(!g.contains_key(&t2_p0));
             assert!(g.contains_key(&t10_p0));
         }
+    }
+
+    #[test]
+    fn evict_request_clears_gen_suffixed_part_cache_and_bin_cache() {
+        let tr = TestRoot::new("evict_gen_part_bin");
+        let cache: Arc<Mutex<HashMap<PathBuf, CachedPart>>> = Arc::new(Mutex::new(HashMap::new()));
+        let part_dir = tr.root.join("7/0_g1");
+        write_i32_part(&part_dir, &[10, 20, 30]);
+
+        let part = get_or_open_part(&cache, part_dir.clone()).unwrap();
+        assert_eq!(read_part_ids(part), vec![10, 20, 30]);
+        let bin_path = part_dir.join("col_0.bin");
+        let _ = crate::format_v2::raw::open_cached_bin_file(bin_path.clone()).unwrap();
+
+        assert!(cache.lock().unwrap().contains_key(&part_dir));
+        assert!(crate::format_v2::raw::is_bin_file_cached(&bin_path));
+
+        let req = serde_json::to_vec(&WorkerRequest::Evict {
+            evict_prefixes: vec![part_dir.to_string_lossy().into_owned()],
+        })
+        .unwrap();
+        assert!(matches!(
+            execute_request(&req, &cache),
+            WorkerResponse::Ok(_)
+        ));
+        assert!(!cache.lock().unwrap().contains_key(&part_dir));
+        assert!(!crate::format_v2::raw::is_bin_file_cached(&bin_path));
+    }
+
+    #[test]
+    fn reconcile_db_loop_retries_and_preserves_dirty_marker_on_error() {
+        use crate::reconcile::ReconcileOutcome;
+
+        let tr = TestRoot::new("reconcile_db_loop");
+        let dirty_dir = tr.root.join("_dirty");
+        let db_oid = 55u32;
+
+        // 1. Ok(Flushed) -> needs_retry == false, .inflight_<db> removed, _dirty/<db> absent
+        native_store::create_inflight_marker_in(&dirty_dir, db_oid).unwrap();
+        let mut errs = Vec::new();
+        let retry1 = reconcile_dirty_tables_loop(
+            &[1],
+            || false,
+            |_| Ok(ReconcileOutcome::Flushed { added: 1, total: 1 }),
+            |tid, msg| errs.push((tid, msg.to_string())),
+            |_, _| {},
+        );
+        assert!(!retry1);
+        assert!(errs.is_empty());
+        finish_reconcile_db_markers_in(&dirty_dir, db_oid, retry1, false);
+        assert!(!native_store::inflight_marker_path_in(&dirty_dir, db_oid).exists());
+        assert!(!dirty_dir.join(db_oid.to_string()).exists());
+
+        // 2. Ok(SkippedLocked) -> needs_retry == true, _dirty/<db> created
+        native_store::create_inflight_marker_in(&dirty_dir, db_oid).unwrap();
+        let retry2 = reconcile_dirty_tables_loop(
+            &[1],
+            || false,
+            |_| Ok(ReconcileOutcome::SkippedLocked),
+            |tid, msg| errs.push((tid, msg.to_string())),
+            |_, _| {},
+        );
+        assert!(retry2);
+        finish_reconcile_db_markers_in(&dirty_dir, db_oid, retry2, false);
+        assert!(dirty_dir.join(db_oid.to_string()).exists());
+        fs::remove_file(dirty_dir.join(db_oid.to_string())).unwrap();
+        native_store::remove_inflight_marker_in(&dirty_dir, db_oid);
+
+        // 3. Err("transient io err") -> needs_retry == true, error recorded, _dirty/<db> created
+        native_store::create_inflight_marker_in(&dirty_dir, db_oid).unwrap();
+        errs.clear();
+        let retry3 = reconcile_dirty_tables_loop(
+            &[42],
+            || false,
+            |_| Err("transient io err".to_string()),
+            |tid, msg| errs.push((tid, msg.to_string())),
+            |_, _| {},
+        );
+        assert!(retry3);
+        assert_eq!(errs, vec![(42, "transient io err".to_string())]);
+        finish_reconcile_db_markers_in(&dirty_dir, db_oid, retry3, false);
+        assert!(dirty_dir.join(db_oid.to_string()).exists());
+        fs::remove_file(dirty_dir.join(db_oid.to_string())).unwrap();
+        native_store::remove_inflight_marker_in(&dirty_dir, db_oid);
+
+        // 4. [Err("boom"), Ok(Flushed)] -> needs_retry == true, first error recorded, second table STILL reconciled
+        native_store::create_inflight_marker_in(&dirty_dir, db_oid).unwrap();
+        errs.clear();
+        let mut reconciled = Vec::new();
+        let retry4 = reconcile_dirty_tables_loop(
+            &[10, 20],
+            || false,
+            |tid| {
+                if tid == 10 {
+                    Err("boom".to_string())
+                } else {
+                    reconciled.push(tid);
+                    Ok(ReconcileOutcome::Flushed { added: 2, total: 2 })
+                }
+            },
+            |tid, msg| errs.push((tid, msg.to_string())),
+            |_, _| {},
+        );
+        assert!(retry4);
+        assert_eq!(errs, vec![(10, "boom".to_string())]);
+        assert_eq!(reconciled, vec![20]);
+        finish_reconcile_db_markers_in(&dirty_dir, db_oid, retry4, false);
+        assert!(dirty_dir.join(db_oid.to_string()).exists());
     }
 }

@@ -12,7 +12,7 @@ Every template in this directory provisions PostgreSQL (17, 18, or 19) with **`p
 | **AWS (EC2 + gp3 + S3)** | [`aws/cloudformation.yaml`](aws/cloudformation.yaml) | 1-click AWS Console Launch Stack (amd64 `c7a`/`c6a` or Graviton `c8g`) |
 | **Google Cloud (GCE + SSD + GCS)** | [`gcp/`](gcp/main.tf) | 1-click Cloud Shell / Terraform on GCP |
 | **Microsoft Azure (VM + Premium SSD + Blob)** | [`azure/`](azure/main.tf) | 1-click Azure Cloud Shell / Terraform on Azure |
-| **Any Kubernetes (EKS / GKE / AKS / OKE)** | [`helm/pg-lamina/`](helm/pg-lamina/Chart.yaml) | Production HA clusters via CloudNativePG + Barman backups |
+| **Any Kubernetes (EKS / GKE / AKS / OKE)** | [`helm/pg-lamina/`](helm/pg-lamina/Chart.yaml) | CloudNativePG deployment (WAL/Barman applies to standard PG tables / legacy `0.3.x`; Format v2 requires offline `$PGDATA` backups) |
 | **Self-Hosted Supabase (PG 17)** | [`supabase/`](supabase/README.md) | Drop-in `supabase/postgres` image + Compose override + RPC pattern |
 | **Railway** | [`railway/railway.toml`](railway/railway.toml) | Instant developer PaaS deployment |
 | **Render** | [`render/render.yaml`](render/render.yaml) | 1-click Render Blueprint (private service + SSD) |
@@ -97,16 +97,19 @@ terraform apply \
    helm repo add cnpg https://cloudnative-pg.github.io/charts
    helm upgrade --install cnpg cnpg/cloudnative-pg --namespace cnpg-system --create-namespace
    ```
-2. Deploy an HA `pg_lamina` cluster:
+2. Deploy a `pg_lamina` CloudNativePG cluster (use `instances=1` for Format v2 `0.4.x` workloads; multi-instance streaming replication applies only to standard PostgreSQL tables or legacy `0.3.x`):
    ```sh
    helm upgrade --install pg-lamina ./deploy/helm/pg-lamina \
      --namespace analytics --create-namespace \
-     --set instances=2 \
+     --set instances=1 \
      --set storage.size=200Gi \
      --set storage.storageClass=gp3
    ```
 
-To enable automated S3, GCS, or Azure Blob WAL archiving + daily backups, set `backup.enabled=true` and `backup.destinationPath` in `values.yaml`.
+To enable automated S3, GCS, or Azure Blob WAL archiving + daily backups for standard PostgreSQL tables (or legacy `0.3.x` `lamina.segments`), set `backup.enabled=true` and `backup.destinationPath` in `values.yaml`.
+
+> [!WARNING]
+> **Format v2 (`0.4.x`) Backup & Replication Limitation:** Format v2 columnar part files under `$PGDATA/pg_lamina/` are written via POSIX file I/O and are **not WAL-logged**. WAL-based streaming replication, WAL/Barman PITR, and online physical backups during concurrent columnar writes do **not** replicate or recover `$PGDATA/pg_lamina/` part bytes (leaving `lamina.parts` referencing missing part files on replicas or restored instances). Supported backup for Format v2 (`0.4.x`) is an **offline/cold full `$PGDATA` snapshot** (including `$PGDATA/pg_lamina/`) taken with PostgreSQL shut down. See [Backup & replication](../README.md#backup--replication).
 
 ---
 

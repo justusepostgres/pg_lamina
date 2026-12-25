@@ -4,7 +4,12 @@
 //! (`engine.sock`, zero `PartReader::open` in the backend process), with transparent
 //! in-process `exec_v2` fallback when `shared_preload_libraries = 'pg_lamina'` is not set.
 
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use pgrx::prelude::*;
 use serde_json::{json, Value};
@@ -599,9 +604,9 @@ fn lookup_v2_tables(
     };
     let mut rows_vec = Spi::connect(|client| {
         let mut rows = client.select(
-            "SELECT t.id, t.name, t.partition_by, t.source_schema::text
+            "SELECT t.id, t.name, t.partition_by, t.source_schema::text, t.format_version
              FROM lamina.tables t
-             WHERE t.name = ANY($1) AND t.format_version = 2",
+             WHERE t.name = ANY($1)",
             None,
             &[target_names.to_vec().into()],
         )?;
@@ -612,6 +617,13 @@ fn lookup_v2_tables(
             let name = row.get::<String>(2)?.ok_or("missing v2 table name")?;
             let partition_by = row.get::<String>(3)?;
             let source_schema_str = row.get::<String>(4)?;
+            let format_version = row.get::<i32>(5)?.unwrap_or(0);
+            if format_version == 1 {
+                return Err(crate::reconcile::format_v1_table_error(&name).into());
+            }
+            if format_version != 2 {
+                continue;
+            }
             let columns = match source_schema_str {
                 Some(raw) => {
                     let val: Value = serde_json::from_str(&raw)?;
@@ -690,6 +702,95 @@ fn lookup_v2_tables(
         resolved.push(entry);
     }
     Ok(resolved)
+}
+
+fn find_missing_part_dir(rel_paths: &[String]) -> Option<PathBuf> {
+    for rel in rel_paths {
+        match crate::native_store::resolve_part_dir(rel) {
+            Ok(dir) => {
+                if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                    return Some(dir);
+                }
+            }
+            Err(_) => {
+                if let Some(diag_dir) = crate::native_store::part_dir_for_diagnostic(rel) {
+                    return Some(diag_dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lookup_v2_table_source_info(table_id: i64) -> (bool, bool) {
+    let _snap_guard = LatestSnapshotGuard::push();
+    let res = Spi::connect(|client| -> Result<(bool, bool)> {
+        let mut rows = client.select(
+            "SELECT t.source_name,
+                    (t.source_relid IS NOT NULL
+                     AND NOT t.source_name LIKE 'parquet:%'
+                     AND EXISTS (
+                         SELECT 1
+                         FROM pg_catalog.pg_class c
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE c.oid = t.source_relid
+                           AND c.relkind IN ('r', 'p')
+                           AND n.nspname NOT IN ('lamina', 'pg_catalog', 'information_schema')
+                           AND n.nspname NOT LIKE 'pg_toast%'
+                           AND pg_catalog.format('%I.%I', n.nspname, c.relname) = t.source_name
+                     ))
+             FROM lamina.tables t
+             WHERE t.id = $1",
+            None,
+            &[table_id.into()],
+        )?;
+        if let Some(row) = rows.next() {
+            let source_name = row.get::<String>(1)?.unwrap_or_default();
+            let has_live_source = row.get::<bool>(2)?.unwrap_or(false);
+            return Ok((source_name.starts_with("parquet:"), has_live_source));
+        }
+        Ok((false, false))
+    });
+    res.unwrap_or((false, false))
+}
+
+pub(crate) fn format_missing_part_query_error_with_flags(
+    table_name: &str,
+    missing_dir: &Path,
+    in_recovery: bool,
+    is_parquet: bool,
+    has_live_source: bool,
+) -> String {
+    let dir_str = missing_dir.display();
+    if in_recovery {
+        format!(
+            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. This PostgreSQL instance is currently in recovery (streaming standby or WAL PITR), where part files are not replicated via WAL and writes are disallowed; restore the full $PGDATA directory (including $PGDATA/pg_lamina/) or promote/rebuild on the primary"
+        )
+    } else if !is_parquet && has_live_source {
+        format!(
+            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). For heap-backed tables, run lamina.reconcile_table('{table_name}') or lamina.compact_table('{table_name}') to rebuild non-appended parts from the linked source heap (or delete the row from lamina.tables and re-convert)"
+        )
+    } else if !is_parquet {
+        format!(
+            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). The linked source heap table is missing or has a stale source_relid (common after pg_dump/pg_restore or DROP TABLE); restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert from the source heap with lamina.convert_table(...)"
+        )
+    } else {
+        format!(
+            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). This table has no linked source heap table to rebuild from; restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)"
+        )
+    }
+}
+
+fn format_missing_part_query_error(table_id: i64, table_name: &str, missing_dir: &Path) -> String {
+    let in_recovery = unsafe { pgrx::pg_sys::RecoveryInProgress() };
+    let (is_parquet, has_live_source) = lookup_v2_table_source_info(table_id);
+    format_missing_part_query_error_with_flags(
+        table_name,
+        missing_dir,
+        in_recovery,
+        is_parquet,
+        has_live_source,
+    )
 }
 
 /// Metadata the in-process fallback needs: `(row_count, sort_keys, source_schema)`.
@@ -772,7 +873,17 @@ fn build_worker_table_inputs(
     for t in resolved {
         let mut part_dirs = Vec::with_capacity(t.rel_paths.len());
         for rel in &t.rel_paths {
-            let dir = crate::native_store::resolve_part_dir(rel)?;
+            let dir = match crate::native_store::resolve_part_dir(rel) {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Some(diag_dir) = crate::native_store::part_dir_for_diagnostic(rel) {
+                        return Err(
+                            format_missing_part_query_error(t.id, &t.name, &diag_dir).into()
+                        );
+                    }
+                    return Err(e.into());
+                }
+            };
             part_dirs.push(dir.to_string_lossy().into_owned());
         }
         worker_tables.push(crate::bgworker::WorkerTableInput {
@@ -794,8 +905,27 @@ pub(crate) fn build_in_process_catalog(
     for t in resolved {
         let mut parts = Vec::with_capacity(t.rel_paths.len());
         for rel in &t.rel_paths {
-            let dir = crate::native_store::resolve_part_dir(rel)?;
-            parts.push(Arc::new(PartReader::open(&dir)?));
+            let dir = match crate::native_store::resolve_part_dir(rel) {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Some(diag_dir) = crate::native_store::part_dir_for_diagnostic(rel) {
+                        return Err(
+                            format_missing_part_query_error(t.id, &t.name, &diag_dir).into()
+                        );
+                    }
+                    return Err(e.into());
+                }
+            };
+            let reader = match PartReader::open(&dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                        return Err(format_missing_part_query_error(t.id, &t.name, &dir).into());
+                    }
+                    return Err(e.into());
+                }
+            };
+            parts.push(Arc::new(reader));
         }
         let (schema, sort_keys, row_count, pg_oids) = if let Some(first) = parts.first() {
             let oids = if !t.pg_oids.is_empty() {
@@ -1217,6 +1347,7 @@ fn maybe_parse_explain_prefix(sql: &str, dialect: SqlDialect) -> Result<Option<(
 }
 
 pub(crate) fn explain(sql: &str) -> Result<Vec<String>> {
+    crate::convert::require_read_committed()?;
     let _bin_cache_guard = BackendBinCacheGuard;
     let dialect = crate::effective_sql_dialect();
     let names = match fast_single_table_name(sql) {
@@ -1272,6 +1403,7 @@ pub(crate) fn explain(sql: &str) -> Result<Vec<String>> {
 }
 
 pub(crate) fn query(sql: &str) -> Result<Output> {
+    crate::convert::require_read_committed()?;
     let _bin_cache_guard = BackendBinCacheGuard;
 
     let started = Instant::now();
@@ -1354,16 +1486,29 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         if resolved.iter().all(|t| !t.rel_paths.is_empty()) && crate::bgworker::is_available() {
             let worker_tables = build_worker_table_inputs(&resolved)?;
             let exec_started = Instant::now();
-            if let Some((rows, mut stats)) =
-                crate::bgworker::try_dispatch_native_multi_paths_with_stats(
-                    effective_sql,
-                    worker_tables,
-                    workers,
-                    dialect,
-                    max_memory_mb,
-                )
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-            {
+            let dispatched = match crate::bgworker::try_dispatch_native_multi_paths_with_stats(
+                effective_sql,
+                worker_tables,
+                workers,
+                dialect,
+                max_memory_mb,
+            ) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    for t in &resolved {
+                        if let Some(missing_dir) = find_missing_part_dir(&t.rel_paths) {
+                            return Err(format_missing_part_query_error(
+                                t.id,
+                                &t.name,
+                                &missing_dir,
+                            )
+                            .into());
+                        }
+                    }
+                    return Err(e.into());
+                }
+            };
+            if let Some((rows, mut stats)) = dispatched {
                 if stats.projection_used.is_none() {
                     stats.projection_used = proj_used.clone();
                 }
@@ -1380,7 +1525,6 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
 
         // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or any table is empty).
         let catalog = build_in_process_catalog(&resolved)?;
-
         let exec_started = Instant::now();
         let Some((rows, mut stats)) = exec_v2::try_execute_native_multi_with_stats(
             effective_sql,
@@ -1643,5 +1787,79 @@ mod tests {
             },
         ];
         assert_eq!(sorted_unique_table_ids(&tables), vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn missing_part_query_error_variants() {
+        let dir = std::path::Path::new("/var/lib/postgresql/data/pg_lamina/16384/7/0_g1");
+
+        let rec_msg =
+            super::format_missing_part_query_error_with_flags("events", dir, true, false, true);
+        assert!(
+            rec_msg.contains("missing Format v2 part data for table 'events'"),
+            "{rec_msg}"
+        );
+        assert!(rec_msg.contains("part.meta"), "{rec_msg}");
+        assert!(rec_msg.contains("currently in recovery"), "{rec_msg}");
+        assert!(
+            rec_msg.contains("streaming standby or WAL PITR"),
+            "{rec_msg}"
+        );
+        assert!(rec_msg.contains("restore the full $PGDATA"), "{rec_msg}");
+
+        let heap_msg =
+            super::format_missing_part_query_error_with_flags("events", dir, false, false, true);
+        assert!(
+            heap_msg.contains("missing Format v2 part data for table 'events'"),
+            "{heap_msg}"
+        );
+        assert!(heap_msg.contains("not WAL-logged"), "{heap_msg}");
+        assert!(heap_msg.contains("pg_dump"), "{heap_msg}");
+        assert!(
+            heap_msg.contains("lamina.reconcile_table('events')"),
+            "{heap_msg}"
+        );
+        assert!(
+            heap_msg.contains("lamina.compact_table('events')"),
+            "{heap_msg}"
+        );
+
+        let pq_msg =
+            super::format_missing_part_query_error_with_flags("events_pq", dir, false, true, false);
+        assert!(
+            pq_msg.contains("missing Format v2 part data for table 'events_pq'"),
+            "{pq_msg}"
+        );
+        assert!(pq_msg.contains("no linked source heap table"), "{pq_msg}");
+        assert!(pq_msg.contains("lamina.ingest_parquet(...)"), "{pq_msg}");
+
+        let dropped_heap_msg = super::format_missing_part_query_error_with_flags(
+            "events_dropped",
+            dir,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            dropped_heap_msg.contains("missing Format v2 part data for table 'events_dropped'"),
+            "{dropped_heap_msg}"
+        );
+        assert!(
+            dropped_heap_msg
+                .contains("linked source heap table is missing or has a stale source_relid"),
+            "{dropped_heap_msg}"
+        );
+        assert!(
+            dropped_heap_msg.contains("lamina.convert_table(...)"),
+            "{dropped_heap_msg}"
+        );
+        assert!(
+            !dropped_heap_msg.contains("ingest_parquet"),
+            "{dropped_heap_msg}"
+        );
+        assert!(
+            !dropped_heap_msg.contains("reconcile_table"),
+            "{dropped_heap_msg}"
+        );
     }
 }

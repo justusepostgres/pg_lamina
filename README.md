@@ -35,6 +35,7 @@
 - **Native Granular Columnar Storage** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max/sum zone maps (`.mm`), 64 Kb per-granule trigram Bloom filters (`.bf`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
 - **Pure-Rust Vectorized SIMD Engine (Zero DataFusion)** — Persistent PostgreSQL background worker with pre-warmed `rayon` thread pool, `mimalloc` allocator, lock-free `pread` FD cache, whole-granule SIMD `memmem` substring filtering, late materialization, streaming RLE pre-aggregation, and zero-hash-table Pass-1 radix scatter.
 - **Direct Bulk & Transactional Conversion** — Ingest Parquet directly (`lamina.ingest_parquet`) or convert existing PostgreSQL heap tables (`lamina.convert_table`, `lamina.convert_table_sorted`) with transactional `COMMIT` / `ROLLBACK` semantics and automatic background reconciliation for heap `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` changes.
+- **Formally Verified Pure-Rust Core** — Wire formats, codecs, zone-map and primary-key pruning, overflow-checked aggregation kernels, and transaction-protocol invariants in [`crates/lamina_core`](crates/lamina_core/) are formally verified with [Verus](https://github.com/verus-lang/verus) (`bash scripts/verify-verus.sh`, zero `admit`/`assume`).
 - **No external infrastructure** — Install the extension and query columnar tables directly from any PostgreSQL client (`lamina.query(...)`).
 
 ---
@@ -90,7 +91,7 @@ SELECT lamina.ingest_parquet('/data/events.parquet', 'events');
 
 ### 2. Auto-reconcile, append, and compact
 
-When `shared_preload_libraries = 'pg_lamina'` is enabled, the `pg_lamina reconciler` background worker polls every `lamina.reconcile_interval_ms` (default `1000` ms) and reconciles dirty heap-backed tables automatically without blocking OLTP transactions (`FOR UPDATE SKIP LOCKED`):
+When `shared_preload_libraries = 'pg_lamina'` is enabled, the `pg_lamina reconciler` background worker polls every `lamina.reconcile_interval_ms` (default `1000` ms) and reconciles dirty heap-backed tables automatically using non-blocking lock acquisition (`ConditionalLockRelationOid` and `FOR UPDATE SKIP LOCKED` / `SkipImmediate`), skipping tables held by active user transactions and retrying on the next interval. On the OLTP write path, statement-level triggers (`handle_ingest_trigger`) acquire blocking `FOR UPDATE` row locks on `lamina.tables` and `lamina.sync_state` (in canonical `source -> lamina.tables -> lamina.sync_state` lock order) to prevent lost updates, so concurrent OLTP writes to the same linked heap serialize and block while `reconcile_table`, `compact_table`, `append_table`, or a background reconciliation tick holds those locks:
 
 - **`INSERT` / `COPY`** rows are buffered in `lamina._delta_<id>` and flushed incrementally into new immutable columnar parts.
 - **`UPDATE` / `DELETE` / `TRUNCATE`** mark the table for an atomic rebuild into fresh monotonic part IDs and swap `lamina.parts` cleanly on commit.
@@ -125,7 +126,7 @@ SELECT lamina.compact_table('events');
 
 ### 3. Query and profile
 
-Analytical tables live in the `lamina` catalog (not as PostgreSQL relations). Run single read-only analytical `SELECT` queries through `lamina.query`, which returns `SETOF jsonb` (capped at 10,000 rows per call):
+Analytical tables live in the `lamina` catalog (or can be exposed as typed PostgreSQL foreign tables via `lamina.create_foreign_table(...)`). Run read-only analytical `SELECT` queries through `lamina.query`, which returns `SETOF jsonb` (capped at 10,000 rows per call):
 
 ```sql
 SELECT * FROM lamina.query($$
@@ -136,11 +137,46 @@ SELECT * FROM lamina.query($$
 $$);
 ```
 
-Inspect catalog metadata and execution telemetry (`execution_mode` reports `"bgworker"` or `"in_process"`):
+#### ClickHouse SQL dialect (`lamina.sql_dialect`)
+
+`lamina.query(...)` defaults to **ClickHouse SQL dialect** (`SET lamina.sql_dialect = 'clickhouse'`), enabling idiomatic OLAP queries while preserving PostgreSQL syntax via `SET lamina.sql_dialect = 'postgres'`:
+
+```sql
+SELECT * FROM lamina.query($$
+    SELECT
+        toStartOfHour(occurred_at) AS hour,
+        region,
+        count()                    AS events,
+        countIf(amount > 20)       AS large_events,
+        uniq(event_id)             AS approx_unique,
+        quantile(0.95)(amount)     AS p95_amount,
+        argMax(event_id, amount)   AS top_event
+    FROM events
+    PREWHERE notEmpty(region)
+    GROUP BY ALL
+    WITH TOTALS
+    ORDER BY hour ASC, events DESC
+    LIMIT 5 BY hour
+$$);
+
+-- Switch to PostgreSQL semantics (integer division, char length, PG NULL ordering)
+SET lamina.sql_dialect = 'postgres';
+```
+
+Supported ClickHouse features include:
+- **Clauses & syntax:** `PREWHERE`, `GROUP BY ALL`, `ORDER BY ALL`, `WITH TOTALS`, `ROLLUP`, `LIMIT n BY ...`, `LIMIT offset, count`, `SETTINGS ...`, `FORMAT ...`, and `NULLS LAST` default ordering.
+- **Aggregates & sketches:** `count()`, `countIf` / `sumIf` / `avgIf` / `uniqIf` (`-If` combinator & `FILTER`), `uniq` / `uniqCombined` / `uniqHLL12` (HyperLogLog), `uniqExact`, `quantile(p)(x)` / `median` (reservoir sampling), `quantileExact`, `any` / `anyLast`, `argMin` / `argMax`, `stddevPop` / `stddevSamp` / `varPop` / `varSamp`.
+- **Temporal & scalar functions:** `toStartOfSecond/Minute/FiveMinutes/TenMinutes/FifteenMinutes/Hour/Day/Week/Month/Quarter/Year/Interval`, `toMonday`, `toYYYYMM`, `toYYYYMMDD`, `toDate`, `toDateTime`, `dateDiff`, `addDays` / `subtractHours`, `empty` / `notEmpty`, `length` (bytes) / `lengthUTF8`, `multiIf`, URL functions (`domain`, `domainWithoutWWW`, `path`, `queryString`), regex (`match`, `extract`, `replaceRegexpAll`), and float `/` division.
+- **Full OLAP SQL:** `INNER` / `LEFT` Hash `JOIN`, window functions (`OVER (...)`, `row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value`, windowed aggregates), CTEs, subqueries, and `UNION [ALL]`.
+
+Inspect catalog metadata, query plans, and execution telemetry (`execution_mode` reports `"bgworker"` or `"in_process"`):
 
 ```sql
 -- List converted tables
 SELECT name, row_count, created_at FROM lamina.tables ORDER BY name;
+
+-- Inspect execution path (fast_path vs generic), partition/granule pruning, and projection usage
+SELECT * FROM lamina.explain('SELECT region, count() FROM events GROUP BY region');
 
 -- Profile timing, execution_mode ('bgworker' or 'in_process'), and output rows
 SELECT lamina.profile_query('SELECT region, COUNT(*) FROM events GROUP BY region');
@@ -152,7 +188,7 @@ SELECT lamina.profile_query('SELECT region, COUNT(*) FROM events GROUP BY region
 
 ### Ubuntu 24.04 Prebuilt Package (PostgreSQL 17, 18, 19 · amd64 & arm64)
 
-Prebuilt tarballs for Ubuntu 24.04 (`noble`) across **PostgreSQL 17, 18, and 19** on both `x86_64` (`amd64`) and `aarch64` (`arm64`) are published on [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases/tag/v0.2.0):
+Prebuilt tarballs for Ubuntu 24.04 (`noble`) across **PostgreSQL 17, 18, and 19** on both `x86_64` (`amd64`) and `aarch64` (`arm64`) are published on [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases/tag/v0.4.1):
 
 ```sh
 # 1. Choose your PostgreSQL major version (17, 18, or 19) and install from PGDG on Ubuntu 24.04
@@ -165,9 +201,9 @@ echo 'deb [signed-by=/usr/share/keyrings/postgresql.asc] https://apt.postgresql.
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends "postgresql-${PG_MAJOR}"
 
-# 2. Download, verify, and install pg_lamina v0.2.0 for your PostgreSQL version and architecture (amd64 or arm64)
+# 2. Download, verify, and install pg_lamina v0.4.1 for your PostgreSQL version and architecture (amd64 or arm64)
 ARCH=$(dpkg --print-architecture)
-VERSION=v0.2.0
+VERSION=v0.4.1
 TARBALL="pg_lamina-${VERSION}-pg${PG_MAJOR}-ubuntu24.04-${ARCH}.tar.gz"
 BASE_URL="https://github.com/justusepostgres/pg_lamina/releases/download/${VERSION}"
 
@@ -181,7 +217,7 @@ sudo bash "pg_lamina-${VERSION}-pg${PG_MAJOR}-ubuntu24.04-${ARCH}/install.sh"
 
 ### Container Image & CloudNativePG
 
-Multi-architecture **Linux (`amd64` and `arm64`) / PostgreSQL 17, 18, and 19** container images are built and verified by CI (formatting, compilation, integration tests, crash recovery, logical backup/restore, streaming replication/promotion, and container smoke tests) and published to GHCR on each release:
+Multi-architecture **Linux (`amd64` and `arm64`) / PostgreSQL 17, 18, and 19** container images are built and verified by CI (Verus formal verification on `lamina_core`, formatting, compilation, Rust unit tests, native SQL integration tests, `0.4.0 -> 0.4.1` and `0.3.1 -> 0.4.0 -> 0.4.1` upgrade tests, single-node immediate-stop crash recovery on the same `$PGDATA`, and tarball/container smoke tests — CI does not test streaming replication/promotion, WAL PITR, or logical `pg_dump`/`pg_restore`) and published to GHCR on each release:
 
 ```text
 ghcr.io/justusepostgres/pg_lamina:<version>-pg<17|18|19>
@@ -204,7 +240,7 @@ Deploy `pg_lamina` in minutes on any cloud or PaaS using the ready-made template
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/justusepostgres/pg_lamina) | [`deploy/render/render.yaml`](deploy/render/render.yaml) |
 | **Docker Compose / Railway / Fly.io** | `cd deploy/docker && docker compose up -d` | [`deploy/README.md`](deploy/README.md) |
 
-See the [CloudNativePG deployment guide](infra/cnpg/README.md), [1-Click Deployment Guide](deploy/README.md), and [Releasing guide](RELEASING.md) for cluster manifests, backup/PITR configuration, and release verification.
+See the [CloudNativePG deployment guide](infra/cnpg/README.md), [1-Click Deployment Guide](deploy/README.md), and [Releasing guide](RELEASING.md) for cluster manifests, deployment templates, and release verification. Note that Format v2 (`0.4.x`) part files under `$PGDATA/pg_lamina/` are not WAL-logged, so WAL-based streaming replication, WAL PITR, and online physical backups during concurrent columnar writes are unsupported (see [Backup & replication](#backup--replication)).
 
 > [!NOTE]
 > Legacy pre-release `cache-*` and `topcount-*` images used the older SQL extension name `pg_analytics` and schema `analytics`; they are not interchangeable with versioned `pg_lamina` images.
@@ -251,7 +287,7 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 
 ## Configuration & Tuning
 
-`pg_lamina` v0.4.0 exposes five standard PostgreSQL GUC parameters under the `lamina.*` prefix:
+`pg_lamina` v0.4.1 exposes five standard PostgreSQL GUC parameters under the `lamina.*` prefix:
 
 | Setting | Default | Context | Description |
 | --- | --- | --- | --- |
@@ -286,7 +322,8 @@ SET lamina.query_workers = 4;
 - **OTLP scope:** Relational and Parquet-ingested OTLP telemetry tables using the 10 supported scalar types work natively; embedded OTLP gRPC/HTTP listeners (`4317`/`4318`) and OTLP-specific catalog tables/functions are out of scope.
 - **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, preserves the source heap table on commit with statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`), and does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog.
 - **Eventually consistent heap sync:** `INSERT`/`COPY` rows are buffered in `lamina._delta_<id>` and flushed incrementally into new columnar parts; `UPDATE`, `DELETE`, and `TRUNCATE` trigger an atomic part rebuild on the next background reconciliation tick (or immediately via `lamina.reconcile_table`). Dropping the linked source heap table detaches `source_relid` and cleans up `_delta_<id>` while keeping committed parts queryable. Deleting a row from `lamina.tables` automatically drops source triggers, `_delta_<id>`, and part files on commit.
-- **Query interface & SQL limits:** `lamina.query` and `lamina.profile_query` accept only a single read-only `SELECT` statement over a single `lamina` table, return at most `10,000` rows per call (even with explicit `LIMIT`), and require a PostgreSQL superuser. Supported aggregates are `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM` (raising an error on `bigint` overflow), `AVG`, `MIN`, and `MAX`. Arithmetic expressions of the form `col + const` / `col - const` on `smallint` and `integer` columns widen to 64-bit `bigint` (`i64`) rather than overflowing 16-bit `smallint` or 32-bit `int4` (whereas `bigint` arithmetic raises `"integer out of range"` on `i64` overflow). Unsupported constructs (`JOIN`, CTE `WITH`, subqueries, `UNION`, `DISTINCT`, window functions, `ROLLUP`/`CUBE`/`GROUPING SETS`, ordered-set aggregates such as `percentile_cont(...) WITHIN GROUP`, `ILIKE`, `~`, `EXPLAIN`, and `LIKE` `_`/`ESCAPE`) fail with explicit errors.
+- **Transaction isolation (`READ COMMITTED` required):** `lamina.query`, `lamina.profile_query`, `lamina.convert_table`, `lamina.convert_table_sorted`, `lamina.append_table`, `lamina.reconcile_table`, `lamina.flush_table`, `lamina.compact_table`, and `lamina.reconcile_all` require `READ COMMITTED` transaction isolation and reject `REPEATABLE READ` or `SERIALIZABLE` with `"pg_lamina requires READ COMMITTED transaction isolation; REPEATABLE READ and SERIALIZABLE are not supported"`. Normal OLTP `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` triggers and `DROP`/`ALTER TABLE` DDL hooks on linked source heap tables continue to operate safely under `REPEATABLE READ` and `SERIALIZABLE`.
+- **Query interface & SQL limits:** `lamina.query` and `lamina.profile_query` accept only a single read-only `SELECT` statement over a single `lamina` table, return at most `10,000` rows per call (even with explicit `LIMIT`), and require a PostgreSQL superuser. Supported aggregates are `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM` (raising an error on `bigint` overflow), `AVG`, `MIN`, and `MAX`. Arithmetic expressions of the form `col + const` / `col - const` on `smallint` and `integer` columns widen to 64-bit `bigint` (`i64`) rather than overflowing 16-bit `smallint` or 32-bit `int4` (whereas `bigint` arithmetic raises `"integer out of range"` on `i64` overflow). Unsupported constructs (`JOIN`, CTE `WITH`, subqueries, `UNION`, `DISTINCT`, window functions, `ROLLUP`/`CUBE`/`GROUPING SETS`, ordered-set aggregates such as `percentile_cont(...) WITHIN GROUP`, `TABLESAMPLE` failing with `"TABLESAMPLE is not supported by the native v2 executor"`, table column alias lists `FROM t AS alias(col, ...)` failing with `"table column alias lists (FROM t AS alias(col, ...)) are not supported by the native v2 executor"`, `ILIKE`, `~`, `EXPLAIN`, and `LIKE` `_`/`ESCAPE`) fail with explicit errors.
 
 ---
 
@@ -294,32 +331,58 @@ SET lamina.query_workers = 4;
 
 ### Extension upgrades
 
-To upgrade an existing `0.3.1` installation after installing the new library and SQL files:
+To upgrade an existing `0.3.1` or `0.4.0` installation after installing the `0.4.1` shared library and SQL files:
 
 ```sql
+-- From 0.3.1:
 ALTER EXTENSION pg_lamina UPDATE TO '0.4.0';
+ALTER EXTENSION pg_lamina UPDATE TO '0.4.1';
+
+-- Or from 0.4.0 (or to the installed default version 0.4.1):
+ALTER EXTENSION pg_lamina UPDATE TO '0.4.1';
 ```
 
-Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Legacy `0.3.x` CSV/TSV and staging table APIs are removed in `0.4.0`.
+Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Legacy `0.3.x` CSV/TSV and staging table APIs (`attach_staging_table`, `ingest_csv`, `ingest_tsv`) and Format v1 storage were removed in `0.4.0`.
+
+Upgrading from `0.3.1` preserves pre-existing `format_version = 1` rows in `lamina.tables` and `lamina.segments`. Any `lamina.query`, `lamina.profile_query`, `lamina.append_table`, `lamina.reconcile_table`, `lamina.flush_table`, or `lamina.compact_table` call targeting a `format_version = 1` table fails with `"table '<name>' uses legacy Format v1 (0.3.x, format_version = 1), which was removed in 0.4.0 and cannot be queried or updated in 0.4.x; delete it from lamina.tables and re-convert from the source heap table (lamina.convert_table) or re-ingest from Parquet (lamina.ingest_parquet) as Format v2"`. OLTP writes on upgraded v1 source heap tables emit a non-blocking `WARNING` without failing production DML, and `lamina.reconcile_all()` skips v1 tables cleanly. To migrate or clean up upgraded v1 entries:
+
+```sql
+DELETE FROM lamina.tables WHERE format_version = 1;
+-- Then re-convert heap tables with lamina.convert_table(...) / lamina.convert_table_sorted(...)
+-- or re-ingest Parquet files with lamina.ingest_parquet(...).
+```
 
 ### Backup & replication
 
-`lamina.tables`, `lamina.parts`, and `lamina.sync_state` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, while preserved heap tables and `lamina._delta_<id>` buffers are standard logged PostgreSQL tables. Format v2 columnar part files live under `$PGDATA/pg_lamina/<db_oid>/<table_id>/` and are included in physical basebackups (`pg_basebackup`, streaming replication, Barman/CloudNativePG PITR). Install matching `pg_lamina` binaries on replicas before restoring.
+`lamina.tables`, `lamina.parts`, and `lamina.sync_state` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, while preserved heap tables and `lamina._delta_<id>` buffers are standard logged PostgreSQL tables. Format v2 columnar part directories live under `$PGDATA/pg_lamina/<db_oid>/<table_id>/<part_id>_g<gen>` and are written via POSIX file I/O **without PostgreSQL WAL logging**.
+
+- **Supported:** Offline/cold physical backups of the complete `$PGDATA` directory (including `$PGDATA/pg_lamina/`) with PostgreSQL shut down, and single-node immediate-stop (`pg_ctl -m immediate`) crash recovery on the same `$PGDATA` directory.
+- **Unsupported:**
+  - **WAL-based streaming replication / hot standbys:** WAL replicates `lamina.parts` catalog rows without `$PGDATA/pg_lamina/` part bytes. Querying a missing part on a recovery standby fails with an explicit recovery error advising to restore the full `$PGDATA` directory (including `$PGDATA/pg_lamina/`) or promote/rebuild on the primary.
+  - **WAL-based PITR and online physical basebackups (`pg_basebackup`, Barman, CloudNativePG) during concurrent columnar writes:** Because part files are not WAL-logged, WAL replay or non-quiesced online copies can leave `lamina.parts` referencing missing part files.
+  - **Standalone `pg_dump` / `pg_restore` (logical backup/restore):** `pg_extension_config_dump` dumps catalog metadata only, omits `$PGDATA/pg_lamina/` part files, and assigns new database and relation OIDs (`source_relid`) on restore. Same-cluster restores into a different database are guarded by `db_oid` checks so a restored catalog cannot read or retire another database's part directories.
+- **Missing-part recovery:**
+  - For **non-appended** heap-backed parts whose linked source heap is still live (`source_relid` matches `source_name`), run `lamina.reconcile_table('<name>')` or `lamina.compact_table('<name>')` to rebuild missing parts from the source heap.
+  - For `is_appended` parts (added via `lamina.append_table`, which cannot be reconstructed from the linked heap), Parquet-ingested tables, or tables with a missing or stale `source_relid` (e.g., after `pg_dump`/`pg_restore` or `DROP TABLE`), restore `$PGDATA/pg_lamina/` from an offline physical backup, or run `DELETE FROM lamina.tables WHERE name = '<name>';` and re-convert/re-ingest.
 
 ---
 
 ## Development & Testing
 
 ```sh
-# Format and build
+# Format and verify formal proofs (crates/lamina_core)
 cargo fmt --all -- --check
+bash scripts/verify-verus.sh
+
+# Build and install locally
 bash scripts/cargo-local.sh build --release --locked
 bash scripts/install-local.sh
 
-# Start an isolated local PostgreSQL test cluster (PG_MAJOR=17 by default) and run integration + recovery suites
+# Start an isolated local PostgreSQL test cluster (PG_MAJOR=17 by default) and run unit, integration, recovery, and tiered E2E suites
 bash scripts/dev-cluster.sh start
 bash scripts/test.sh
 bash scripts/recovery-test.sh
+bash scripts/run-e2e-verus.sh --tier all
 bash scripts/dev-cluster.sh stop
 ```
 

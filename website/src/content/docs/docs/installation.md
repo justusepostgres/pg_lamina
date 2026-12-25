@@ -3,11 +3,11 @@ title: Installation
 description: Install pg_lamina from Ubuntu 24.04 prebuilt packages, multi-arch CloudNativePG container images, or build from source for PostgreSQL 17, 18, and 19.
 ---
 
-Use matching v0.4.0 binaries and SQL files for the native engine. Choose the release archive for your PostgreSQL major version and architecture, or [build from source](#build-from-source).
+Use matching v0.4.1 binaries and SQL files for the native engine. Choose the release archive for your PostgreSQL major version and architecture, or [build from source](#build-from-source).
 
 ## Ubuntu 24.04 Prebuilt Package (PostgreSQL 17, 18, 19 · amd64 & arm64)
 
-Prebuilt tarballs for Ubuntu 24.04 (`noble`) across **PostgreSQL 17, 18, and 19** on both `x86_64` (`amd64`) and `aarch64` (`arm64`) use the naming scheme below. Check the assets on [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases/tag/v0.4.0):
+Prebuilt tarballs for Ubuntu 24.04 (`noble`) across **PostgreSQL 17, 18, and 19** on both `x86_64` (`amd64`) and `aarch64` (`arm64`) use the naming scheme below. Check the assets on [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases/tag/v0.4.1):
 
 ```sh
 # 1. Choose your PostgreSQL major version (17, 18, or 19) and install from PGDG on Ubuntu 24.04
@@ -20,9 +20,9 @@ echo 'deb [signed-by=/usr/share/keyrings/postgresql.asc] https://apt.postgresql.
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends "postgresql-${PG_MAJOR}"
 
-# 2. Download, verify, and install pg_lamina v0.4.0 for your PostgreSQL version and architecture (amd64 or arm64)
+# 2. Download, verify, and install pg_lamina v0.4.1 for your PostgreSQL version and architecture (amd64 or arm64)
 ARCH=$(dpkg --print-architecture)
-VERSION=v0.4.0
+VERSION=v0.4.1
 TARBALL="pg_lamina-${VERSION}-pg${PG_MAJOR}-ubuntu24.04-${ARCH}.tar.gz"
 BASE_URL="https://github.com/justusepostgres/pg_lamina/releases/download/${VERSION}"
 
@@ -59,7 +59,7 @@ Deploy `pg_lamina` in minutes on any cloud or PaaS using the ready-made template
 | **Render** | [Deploy to Render](https://render.com/deploy?repo=https://github.com/justusepostgres/pg_lamina) | [`deploy/render/render.yaml`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/render/render.yaml) |
 | **Docker Compose / Railway / Fly.io** | `cd deploy/docker && docker compose up -d` | [`deploy/README.md`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/README.md) |
 
-See the [CloudNativePG deployment guide](https://github.com/justusepostgres/pg_lamina/blob/main/infra/cnpg/README.md), [1-Click Deployment Guide](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/README.md), and [Releasing guide](https://github.com/justusepostgres/pg_lamina/blob/main/RELEASING.md) in the repository for cluster manifests, backup/PITR configuration, and release verification.
+See the [CloudNativePG deployment guide](https://github.com/justusepostgres/pg_lamina/blob/main/infra/cnpg/README.md), [1-Click Deployment Guide](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/README.md), and [Releasing guide](https://github.com/justusepostgres/pg_lamina/blob/main/RELEASING.md) in the repository for cluster manifests, deployment templates, and release verification. Note that Format v2 (`0.4.x`) part files under `$PGDATA/pg_lamina/` are not WAL-logged, so WAL-based streaming replication, WAL PITR, and online physical backups during concurrent columnar writes are unsupported (see [Operations & Development](../operations/)).
 
 ## Build from Source
 
@@ -74,7 +74,7 @@ sudo apt-get install -y --no-install-recommends \
 ```
 
 ```sh
-git clone --branch v0.4.0 https://github.com/justusepostgres/pg_lamina.git
+git clone --branch v0.4.1 https://github.com/justusepostgres/pg_lamina.git
 cd pg_lamina
 
 # Point to your PostgreSQL pg_config and select the matching Cargo feature (pg17, pg18, or pg19)

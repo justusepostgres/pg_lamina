@@ -39,9 +39,9 @@ def _table_disk_info(ctx: TestContext, cfg, lamina_name: str) -> tuple[int, Path
     table_dir = db_dir / str(tid)
     res = run_sql(
         cfg,
-        f"SELECT part_id FROM lamina.parts WHERE table_id = {tid} ORDER BY part_id;",
+        f"SELECT rel_path FROM lamina.parts WHERE table_id = {tid} ORDER BY part_id;",
     )
-    part_dirs = [table_dir / line.strip() for line in res.stdout.splitlines() if line.strip()]
+    part_dirs = [table_dir / Path(line.strip()).name for line in res.stdout.splitlines() if line.strip()]
     return tid, table_dir, part_dirs
 
 

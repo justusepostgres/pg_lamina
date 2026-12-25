@@ -69,17 +69,25 @@ pub(crate) fn build_select_sql(
     sql
 }
 
+pub(crate) fn require_read_committed() -> Result<()> {
+    if pg_sys::IsolationUsesXactSnapshot!() {
+        return Err(
+            "pg_lamina requires READ COMMITTED transaction isolation; REPEATABLE READ and SERIALIZABLE are not supported"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) struct TransactionSnapshotGuard(bool);
 
 impl TransactionSnapshotGuard {
     pub(crate) fn push() -> Self {
         unsafe {
-            if pg_sys::ActiveSnapshotSet() {
-                let snap = pg_sys::GetTransactionSnapshot();
-                if !snap.is_null() {
-                    pg_sys::PushActiveSnapshot(snap);
-                    return Self(true);
-                }
+            let snap = pg_sys::GetLatestSnapshot();
+            if !snap.is_null() {
+                pg_sys::PushActiveSnapshot(snap);
+                return Self(true);
             }
             Self(false)
         }
@@ -136,60 +144,72 @@ pub(crate) fn stream_query_to_parts(
     let mut next_part_id = start_part_id;
     let mut parts: Vec<WrittenPartRecord> = Vec::new();
 
-    {
-        let _snap_guard = TransactionSnapshotGuard::push();
-        Spi::connect(|client| -> Result<()> {
-            let mut cursor = client.open_cursor(query, &[]);
-            while let Some(batch) = fetch::next(&mut cursor, arrow_schema)? {
-                let n = batch.num_rows();
-                if n == 0 {
-                    continue;
-                }
-                for (c, arr) in batch.columns().iter().enumerate() {
-                    flat_cols[c].push_array(arr)?;
-                }
-                part_rows += n;
-                total_rows += n as i64;
+    let stream_res = (|| -> Result<()> {
+        {
+            let _snap_guard = TransactionSnapshotGuard::push();
+            Spi::connect(|client| -> Result<()> {
+                let mut cursor = client.open_cursor(query, &[]);
+                while let Some(batch) = fetch::next(&mut cursor, arrow_schema)? {
+                    let n = batch.num_rows();
+                    if n == 0 {
+                        continue;
+                    }
+                    for (c, arr) in batch.columns().iter().enumerate() {
+                        flat_cols[c].push_array(arr)?;
+                    }
+                    part_rows += n;
+                    total_rows += n as i64;
 
-                if part_rows >= TARGET_PART_ROWS {
-                    let rec = ingest_v2::write_flat_columns_as_part(
-                        table_id,
-                        next_part_id,
-                        columns,
-                        &col_types,
-                        sort_key_ordinals,
-                        &flat_cols,
-                        part_rows,
-                        already_sorted,
-                        codec,
-                    )?;
-                    parts.push(rec);
-                    next_part_id += 1;
-                    part_rows = 0;
-                    flat_cols = col_types
-                        .iter()
-                        .map(|&ct| FlatColumn::new(ct, BATCH_ROWS as usize))
-                        .collect();
+                    if part_rows >= TARGET_PART_ROWS {
+                        let rec = ingest_v2::write_flat_columns_as_part(
+                            table_id,
+                            next_part_id,
+                            columns,
+                            &col_types,
+                            sort_key_ordinals,
+                            &flat_cols,
+                            part_rows,
+                            already_sorted,
+                            codec,
+                        )?;
+                        parts.push(rec);
+                        next_part_id += 1;
+                        part_rows = 0;
+                        flat_cols = col_types
+                            .iter()
+                            .map(|&ct| FlatColumn::new(ct, BATCH_ROWS as usize))
+                            .collect();
+                    }
                 }
-            }
-            Ok(())
-        })?;
-    }
+                Ok(())
+            })?;
+        }
 
-    if part_rows > 0 {
-        let rec = ingest_v2::write_flat_columns_as_part(
-            table_id,
-            next_part_id,
-            columns,
-            &col_types,
-            sort_key_ordinals,
-            &flat_cols,
-            part_rows,
-            already_sorted,
-            codec,
-        )?;
-        parts.push(rec);
-        next_part_id += 1;
+        if part_rows > 0 {
+            let rec = ingest_v2::write_flat_columns_as_part(
+                table_id,
+                next_part_id,
+                columns,
+                &col_types,
+                sort_key_ordinals,
+                &flat_cols,
+                part_rows,
+                already_sorted,
+                codec,
+            )?;
+            parts.push(rec);
+            next_part_id += 1;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = stream_res {
+        let written_dirs: Vec<std::path::PathBuf> = parts
+            .iter()
+            .filter_map(|p| crate::native_store::resolve_part_dir(&p.rel_path).ok())
+            .collect();
+        crate::native_store::cleanup_uncommitted_dirs_now(&written_dirs);
+        return Err(e);
     }
 
     Ok((total_rows, parts, next_part_id))
@@ -207,22 +227,45 @@ pub(crate) fn insert_part_records_typed(
     if parts.is_empty() {
         return Ok(());
     }
+    let has_is_appended = schema::has_is_appended_column();
+    if is_appended && !has_is_appended {
+        return Err(
+            "lamina.parts.is_appended is missing; run ALTER EXTENSION pg_lamina UPDATE TO '0.4.1' before append_table"
+                .into(),
+        );
+    }
     Spi::connect_mut(|client| -> Result<()> {
         for p in parts {
-            client.update(
-                "INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count, is_appended)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                None,
-                &[
-                    table_id.into(),
-                    p.part_id.into(),
-                    p.rel_path.as_str().into(),
-                    p.row_count.into(),
-                    p.byte_size.into(),
-                    p.granule_count.into(),
-                    is_appended.into(),
-                ],
-            )?;
+            if has_is_appended {
+                client.update(
+                    "INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count, is_appended)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    None,
+                    &[
+                        table_id.into(),
+                        p.part_id.into(),
+                        p.rel_path.as_str().into(),
+                        p.row_count.into(),
+                        p.byte_size.into(),
+                        p.granule_count.into(),
+                        is_appended.into(),
+                    ],
+                )?;
+            } else {
+                client.update(
+                    "INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    None,
+                    &[
+                        table_id.into(),
+                        p.part_id.into(),
+                        p.rel_path.as_str().into(),
+                        p.row_count.into(),
+                        p.byte_size.into(),
+                        p.granule_count.into(),
+                    ],
+                )?;
+            }
         }
         Ok(())
     })
@@ -232,6 +275,7 @@ pub(crate) fn insert_part_records_typed(
 /// table, create its internal delta table, register sync state, and attach auto-reconcile
 /// change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) on the preserved heap table.
 pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> Result<i64> {
+    require_read_committed()?;
     if !schema::valid_name(destination) {
         return Err(format!(
             "invalid destination table name '{destination}'; must match ^[a-z_][a-z0-9_]{{0,62}}$"
@@ -253,23 +297,46 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
     };
 
     // Insert catalog row first so we have `table_id` for part paths and delta table name.
+    let has_relfilenode = schema::has_source_relfilenode_column();
+    let relfilenode_opt =
+        (inspected.relfilenode != pg_sys::InvalidOid).then_some(inspected.relfilenode);
     let table_id: i64 = Spi::connect_mut(|client| -> Result<i64> {
-        let row = client
-            .update(
-                "INSERT INTO lamina.tables
-                    (name, source_name, row_count, format_version, sort_keys, source_schema, source_relid)
-                 VALUES ($1, $2, 0, 2, $3, $4::jsonb, $5)
-                 RETURNING id",
-                None,
-                &[
-                    destination.into(),
-                    inspected.qualified_name.as_str().into(),
-                    sort_keys_opt.into(),
-                    pgrx::JsonB(source_schema_json).into(),
-                    inspected.oid.into(),
-                ],
-            )?
-            .first();
+        let row = if has_relfilenode {
+            client
+                .update(
+                    "INSERT INTO lamina.tables
+                        (name, source_name, row_count, format_version, sort_keys, source_schema, source_relid, source_relfilenode)
+                     VALUES ($1, $2, 0, 2, $3, $4::jsonb, $5, $6)
+                     RETURNING id",
+                    None,
+                    &[
+                        destination.into(),
+                        inspected.qualified_name.as_str().into(),
+                        sort_keys_opt.into(),
+                        pgrx::JsonB(source_schema_json).into(),
+                        inspected.oid.into(),
+                        relfilenode_opt.into(),
+                    ],
+                )?
+                .first()
+        } else {
+            client
+                .update(
+                    "INSERT INTO lamina.tables
+                        (name, source_name, row_count, format_version, sort_keys, source_schema, source_relid)
+                     VALUES ($1, $2, 0, 2, $3, $4::jsonb, $5)
+                     RETURNING id",
+                    None,
+                    &[
+                        destination.into(),
+                        inspected.qualified_name.as_str().into(),
+                        sort_keys_opt.into(),
+                        pgrx::JsonB(source_schema_json).into(),
+                        inspected.oid.into(),
+                    ],
+                )?
+                .first()
+        };
         row.get_one::<i64>()?
             .ok_or_else(|| "failed to insert lamina.tables row".into())
     })?;
@@ -332,6 +399,7 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
 /// Append all rows from a schema-compatible heap table `source` as new Format v2 part(s)
 /// on `destination`, then apply `cleanup` (`'drop'`, `'truncate'`, or `'keep'`).
 pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> Result<i64> {
+    require_read_committed()?;
     if !matches!(cleanup, "drop" | "truncate" | "keep") {
         return Err(format!(
             "invalid cleanup mode '{cleanup}'; expected 'drop', 'truncate', or 'keep'"
@@ -340,44 +408,77 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
     }
 
     let inspected = schema::lock_and_inspect_source(source)?;
-    let table_id = Spi::connect(|client| -> Result<i64> {
-        let mut rows = client.select(
-            "SELECT id
-             FROM lamina.tables
-             WHERE name = $1 AND format_version = 2",
-            None,
-            &[destination.into()],
-        )?;
-        let row = rows
-            .next()
-            .ok_or_else(|| format!("lamina v2 table '{destination}' not found"))?;
-        row.get::<i64>(1)?.ok_or_else(|| "missing table id".into())
-    })?;
+    // Preserve canonical lock order (`source -> lamina.tables -> lamina.sync_state`) by taking
+    // `FOR UPDATE` on `lamina.tables` before checking `source_relid`, `partition_by`, schema,
+    // or running cleanup.
+    let (table_id, expected_cols, sort_keys, source_relid, dest_source_name, partition_by) =
+        Spi::connect_mut(|client| -> Result<_> {
+            let mut rows = client.update(
+                "SELECT id, source_schema::text, sort_keys, source_relid, format_version, source_name, partition_by
+                 FROM lamina.tables
+                 WHERE name = $1
+                 FOR UPDATE",
+                None,
+                &[destination.into()],
+            )?;
+            let row = rows
+                .next()
+                .ok_or_else(|| format!("lamina v2 table '{destination}' not found"))?;
+            let format_version = row.get::<i32>(5)?.unwrap_or(0);
+            if format_version != 2 {
+                if format_version == 1 {
+                    return Err(reconcile::format_v1_table_error(destination).into());
+                }
+                return Err(format!("lamina v2 table '{destination}' not found").into());
+            }
+            let id = row.get::<i64>(1)?.ok_or("missing table id")?;
+            let schema_str = row
+                .get::<String>(2)?
+                .ok_or("missing source_schema on destination table")?;
+            let sort_keys = row.get::<Vec<String>>(3)?.unwrap_or_default();
+            let source_relid = row.get::<pg_sys::Oid>(4)?;
+            let dest_source_name = row.get::<String>(6)?.unwrap_or_default();
+            let partition_by = row.get::<String>(7)?;
+            let val: serde_json::Value = serde_json::from_str(&schema_str)?;
+            let cols = schema::source_schema_from_json(&val)?;
+            Ok((
+                id,
+                cols,
+                sort_keys,
+                source_relid,
+                dest_source_name,
+                partition_by,
+            ))
+        })?;
 
-    // Acquire canonical row locks (`lamina.tables FOR UPDATE` -> `lamina.sync_state FOR UPDATE`)
-    // BEFORE reading `partition_by`, `source_schema`, and `sort_keys` so a concurrent
-    // `set_partition_by` cannot race with `append`.
+    if source_relid == Some(inspected.oid) {
+        if dest_source_name == inspected.qualified_name {
+            return Err(format!(
+                "cannot append linked source heap table '{}' to its own lamina table '{destination}'",
+                inspected.qualified_name
+            )
+            .into());
+        }
+        return Err(format!(
+            "destination table '{destination}' has stale source_relid={} resolving to '{}' instead of '{}' (common after pg_dump/pg_restore); delete the row from lamina.tables and re-convert",
+            inspected.oid.to_u32(),
+            inspected.qualified_name,
+            dest_source_name
+        )
+        .into());
+    }
+    if source_relid.is_some()
+        && !dest_source_name.starts_with("parquet:")
+        && inspected.qualified_name == dest_source_name
+    {
+        return Err(format!(
+            "cannot append linked source heap table '{}' to its own lamina table '{destination}'",
+            inspected.qualified_name
+        )
+        .into());
+    }
+
     let next_part_id = reconcile::lock_and_get_next_part_id(table_id)?;
-    let (expected_cols, sort_keys, partition_by) = Spi::connect_mut(|client| -> Result<_> {
-        let mut rows = client.update(
-            "SELECT source_schema::text, sort_keys, partition_by
-             FROM lamina.tables
-             WHERE id = $1 AND format_version = 2",
-            None,
-            &[table_id.into()],
-        )?;
-        let row = rows
-            .next()
-            .ok_or_else(|| format!("lamina v2 table '{destination}' not found"))?;
-        let schema_str = row
-            .get::<String>(1)?
-            .ok_or("missing source_schema on destination table")?;
-        let sort_keys = row.get::<Vec<String>>(2)?.unwrap_or_default();
-        let partition_by = row.get::<String>(3)?;
-        let val: serde_json::Value = serde_json::from_str(&schema_str)?;
-        let cols = schema::source_schema_from_json(&val)?;
-        Ok((cols, sort_keys, partition_by))
-    })?;
 
     schema::validate_matching_schema(&expected_cols, &inspected.columns)?;
 

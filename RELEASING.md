@@ -6,11 +6,12 @@
 and manual workflow dispatches across **PostgreSQL 17, 18, and 19** on both `x86_64`
 (`amd64`, `ubuntu-24.04`) and `aarch64` (`arm64`, `ubuntu-24.04-arm`):
 
+- **`verus`**: Runs `bash scripts/verify-verus.sh` on `crates/lamina_core` (`verus --no-cheating`, zero `admit`/`assume`).
 - **`native-ubuntu` (`pg` 17/18/19 × `amd64`/`arm64`)**: Installs PostgreSQL 17, 18, or 19
   from PGDG `noble-pgdg`, validates formatting and release compilation (`--locked` with
-  `--no-default-features --features pg<major>`), runs `ci/test.sh` (Rust unit tests, SQL
-  integration tests, snapshot tests, crash recovery, logical backup/restore, and streaming
-  replication/promotion), packages `pg_lamina-v<version>-pg<major>-ubuntu24.04-<arch>.tar.gz`
+  `--no-default-features --features pg<major>`), runs `ci/test.sh` (Rust unit tests, native SQL
+  integration tests, `0.4.0 -> 0.4.1` and `0.3.1 -> 0.4.0 -> 0.4.1` upgrade tests, and
+  single-node immediate-stop crash recovery on the same `$PGDATA`), packages `pg_lamina-v<version>-pg<major>-ubuntu24.04-<arch>.tar.gz`
   via `ci/package-ubuntu.sh`, checks `ldd` shared library dependencies, and smoke-tests
   installing from the tarball.
 - **`container` (`pg` 17/18/19 × `linux/amd64`/`linux/arm64`)**: Builds `packaging/Dockerfile`
@@ -28,11 +29,11 @@ and manual workflow dispatches across **PostgreSQL 17, 18, and 19** on both `x86
 3. Create and push an annotated tag from that tested commit on `origin/main`:
 
    ```sh
-   git tag -a v0.2.0 -m "pg_lamina 0.2.0"
-   git push origin v0.2.0
+   git tag -a v0.4.1 -m "pg_lamina 0.4.1"
+   git push origin v0.4.1
    ```
 
-   For a release candidate, use `v0.2.0-rc.1` instead.
+   For a release candidate, use `v0.4.1-rc.1` instead.
 4. The tag workflow rebuilds and tests all 6 native Ubuntu 24.04 combinations and all 6
    container combinations, verifies tarball and image transfer checksums in the `release`
    job, publishes per-arch GHCR images plus the multi-arch manifests

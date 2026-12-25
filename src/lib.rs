@@ -462,6 +462,20 @@ fn _cleanup_tables_truncate_trigger<'a>(
 fn _ensure_loaded() {}
 
 #[pg_extern]
+fn _table_rewrite_trigger() {
+    if let Err(e) = reconcile::handle_table_rewrite_event() {
+        error!("pg_lamina table_rewrite event trigger failed: {e}");
+    }
+}
+
+#[pg_extern]
+fn _ddl_command_end_trigger() {
+    if let Err(e) = reconcile::handle_ddl_command_end_event() {
+        error!("pg_lamina ddl_command_end event trigger failed: {e}");
+    }
+}
+
+#[pg_extern]
 fn query(sql: &str) -> SetOfIterator<'static, JsonB> {
     require_superuser();
     let output = engine::query(sql).unwrap_or_else(|e| error!("analytical query failed: {e}"));

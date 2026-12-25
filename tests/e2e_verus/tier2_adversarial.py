@@ -2134,7 +2134,7 @@ def t2_f2_tables_v2_meta_rejection(ctx: VerusTestContext) -> None:
     _assert_sql_error(
         ctx,
         f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {v1_name}')}) AS q;",
-        expected_substr="not found",
+        expected_substr="Format v1",
     )
     _assert_sql_error(
         ctx,

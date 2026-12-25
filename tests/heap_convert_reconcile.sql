@@ -325,8 +325,9 @@ DO $$ BEGIN
         WHERE tgrelid = 'public.orders_heap'::regclass AND tgname LIKE '_lamina_%'
     ), 'DROP EXTENSION CASCADE should remove source triggers';
     ASSERT NOT EXISTS (
-        SELECT 1 FROM pg_event_trigger WHERE evtname = '_lamina_ensure_loaded'
-    ), 'DROP EXTENSION CASCADE should remove _lamina_ensure_loaded';
+        SELECT 1 FROM pg_event_trigger
+        WHERE evtname IN ('_lamina_ensure_loaded', '_lamina_table_rewrite', '_lamina_ddl_command_end')
+    ), 'DROP EXTENSION CASCADE should remove all pg_lamina event triggers';
 END $$;
 
 CREATE EXTENSION pg_lamina;
@@ -585,9 +586,556 @@ DO $$ BEGIN
         '11g append_table with differing attnums mismatch';
 END $$;
 
-DELETE FROM lamina.tables WHERE name IN ('reuse_new', 'schema_evol', 'l_b1a', 'l_b1b', 'l_e3', 'l_sk', 'l_app_base');
+-- 12. Isolation level enforcement (Findings #2 & #7): REPEATABLE READ / SERIALIZABLE rejected, DML preserved
+CREATE TABLE public.iso_src (id int, v text);
+INSERT INTO public.iso_src VALUES (1, 'a'), (2, 'b');
+SELECT lamina.convert_table('public.iso_src', 'iso_dst');
+CREATE TABLE public.iso_stg (id int, v text);
+INSERT INTO public.iso_stg VALUES (3, 'c');
+INSERT INTO public.iso_src VALUES (4, 'd');
+
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT 1;
+DO $$
+DECLARE
+    msg text;
+    stmt text;
+    stmts text[] := ARRAY[
+        'SELECT * FROM lamina.query(''SELECT count(*) FROM iso_dst'')',
+        'SELECT * FROM lamina.profile_query(''SELECT count(*) FROM iso_dst'')',
+        'SELECT lamina.convert_table(''public.iso_src'', ''iso_bad_rr'')',
+        'SELECT lamina.convert_table_sorted(''public.iso_src'', ''iso_bad_rr2'', ARRAY[''id''])',
+        'SELECT lamina.append_table(''public.iso_stg'', ''iso_dst'', ''keep'')',
+        'SELECT lamina.reconcile_table(''iso_dst'')',
+        'SELECT lamina.flush_table(''iso_dst'')',
+        'SELECT lamina.compact_table(''iso_dst'')',
+        'SELECT lamina.reconcile_all()'
+    ];
+BEGIN
+    FOREACH stmt IN ARRAY stmts LOOP
+        BEGIN
+            EXECUTE stmt;
+            RAISE EXCEPTION 'expected REPEATABLE READ failure for: %', stmt;
+        EXCEPTION WHEN OTHERS THEN
+            msg := SQLERRM;
+            ASSERT position('READ COMMITTED' in msg) > 0,
+                format('unexpected REPEATABLE READ error for %s: %s', stmt, msg);
+        END;
+    END LOOP;
+END $$;
+ROLLBACK;
+
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT 1;
+DO $$
+DECLARE
+    msg text;
+    stmt text;
+    stmts text[] := ARRAY[
+        'SELECT * FROM lamina.query(''SELECT count(*) FROM iso_dst'')',
+        'SELECT * FROM lamina.profile_query(''SELECT count(*) FROM iso_dst'')',
+        'SELECT lamina.convert_table(''public.iso_src'', ''iso_bad_ser'')',
+        'SELECT lamina.convert_table_sorted(''public.iso_src'', ''iso_bad_ser2'', ARRAY[''id''])',
+        'SELECT lamina.append_table(''public.iso_stg'', ''iso_dst'', ''keep'')',
+        'SELECT lamina.reconcile_table(''iso_dst'')',
+        'SELECT lamina.flush_table(''iso_dst'')',
+        'SELECT lamina.compact_table(''iso_dst'')',
+        'SELECT lamina.reconcile_all()'
+    ];
+BEGIN
+    FOREACH stmt IN ARRAY stmts LOOP
+        BEGIN
+            EXECUTE stmt;
+            RAISE EXCEPTION 'expected SERIALIZABLE failure for: %', stmt;
+        EXCEPTION WHEN OTHERS THEN
+            msg := SQLERRM;
+            ASSERT position('READ COMMITTED' in msg) > 0,
+                format('unexpected SERIALIZABLE error for %s: %s', stmt, msg);
+        END;
+    END LOOP;
+END $$;
+ROLLBACK;
+
+-- OLTP DML in REPEATABLE READ must still work via _ingest_trigger and reconcile under READ COMMITTED
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+INSERT INTO public.iso_src VALUES (5, 'e');
+COMMIT;
+SELECT lamina.reconcile_table('iso_dst');
+DO $$ BEGIN
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM iso_dst') q) = '4',
+        '12 iso_dst count mismatch after REPEATABLE READ insert + READ COMMITTED reconcile';
+END $$;
+
+-- 13. Unique part generation & rollback/savepoint cache safety (Finding #5)
+CREATE TABLE public.gen_src (id int, v text);
+INSERT INTO public.gen_src VALUES (1, 'init');
+SELECT lamina.convert_table('public.gen_src', 'gen_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT bool_and(p.rel_path ~ '_g[0-9A-Za-z_-]+$')
+        FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+        WHERE t.name = 'gen_dst'
+    ), '13 expected _g<gen> suffix in lamina.parts.rel_path';
+END $$;
+
+BEGIN;
+SAVEPOINT sp_gen;
+INSERT INTO public.gen_src VALUES (2, 'sp_stale');
+SELECT lamina.reconcile_table('gen_dst');
+SELECT p.rel_path AS sp_old_rel
+FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+WHERE t.name = 'gen_dst' AND p.part_id = 1 \gset
+-- Warm query caches on the savepoint part before rolling back
+SELECT count(*) FROM lamina.query('SELECT id, v FROM gen_dst');
+ROLLBACK TO SAVEPOINT sp_gen;
+INSERT INTO public.gen_src VALUES (3, 'sp_fresh');
+SELECT lamina.reconcile_table('gen_dst');
+SELECT p.rel_path AS sp_new_rel
+FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+WHERE t.name = 'gen_dst' AND p.part_id = 1 \gset
+SELECT 1 / CASE WHEN :'sp_old_rel' <> '' AND :'sp_new_rel' <> '' AND :'sp_old_rel' <> :'sp_new_rel' THEN 1 ELSE 0 END AS gen_rel_path_changed;
+COMMIT;
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'v') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, v FROM gen_dst ORDER BY id') q
+    ) = ARRAY['1:init', '3:sp_fresh'],
+        '13 savepoint rollback supplied stale data';
+END $$;
+
+-- Full ROLLBACK after UPDATE rebuild + query cache warm -> retry must return fresh data
+BEGIN;
+UPDATE public.gen_src SET v = 'aborted_rebuild' WHERE id = 1;
+SELECT lamina.reconcile_table('gen_dst');
+SELECT count(*) FROM lamina.query('SELECT id, v FROM gen_dst');
+ROLLBACK;
+UPDATE public.gen_src SET v = 'committed_rebuild' WHERE id = 1;
+SELECT lamina.reconcile_table('gen_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'v') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, v FROM gen_dst ORDER BY id') q
+    ) = ARRAY['1:committed_rebuild', '3:sp_fresh'],
+        '13 full rollback supplied stale rebuild data';
+END $$;
+
+-- 14. Finding #1: Self-append guard and is_appended preservation across schema_changed rebuilds
+CREATE TABLE public.self_app_src (id int, tag text);
+INSERT INTO public.self_app_src VALUES (1, 'a'), (2, 'b');
+SELECT lamina.convert_table('public.self_app_src', 'self_app_dst');
+
+DO $$
+DECLARE
+    m text;
+    mode text;
+BEGIN
+    FOREACH mode IN ARRAY ARRAY['drop', 'truncate', 'keep'] LOOP
+        BEGIN
+            PERFORM lamina.append_table('public.self_app_src'::regclass, 'self_app_dst', mode);
+            RAISE EXCEPTION 'expected self-append rejection for mode %', mode;
+        EXCEPTION WHEN OTHERS THEN
+            m := SQLERRM;
+            ASSERT position('cannot append linked source heap table' in m) > 0,
+                format('unexpected self-append error for %s: %s', mode, m);
+        END;
+    END LOOP;
+    ASSERT (SELECT count(*) FROM public.self_app_src) = 2,
+        '14a self-append must leave linked source heap intact';
+    ASSERT (SELECT row_count FROM lamina.tables WHERE name = 'self_app_dst') = 2,
+        '14a self-append must leave row_count unchanged';
+    ASSERT (SELECT source_relid FROM lamina.tables WHERE name = 'self_app_dst') = 'public.self_app_src'::regclass,
+        '14a self-append must leave source_relid intact';
+    ASSERT (SELECT count(*) FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id WHERE t.name = 'self_app_dst') = 1,
+        '14a self-append must not add parts';
+END $$;
+
+-- External append to a detached table (source_relid IS NULL) still succeeds
+CREATE TABLE public.det_src (id int, tag text);
+INSERT INTO public.det_src VALUES (10, 'det');
+SELECT lamina.convert_table('public.det_src', 'det_dst');
+DROP TABLE public.det_src;
+CREATE TABLE public.ext_stg (id int, tag text);
+INSERT INTO public.ext_stg VALUES (20, 'ext');
+SELECT lamina.append_table('public.ext_stg', 'det_dst', 'drop');
+DO $$ BEGIN
+    ASSERT (SELECT source_relid IS NULL FROM lamina.tables WHERE name = 'det_dst');
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'tag') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, tag FROM det_dst ORDER BY id') q
+    ) = ARRAY['10:det', '20:ext'],
+        '14a external append to detached table failed';
+END $$;
+
+-- 14b. is_appended preservation across ADD/DROP/RENAME/DROP+ADD/ALTER TYPE
+CREATE TABLE public.app_evol_src (k1 int, k2 text, b int, d date, v varchar(8));
+INSERT INTO public.app_evol_src VALUES
+    (1, 'a', 10, '2026-01-01', 'hi'),
+    (2, 'b', 20, '2026-01-02', 'lo');
+SELECT lamina.convert_table_sorted('public.app_evol_src', 'app_evol_dst', ARRAY['k1', 'k2']);
+
+CREATE TABLE public.app_evol_stg (k1 int, k2 text, b int, d date, v varchar(8));
+INSERT INTO public.app_evol_stg VALUES
+    (3, 'c', 30, '2026-01-03', 'ap1'),
+    (4, 'd', NULL, '2026-01-04', 'ap2');
+SELECT lamina.append_table('public.app_evol_stg', 'app_evol_dst', 'drop');
+
+SELECT p.rel_path AS app_old_rel
+FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+WHERE t.name = 'app_evol_dst' AND p.is_appended \gset
+
+ALTER TABLE public.app_evol_src ADD COLUMN opt text;
+ALTER TABLE public.app_evol_src ADD COLUMN tag text DEFAULT 'init';
+ALTER TABLE public.app_evol_src ADD COLUMN nn_const int NOT NULL DEFAULT 99;
+ALTER TABLE public.app_evol_src ADD COLUMN added_ts timestamp NOT NULL DEFAULT now();
+ALTER TABLE public.app_evol_src DROP COLUMN k2;
+ALTER TABLE public.app_evol_src DROP COLUMN b;
+ALTER TABLE public.app_evol_src ADD COLUMN b int DEFAULT 777;
+ALTER TABLE public.app_evol_src RENAME COLUMN v TO v_ren;
+ALTER TABLE public.app_evol_src ALTER COLUMN k1 TYPE bigint;
+ALTER TABLE public.app_evol_src ALTER COLUMN d TYPE timestamp;
+ALTER TABLE public.app_evol_src ALTER COLUMN v_ren TYPE text;
+
+SELECT lamina.reconcile_table('app_evol_dst');
+
+SELECT p.rel_path AS app_new_rel
+FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+WHERE t.name = 'app_evol_dst' AND p.is_appended \gset
+
+SELECT 1 / CASE WHEN :'app_old_rel' <> '' AND :'app_new_rel' <> '' AND :'app_old_rel' <> :'app_new_rel' THEN 1 ELSE 0 END AS app_rel_migrated;
+
+DO $$ BEGIN
+    ASSERT (SELECT sort_keys FROM lamina.tables WHERE name = 'app_evol_dst') = ARRAY['k1'],
+        '14b surviving sort key k1 should be preserved';
+    ASSERT (SELECT count(*) FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id WHERE t.name = 'app_evol_dst' AND p.is_appended) = 1,
+        '14b migrated is_appended part should be marked is_appended = true';
+    ASSERT (
+        SELECT array_agg(
+            (q->>'k1') || ':' || COALESCE(q->>'opt', '<null>') || ':' || (q->>'tag') || ':' ||
+            (q->>'nn_const') || ':' || (q->>'b') || ':' || (q->>'v_ren')
+            ORDER BY (q->>'k1')::bigint
+        )
+        FROM lamina.query('SELECT k1, opt, tag, nn_const, b, v_ren FROM app_evol_dst ORDER BY k1') q
+    ) = ARRAY[
+        '1:<null>:init:99:777:hi',
+        '2:<null>:init:99:777:lo',
+        '3:<null>:init:99:777:ap1',
+        '4:<null>:init:99:777:ap2'
+    ], '14b migrated query mismatch';
+    ASSERT (
+        SELECT bool_and((q->>'added_ts') IS NOT NULL AND (q->>'d') LIKE '2026-01-%')
+        FROM lamina.query('SELECT added_ts, d FROM app_evol_dst') q
+    ), '14b added_ts and Date32->TsMicro conversion mismatch';
+END $$;
+
+-- Subsequent DML DELETE rebuild still preserves migrated is_appended rows
+DELETE FROM public.app_evol_src WHERE k1 = 1;
+SELECT lamina.reconcile_table('app_evol_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'k1')::bigint ORDER BY (q->>'k1')::bigint)
+        FROM lamina.query('SELECT k1 FROM app_evol_dst ORDER BY k1') q
+    ) = ARRAY[2::bigint, 3, 4], '14b subsequent DELETE lost migrated is_appended rows';
+END $$;
+
+-- Cross-type SPI cast on is_appended parts (text -> integer)
+CREATE TABLE public.app_cast_src (id int, s text);
+INSERT INTO public.app_cast_src VALUES (1, '10');
+SELECT lamina.convert_table('public.app_cast_src', 'app_cast_dst');
+CREATE TABLE public.app_cast_stg (id int, s text);
+INSERT INTO public.app_cast_stg VALUES (2, '200');
+SELECT lamina.append_table('public.app_cast_stg', 'app_cast_dst', 'drop');
+ALTER TABLE public.app_cast_src ALTER COLUMN s TYPE integer USING s::integer;
+SELECT lamina.reconcile_table('app_cast_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'s')::int ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, s FROM app_cast_dst ORDER BY id') q
+    ) = ARRAY['1:10', '2:200'], '14b cross-type SPI cast mismatch';
+END $$;
+
+-- 14c. Clean failure atomicity on NOT NULL without default, incompatible cast, and SET NOT NULL with NULLs
+CREATE TABLE public.app_fail_src (id int, txt text);
+INSERT INTO public.app_fail_src VALUES (1, '10');
+SELECT lamina.convert_table('public.app_fail_src', 'app_fail_dst');
+CREATE TABLE public.app_fail_stg (id int, txt text);
+INSERT INTO public.app_fail_stg VALUES (2, 'not_a_number'), (3, NULL);
+SELECT lamina.append_table('public.app_fail_stg', 'app_fail_dst', 'drop');
+
+SELECT p.rel_path AS fail_orig_rel
+FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+WHERE t.name = 'app_fail_dst' AND p.is_appended \gset
+
+TRUNCATE public.app_fail_src;
+ALTER TABLE public.app_fail_src ADD COLUMN req int NOT NULL;
+DO $$
+DECLARE m text;
+BEGIN
+    BEGIN
+        PERFORM lamina.reconcile_table('app_fail_dst');
+        RAISE EXCEPTION 'expected NOT NULL without default failure';
+    EXCEPTION WHEN OTHERS THEN
+        m := SQLERRM;
+        ASSERT position('has no default value' in m) > 0, m;
+    END;
+END $$;
+SELECT 1 / CASE WHEN (
+    SELECT p.rel_path FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+    WHERE t.name = 'app_fail_dst' AND p.is_appended
+) = :'fail_orig_rel' THEN 1 ELSE 0 END AS fail_nn_kept_old_part;
+
+ALTER TABLE public.app_fail_src DROP COLUMN req;
+INSERT INTO public.app_fail_src VALUES (1, '10');
+ALTER TABLE public.app_fail_src ALTER COLUMN txt TYPE int USING txt::int;
+DO $$
+DECLARE m text;
+BEGIN
+    BEGIN
+        PERFORM lamina.reconcile_table('app_fail_dst');
+        RAISE EXCEPTION 'expected incompatible cast failure';
+    EXCEPTION WHEN OTHERS THEN
+        m := SQLERRM;
+        ASSERT position('cannot migrate appended parts' in m) > 0, m;
+    END;
+END $$;
+SELECT 1 / CASE WHEN (
+    SELECT p.rel_path FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+    WHERE t.name = 'app_fail_dst' AND p.is_appended
+) = :'fail_orig_rel' THEN 1 ELSE 0 END AS fail_cast_kept_old_part;
+
+ALTER TABLE public.app_fail_src ALTER COLUMN txt TYPE text;
+ALTER TABLE public.app_fail_src ALTER COLUMN txt SET NOT NULL, ADD COLUMN extra int DEFAULT 1;
+DO $$
+DECLARE m text;
+BEGIN
+    BEGIN
+        PERFORM lamina.reconcile_table('app_fail_dst');
+        RAISE EXCEPTION 'expected SET NOT NULL with NULLs in appended part to fail';
+    EXCEPTION WHEN OTHERS THEN
+        m := SQLERRM;
+        ASSERT position('NOT NULL' in m) > 0, m;
+    END;
+END $$;
+SELECT 1 / CASE WHEN (
+    SELECT p.rel_path FROM lamina.parts p JOIN lamina.tables t ON t.id = p.table_id
+    WHERE t.name = 'app_fail_dst' AND p.is_appended
+) = :'fail_orig_rel' THEN 1 ELSE 0 END AS fail_set_nn_kept_old_part;
+
+-- 15. Finding #10: Heap rewrite & ALTER TABLE invalidation + #1/#10 combined
+CREATE TABLE public.rew_src (id int, val text);
+INSERT INTO public.rew_src VALUES (1, 'alpha'), (2, 'beta');
+SELECT lamina.convert_table('public.rew_src', 'rew_dst');
+
+-- 15a. Schema-preserving ALTER TABLE ... TYPE ... USING ...
+ALTER TABLE public.rew_src ALTER COLUMN val TYPE text USING upper(val);
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild AND s.dirty_since IS NOT NULL FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst'),
+        '15a text rewrite must mark needs_rebuild = true and dirty_since';
+END $$;
+SELECT lamina.reconcile_table('rew_dst');
+DO $$ BEGIN
+    ASSERT (SELECT NOT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst');
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'val') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, val FROM rew_dst ORDER BY id') q
+    ) = ARRAY['1:ALPHA', '2:BETA'], '15a query returned stale values after text rewrite';
+END $$;
+
+ALTER TABLE public.rew_src ALTER COLUMN id TYPE int USING id * 10;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild AND s.dirty_since IS NOT NULL FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst'),
+        '15a int rewrite must mark needs_rebuild = true';
+END $$;
+SELECT lamina.reconcile_table('rew_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'val') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, val FROM rew_dst ORDER BY id') q
+    ) = ARRAY['10:ALPHA', '20:BETA'], '15a query returned stale values after int rewrite';
+END $$;
+
+-- 15b. Rolled-back ALTER TABLE and ROLLBACK TO SAVEPOINT
+BEGIN;
+ALTER TABLE public.rew_src ALTER COLUMN val TYPE text USING lower(val);
+ROLLBACK;
+BEGIN;
+SAVEPOINT sp_rw;
+ALTER TABLE public.rew_src ALTER COLUMN val TYPE text USING lower(val);
+ROLLBACK TO SAVEPOINT sp_rw;
+COMMIT;
+DO $$ BEGIN
+    ASSERT (SELECT NOT s.needs_rebuild AND s.dirty_since IS NULL FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst'),
+        '15b rolled-back ALTER TABLE must not leave needs_rebuild dirty';
+    ASSERT (
+        SELECT array_agg((q->>'val') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, val FROM rew_dst ORDER BY id') q
+    ) = ARRAY['ALPHA', 'BETA'];
+END $$;
+
+-- 15c. Non-rewriting ALTER TABLE (ADD/DROP/RENAME COLUMN, RENAME TO)
+ALTER TABLE public.rew_src ADD COLUMN extra int DEFAULT 5;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst'),
+        '15c ADD COLUMN must set needs_rebuild = true immediately';
+END $$;
+SELECT lamina.reconcile_table('rew_dst');
+ALTER TABLE public.rew_src RENAME COLUMN extra TO extra2;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst'),
+        '15c RENAME COLUMN must set needs_rebuild = true immediately';
+END $$;
+SELECT lamina.reconcile_table('rew_dst');
+DO $$ BEGIN
+    ASSERT (SELECT array_agg((q->>'extra2')::int) FROM lamina.query('SELECT extra2 FROM rew_dst') q) = ARRAY[5, 5];
+END $$;
+ALTER TABLE public.rew_src DROP COLUMN extra2;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst');
+END $$;
+SELECT lamina.reconcile_table('rew_dst');
+ALTER TABLE public.rew_src RENAME TO rew_src_renamed;
+DO $$ BEGIN
+    ASSERT (SELECT source_name FROM lamina.tables WHERE name = 'rew_dst') = 'public.rew_src_renamed',
+        '15c RENAME TO must update lamina.tables.source_name';
+END $$;
+INSERT INTO public.rew_src_renamed VALUES (30, 'GAMMA');
+SELECT lamina.reconcile_table('rew_dst');
+DO $$ BEGIN
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM rew_dst') q) = '3';
+END $$;
+
+-- 15d. Non-superuser ALTER TABLE
+CREATE ROLE lamina_nonsu_ddl LOGIN;
+GRANT USAGE ON SCHEMA public TO lamina_nonsu_ddl;
+CREATE TABLE public.nonsu_src (id int, val text);
+INSERT INTO public.nonsu_src VALUES (1, 'hello');
+SELECT lamina.convert_table('public.nonsu_src', 'nonsu_dst');
+ALTER TABLE public.nonsu_src OWNER TO lamina_nonsu_ddl;
+SET ROLE lamina_nonsu_ddl;
+ALTER TABLE public.nonsu_src ALTER COLUMN val TYPE text USING upper(val);
+RESET ROLE;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild AND s.dirty_since IS NOT NULL FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'nonsu_dst'),
+        '15d non-superuser ALTER TABLE must set needs_rebuild = true';
+END $$;
+SELECT lamina.reconcile_table('nonsu_dst');
+DO $$ BEGIN
+    ASSERT (SELECT q->>'val' FROM lamina.query('SELECT val FROM nonsu_dst') q) = 'HELLO';
+END $$;
+
+-- 15e. ALTER TABLE under REPEATABLE READ
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT 1;
+ALTER TABLE public.rew_src_renamed ALTER COLUMN val TYPE text USING lower(val);
+COMMIT;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'rew_dst');
+END $$;
+SELECT lamina.reconcile_table('rew_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'val') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, val FROM rew_dst ORDER BY id') q
+    ) = ARRAY['alpha', 'beta', 'gamma'];
+END $$;
+
+-- 15f. #1 + #10 combined: is_appended + schema-preserving & type-changing USING rewrites
+CREATE TABLE public.comb_src (id int, val text);
+INSERT INTO public.comb_src VALUES (1, 'one');
+SELECT lamina.convert_table('public.comb_src', 'comb_dst');
+CREATE TABLE public.comb_stg (id int, val text);
+INSERT INTO public.comb_stg VALUES (2, '200');
+SELECT lamina.append_table('public.comb_stg', 'comb_dst', 'drop');
+
+ALTER TABLE public.comb_src ALTER COLUMN val TYPE text USING 'h_' || val;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'comb_dst');
+END $$;
+SELECT lamina.reconcile_table('comb_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'id')::int || ':' || (q->>'val') ORDER BY (q->>'id')::int)
+        FROM lamina.query('SELECT id, val FROM comb_dst ORDER BY id') q
+    ) = ARRAY['1:h_one', '2:200'], '15f schema-preserving rewrite lost appended row';
+END $$;
+
+ALTER TABLE public.comb_src ALTER COLUMN id TYPE bigint USING id::bigint * 100;
+DO $$ BEGIN
+    ASSERT (SELECT s.needs_rebuild FROM lamina.sync_state s JOIN lamina.tables t ON t.id = s.table_id WHERE t.name = 'comb_dst');
+END $$;
+SELECT lamina.reconcile_table('comb_dst');
+DO $$ BEGIN
+    ASSERT (
+        SELECT array_agg((q->>'id')::bigint || ':' || (q->>'val') ORDER BY (q->>'id')::bigint)
+        FROM lamina.query('SELECT id, val FROM comb_dst ORDER BY id') q
+    ) = ARRAY['2:200', '100:h_one'], '15f type-changing rewrite lost/corrupted appended row';
+END $$;
+
+-- 15g. RENAME COLUMN preserves sort_keys (with and without is_appended parts), DROP removes dropped sort key
+CREATE TABLE public.sk_ren_plain (k1 int, k2 text, val int);
+INSERT INTO public.sk_ren_plain VALUES (1, 'b', 10), (2, 'a', 20);
+SELECT lamina.convert_table_sorted('public.sk_ren_plain', 'sk_ren_plain_dst', ARRAY['k1', 'k2']);
+ALTER TABLE public.sk_ren_plain RENAME COLUMN k2 TO k2_ren;
+SELECT lamina.reconcile_table('sk_ren_plain_dst');
+DO $$ BEGIN
+    ASSERT (SELECT sort_keys FROM lamina.tables WHERE name = 'sk_ren_plain_dst') = ARRAY['k1', 'k2_ren'],
+        '15g RENAME COLUMN on sorted plain table must preserve renamed sort key';
+END $$;
+ALTER TABLE public.sk_ren_plain DROP COLUMN k1;
+SELECT lamina.reconcile_table('sk_ren_plain_dst');
+DO $$ BEGIN
+    ASSERT (SELECT sort_keys FROM lamina.tables WHERE name = 'sk_ren_plain_dst') = ARRAY['k2_ren'],
+        '15g DROP COLUMN on sorted plain table must drop only the dropped sort key';
+    ASSERT (
+        SELECT array_agg((q->>'k2_ren') || ':' || (q->>'val') ORDER BY (q->>'k2_ren'))
+        FROM lamina.query('SELECT k2_ren, val FROM sk_ren_plain_dst ORDER BY k2_ren') q
+    ) = ARRAY['a:20', 'b:10'], '15g query mismatch after sort key rename/drop';
+END $$;
+
+CREATE TABLE public.sk_ren_app (id int, k2 text, val text);
+INSERT INTO public.sk_ren_app VALUES (2, 'b', 'h2'), (1, 'a', 'h1');
+SELECT lamina.convert_table_sorted('public.sk_ren_app', 'sk_ren_app_dst', ARRAY['id', 'k2']);
+CREATE TABLE public.sk_ren_stg (id int, k2 text, val text);
+INSERT INTO public.sk_ren_stg VALUES (3, 'c', 'a3'), (4, 'd', 'a4');
+SELECT lamina.append_table('public.sk_ren_stg', 'sk_ren_app_dst', 'drop');
+ALTER TABLE public.sk_ren_app RENAME COLUMN id TO item_id;
+ALTER TABLE public.sk_ren_app RENAME COLUMN k2 TO k2_ren;
+SELECT lamina.reconcile_table('sk_ren_app_dst');
+DO $$ BEGIN
+    ASSERT (SELECT sort_keys FROM lamina.tables WHERE name = 'sk_ren_app_dst') = ARRAY['item_id', 'k2_ren'],
+        '15g RENAME COLUMN on sorted table with is_appended parts must preserve renamed sort_keys';
+    ASSERT (
+        SELECT array_agg((q->>'item_id')::int || ':' || (q->>'k2_ren') || ':' || (q->>'val') ORDER BY (q->>'item_id')::int)
+        FROM lamina.query('SELECT item_id, k2_ren, val FROM sk_ren_app_dst ORDER BY item_id') q
+    ) = ARRAY['1:a:h1', '2:b:h2', '3:c:a3', '4:d:a4'], '15g query mismatch on renamed sorted table with is_appended';
+END $$;
+ALTER TABLE public.sk_ren_app DROP COLUMN k2_ren;
+SELECT lamina.reconcile_table('sk_ren_app_dst');
+DO $$ BEGIN
+    ASSERT (SELECT sort_keys FROM lamina.tables WHERE name = 'sk_ren_app_dst') = ARRAY['item_id'],
+        '15g DROP COLUMN on sorted table with is_appended parts must drop k2_ren and keep item_id';
+END $$;
+ALTER TABLE public.sk_ren_app DROP COLUMN item_id;
+SELECT lamina.reconcile_table('sk_ren_app_dst');
+DO $$ BEGIN
+    ASSERT (SELECT sort_keys IS NULL FROM lamina.tables WHERE name = 'sk_ren_app_dst'),
+        '15g dropping all sort keys must set sort_keys = NULL';
+    ASSERT (SELECT q->>'n' FROM lamina.query('SELECT count(*) AS n FROM sk_ren_app_dst') q) = '4',
+        '15g row count mismatch after dropping sort keys';
+END $$;
+
+DELETE FROM lamina.tables WHERE name IN (
+    'reuse_new', 'schema_evol', 'l_b1a', 'l_b1b', 'l_e3', 'l_sk', 'l_app_base',
+    'iso_dst', 'gen_dst', 'self_app_dst', 'det_dst', 'app_evol_dst', 'app_cast_dst',
+    'app_fail_dst', 'rew_dst', 'nonsu_dst', 'comb_dst', 'sk_ren_plain_dst', 'sk_ren_app_dst'
+);
 DROP TABLE public.orders_tmp_3, public.reuse_old, public.reuse_new, public.schema_evol_heap,
-    public.h_b1a, public.h_b1b, public.h_e3, public.h_sk, public.h_app_base;
+    public.h_b1a, public.h_b1b, public.h_e3, public.h_sk, public.h_app_base,
+    public.iso_src, public.iso_stg, public.gen_src,
+    public.self_app_src, public.app_evol_src, public.app_cast_src, public.app_fail_src,
+    public.rew_src_renamed, public.nonsu_src, public.comb_src,
+    public.sk_ren_plain, public.sk_ren_app;
+REVOKE USAGE ON SCHEMA public FROM lamina_nonsu_ddl;
+DROP ROLE lamina_nonsu_ddl;
 DO $$ BEGIN
     ASSERT (SELECT count(*) FROM lamina.tables) = 0,
         'final lamina.tables should be empty';

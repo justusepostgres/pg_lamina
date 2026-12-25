@@ -157,6 +157,7 @@ pub(crate) fn try_execute_native_multi_with_stats(
     max_memory_mb: usize,
 ) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
     let query = parse_query(sql, dialect)?;
+    plan::check_unsupported_table_factors(&query)?;
     let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
     if catalog.len() == 1 {
         if let Some(desc) = catalog.values().next() {
@@ -200,6 +201,7 @@ pub(crate) fn try_execute_native_with_stats(
     max_memory_mb: usize,
 ) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
     let query = parse_query(sql, dialect)?;
+    plan::check_unsupported_table_factors(&query)?;
     let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
     if !desc.name.is_empty() {
         if let Some(res) =
@@ -258,6 +260,7 @@ pub(crate) fn plan_explain_multi(
     dialect: SqlDialect,
 ) -> Result<ExecStats, String> {
     let query = parse_query(sql, dialect)?;
+    plan::check_unsupported_table_factors(&query)?;
     if catalog.len() == 1 {
         if let Some(desc) = catalog.values().next() {
             if !desc.name.is_empty() {
