@@ -33,6 +33,7 @@ use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde_json::Value;
 
 use crate::{
+    dialect::SqlDialect,
     exec_v2::generic::budget::{MemGuard, MemoryBudget},
     exec_v2::{
         build_pruned_chunks_with_stats,
@@ -237,8 +238,9 @@ impl GeneralAcc {
         ai: usize,
         aggs: &[AggItem],
         col_types: &[ColType],
+        dialect: SqlDialect,
     ) -> Result<KeyValue, String> {
-        agg_slot_to_key_value(&self.slots[ai], &aggs[ai], col_types)
+        agg_slot_to_key_value(&self.slots[ai], &aggs[ai], col_types, dialect)
     }
 
     /// Distinct values seen by a `COUNT(DISTINCT)` slot `ai`, `None` for other slots.
@@ -1328,12 +1330,17 @@ fn agg_slot_to_key_value(
     slot: &AggSlot,
     agg: &AggItem,
     col_types: &[ColType],
+    dialect: SqlDialect,
 ) -> Result<KeyValue, String> {
     Ok(match (slot, &agg.kind) {
         (AggSlot::Count(c), _) => KeyValue::I64(*c as i64),
         (AggSlot::SumI128 { sum, count }, AggKind::SumCol { .. }) => {
             if *count == 0 {
-                KeyValue::Null
+                if dialect.is_clickhouse() {
+                    KeyValue::I64(0)
+                } else {
+                    KeyValue::Null
+                }
             } else {
                 i64::try_from(*sum)
                     .map(KeyValue::I64)
@@ -1356,7 +1363,11 @@ fn agg_slot_to_key_value(
             AggKind::SumCol { .. },
         ) => {
             if *count == 0 {
-                KeyValue::Null
+                if dialect.is_clickhouse() {
+                    KeyValue::F64(0.0)
+                } else {
+                    KeyValue::Null
+                }
             } else if *overflowed {
                 return Err("value out of range: overflow".to_string());
             } else {
@@ -1384,7 +1395,11 @@ fn agg_slot_to_key_value(
             AggKind::SumOctetLength(_) | AggKind::SumCharLength(_),
         ) => {
             if *count == 0 {
-                KeyValue::Null
+                if dialect.is_clickhouse() {
+                    KeyValue::I64(0)
+                } else {
+                    KeyValue::Null
+                }
             } else {
                 KeyValue::I64(*sum_bytes as i64)
             }
@@ -1613,7 +1628,18 @@ pub(crate) fn exec_group_by(
     workers: usize,
 ) -> Result<Vec<Value>, String> {
     exec_group_by_with_stats(
-        desc, filter, group_keys, aggs, outputs, having, order_by, limit, offset, workers, 0,
+        desc,
+        filter,
+        group_keys,
+        aggs,
+        outputs,
+        having,
+        order_by,
+        limit,
+        offset,
+        workers,
+        0,
+        SqlDialect::Postgres,
     )
     .map(|(rows, _)| rows)
 }
@@ -1699,6 +1725,7 @@ pub(crate) fn exec_group_by_with_stats(
     offset: usize,
     workers: usize,
     max_memory_mb: usize,
+    dialect: SqlDialect,
 ) -> Result<(Vec<Value>, ExecStats), String> {
     let col_types: Vec<ColType> = desc
         .schema
@@ -1975,6 +2002,7 @@ pub(crate) fn exec_group_by_with_stats(
                 outputs,
                 having,
                 workers,
+                dialect,
             ) {
                 Ok(rows) => rows,
                 Err(e) if e == "FALLBACK_NULLS" => run_i64_general(
@@ -1993,6 +2021,7 @@ pub(crate) fn exec_group_by_with_stats(
                     having,
                     topk_mode,
                     workers,
+                    dialect,
                 )?,
                 Err(e) => return Err(e),
             }
@@ -2010,6 +2039,7 @@ pub(crate) fn exec_group_by_with_stats(
                 outputs,
                 having,
                 workers,
+                dialect,
             ) {
                 Ok(rows) => rows,
                 Err(e) if e == "FALLBACK_NULLS" => run_i64_general(
@@ -2028,6 +2058,7 @@ pub(crate) fn exec_group_by_with_stats(
                     having,
                     topk_mode,
                     workers,
+                    dialect,
                 )?,
                 Err(e) => return Err(e),
             }
@@ -2048,6 +2079,7 @@ pub(crate) fn exec_group_by_with_stats(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             )?
         }
     } else if let Some((c0, c1)) = pair_int_cols {
@@ -2070,6 +2102,7 @@ pub(crate) fn exec_group_by_with_stats(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             )?
         } else {
             run_u128_general(
@@ -2087,6 +2120,7 @@ pub(crate) fn exec_group_by_with_stats(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             )?
         }
     } else if let Some((str_col, dist_col)) = (!has_bpchar_key)
@@ -2134,6 +2168,7 @@ pub(crate) fn exec_group_by_with_stats(
                 workers,
                 &hasher_state,
                 &budget,
+                dialect,
             )?
         }
     } else if count_only && !has_bpchar_key {
@@ -2279,6 +2314,7 @@ pub(crate) fn exec_group_by_with_stats(
             having,
             workers,
             &hasher_state,
+            dialect,
         ) {
             Ok(rows) => rows,
             Err(e) if e == "FALLBACK_NULLS" => run_arena_general(
@@ -2299,6 +2335,7 @@ pub(crate) fn exec_group_by_with_stats(
                 workers,
                 &hasher_state,
                 &budget,
+                dialect,
             )?,
             Err(e) => return Err(e),
         }
@@ -2321,6 +2358,7 @@ pub(crate) fn exec_group_by_with_stats(
             workers,
             &hasher_state,
             &budget,
+            dialect,
         )?
     };
 
@@ -4207,6 +4245,7 @@ fn run_i64_general(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let add_consts: Vec<i64> = group_keys
         .iter()
@@ -4417,7 +4456,7 @@ fn run_i64_general(
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         rows_out.push(build_general_output_row(
-                            &kvs, &acc, aggs, col_types, outputs,
+                            &kvs, &acc, aggs, col_types, outputs, dialect,
                         )?);
                     }
                 }
@@ -4433,7 +4472,7 @@ fn run_i64_general(
         if passes_having(having, acc.count_star) {
             let nulls = vec![KeyValue::Null; group_keys.len()];
             all.push(build_general_output_row(
-                &nulls, &acc, aggs, col_types, outputs,
+                &nulls, &acc, aggs, col_types, outputs, dialect,
             )?);
         }
     }
@@ -4660,6 +4699,7 @@ fn run_u128_inline_num(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let any_key_nulls = desc
         .parts
@@ -4685,6 +4725,7 @@ fn run_u128_inline_num(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             );
         }
         return run_u128_inline_num_not_null(
@@ -4701,6 +4742,7 @@ fn run_u128_inline_num(
             having,
             topk_mode,
             workers,
+            dialect,
         );
     }
 
@@ -4898,7 +4940,7 @@ fn run_u128_inline_num(
                             Some(packed as u64 as i64)
                         };
                         rows_out.push(format_inline_num_row(
-                            v0, v1, acc, c0, c1, plan, col_types, outputs,
+                            v0, v1, acc, c0, c1, plan, col_types, outputs, dialect,
                         ));
                     }
                 }
@@ -4926,6 +4968,7 @@ fn run_u128_inline_num_not_null(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -5109,7 +5152,7 @@ fn run_u128_inline_num_not_null(
                         let v0 = Some((packed >> 64) as u64 as i64);
                         let v1 = Some(packed as u64 as i64);
                         rows_out.push(format_inline_num_row(
-                            v0, v1, acc, c0, c1, plan, col_types, outputs,
+                            v0, v1, acc, c0, c1, plan, col_types, outputs, dialect,
                         ));
                     }
                 }
@@ -5130,6 +5173,7 @@ pub(super) fn format_inline_num_row(
     plan: &InlineNumPlan,
     col_types: &[ColType],
     outputs: &[GroupOutputItem],
+    dialect: SqlDialect,
 ) -> Vec<KeyValue> {
     let kvs = [
         i64_to_typed_kv(v0, col_types[c0], 0),
@@ -5144,7 +5188,11 @@ pub(super) fn format_inline_num_row(
                 Some(0) => {
                     let is_avg = plan.num_slots[0].1;
                     if acc.c0 == 0 {
-                        KeyValue::Null
+                        if !is_avg && dialect.is_clickhouse() {
+                            KeyValue::I64(0)
+                        } else {
+                            KeyValue::Null
+                        }
                     } else if is_avg {
                         KeyValue::F64(acc.s0 as f64 / acc.c0 as f64)
                     } else {
@@ -5154,7 +5202,11 @@ pub(super) fn format_inline_num_row(
                 Some(_) => {
                     let is_avg = plan.num_slots[1].1;
                     if acc.c1 == 0 {
-                        KeyValue::Null
+                        if !is_avg && dialect.is_clickhouse() {
+                            KeyValue::I64(0)
+                        } else {
+                            KeyValue::Null
+                        }
                     } else if is_avg {
                         KeyValue::F64(acc.s1 as f64 / acc.c1 as f64)
                     } else {
@@ -5183,6 +5235,7 @@ fn run_u128_general(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -5375,7 +5428,7 @@ fn run_u128_general(
                             i64_to_typed_kv(v1, col_types[c1], 0),
                         ];
                         rows_out.push(build_general_output_row(
-                            &kvs, &acc, aggs, col_types, outputs,
+                            &kvs, &acc, aggs, col_types, outputs, dialect,
                         )?);
                     }
                 }
@@ -5671,6 +5724,7 @@ fn run_arena_general(
     workers: usize,
     hasher_state: &RandomState,
     budget: &MemoryBudget,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let num_key_reps = if has_bpchar_key { group_keys.len() } else { 0 };
     let next_chunk = AtomicUsize::new(0);
@@ -5862,7 +5916,7 @@ fn run_arena_general(
                         let key = &merged.arena[off as usize..(off + len) as usize];
                         let kvs = decode_key_bytes(key, group_keys, col_types)?;
                         rows_out.push(build_general_output_row(
-                            &kvs, &acc, aggs, col_types, outputs,
+                            &kvs, &acc, aggs, col_types, outputs, dialect,
                         )?);
                     }
                 }
@@ -5883,6 +5937,7 @@ fn build_general_output_row(
     aggs: &[AggItem],
     col_types: &[ColType],
     outputs: &[GroupOutputItem],
+    dialect: SqlDialect,
 ) -> Result<Vec<KeyValue>, String> {
     outputs
         .iter()
@@ -5896,7 +5951,9 @@ fn build_general_output_row(
                     Ok(key_vals[ki].clone())
                 }
             }
-            GroupOutputRef::Agg(ai) => agg_slot_to_key_value(&acc.slots[ai], &aggs[ai], col_types),
+            GroupOutputRef::Agg(ai) => {
+                agg_slot_to_key_value(&acc.slots[ai], &aggs[ai], col_types, dialect)
+            }
         })
         .collect()
 }

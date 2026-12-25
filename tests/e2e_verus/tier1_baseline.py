@@ -39,7 +39,7 @@ from .oracle import (
     query_lamina,
     query_pg_oracle,
 )
-from .pg_client import run_psql
+from .pg_client import PostgresSession, run_psql
 from .registry import test_case
 
 
@@ -2246,22 +2246,24 @@ def t1_f10_05_pg_all_null_table_zone_map_aggs(ctx: VerusTestContext) -> None:
     ctx.exec_sql(
         f"SELECT lamina.convert_table({sql_literal(q)}::regclass, {sql_literal(lname)});"
     )
-    assert_lamina_matches_oracle(
-        ctx.cfg,
-        f"""
-        SELECT count(*) AS n, count(i_val) AS ci, min(i_val) AS mni, max(i_val) AS mxi, sum(i_val) AS si, avg(i_val) AS ai,
-               count(f_val) AS cf, min(f_val) AS mnf, max(f_val) AS mxf, sum(f_val) AS sf, avg(f_val) AS af
-        FROM {lname}
-        """,
-        """
-        SELECT count(*) AS n, count(i_val) AS ci, min(i_val) AS mni, max(i_val) AS mxi, sum(i_val) AS si, avg(i_val) AS ai,
-               count(f_val) AS cf, min(f_val) AS mnf, max(f_val) AS mxf, sum(f_val) AS sf, avg(f_val) AS af
-        FROM all_null_src
-        """,
-        schema=ctx.schema_name,
-        int_cols=("n", "ci", "cf"),
-        context="all_null_zm_aggs",
-    )
+    with PostgresSession(ctx.cfg) as sess:
+        sess.execute("SET lamina.sql_dialect = 'postgres';")
+        assert_lamina_matches_oracle(
+            sess,
+            f"""
+            SELECT count(*) AS n, count(i_val) AS ci, min(i_val) AS mni, max(i_val) AS mxi, sum(i_val) AS si, avg(i_val) AS ai,
+                   count(f_val) AS cf, min(f_val) AS mnf, max(f_val) AS mxf, sum(f_val) AS sf, avg(f_val) AS af
+            FROM {lname}
+            """,
+            """
+            SELECT count(*) AS n, count(i_val) AS ci, min(i_val) AS mni, max(i_val) AS mxi, sum(i_val) AS si, avg(i_val) AS ai,
+                   count(f_val) AS cf, min(f_val) AS mnf, max(f_val) AS mxf, sum(f_val) AS sf, avg(f_val) AS af
+            FROM all_null_src
+            """,
+            schema=ctx.schema_name,
+            int_cols=("n", "ci", "cf"),
+            context="all_null_zm_aggs",
+        )
 
 
 # ===========================================================================

@@ -836,6 +836,9 @@ SELECT lamina.convert_table_sorted('public.m4_stream_src', 'm4_stream', ARRAY['i
 CREATE TABLE public.m4_dim (id bigint, label text);
 INSERT INTO public.m4_dim VALUES (5000, 'five_k'), (9000, 'nine_k');
 
+CREATE TABLE public.m4_lat_dim (id bigint, tag text);
+INSERT INTO public.m4_lat_dim VALUES (5000, 'tag_0'), (999999, 'tag_missing'), (NULL, NULL);
+
 PREPARE fdw_param_q(bigint) AS SELECT id, tag FROM public.m4_stream WHERE id = $1;
 
 DO $$
@@ -877,13 +880,35 @@ BEGIN
         ASSERT c_fetch_cnt = 15, 'cursor fetch count mismatch';
     END;
 
-    -- NestedLoop ReScanForeignScan
+    -- NestedLoop ReScanForeignScan & CROSS JOIN LATERAL (PARAM_EXEC text + bigint + NULL)
     SET LOCAL enable_hashjoin = off;
     SET LOCAL enable_mergejoin = off;
     SELECT count(*) INTO nl_cnt
     FROM public.m4_dim d
     JOIN public.m4_stream s ON s.id = d.id;
     ASSERT nl_cnt = 2, format('expected 2 rows in NestedLoop join, got %s', nl_cnt);
+
+    SELECT coalesce(sum(lat.cnt), 0), count(*)
+    INTO nl_cnt, stream_cnt
+    FROM public.m4_lat_dim d
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.tag = d.tag
+    ) lat;
+    ASSERT stream_cnt = 3 AND nl_cnt = 2400,
+        format('expected 3 dim rows and 2400 lateral text matches, got rows=%s sum=%s', stream_cnt, nl_cnt);
+
+    SELECT coalesce(sum(lat.cnt), 0)
+    INTO nl_cnt
+    FROM public.m4_lat_dim d
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.id = d.id
+    ) lat;
+    ASSERT nl_cnt = 1, format('expected 1 lateral bigint match, got %s', nl_cnt);
+
+    SELECT count(*) INTO nl_cnt
+    FROM public.m4_lat_dim d
+    WHERE EXISTS (SELECT 1 FROM public.m4_stream s WHERE s.tag = d.tag);
+    ASSERT nl_cnt = 1, format('expected 1 correlated EXISTS match, got %s', nl_cnt);
     RESET enable_hashjoin;
     RESET enable_mergejoin;
 
@@ -965,6 +990,20 @@ BEGIN
     ASSERT (plan_node->>'Granules Total')::int = 2, format('JSON Granules Total mismatch: %s', plan_node::text);
     ASSERT (plan_node->>'Parts Scanned')::int = 1, format('JSON Parts Scanned mismatch: %s', plan_node::text);
     ASSERT (plan_node->>'Parts Pruned')::int = 0, format('JSON Parts Pruned mismatch: %s', plan_node::text);
+
+    -- CROSS JOIN LATERAL (PARAM_EXEC) EXPLAIN & EXPLAIN ANALYZE
+    t := pg_temp.explain_text(
+        'SELECT d.tag, lat.cnt FROM public.m4_lat_dim d CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.tag = d.tag) lat'
+    );
+    ASSERT t LIKE '%Lamina Path: generic%', format('expected generic on PARAM_EXEC text EXPLAIN:\n%s', t);
+    t := pg_temp.explain_text(
+        'SELECT d.id, lat.cnt FROM public.m4_lat_dim d CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.id = d.id) lat'
+    );
+    ASSERT t LIKE '%Lamina Path: generic%', format('expected generic on PARAM_EXEC bigint EXPLAIN:\n%s', t);
+    t := pg_temp.explain_analyze_text(
+        'SELECT d.tag, lat.cnt FROM public.m4_lat_dim d CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.tag = d.tag) lat'
+    );
+    ASSERT t LIKE '%Foreign Scan%', format('expected Foreign Scan in PARAM_EXEC analyze:\n%s', t);
 END $$;
 
 -- 5. Non-superuser (NOSUPERUSER) access, server ACL enforcement, & SecCtxGuard isolation
@@ -974,6 +1013,7 @@ GRANT CREATE ON SCHEMA m4_schema TO lamina_m4_bi;
 GRANT SELECT ON m4_schema.m4_types_custom TO lamina_m4_bi;
 GRANT SELECT ON public.m4_stream TO lamina_m4_bi;
 GRANT SELECT ON public.m4_empty TO lamina_m4_bi;
+GRANT SELECT ON public.m4_lat_dim TO lamina_m4_bi;
 
 DO $$
 DECLARE
@@ -996,6 +1036,17 @@ BEGIN
     ASSERT exp_t LIKE '%Lamina Path: fast_path%', 'nonsuperuser EXPLAIN failed';
     exp_t := pg_temp.explain_analyze_text('SELECT * FROM public.m4_stream WHERE id = 9000');
     ASSERT exp_t LIKE '%Lamina Path: fast_path%', 'nonsuperuser EXPLAIN ANALYZE failed';
+
+    exp_t := pg_temp.explain_text(
+        'SELECT d.tag, lat.cnt FROM public.m4_lat_dim d CROSS JOIN LATERAL (SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.tag = d.tag) lat'
+    );
+    ASSERT exp_t LIKE '%Lamina Path: generic%', 'nonsuperuser PARAM_EXEC EXPLAIN failed';
+    SELECT coalesce(sum(lat.cnt), 0) INTO cnt
+    FROM public.m4_lat_dim d
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS cnt FROM public.m4_stream s WHERE s.tag = d.tag
+    ) lat;
+    ASSERT cnt = 2400, format('nonsuperuser CROSS JOIN LATERAL count mismatch: %s', cnt);
 
     -- Negative: CREATE FOREIGN TABLE without USAGE ON FOREIGN SERVER lamina_server must fail
     BEGIN

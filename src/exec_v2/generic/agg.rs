@@ -950,7 +950,7 @@ impl Acc for CountAcc {
 #[derive(Clone)]
 struct SumAcc {
     float: bool,
-    i: Vec<i64>,
+    i: Vec<i128>,
     f: Vec<f64>,
     seen: Vec<bool>,
     null_if_empty: bool,
@@ -977,13 +977,28 @@ impl Acc for SumAcc {
             }
         } else {
             self.i.resize(ng, 0);
-            let a = cast_arr(&args[0], &DataType::Int64)?;
-            let p = a.as_primitive::<Int64Type>();
-            for (r, &g) in gids.iter().enumerate() {
-                if row_ok(r, args, mask) {
-                    let s = &mut self.i[g as usize];
-                    *s = s.wrapping_add(p.value(r));
-                    self.seen[g as usize] = true;
+            if *args[0].data_type() == DataType::UInt64 {
+                let p = args[0].as_primitive::<UInt64Type>();
+                for (r, &g) in gids.iter().enumerate() {
+                    if row_ok(r, args, mask) {
+                        let s = &mut self.i[g as usize];
+                        *s = s
+                            .checked_add(p.value(r) as i128)
+                            .ok_or_else(|| "SUM overflowed i64".to_string())?;
+                        self.seen[g as usize] = true;
+                    }
+                }
+            } else {
+                let a = cast_arr(&args[0], &DataType::Int64)?;
+                let p = a.as_primitive::<Int64Type>();
+                for (r, &g) in gids.iter().enumerate() {
+                    if row_ok(r, args, mask) {
+                        let s = &mut self.i[g as usize];
+                        *s = s
+                            .checked_add(p.value(r) as i128)
+                            .ok_or_else(|| "SUM overflowed i64".to_string())?;
+                        self.seen[g as usize] = true;
+                    }
                 }
             }
         }
@@ -992,8 +1007,11 @@ impl Acc for SumAcc {
     fn merge(&mut self, other: Box<dyn Acc>, map: &[u32], ng: usize) -> R<()> {
         let o = downcast::<Self>(other)?;
         self.seen.resize(ng, false);
-        self.i.resize(ng, 0);
-        self.f.resize(ng, 0.0);
+        if self.float {
+            self.f.resize(ng, 0.0);
+        } else {
+            self.i.resize(ng, 0);
+        }
         for (k, &s) in o.seen.iter().enumerate() {
             if !s {
                 continue;
@@ -1003,24 +1021,34 @@ impl Acc for SumAcc {
             if self.float {
                 self.f[g] += o.f[k];
             } else {
-                self.i[g] = self.i[g].wrapping_add(o.i[k]);
+                self.i[g] = self.i[g]
+                    .checked_add(o.i[k])
+                    .ok_or_else(|| "SUM overflowed i64".to_string())?;
             }
         }
         Ok(())
     }
     fn finish(&mut self, ng: usize) -> R<ArrayRef> {
         self.seen.resize(ng, false);
-        self.i.resize(ng, 0);
-        self.f.resize(ng, 0.0);
         let nie = self.null_if_empty;
         Ok(if self.float {
+            self.f.resize(ng, 0.0);
             Arc::new(Float64Array::from_iter(
                 (0..ng).map(|g| (!nie || self.seen[g]).then_some(self.f[g])),
             ))
         } else {
-            Arc::new(Int64Array::from_iter(
-                (0..ng).map(|g| (!nie || self.seen[g]).then_some(self.i[g])),
-            ))
+            self.i.resize(ng, 0);
+            let mut out = Vec::with_capacity(ng);
+            for g in 0..ng {
+                if !nie || self.seen[g] {
+                    let v =
+                        i64::try_from(self.i[g]).map_err(|_| "SUM overflowed i64".to_string())?;
+                    out.push(Some(v));
+                } else {
+                    out.push(None);
+                }
+            }
+            Arc::new(Int64Array::from(out))
         })
     }
     fn clone_box(&self) -> Box<dyn Acc> {
@@ -1030,7 +1058,9 @@ impl Acc for SumAcc {
         self
     }
     fn estimated_bytes(&self) -> usize {
-        self.i.capacity() * 8 + self.f.capacity() * 8 + self.seen.capacity()
+        self.i.capacity() * std::mem::size_of::<i128>()
+            + self.f.capacity() * std::mem::size_of::<f64>()
+            + self.seen.capacity() * std::mem::size_of::<bool>()
     }
 }
 
@@ -2140,5 +2170,71 @@ mod tests {
         r.add(1.0, true);
         assert_eq!(r.quantile(0.0, QuantileKind::ApproxInterp), Some(-0.0));
         assert_eq!(r.quantile(0.0, QuantileKind::ExactFloor), Some(-0.0));
+    }
+
+    #[test]
+    fn sum_acc_i128_overflow_and_cancellation_semantics() {
+        let make_sum = |null_if_empty: bool| SumAcc {
+            float: false,
+            i: vec![],
+            f: vec![],
+            seen: vec![],
+            null_if_empty,
+        };
+
+        // 1. Direct update overflow fails on finish with `SUM overflowed i64`.
+        let mut s_ov = make_sum(true);
+        let arr: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(9_223_372_036_854_775_800),
+            Some(100),
+        ]));
+        s_ov.update(&[0, 0], 1, &[arr], None).unwrap();
+        let err = s_ov.finish(1).unwrap_err();
+        assert!(err.contains("SUM overflowed i64"), "got: {err}");
+
+        // 2. Intermediate i128 overflow cancelled by negative value succeeds if final sum fits in i64.
+        let mut s_cancel = make_sum(true);
+        let arr2: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(i64::MAX),
+            Some(10),
+            Some(-20),
+            None,
+        ]));
+        s_cancel.update(&[0, 0, 0, 1], 2, &[arr2], None).unwrap();
+        let out = s_cancel.finish(2).unwrap();
+        let out_i = out.as_primitive::<Int64Type>();
+        assert_eq!(out_i.value(0), i64::MAX - 10);
+        assert!(out_i.is_null(1));
+
+        // 3. Multi-worker merge: overflow fails cleanly, cancellation across workers succeeds.
+        let mut w1 = make_sum(false);
+        let a1: ArrayRef = Arc::new(Int64Array::from(vec![Some(i64::MAX), Some(10)]));
+        w1.update(&[0, 0], 1, &[a1], None).unwrap();
+
+        let mut w2_ov = make_sum(false);
+        let a2_ov: ArrayRef = Arc::new(Int64Array::from(vec![Some(5)]));
+        w2_ov.update(&[0], 1, &[a2_ov], None).unwrap();
+
+        let mut w1_ov = w1.clone();
+        w1_ov.merge(Box::new(w2_ov), &[0], 1).unwrap();
+        let err_m = w1_ov.finish(1).unwrap_err();
+        assert!(err_m.contains("SUM overflowed i64"), "got: {err_m}");
+
+        let mut w2_ok = make_sum(false);
+        let a2_ok: ArrayRef = Arc::new(Int64Array::from(vec![Some(-25)]));
+        w2_ok.update(&[0], 1, &[a2_ok], None).unwrap();
+        w1.merge(Box::new(w2_ok), &[0], 2).unwrap();
+        let out_m = w1.finish(2).unwrap();
+        let out_mi = out_m.as_primitive::<Int64Type>();
+        assert_eq!(out_mi.value(0), i64::MAX - 15);
+        assert_eq!(out_mi.value(1), 0); // null_if_empty=false emits 0 for unseen group
+        assert!(w1.estimated_bytes() >= 2 * std::mem::size_of::<i128>());
+
+        // 4. UInt64 values > i64::MAX fail with `SUM overflowed i64` instead of silently turning NULL.
+        let mut s_u64 = make_sum(true);
+        let u_arr: ArrayRef = Arc::new(UInt64Array::from(vec![u64::MAX]));
+        s_u64.update(&[0], 1, &[u_arr], None).unwrap();
+        let err_u = s_u64.finish(1).unwrap_err();
+        assert!(err_u.contains("SUM overflowed i64"), "got: {err_u}");
     }
 }

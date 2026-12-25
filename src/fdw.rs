@@ -128,37 +128,68 @@ pub(crate) fn parse_fdw_options(
     Ok(parsed)
 }
 
+pub(crate) fn raise_fdw_error(msg: &str) -> ! {
+    if msg.starts_with("permission denied") {
+        pgrx::ereport!(
+            pgrx::PgLogLevel::ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+            "{}",
+            msg
+        );
+    }
+    pgrx::error!("{msg}")
+}
+
 pub(crate) fn validate_fdw_options(
     options: Option<Vec<Option<String>>>,
     catalog: pg_sys::Oid,
 ) -> std::result::Result<(), String> {
+    let _ = validate_fdw_options_inner(options, catalog)?;
+    Ok(())
+}
+
+fn validate_fdw_options_inner(
+    options: Option<Vec<Option<String>>>,
+    catalog: pg_sys::Oid,
+) -> std::result::Result<Option<String>, String> {
     let opts = parse_fdw_options(options)?;
     if catalog == pg_sys::ForeignTableRelationId {
-        let mut seen_table_name = false;
+        let mut table_name: Option<String> = None;
         for (k, v) in opts {
             match k.as_str() {
                 "table_name" => {
-                    if seen_table_name {
+                    if table_name.is_some() {
                         return Err("option \"table_name\" provided more than once".into());
                     }
                     if v.trim().is_empty() {
                         return Err("option \"table_name\" must not be empty".into());
                     }
-                    seen_table_name = true;
+                    table_name = Some(v);
                 }
                 _ => return Err(format!("invalid option \"{k}\"")),
             }
         }
-        if !seen_table_name {
+        let Some(tname) = table_name else {
             return Err("lamina_fdw requires option \"table_name\"".into());
-        }
-        Ok(())
+        };
+        Ok(Some(tname))
     } else {
         if let Some((k, _)) = opts.into_iter().next() {
             return Err(format!("invalid option \"{k}\""));
         }
-        Ok(())
+        Ok(None)
     }
+}
+
+pub(crate) fn validate_fdw_options_and_access(
+    options: Option<Vec<Option<String>>>,
+    catalog: pg_sys::Oid,
+) -> std::result::Result<(), String> {
+    if let Some(table_name) = validate_fdw_options_inner(options, catalog)? {
+        let caller_uid = unsafe { pg_sys::GetUserId() };
+        verify_lamina_table_access(&table_name, caller_uid, None)?;
+    }
+    Ok(())
 }
 
 fn quote_literal(val: &str) -> String {
@@ -415,10 +446,11 @@ unsafe fn extract_table_name_from_relid(relid: pg_sys::Oid) -> std::result::Resu
 
 unsafe fn inspect_foreign_table_cols(
     relid: pg_sys::Oid,
-) -> std::result::Result<(usize, Vec<ForeignColMeta>), String> {
+) -> std::result::Result<(usize, pg_sys::Oid, Vec<ForeignColMeta>), String> {
     let lockmode = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
     let rel_ptr = pg_sys::relation_open(relid, lockmode);
     let _guard = RelationCloseGuard(rel_ptr, lockmode);
+    let ft_owner = (*(*rel_ptr).rd_rel).relowner;
     let rel = PgRelation::from_pg(rel_ptr);
     let tupdesc = rel.tuple_desc();
     let natts = tupdesc.len();
@@ -440,12 +472,13 @@ unsafe fn inspect_foreign_table_cols(
             col_type,
         });
     }
-    Ok((natts, cols))
+    Ok((natts, ft_owner, cols))
 }
 
 unsafe fn inspect_open_relation_cols(
     rel_ptr: pg_sys::Relation,
-) -> std::result::Result<(usize, Vec<ForeignColMeta>), String> {
+) -> std::result::Result<(usize, pg_sys::Oid, Vec<ForeignColMeta>), String> {
+    let ft_owner = (*(*rel_ptr).rd_rel).relowner;
     let rel = PgRelation::from_pg(rel_ptr);
     let tupdesc = rel.tuple_desc();
     let natts = tupdesc.len();
@@ -467,7 +500,135 @@ unsafe fn inspect_open_relation_cols(
             col_type,
         });
     }
-    Ok((natts, cols))
+    Ok((natts, ft_owner, cols))
+}
+
+/// Verify that `owner_uid` (the foreign table's owner `pg_class.relowner`, or current user
+/// during `CREATE/ALTER FOREIGN TABLE`) is authorized to read `table_name`.
+///
+/// Superusers are always authorized. Non-superusers must hold `SELECT` privilege on either:
+/// 1) the backing heap relation `lamina.tables.source_relid`, or
+/// 2) a superuser-owned `lamina_fdw` foreign table bound to `table_name` whose exposed
+///    columns cover `required_cols`.
+fn verify_lamina_table_access(
+    table_name: &str,
+    owner_uid: pg_sys::Oid,
+    required_cols: Option<&[String]>,
+) -> std::result::Result<(), String> {
+    if owner_uid == pg_sys::InvalidOid {
+        return Err(format!(
+            "permission denied for lamina table \"{table_name}\""
+        ));
+    }
+    if unsafe { pg_sys::superuser_arg(owner_uid) } {
+        return Ok(());
+    }
+
+    let _sec = unsafe { SecCtxGuard::enter_superuser() };
+    let _snap = crate::convert::TransactionSnapshotGuard::ensure_active();
+    let allowed: bool = Spi::connect(|client| {
+        let has_tbl = client
+            .select(
+                "SELECT pg_catalog.to_regclass('lamina.tables') IS NOT NULL",
+                None,
+                &[],
+            )?
+            .next()
+            .and_then(|r| r.get::<bool>(1).ok().flatten())
+            .unwrap_or(false);
+        if !has_tbl {
+            return Ok::<bool, Box<dyn std::error::Error>>(false);
+        }
+
+        let mut src_rows = client.select(
+            "SELECT
+                CASE WHEN t.source_relid IS NOT NULL
+                          AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = t.source_relid)
+                     THEN pg_catalog.has_table_privilege($2::oid, t.source_relid, 'SELECT')
+                     ELSE false
+                END AS has_src_priv
+             FROM lamina.tables t
+             WHERE t.name = $1 AND t.format_version = 2",
+            None,
+            &[table_name.into(), owner_uid.into()],
+        )?;
+        let Some(src_row) = src_rows.next() else {
+            return Ok(false);
+        };
+        if src_row.get::<bool>(1)?.unwrap_or(false) {
+            return Ok(true);
+        }
+
+        let ft_ok = match required_cols {
+            Some(cols) => {
+                let col_vec: Vec<String> = cols.to_vec();
+                client
+                    .select(
+                        "SELECT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_foreign_table ft
+                            JOIN pg_catalog.pg_foreign_server fs ON fs.oid = ft.ftserver
+                            JOIN pg_catalog.pg_foreign_data_wrapper fdw ON fdw.oid = fs.srvfdw
+                            JOIN pg_catalog.pg_class c ON c.oid = ft.ftrelid
+                            JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+                            WHERE fdw.fdwname = 'lamina_fdw'
+                              AND r.rolsuper
+                              AND c.relkind = 'f'
+                              AND ('table_name=' || $1) = ANY (ft.ftoptions)
+                              AND pg_catalog.has_table_privilege($2::oid, c.oid, 'SELECT')
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM pg_catalog.unnest($3::text[]) AS req(col_name)
+                                  WHERE NOT EXISTS (
+                                      SELECT 1
+                                      FROM pg_catalog.pg_attribute a
+                                      WHERE a.attrelid = c.oid
+                                        AND NOT a.attisdropped
+                                        AND a.attnum > 0
+                                        AND a.attname = req.col_name
+                                  )
+                              )
+                        )",
+                        None,
+                        &[table_name.into(), owner_uid.into(), col_vec.into()],
+                    )?
+                    .next()
+                    .and_then(|r| r.get::<bool>(1).ok().flatten())
+                    .unwrap_or(false)
+            }
+            None => client
+                .select(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_foreign_table ft
+                        JOIN pg_catalog.pg_foreign_server fs ON fs.oid = ft.ftserver
+                        JOIN pg_catalog.pg_foreign_data_wrapper fdw ON fdw.oid = fs.srvfdw
+                        JOIN pg_catalog.pg_class c ON c.oid = ft.ftrelid
+                        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+                        WHERE fdw.fdwname = 'lamina_fdw'
+                          AND r.rolsuper
+                          AND c.relkind = 'f'
+                          AND ('table_name=' || $1) = ANY (ft.ftoptions)
+                          AND pg_catalog.has_table_privilege($2::oid, c.oid, 'SELECT')
+                    )",
+                    None,
+                    &[table_name.into(), owner_uid.into()],
+                )?
+                .next()
+                .and_then(|r| r.get::<bool>(1).ok().flatten())
+                .unwrap_or(false),
+        };
+        Ok(ft_ok)
+    })
+    .map_err(|e| e.to_string())?;
+
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "permission denied for lamina table \"{table_name}\""
+        ))
+    }
 }
 
 fn validate_foreign_cols(
@@ -555,13 +716,16 @@ unsafe extern "C-unwind" fn lamina_get_foreign_rel_size(
     foreigntableid: pg_sys::Oid,
 ) {
     let table_name =
-        extract_table_name_from_relid(foreigntableid).unwrap_or_else(|e| pgrx::error!("{e}"));
-    let (_, ft_cols) =
-        inspect_foreign_table_cols(foreigntableid).unwrap_or_else(|e| pgrx::error!("{e}"));
+        extract_table_name_from_relid(foreigntableid).unwrap_or_else(|e| raise_fdw_error(&e));
+    let (_, ft_owner, ft_cols) =
+        inspect_foreign_table_cols(foreigntableid).unwrap_or_else(|e| raise_fdw_error(&e));
+    let req_cols: Vec<String> = ft_cols.iter().map(|c| c.name.clone()).collect();
+    verify_lamina_table_access(&table_name, ft_owner, Some(&req_cols))
+        .unwrap_or_else(|e| raise_fdw_error(&e));
     let (row_count, lamina_cols) =
-        resolve_lamina_meta_for_planner(&table_name).unwrap_or_else(|e| pgrx::error!("{e}"));
+        resolve_lamina_meta_for_planner(&table_name).unwrap_or_else(|e| raise_fdw_error(&e));
     validate_foreign_cols(&table_name, &ft_cols, &lamina_cols)
-        .unwrap_or_else(|e| pgrx::error!("{e}"));
+        .unwrap_or_else(|e| raise_fdw_error(&e));
 
     (*baserel).tuples = row_count as f64;
     (*baserel).pages = ((row_count / 100).max(1)) as u32;
@@ -632,9 +796,9 @@ unsafe extern "C-unwind" fn lamina_get_foreign_plan(
     outer_plan: *mut pg_sys::Plan,
 ) -> *mut pg_sys::ForeignScan {
     let table_name =
-        extract_table_name_from_relid(foreigntableid).unwrap_or_else(|e| pgrx::error!("{e}"));
-    let (_, ft_cols) =
-        inspect_foreign_table_cols(foreigntableid).unwrap_or_else(|e| pgrx::error!("{e}"));
+        extract_table_name_from_relid(foreigntableid).unwrap_or_else(|e| raise_fdw_error(&e));
+    let (_, _, ft_cols) =
+        inspect_foreign_table_cols(foreigntableid).unwrap_or_else(|e| raise_fdw_error(&e));
 
     let qpqual = pg_sys::extract_actual_clauses(scan_clauses, false);
 
@@ -720,10 +884,18 @@ unsafe fn extract_var_attnum(
     }
 }
 
-unsafe fn extract_const_or_param_datum(
-    expr: *mut pg_sys::Expr,
+#[derive(Clone, Copy)]
+struct LowerParamOpts {
     param_list_info: pg_sys::ParamListInfo,
     econtext: *mut pg_sys::ExprContext,
+    param_exec_len: usize,
+    allow_param_exec: bool,
+    speculative_param_fetch: bool,
+}
+
+unsafe fn extract_const_or_param_datum(
+    expr: *mut pg_sys::Expr,
+    opts: LowerParamOpts,
 ) -> Option<(pg_sys::Oid, bool, pg_sys::Datum)> {
     let inner = unwrap_relabel(expr);
     if inner.is_null() {
@@ -735,8 +907,8 @@ unsafe fn extract_const_or_param_datum(
         Some((c.consttype, c.constisnull, c.constvalue))
     } else if tag == pg_sys::NodeTag::T_Param {
         let p = &*(inner as *const pg_sys::Param);
-        if p.paramkind == pg_sys::ParamKind::PARAM_EXTERN && !param_list_info.is_null() {
-            let pli = &*param_list_info;
+        if p.paramkind == pg_sys::ParamKind::PARAM_EXTERN && !opts.param_list_info.is_null() {
+            let pli = &*opts.param_list_info;
             if p.paramid >= 1 && p.paramid <= pli.numParams {
                 let mut prm = pg_sys::ParamExternData {
                     value: pg_sys::Datum::from(0usize),
@@ -745,7 +917,16 @@ unsafe fn extract_const_or_param_datum(
                     ptype: pg_sys::InvalidOid,
                 };
                 if let Some(fetch_fn) = pli.paramFetch {
-                    fetch_fn(param_list_info, p.paramid, false, &mut prm);
+                    let fetched = fetch_fn(
+                        opts.param_list_info,
+                        p.paramid,
+                        opts.speculative_param_fetch,
+                        &mut prm,
+                    );
+                    if fetched.is_null() {
+                        return None;
+                    }
+                    prm = *fetched;
                 } else {
                     prm = *pli.params.as_ptr().add((p.paramid - 1) as usize);
                 }
@@ -753,9 +934,13 @@ unsafe fn extract_const_or_param_datum(
                     return Some((prm.ptype, prm.isnull, prm.value));
                 }
             }
-        } else if p.paramkind == pg_sys::ParamKind::PARAM_EXEC && !econtext.is_null() {
-            let exec_vals = (*econtext).ecxt_param_exec_vals;
-            if !exec_vals.is_null() && p.paramid >= 0 {
+        } else if p.paramkind == pg_sys::ParamKind::PARAM_EXEC
+            && opts.allow_param_exec
+            && !opts.econtext.is_null()
+        {
+            let exec_vals = (*opts.econtext).ecxt_param_exec_vals;
+            if !exec_vals.is_null() && p.paramid >= 0 && (p.paramid as usize) < opts.param_exec_len
+            {
                 let prm = &*exec_vals.add(p.paramid as usize);
                 if prm.execPlan.is_null() {
                     return Some((p.paramtype, prm.isnull, prm.value));
@@ -768,16 +953,28 @@ unsafe fn extract_const_or_param_datum(
     }
 }
 
-unsafe fn datum_to_string(datum: pg_sys::Datum) -> String {
+unsafe fn datum_to_string(datum: pg_sys::Datum) -> Option<String> {
     let ptr = pg_sys::DatumGetPointer(datum) as *mut pg_sys::varlena;
+    if ptr.is_null() {
+        return None;
+    }
     let packed = pg_sys::pg_detoast_datum_packed(ptr);
+    if packed.is_null() {
+        return None;
+    }
     let cstr = pg_sys::text_to_cstring(packed.cast());
+    if cstr.is_null() {
+        if packed != ptr {
+            pg_sys::pfree(packed.cast());
+        }
+        return None;
+    }
     let s = CStr::from_ptr(cstr).to_string_lossy().into_owned();
     pg_sys::pfree(cstr.cast());
     if packed != ptr {
         pg_sys::pfree(packed.cast());
     }
-    s
+    Some(s)
 }
 
 unsafe fn datum_to_key_value(
@@ -839,7 +1036,7 @@ unsafe fn datum_to_key_value(
             }
         }
         ColType::Utf8 => match oid_u32 {
-            25 | 1042 | 1043 => Some(KeyValue::Utf8(datum_to_string(datum))),
+            25 | 1042 | 1043 => datum_to_string(datum).map(KeyValue::Utf8),
             _ => None,
         },
     }
@@ -891,8 +1088,7 @@ unsafe fn lower_expr(
     expr: *mut pg_sys::Expr,
     scan_relid: pg_sys::Index,
     attnum_map: &HashMap<i16, ValidatedCol>,
-    param_list_info: pg_sys::ParamListInfo,
-    econtext: *mut pg_sys::ExprContext,
+    opts: LowerParamOpts,
 ) -> (Option<NativePred>, bool) {
     let expr = unwrap_relabel(expr);
     if expr.is_null() {
@@ -1000,8 +1196,7 @@ unsafe fn lower_expr(
                     let mut all_exact = true;
                     for i in 0..n {
                         let arg = list_nth_ptr(be.args, i) as *mut pg_sys::Expr;
-                        let (sub, exact) =
-                            lower_expr(arg, scan_relid, attnum_map, param_list_info, econtext);
+                        let (sub, exact) = lower_expr(arg, scan_relid, attnum_map, opts);
                         if !exact {
                             all_exact = false;
                         }
@@ -1022,8 +1217,7 @@ unsafe fn lower_expr(
                     let mut all_exact = true;
                     for i in 0..n {
                         let arg = list_nth_ptr(be.args, i) as *mut pg_sys::Expr;
-                        let (sub, exact) =
-                            lower_expr(arg, scan_relid, attnum_map, param_list_info, econtext);
+                        let (sub, exact) = lower_expr(arg, scan_relid, attnum_map, opts);
                         let Some(p) = sub else {
                             return (None, false);
                         };
@@ -1042,8 +1236,7 @@ unsafe fn lower_expr(
                         return (None, false);
                     }
                     let arg = list_nth_ptr(be.args, 0) as *mut pg_sys::Expr;
-                    let (sub, exact) =
-                        lower_expr(arg, scan_relid, attnum_map, param_list_info, econtext);
+                    let (sub, exact) = lower_expr(arg, scan_relid, attnum_map, opts);
                     if exact {
                         if let Some(p) = sub {
                             if !matches!(p, NativePred::Unknown) {
@@ -1082,15 +1275,15 @@ unsafe fn lower_expr(
                 {
                     return (None, false);
                 }
-                let Some((c_oid, isnull, datum)) =
-                    extract_const_or_param_datum(rhs, param_list_info, econtext)
-                else {
+                let Some((c_oid, isnull, datum)) = extract_const_or_param_datum(rhs, opts) else {
                     return (None, false);
                 };
                 if isnull || !matches!(c_oid.to_u32(), 25 | 1042 | 1043) {
                     return (None, false);
                 }
-                let pat_str = datum_to_string(datum);
+                let Some(pat_str) = datum_to_string(datum) else {
+                    return (None, false);
+                };
                 let Some(pattern) = parse_like_pattern(&pat_str) else {
                     return (None, false);
                 };
@@ -1139,8 +1332,7 @@ unsafe fn lower_expr(
                     return (None, false);
                 }
             }
-            let Some((c_oid, isnull, datum)) =
-                extract_const_or_param_datum(const_expr, param_list_info, econtext)
+            let Some((c_oid, isnull, datum)) = extract_const_or_param_datum(const_expr, opts)
             else {
                 return (None, false);
             };
@@ -1211,8 +1403,14 @@ unsafe fn lower_expr(
                 {
                     return (None, false);
                 }
-                let arr_ptr =
-                    pg_sys::pg_detoast_datum(pg_sys::DatumGetPointer(c.constvalue).cast());
+                let raw_arr_ptr = pg_sys::DatumGetPointer(c.constvalue);
+                if raw_arr_ptr.is_null() {
+                    return (None, false);
+                }
+                let arr_ptr = pg_sys::pg_detoast_datum(raw_arr_ptr.cast());
+                if arr_ptr.is_null() {
+                    return (None, false);
+                }
                 let mut elmlen: pg_sys::int16 = 0;
                 let mut elmbyval = false;
                 let mut elmalign: std::ffi::c_char = 0;
@@ -1249,7 +1447,7 @@ unsafe fn lower_expr(
                 if !nulls.is_null() {
                     pg_sys::pfree(nulls.cast());
                 }
-                if arr_ptr != pg_sys::DatumGetPointer(c.constvalue).cast() {
+                if arr_ptr != raw_arr_ptr.cast() {
                     pg_sys::pfree(arr_ptr.cast());
                 }
                 if !ok {
@@ -1263,8 +1461,7 @@ unsafe fn lower_expr(
                 let m = list_len(arr.elements);
                 for i in 0..m {
                     let elem = list_nth_ptr(arr.elements, i) as *mut pg_sys::Expr;
-                    let Some((e_oid, isnull, datum)) =
-                        extract_const_or_param_datum(elem, param_list_info, econtext)
+                    let Some((e_oid, isnull, datum)) = extract_const_or_param_datum(elem, opts)
                     else {
                         return (None, false);
                     };
@@ -1414,8 +1611,7 @@ unsafe fn extract_part_expr_pred_from_op(
     scan_relid: pg_sys::Index,
     attnum_map: &HashMap<i16, ValidatedCol>,
     pexpr: &crate::partition::PartitionExpr,
-    param_list_info: pg_sys::ParamListInfo,
-    econtext: *mut pg_sys::ExprContext,
+    opts: LowerParamOpts,
 ) -> Option<crate::partition::PartExprPred> {
     if list_len(op.args) != 2 {
         return None;
@@ -1447,12 +1643,11 @@ unsafe fn extract_part_expr_pred_from_op(
             match (proname.as_str(), n) {
                 ("date_trunc", 2) => {
                     let unit_arg = list_nth_ptr(fe.args, 0) as *mut pg_sys::Expr;
-                    let (u_oid, u_null, u_datum) =
-                        extract_const_or_param_datum(unit_arg, param_list_info, econtext)?;
+                    let (u_oid, u_null, u_datum) = extract_const_or_param_datum(unit_arg, opts)?;
                     if u_null || !matches!(u_oid.to_u32(), 25 | 1042 | 1043) {
                         return None;
                     }
-                    let unit_s = datum_to_string(u_datum);
+                    let unit_s = datum_to_string(u_datum)?;
                     let unit = match unit_s.trim().to_ascii_lowercase().as_str() {
                         "year" | "years" => crate::partition::TruncUnit::Year,
                         "month" | "months" => crate::partition::TruncUnit::Month,
@@ -1469,12 +1664,11 @@ unsafe fn extract_part_expr_pred_from_op(
                 }
                 ("date_part" | "extract", 2) => {
                     let field_arg = list_nth_ptr(fe.args, 0) as *mut pg_sys::Expr;
-                    let (f_oid, f_null, f_datum) =
-                        extract_const_or_param_datum(field_arg, param_list_info, econtext)?;
+                    let (f_oid, f_null, f_datum) = extract_const_or_param_datum(field_arg, opts)?;
                     if f_null || !matches!(f_oid.to_u32(), 25 | 1042 | 1043) {
                         return None;
                     }
-                    let field_s = datum_to_string(f_datum);
+                    let field_s = datum_to_string(f_datum)?;
                     if !field_s.trim().eq_ignore_ascii_case("year") {
                         return None;
                     }
@@ -1499,8 +1693,7 @@ unsafe fn extract_part_expr_pred_from_op(
         return None;
     }
 
-    let (c_oid, isnull, datum) =
-        extract_const_or_param_datum(const_expr, param_list_info, econtext)?;
+    let (c_oid, isnull, datum) = extract_const_or_param_datum(const_expr, opts)?;
     if isnull {
         return None;
     }
@@ -1514,7 +1707,7 @@ unsafe fn extract_part_expr_pred_from_op(
                 KeyValue::TsMicro((d as i64).checked_mul(86_400_000_000)?)
             }
             25 | 1042 | 1043 => {
-                let s = datum_to_string(datum);
+                let s = datum_to_string(datum)?;
                 let us = crate::exec_v2::generic::time::parse_timestamp(&s)?;
                 KeyValue::TsMicro(us)
             }
@@ -1534,6 +1727,9 @@ unsafe fn extract_part_expr_pred_from_op(
                 }
             }
             1700 => {
+                if pg_sys::DatumGetPointer(datum).is_null() {
+                    return None;
+                }
                 let out_datum = pg_sys::DirectFunctionCall1Coll(
                     Some(fdw_numeric_out_call),
                     pg_sys::InvalidOid,
@@ -1551,7 +1747,7 @@ unsafe fn extract_part_expr_pred_from_op(
                 KeyValue::I64(v)
             }
             25 | 1042 | 1043 => {
-                let s = datum_to_string(datum);
+                let s = datum_to_string(datum)?;
                 let v = s.trim().parse::<i64>().ok()?;
                 KeyValue::I64(v)
             }
@@ -1573,8 +1769,7 @@ unsafe fn extract_part_expr_preds_for_fdw(
     scan_relid: pg_sys::Index,
     attnum_map: &HashMap<i16, ValidatedCol>,
     pexpr: &crate::partition::PartitionExpr,
-    param_list_info: pg_sys::ParamListInfo,
-    econtext: *mut pg_sys::ExprContext,
+    opts: LowerParamOpts,
 ) -> Vec<crate::partition::PartExprPred> {
     let mut out = Vec::new();
     let n = list_len(quals);
@@ -1585,14 +1780,9 @@ unsafe fn extract_part_expr_preds_for_fdw(
         }
         if (*(expr as *mut pg_sys::Node)).type_ == pg_sys::NodeTag::T_OpExpr {
             let op = &*(expr as *const pg_sys::OpExpr);
-            if let Some(ep) = extract_part_expr_pred_from_op(
-                op,
-                scan_relid,
-                attnum_map,
-                pexpr,
-                param_list_info,
-                econtext,
-            ) {
+            if let Some(ep) =
+                extract_part_expr_pred_from_op(op, scan_relid, attnum_map, pexpr, opts)
+            {
                 out.push(ep);
             }
         }
@@ -1604,15 +1794,14 @@ unsafe fn lower_qual_list(
     quals: *mut pg_sys::List,
     scan_relid: pg_sys::Index,
     attnum_map: &HashMap<i16, ValidatedCol>,
-    param_list_info: pg_sys::ParamListInfo,
-    econtext: *mut pg_sys::ExprContext,
+    opts: LowerParamOpts,
 ) -> (Option<NativePred>, bool) {
     let n = list_len(quals);
     let mut combined: Option<NativePred> = None;
     let mut all_exact = true;
     for i in 0..n {
         let expr = list_nth_ptr(quals, i) as *mut pg_sys::Expr;
-        let (sub, exact) = lower_expr(expr, scan_relid, attnum_map, param_list_info, econtext);
+        let (sub, exact) = lower_expr(expr, scan_relid, attnum_map, opts);
         if !exact {
             all_exact = false;
         }
@@ -1651,6 +1840,7 @@ struct LaminaFdwScanState {
     attnum_map: HashMap<i16, ValidatedCol>,
     scan_relid: pg_sys::Index,
     plan_qual: *mut pg_sys::List,
+    param_exec_len: usize,
     all_quals_lowered: bool,
     surviving: Vec<SurvivingGranule>,
     cur_granule_pos: usize,
@@ -1844,10 +2034,13 @@ fn lamina_cols_from_source_cols(
 unsafe fn build_scan_state(
     node: *mut pg_sys::ForeignScanState,
     attach_full_dict: bool,
+    explain_only: bool,
 ) -> std::result::Result<LaminaFdwScanState, String> {
     let active_guard = ActiveFdwScanGuard::enter();
     let priv_data = extract_plan_private(node);
-    let (natts, ft_cols) = inspect_open_relation_cols((*node).ss.ss_currentRelation)?;
+    let (natts, ft_owner, ft_cols) = inspect_open_relation_cols((*node).ss.ss_currentRelation)?;
+    let req_cols: Vec<String> = ft_cols.iter().map(|c| c.name.clone()).collect();
+    verify_lamina_table_access(&priv_data.table_name, ft_owner, Some(&req_cols))?;
 
     let (mut resolved, pins, lamina_cols) = {
         let _sec = SecCtxGuard::enter_superuser();
@@ -1903,15 +2096,27 @@ unsafe fn build_scan_state(
     let fscan = (*node).ss.ps.plan as *mut pg_sys::ForeignScan;
     let scan_relid = (*fscan).scan.scanrelid;
     let plan_qual = (*fscan).scan.plan.qual;
-    let param_list_info = (*(*node).ss.ps.state).es_param_list_info;
+    let estate = (*node).ss.ps.state;
+    let param_list_info = if !estate.is_null() {
+        (*estate).es_param_list_info
+    } else {
+        std::ptr::null_mut()
+    };
+    let param_exec_len = if !estate.is_null() && !(*estate).es_plannedstmt.is_null() {
+        list_len((*(*estate).es_plannedstmt).paramExecTypes)
+    } else {
+        0
+    };
     let econtext = (*node).ss.ps.ps_ExprContext;
-    let (mut pred, mut all_quals_lowered) = lower_qual_list(
-        plan_qual,
-        scan_relid,
-        &attnum_map,
+    let lower_opts = LowerParamOpts {
         param_list_info,
         econtext,
-    );
+        param_exec_len,
+        allow_param_exec: false,
+        speculative_param_fetch: explain_only,
+    };
+    let (mut pred, mut all_quals_lowered) =
+        lower_qual_list(plan_qual, scan_relid, &attnum_map, lower_opts);
 
     if let Some(ref part_by) = resolved[0].partition_by.clone() {
         if !resolved[0].parts.is_empty() && !qual_has_param_exec(plan_qual) {
@@ -1922,8 +2127,7 @@ unsafe fn build_scan_state(
                     scan_relid,
                     &attnum_map,
                     &pexpr,
-                    param_list_info,
-                    econtext,
+                    lower_opts,
                 );
                 if pred.is_some() || !expr_preds.is_empty() {
                     let (surv, pruned_parts, pruned_granules) =
@@ -2011,13 +2215,7 @@ unsafe fn build_scan_state(
             };
             lamina_proj_indices.push(vc.lamina_idx);
         }
-        let (new_pred, new_all) = lower_qual_list(
-            plan_qual,
-            scan_relid,
-            &attnum_map,
-            param_list_info,
-            econtext,
-        );
+        let (new_pred, new_all) = lower_qual_list(plan_qual, scan_relid, &attnum_map, lower_opts);
         pred = new_pred;
         all_quals_lowered = new_all;
     }
@@ -2070,6 +2268,7 @@ unsafe fn build_scan_state(
         attnum_map,
         scan_relid,
         plan_qual,
+        param_exec_len,
         all_quals_lowered,
         surviving,
         cur_granule_pos: 0,
@@ -2111,7 +2310,7 @@ unsafe extern "C-unwind" fn lamina_begin_foreign_scan(
         return;
     }
 
-    let state = build_scan_state(node, true).unwrap_or_else(|e| pgrx::error!("{e}"));
+    let state = build_scan_state(node, true, false).unwrap_or_else(|e| raise_fdw_error(&e));
     *holder_ptr = Some(Box::new(state));
 }
 
@@ -2323,15 +2522,29 @@ unsafe extern "C-unwind" fn lamina_rescan_foreign_scan(node: *mut pg_sys::Foreig
     pg_sys::MemoryContextReset(state.per_tuple_cxt);
 
     if !(*node).ss.ps.chgParam.is_null() && !state.plan_qual.is_null() {
-        let param_list_info = (*(*node).ss.ps.state).es_param_list_info;
+        let estate = (*node).ss.ps.state;
+        let param_list_info = if !estate.is_null() {
+            (*estate).es_param_list_info
+        } else {
+            std::ptr::null_mut()
+        };
         let econtext = (*node).ss.ps.ps_ExprContext;
-        let (mut pred, all_quals_lowered) = lower_qual_list(
-            state.plan_qual,
-            state.scan_relid,
-            &state.attnum_map,
+        let lower_opts = LowerParamOpts {
             param_list_info,
             econtext,
-        );
+            param_exec_len: state.param_exec_len,
+            allow_param_exec: true,
+            speculative_param_fetch: false,
+        };
+        let (mut pred, all_quals_lowered) = {
+            let _ctx = MemCtxGuard::switch_to(state.per_tuple_cxt);
+            lower_qual_list(
+                state.plan_qual,
+                state.scan_relid,
+                &state.attnum_map,
+                lower_opts,
+            )
+        };
         let (surviving, mut stats) = compute_pruning_for_parts(
             &state.desc,
             pred.as_mut(),
@@ -2371,7 +2584,7 @@ unsafe extern "C-unwind" fn lamina_explain_foreign_scan(
         if let Some(state) = holder.as_deref() {
             state.stats.clone()
         } else {
-            let st = build_scan_state(node, false).unwrap_or_else(|e| pgrx::error!("{e}"));
+            let st = build_scan_state(node, false, false).unwrap_or_else(|e| raise_fdw_error(&e));
             let out = st.stats.clone();
             drop(st);
             if pg_sys::IsTransactionState() && !pg_sys::MyProc.is_null() {
@@ -2380,7 +2593,8 @@ unsafe extern "C-unwind" fn lamina_explain_foreign_scan(
             out
         }
     } else {
-        let st = build_scan_state(node, false).unwrap_or_else(|e| pgrx::error!("{e}"));
+        let st =
+            build_scan_state(node, false, !(*es).analyze).unwrap_or_else(|e| raise_fdw_error(&e));
         let out = st.stats.clone();
         drop(st);
         if pg_sys::IsTransactionState() && !pg_sys::MyProc.is_null() {

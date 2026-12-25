@@ -102,6 +102,7 @@ struct ProjectionRecord {
     next_part_id: i64,
     columns: Vec<SourceColumn>,
     rollup_spec: Option<RollupSpec>,
+    dialect: SqlDialect,
     parts: Vec<ProjectionPartRecord>,
 }
 
@@ -174,15 +175,187 @@ fn split_top_level_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+fn is_atomic_expr_for_precedence(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::Nested(_)
+        | Expr::Case { .. }
+        | Expr::Subquery(_)
+        | Expr::Tuple(_)
+        | Expr::Array(_)
+        | Expr::Struct { .. }
+        | Expr::Extract { .. }
+        | Expr::Substring { .. }
+        | Expr::Trim { .. }
+        | Expr::Overlay { .. }
+        | Expr::Position { .. }
+        | Expr::Ceil { .. }
+        | Expr::Floor { .. } => true,
+        Expr::Function(f) if f.over.is_none() => true,
+        _ => false,
+    }
+}
+
+fn is_self_delimited_sql_expr(e: &Expr) -> bool {
+    is_atomic_expr_for_precedence(e)
+        || matches!(
+            e,
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::TryCast | CastKind::SafeCast,
+                ..
+            }
+        )
+}
+
+fn wrap_if_compound(e: Expr) -> Expr {
+    if is_atomic_expr_for_precedence(&e) {
+        e
+    } else {
+        Expr::Nested(Box::new(e))
+    }
+}
+
+fn wrap_child_if_not_delimited(slot: &mut Expr) {
+    if !is_self_delimited_sql_expr(slot) {
+        let inner = std::mem::replace(slot, Expr::Identifier(Ident::new("")));
+        *slot = Expr::Nested(Box::new(inner));
+    }
+}
+
+fn wrap_binop_child_if_needed(slot: &mut Expr) {
+    if !is_self_delimited_sql_expr(slot) && !matches!(slot, Expr::Cast { .. }) {
+        let inner = std::mem::replace(slot, Expr::Identifier(Ident::new("")));
+        *slot = Expr::Nested(Box::new(inner));
+    }
+}
+
+fn parenthesize_compound_children(e: &mut Expr) {
+    crate::dialect::walk_expr_mut(
+        e,
+        &mut |node| match node {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                if matches!(
+                    left.as_ref(),
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Or | BinaryOperator::Xor,
+                        ..
+                    }
+                ) {
+                    wrap_child_if_not_delimited(left);
+                }
+                if matches!(
+                    right.as_ref(),
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Or | BinaryOperator::Xor,
+                        ..
+                    }
+                ) {
+                    wrap_child_if_not_delimited(right);
+                }
+            }
+            Expr::BinaryOp {
+                op: BinaryOperator::Or,
+                ..
+            } => {}
+            Expr::BinaryOp { left, right, .. }
+            | Expr::AnyOp { left, right, .. }
+            | Expr::AllOp { left, right, .. } => {
+                wrap_binop_child_if_needed(left);
+                wrap_binop_child_if_needed(right);
+            }
+            Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr,
+                ..
+            }
+            | Expr::UnaryOp { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::IsNull(expr)
+            | Expr::IsNotNull(expr)
+            | Expr::IsTrue(expr)
+            | Expr::IsFalse(expr)
+            | Expr::IsNotTrue(expr)
+            | Expr::IsNotFalse(expr)
+            | Expr::IsUnknown(expr)
+            | Expr::IsNotUnknown(expr)
+            | Expr::InList { expr, .. } => {
+                wrap_child_if_not_delimited(expr);
+            }
+            Expr::Like { expr, pattern, .. }
+            | Expr::ILike { expr, pattern, .. }
+            | Expr::SimilarTo { expr, pattern, .. }
+            | Expr::RLike { expr, pattern, .. } => {
+                wrap_child_if_not_delimited(expr);
+                wrap_child_if_not_delimited(pattern);
+            }
+            Expr::IsDistinctFrom(a, b)
+            | Expr::IsNotDistinctFrom(a, b)
+            | Expr::AtTimeZone {
+                timestamp: a,
+                time_zone: b,
+            } => {
+                wrap_child_if_not_delimited(a);
+                wrap_child_if_not_delimited(b);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                wrap_child_if_not_delimited(expr);
+                wrap_child_if_not_delimited(low);
+                wrap_child_if_not_delimited(high);
+            }
+            _ => {}
+        },
+        false,
+    );
+}
+
+fn expr_to_sql_for_dialect(expr: &Expr, dialect: SqlDialect) -> String {
+    if !dialect.is_clickhouse() {
+        return expr.to_string();
+    }
+    let mut cloned = expr.clone();
+    crate::dialect::walk_expr_mut(
+        &mut cloned,
+        &mut |node| {
+            if let Expr::Value(v) = node {
+                if let SqlValue::SingleQuotedString(ref mut s) = v.value {
+                    if s.contains('\\') {
+                        *s = s.replace('\\', "\\\\");
+                    }
+                }
+            }
+        },
+        true,
+    );
+    cloned.to_string()
+}
+
 fn combine_and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
     if exprs.is_empty() {
         return None;
     }
-    let first = exprs.remove(0);
+    if exprs.len() == 1 {
+        return Some(exprs.remove(0));
+    }
+    let wrap = |e: Expr| match &e {
+        Expr::BinaryOp {
+            op: BinaryOperator::Or | BinaryOperator::Xor,
+            ..
+        } => Expr::Nested(Box::new(e)),
+        _ => e,
+    };
+    let first = wrap(exprs.remove(0));
     Some(exprs.into_iter().fold(first, |acc, e| Expr::BinaryOp {
         left: Box::new(acc),
         op: BinaryOperator::And,
-        right: Box::new(e),
+        right: Box::new(wrap(e)),
     }))
 }
 
@@ -480,7 +653,24 @@ fn parse_rollup_agg(
             if contains_agg_expr(e) {
                 return Err("nested aggregates are not supported in projection".into());
             }
-            let is_float = check_arg_float(e);
+            let is_float = check_arg_float(e)
+                || (dialect.is_clickhouse() && {
+                    let mut has_div = false;
+                    visit_expr(e, &mut |node| {
+                        if matches!(
+                            node,
+                            Expr::BinaryOp {
+                                op: BinaryOperator::Divide,
+                                ..
+                            }
+                        ) {
+                            has_div = true;
+                            return false;
+                        }
+                        true
+                    });
+                    has_div
+                });
             let kind = match fname.as_str() {
                 "sum" => RollupAggKind::Sum,
                 "min" => RollupAggKind::Min,
@@ -524,6 +714,7 @@ fn build_materialization_query(
     where_sql: Option<&str>,
     group_keys: &[RollupGroupKey],
     aggs: &[RollupAggDef],
+    dialect: SqlDialect,
 ) -> Result<Query> {
     let mut select_parts = Vec::with_capacity(group_keys.len() + aggs.len() * 2);
     for gk in group_keys {
@@ -554,7 +745,7 @@ fn build_materialization_query(
             RollupAggKind::Sum => {
                 let arg = agg.arg_sql.as_deref().ok_or("missing arg_sql for sum")?;
                 select_parts.push(format!(
-                    "sum({arg}) AS {}",
+                    "CASE WHEN count({arg}) = 0 THEN NULL ELSE sum({arg}) END AS {}",
                     schema::identifier(&agg.storage_cols[0])
                 ));
             }
@@ -575,7 +766,7 @@ fn build_materialization_query(
             RollupAggKind::Avg => {
                 let arg = agg.arg_sql.as_deref().ok_or("missing arg_sql for avg")?;
                 select_parts.push(format!(
-                    "CAST(sum({arg}) AS DOUBLE PRECISION) AS {}",
+                    "CASE WHEN count({arg}) = 0 THEN NULL ELSE CAST(sum({arg}) AS DOUBLE PRECISION) END AS {}",
                     schema::identifier(&agg.storage_cols[0])
                 ));
                 select_parts.push(format!(
@@ -602,7 +793,7 @@ fn build_materialization_query(
         sql.push_str(" GROUP BY ");
         sql.push_str(&g_exprs.join(", "));
     }
-    parse_query(&sql, SqlDialect::Postgres).map_err(|e| e.into())
+    parse_query(&sql, dialect).map_err(|e| e.into())
 }
 
 enum ParsedProjectionDef {
@@ -725,7 +916,9 @@ fn analyze_projection_definition(
         where_exprs.push(e);
     }
     let combined_where = combine_and_exprs(where_exprs);
-    let where_sql = combined_where.as_ref().map(|e| e.to_string());
+    let where_sql = combined_where
+        .as_ref()
+        .map(|e| expr_to_sql_for_dialect(e, dialect));
 
     let group_exprs: Vec<Expr> = match &sel.group_by {
         GroupByExpr::Expressions(exprs, mods) => {
@@ -863,7 +1056,7 @@ fn analyze_projection_definition(
         let group_keys: Vec<RollupGroupKey> = resolved_gks
             .iter()
             .map(|(e, _, name)| RollupGroupKey {
-                expr_sql: e.to_string(),
+                expr_sql: expr_to_sql_for_dialect(e, dialect),
                 col_name: name.clone(),
             })
             .collect();
@@ -895,7 +1088,9 @@ fn analyze_projection_definition(
             if let Some((agg_kind, arg_expr_opt, arg_nullable, is_float)) =
                 parse_rollup_agg(&expr_stripped, base_cols, &base_schema, dialect)?
             {
-                let arg_sql = arg_expr_opt.as_ref().map(|e| e.to_string());
+                let arg_sql = arg_expr_opt
+                    .as_ref()
+                    .map(|e| expr_to_sql_for_dialect(e, dialect));
                 let pub_name = alias_opt
                     .map(|a| a.value.clone())
                     .unwrap_or_else(|| default_col_name(&expr_stripped));
@@ -955,10 +1150,15 @@ fn analyze_projection_definition(
         }
 
         // Validate materialization query via 0-row schema evaluation (catches any subtle type/fn errors).
-        let mat_q =
-            build_materialization_query(table_name, where_sql.as_deref(), &group_keys, &aggs)?;
+        let mat_q = build_materialization_query(
+            table_name,
+            where_sql.as_deref(),
+            &group_keys,
+            &aggs,
+            dialect,
+        )?;
         let empty_cat = empty_catalog_for_base(table_name, base_cols)?;
-        let empty_batch = execute_query_to_batch(&mat_q, &empty_cat, SqlDialect::Postgres, 1)
+        let empty_batch = execute_query_to_batch(&mat_q, &empty_cat, dialect, 1)
             .map_err(|e| format!("invalid rollup projection query: {e}"))?;
 
         let out_schema = empty_batch.schema();
@@ -1159,9 +1359,9 @@ fn analyze_projection_definition(
                 schema::identifier(table_name),
                 w_sql
             );
-            let check_q = parse_query(&check_sql, SqlDialect::Postgres)?;
+            let check_q = parse_query(&check_sql, dialect)?;
             let empty_cat = empty_catalog_for_base(table_name, base_cols)?;
-            execute_query_to_batch(&check_q, &empty_cat, SqlDialect::Postgres, 1)
+            execute_query_to_batch(&check_q, &empty_cat, dialect, 1)
                 .map_err(|e| format!("invalid sorted projection WHERE clause: {e}"))?;
         }
 
@@ -1534,7 +1734,7 @@ impl Hash for GroupKey {
 #[derive(Clone, Debug)]
 enum RollupAcc {
     Count(i64),
-    SumI64(Option<i64>),
+    SumI64(Option<i128>),
     SumF64(Option<f64>),
     Min(Option<RollupVal>, ColType, bool),
     Max(Option<RollupVal>, ColType, bool),
@@ -1577,16 +1777,16 @@ impl RollupAcc {
                 let arr = batch.column(start_col);
                 if !arr.is_null(row) {
                     let v = if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
-                        a.value(row)
+                        a.value(row) as i128
                     } else if let Some(a) = arr.as_any().downcast_ref::<Int32Array>() {
-                        a.value(row) as i64
+                        a.value(row) as i128
                     } else if let Some(a) = arr.as_any().downcast_ref::<Int16Array>() {
-                        a.value(row) as i64
+                        a.value(row) as i128
                     } else {
                         return Err("expected integer array for SumI64".into());
                     };
                     *s = Some(match *s {
-                        Some(cur) => cur.checked_add(v).ok_or("rollup sum overflow")?,
+                        Some(cur) => cur.checked_add(v).ok_or("SUM overflowed i64")?,
                         None => v,
                     });
                 }
@@ -1659,7 +1859,10 @@ impl RollupAcc {
     fn push_to_flat(&self, flat_cols: &mut [FlatColumn], start_col: usize) -> Result<()> {
         match self {
             Self::Count(c) => RollupVal::I64(*c).push_to_flat(&mut flat_cols[start_col]),
-            Self::SumI64(Some(v)) => RollupVal::I64(*v).push_to_flat(&mut flat_cols[start_col]),
+            Self::SumI64(Some(v)) => {
+                let i64_val = i64::try_from(*v).map_err(|_| "SUM overflowed i64")?;
+                RollupVal::I64(i64_val).push_to_flat(&mut flat_cols[start_col])
+            }
             Self::SumI64(None) => RollupVal::Null.push_to_flat(&mut flat_cols[start_col]),
             Self::SumF64(Some(v)) => RollupVal::F64(*v).push_to_flat(&mut flat_cols[start_col]),
             Self::SumF64(None) => RollupVal::Null.push_to_flat(&mut flat_cols[start_col]),
@@ -1908,12 +2111,12 @@ fn load_projections_for_table(
             return Ok(Vec::new());
         }
         let sql = if only_ready {
-            "SELECT id, table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema::text, rollup_spec::text
+            "SELECT id, table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema::text, rollup_spec::text, dialect
              FROM lamina.projections
              WHERE table_id = $1 AND status = 'ready'
              ORDER BY id"
         } else {
-            "SELECT id, table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema::text, rollup_spec::text
+            "SELECT id, table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema::text, rollup_spec::text, dialect
              FROM lamina.projections
              WHERE table_id = $1
              ORDER BY id"
@@ -1938,6 +2141,11 @@ fn load_projections_for_table(
                 Some(rs) => Some(serde_json::from_str::<RollupSpec>(&rs)?),
                 None => None,
             };
+            let dialect = r
+                .get::<String>(12)?
+                .as_deref()
+                .map(SqlDialect::from_db_str)
+                .unwrap_or(SqlDialect::Postgres);
             proj_ids.push(id);
             projs.push(ProjectionRecord {
                 id,
@@ -1951,6 +2159,7 @@ fn load_projections_for_table(
                 next_part_id,
                 columns,
                 rollup_spec,
+                dialect,
                 parts: Vec::new(),
             });
         }
@@ -2006,7 +2215,7 @@ fn load_projections_for_table_mut(table_id: i64) -> Result<Vec<ProjectionRecord>
             return Ok(Vec::new());
         }
         let rows = client.update(
-            "SELECT id, table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema::text, rollup_spec::text
+            "SELECT id, table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema::text, rollup_spec::text, dialect
              FROM lamina.projections
              WHERE table_id = $1
              ORDER BY id
@@ -2033,6 +2242,11 @@ fn load_projections_for_table_mut(table_id: i64) -> Result<Vec<ProjectionRecord>
                 Some(rs) => Some(serde_json::from_str::<RollupSpec>(&rs)?),
                 None => None,
             };
+            let dialect = r
+                .get::<String>(12)?
+                .as_deref()
+                .map(SqlDialect::from_db_str)
+                .unwrap_or(SqlDialect::Postgres);
             proj_ids.push(id);
             projs.push(ProjectionRecord {
                 id,
@@ -2046,6 +2260,7 @@ fn load_projections_for_table_mut(table_id: i64) -> Result<Vec<ProjectionRecord>
                 next_part_id,
                 columns,
                 rollup_spec,
+                dialect,
                 parts: Vec::new(),
             });
         }
@@ -2159,6 +2374,7 @@ fn sorted_materialization_query(
     table_name: &str,
     proj_cols: &[SourceColumn],
     where_sql: Option<&str>,
+    dialect: SqlDialect,
 ) -> Result<Query> {
     let col_list: Vec<String> = proj_cols
         .iter()
@@ -2173,24 +2389,30 @@ fn sorted_materialization_query(
         sql.push_str(" WHERE ");
         sql.push_str(w);
     }
-    parse_query(&sql, SqlDialect::Postgres).map_err(|e| e.into())
+    parse_query(&sql, dialect).map_err(|e| e.into())
 }
 
-fn extract_sorted_where_sql(query_sql: &str) -> Option<String> {
-    let q = parse_query(query_sql, SqlDialect::ClickHouse)
-        .or_else(|_| parse_query(query_sql, SqlDialect::Postgres))
-        .ok()?;
+fn extract_sorted_where_sql(
+    query_sql: &str,
+    base_cols: &[SourceColumn],
+    dialect: SqlDialect,
+) -> Option<String> {
+    let q = parse_query(query_sql, dialect).ok()?;
     let SetExpr::Select(sel) = q.body.as_ref() else {
         return None;
     };
     let mut exprs = Vec::new();
     if let Some(ref pw) = sel.prewhere {
-        exprs.push(pw.clone());
+        let mut e = pw.clone();
+        strip_qualifier_for_base(&mut e, base_cols);
+        exprs.push(e);
     }
     if let Some(ref w) = sel.selection {
-        exprs.push(w.clone());
+        let mut e = w.clone();
+        strip_qualifier_for_base(&mut e, base_cols);
+        exprs.push(e);
     }
-    combine_and_exprs(exprs).map(|e| e.to_string())
+    combine_and_exprs(exprs).map(|e| expr_to_sql_for_dialect(&e, dialect))
 }
 
 fn rebuild_single_projection(
@@ -2218,11 +2440,12 @@ fn rebuild_single_projection(
             spec.where_sql.as_deref(),
             &spec.group_keys,
             &spec.aggs,
+            proj.dialect,
         )?;
         let mut merger = RollupMergeMap::new(&proj.columns, spec)?;
         for chunk in base_rel_paths.chunks(8) {
             let cat = build_catalog_for_rel_paths(proj.table_id, table_name, base_cols, chunk)?;
-            let batch = execute_query_to_batch(&mat_q, &cat, SqlDialect::Postgres, workers)?;
+            let batch = execute_query_to_batch(&mat_q, &cat, proj.dialect, workers)?;
             merger.ingest_batch(&batch)?;
         }
         let (row_count, new_parts, new_next_pid) = merger.write_parts(
@@ -2248,8 +2471,13 @@ fn rebuild_single_projection(
             .collect();
         Ok(row_count)
     } else {
-        let where_sql = extract_sorted_where_sql(&proj.query_sql);
-        let mat_q = sorted_materialization_query(table_name, &proj.columns, where_sql.as_deref())?;
+        let where_sql = extract_sorted_where_sql(&proj.query_sql, base_cols, proj.dialect);
+        let mat_q = sorted_materialization_query(
+            table_name,
+            &proj.columns,
+            where_sql.as_deref(),
+            proj.dialect,
+        )?;
         let arrow_schema = schema::source_arrow_schema(&proj.columns)?;
         let col_types: Vec<ColType> = arrow_schema
             .fields()
@@ -2273,7 +2501,7 @@ fn rebuild_single_projection(
 
         for chunk in base_rel_paths.chunks(4) {
             let cat = build_catalog_for_rel_paths(proj.table_id, table_name, base_cols, chunk)?;
-            let batch = execute_query_to_batch(&mat_q, &cat, SqlDialect::Postgres, workers)?;
+            let batch = execute_query_to_batch(&mat_q, &cat, proj.dialect, workers)?;
             let n = batch.num_rows();
             if n == 0 {
                 continue;
@@ -2443,9 +2671,9 @@ fn update_projection_incremental(
             spec.where_sql.as_deref(),
             &spec.group_keys,
             &spec.aggs,
+            proj.dialect,
         )?;
-        let delta_batch =
-            execute_query_to_batch(&mat_q, &delta_cat, SqlDialect::Postgres, workers)?;
+        let delta_batch = execute_query_to_batch(&mat_q, &delta_cat, proj.dialect, workers)?;
         if delta_batch.num_rows() == 0 {
             return Ok(());
         }
@@ -2488,10 +2716,14 @@ fn update_projection_incremental(
             })
             .collect();
     } else {
-        let where_sql = extract_sorted_where_sql(&proj.query_sql);
-        let mat_q = sorted_materialization_query(table_name, &proj.columns, where_sql.as_deref())?;
-        let delta_batch =
-            execute_query_to_batch(&mat_q, &delta_cat, SqlDialect::Postgres, workers)?;
+        let where_sql = extract_sorted_where_sql(&proj.query_sql, base_cols, proj.dialect);
+        let mat_q = sorted_materialization_query(
+            table_name,
+            &proj.columns,
+            where_sql.as_deref(),
+            proj.dialect,
+        )?;
+        let delta_batch = execute_query_to_batch(&mat_q, &delta_cat, proj.dialect, workers)?;
         if delta_batch.num_rows() == 0 {
             return Ok(());
         }
@@ -2580,7 +2812,6 @@ pub(crate) fn on_base_rebuilt(table_id: i64) {
         }
         let (table_name, base_cols) = load_base_table_name_and_cols(table_id)?;
         let base_rel_paths = load_base_part_rel_paths(table_id)?;
-        let dialect = crate::effective_sql_dialect();
 
         for proj in &mut projs {
             if proj.status == "invalid" {
@@ -2596,7 +2827,7 @@ pub(crate) fn on_base_rebuilt(table_id: i64) {
                 &base_cols,
                 &proj.query_sql,
                 explicit_sk,
-                dialect,
+                proj.dialect,
             ) {
                 Ok(parsed) => {
                     match parsed {
@@ -2749,8 +2980,8 @@ pub(crate) fn create_projection(
     let proj_id: i64 = Spi::connect_mut(|client| -> Result<i64> {
         let mut rows = client.update(
             "INSERT INTO lamina.projections
-                (table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema, rollup_spec)
-             VALUES ($1, $2, $3, $4, $5, 0, 'ready', 0, $6::jsonb, $7::jsonb)
+                (table_id, name, kind, query_sql, sort_keys, row_count, status, next_part_id, proj_schema, rollup_spec, dialect)
+             VALUES ($1, $2, $3, $4, $5, 0, 'ready', 0, $6::jsonb, $7::jsonb, $8)
              RETURNING id",
             None,
             &[
@@ -2761,6 +2992,7 @@ pub(crate) fn create_projection(
                 sk_opt.into(),
                 pgrx::JsonB(schema_json).into(),
                 rollup_json.map(pgrx::JsonB).into(),
+                dialect.as_str().into(),
             ],
         )?;
         rows.next()
@@ -2784,6 +3016,7 @@ pub(crate) fn create_projection(
         next_part_id: 0,
         columns: proj_schema,
         rollup_spec,
+        dialect,
         parts: Vec::new(),
     };
 
@@ -2895,7 +3128,6 @@ pub(crate) fn refresh_projection(table_name: &str, projection_name: &str) -> Res
         .into());
     }
 
-    let dialect = crate::effective_sql_dialect();
     let explicit_sk = if proj.sort_keys.is_empty() {
         None
     } else {
@@ -2906,7 +3138,7 @@ pub(crate) fn refresh_projection(table_name: &str, projection_name: &str) -> Res
         effective_columns,
         &proj.query_sql,
         explicit_sk,
-        dialect,
+        proj.dialect,
     )?;
     match parsed {
         ParsedProjectionDef::Rollup {
@@ -2968,6 +3200,168 @@ fn make_nullif_zero(expr: Expr) -> Expr {
     )
 }
 
+fn col_is_text_like(e: &Expr, base_cols: &[SourceColumn]) -> Option<bool> {
+    let col_name = match unwrap_nested(e) {
+        Expr::Identifier(id) => id.value.as_str(),
+        Expr::CompoundIdentifier(parts) => parts.last()?.value.as_str(),
+        _ => return None,
+    };
+    base_cols
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(col_name))
+        .map(|c| matches!(c.type_oid, 25 | 1042 | 1043))
+}
+
+fn str_literal_value(e: &Expr) -> Option<&str> {
+    match unwrap_nested(e) {
+        Expr::Value(v) => match &v.value {
+            SqlValue::SingleQuotedString(s) | SqlValue::EscapedStringLiteral(s) => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_str_literal(e: &Expr) -> bool {
+    str_literal_value(e).is_some()
+}
+
+fn pair_str_lit_dialect_safe(a: &Expr, b: &Expr, base_cols: &[SourceColumn]) -> bool {
+    if is_str_literal(a) && matches!(col_is_text_like(b, base_cols), Some(false)) {
+        return false;
+    }
+    if is_str_literal(b) && matches!(col_is_text_like(a, base_cols), Some(false)) {
+        return false;
+    }
+    true
+}
+
+/// Conservative check for whether an expression evaluates identically in both
+/// `ClickHouse` and `Postgres` dialects (e.g., excludes `/`, `%`, arithmetic overflow ops,
+/// casts, functions, and string-literal coercion against non-text columns).
+fn expr_is_dialect_invariant(expr: &Expr, base_cols: &[SourceColumn]) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::TypedString(_) => true,
+        Expr::Value(v) => matches!(
+            v.value,
+            SqlValue::Number(_, _)
+                | SqlValue::Boolean(_)
+                | SqlValue::Null
+                | SqlValue::SingleQuotedString(_)
+                | SqlValue::EscapedStringLiteral(_)
+        ),
+        Expr::Nested(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => expr_is_dialect_invariant(inner, base_cols),
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Not,
+            expr,
+        } => expr_is_dialect_invariant(expr, base_cols),
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } => matches!(
+            unwrap_nested(expr),
+            Expr::Value(v) if matches!(v.value, SqlValue::Number(_, _))
+        ),
+        Expr::BinaryOp { left, op, right } => {
+            let ok_op = matches!(
+                op,
+                BinaryOperator::And
+                    | BinaryOperator::Or
+                    | BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+            );
+            ok_op
+                && pair_str_lit_dialect_safe(left, right, base_cols)
+                && expr_is_dialect_invariant(left, base_cols)
+                && expr_is_dialect_invariant(right, base_cols)
+        }
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+            pair_str_lit_dialect_safe(a, b, base_cols)
+                && expr_is_dialect_invariant(a, base_cols)
+                && expr_is_dialect_invariant(b, base_cols)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char: None,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char: None,
+            ..
+        } => {
+            str_literal_value(pattern).is_some_and(|s| !s.contains('\\'))
+                && expr_is_dialect_invariant(expr, base_cols)
+                && expr_is_dialect_invariant(pattern, base_cols)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            pair_str_lit_dialect_safe(expr, low, base_cols)
+                && pair_str_lit_dialect_safe(expr, high, base_cols)
+                && expr_is_dialect_invariant(expr, base_cols)
+                && expr_is_dialect_invariant(low, base_cols)
+                && expr_is_dialect_invariant(high, base_cols)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_is_dialect_invariant(expr, base_cols)
+                && list.iter().all(|item| {
+                    pair_str_lit_dialect_safe(expr, item, base_cols)
+                        && expr_is_dialect_invariant(item, base_cols)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn rollup_spec_is_dialect_invariant(
+    spec: &RollupSpec,
+    base_cols: &[SourceColumn],
+    proj_dialect: SqlDialect,
+) -> bool {
+    if let Some(ref w_sql) = spec.where_sql {
+        let Ok(we) = parse_expr_fragment(w_sql, proj_dialect) else {
+            return false;
+        };
+        if !expr_is_dialect_invariant(&we, base_cols) {
+            return false;
+        }
+    }
+    for gk in &spec.group_keys {
+        let Ok(ge) = parse_expr_fragment(&gk.expr_sql, proj_dialect) else {
+            return false;
+        };
+        if !expr_is_dialect_invariant(&ge, base_cols) {
+            return false;
+        }
+    }
+    for agg in &spec.aggs {
+        if let Some(ref arg_sql) = agg.arg_sql {
+            let Ok(ae) = parse_expr_fragment(arg_sql, proj_dialect) else {
+                return false;
+            };
+            if !expr_is_dialect_invariant(&ae, base_cols) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_rollup_compatible_and_rewrite(
     q: &Query,
     base_name: &str,
@@ -2979,6 +3373,9 @@ fn is_rollup_compatible_and_rewrite(
         return None;
     }
     let spec = proj.rollup_spec.as_ref()?;
+    if proj.dialect != dialect && !rollup_spec_is_dialect_invariant(spec, base_cols, proj.dialect) {
+        return None;
+    }
     if q.with.is_some() || q.fetch.is_some() || !q.locks.is_empty() {
         return None;
     }
@@ -3089,27 +3486,42 @@ fn is_rollup_compatible_and_rewrite(
 
     let subst_aliases_if_ch = |e: &mut Expr| {
         if is_ch {
-            crate::dialect::walk_expr_pre_mut(e, &mut |node| {
-                if let Expr::Identifier(id) = node {
-                    if !base_cols
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(&id.value))
-                    {
-                        if let Some(repl) = q_aliases.get(&id.value.to_ascii_lowercase()) {
-                            *node = repl.clone();
-                            return false;
+            fn rec(
+                expr: &mut Expr,
+                q_aliases: &HashMap<String, Expr>,
+                base_cols: &[SourceColumn],
+                visited: &mut HashSet<String>,
+            ) {
+                crate::dialect::walk_expr_pre_mut(expr, &mut |node| {
+                    if let Expr::Identifier(id) = node {
+                        let k = id.value.to_ascii_lowercase();
+                        if !base_cols
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&id.value))
+                            && !visited.contains(&k)
+                        {
+                            if let Some(repl) = q_aliases.get(&k) {
+                                let mut expanded = repl.clone();
+                                visited.insert(k.clone());
+                                rec(&mut expanded, q_aliases, base_cols, visited);
+                                visited.remove(&k);
+                                *node = wrap_if_compound(expanded);
+                                return false;
+                            }
                         }
                     }
-                }
-                true
-            });
+                    true
+                });
+            }
+            let mut visited = HashSet::new();
+            rec(e, &q_aliases, base_cols, &mut visited);
         }
     };
 
     // Parse P's grouping keys
     let mut p_gks: Vec<(CanonicalExpr, String)> = Vec::with_capacity(spec.group_keys.len());
     for gk in &spec.group_keys {
-        let ge = parse_expr_fragment(&gk.expr_sql, SqlDialect::Postgres).ok()?;
+        let ge = parse_expr_fragment(&gk.expr_sql, proj.dialect).ok()?;
         let canon = norm_expr_for_dialect(&ge, Some(&base_schema), Some(is_ch));
         p_gks.push((canon, gk.col_name.clone()));
     }
@@ -3123,7 +3535,7 @@ fn is_rollup_compatible_and_rewrite(
     for def in &spec.aggs {
         let arg_canon = match &def.arg_sql {
             Some(s) => {
-                let ae = parse_expr_fragment(s, SqlDialect::Postgres).ok()?;
+                let ae = parse_expr_fragment(s, proj.dialect).ok()?;
                 Some(norm_expr_for_dialect(&ae, Some(&base_schema), Some(is_ch)))
             }
             None => None,
@@ -3275,7 +3687,7 @@ fn is_rollup_compatible_and_rewrite(
     let mut consumed = vec![false; q_where_raw.len()];
 
     if let Some(ref pw_sql) = spec.where_sql {
-        let pw_expr = parse_expr_fragment(pw_sql, SqlDialect::Postgres).ok()?;
+        let pw_expr = parse_expr_fragment(pw_sql, proj.dialect).ok()?;
         let mut p_conjs = Vec::new();
         split_top_level_and(&pw_expr, &mut p_conjs);
         for pc in p_conjs {
@@ -3469,11 +3881,11 @@ fn is_rollup_compatible_and_rewrite(
                     vec![Expr::Identifier(Ident::new(cnt_col))],
                     false,
                 ));
-                Some(Expr::BinaryOp {
+                Some(Expr::Nested(Box::new(Expr::BinaryOp {
                     left: Box::new(num),
                     op: BinaryOperator::Divide,
                     right: Box::new(den),
-                })
+                })))
             }
             _ => None,
         }
@@ -3637,6 +4049,7 @@ fn is_rollup_compatible_and_rewrite(
         new_sel.group_by = GroupByExpr::Expressions(new_gb_exprs, gb_mods.clone());
         new_sel.having = new_having;
     }
+    crate::dialect::walk_query_exprs_mut(&mut new_q, &mut parenthesize_compound_children);
 
     Some(new_q.to_string())
 }
@@ -3824,16 +4237,22 @@ fn collect_referenced_cols_in_query(
 
 fn sorted_projection_where_matches(
     proj_where_sql: Option<&str>,
+    proj_dialect: SqlDialect,
+    query_dialect: SqlDialect,
     sel: &sqlparser::ast::Select,
+    base_cols: &[SourceColumn],
     base_schema: &arrow::datatypes::Schema,
-    is_ch: bool,
 ) -> bool {
     let Some(pw_sql) = proj_where_sql else {
         return true;
     };
-    let Ok(pw_expr) = parse_expr_fragment(pw_sql, SqlDialect::Postgres) else {
+    let Ok(pw_expr) = parse_expr_fragment(pw_sql, proj_dialect) else {
         return false;
     };
+    if proj_dialect != query_dialect && !expr_is_dialect_invariant(&pw_expr, base_cols) {
+        return false;
+    }
+    let is_ch = query_dialect.is_clickhouse();
     let mut p_conjs = Vec::new();
     split_top_level_and(&pw_expr, &mut p_conjs);
 
@@ -4050,12 +4469,14 @@ pub(crate) fn maybe_select_sorted_projection(
             continue;
         }
 
-        let proj_where = extract_sorted_where_sql(&proj.query_sql);
+        let proj_where = extract_sorted_where_sql(&proj.query_sql, &tbl.columns, proj.dialect);
         if !sorted_projection_where_matches(
             proj_where.as_deref(),
+            proj.dialect,
+            dialect,
             sel,
+            &tbl.columns,
             &base_schema,
-            dialect.is_clickhouse(),
         ) {
             continue;
         }
@@ -4202,7 +4623,7 @@ pub(crate) fn maybe_select_sorted_projection_for_fdw(
 
     let mut best: Option<(usize, &ProjectionRecord)> = None;
     for proj in sorted_projs {
-        if extract_sorted_where_sql(&proj.query_sql).is_some() {
+        if extract_sorted_where_sql(&proj.query_sql, &tbl.columns, proj.dialect).is_some() {
             continue;
         }
         if !needed_col_names
@@ -4284,10 +4705,13 @@ mod tests {
         ]
     }
 
-    fn make_rollup_proj(cols: &[SourceColumn], query_sql: &str) -> ProjectionRecord {
-        let parsed =
-            analyze_projection_definition("events", cols, query_sql, None, SqlDialect::Postgres)
-                .expect("valid rollup definition");
+    fn make_rollup_proj_with_dialect(
+        cols: &[SourceColumn],
+        query_sql: &str,
+        dialect: SqlDialect,
+    ) -> ProjectionRecord {
+        let parsed = analyze_projection_definition("events", cols, query_sql, None, dialect)
+            .expect("valid rollup definition");
         let ParsedProjectionDef::Rollup {
             spec,
             proj_schema,
@@ -4308,8 +4732,13 @@ mod tests {
             next_part_id: 1,
             columns: proj_schema,
             rollup_spec: Some(spec),
+            dialect,
             parts: Vec::new(),
         }
+    }
+
+    fn make_rollup_proj(cols: &[SourceColumn], query_sql: &str) -> ProjectionRecord {
+        make_rollup_proj_with_dialect(cols, query_sql, SqlDialect::Postgres)
     }
 
     #[test]
@@ -4705,6 +5134,471 @@ mod tests {
         assert!(matches!(accs_null[1], RollupAcc::SumF64(Some(v)) if (v - 15.0).abs() < 1e-9));
         assert!(
             matches!(accs_null[2], RollupAcc::Min(Some(RollupVal::F64(v)), _, _) if (v - 3.0).abs() < 1e-9)
+        );
+    }
+
+    #[test]
+    fn rollup_avg_rewrite_preserves_operator_precedence() {
+        let cols = sample_base_cols();
+        let proj = make_rollup_proj(
+            &cols,
+            "SELECT service, count(*) AS cnt, count(latency_ms) AS c_lat, sum(latency_ms) AS s_lat FROM events GROUP BY service",
+        );
+
+        let q = parse_query(
+            "SELECT service, 100.0 / avg(latency_ms) AS inv, 100.0 / (avg(latency_ms) + 0) AS inv_paren FROM events GROUP BY service ORDER BY service",
+            SqlDialect::Postgres,
+        )
+        .unwrap();
+        let rw = is_rollup_compatible_and_rewrite(&q, "events", &cols, &proj, SqlDialect::Postgres)
+            .expect("rollup rewrite for 100.0 / avg(latency_ms)");
+        assert!(
+            rw.contains(
+                "100.0 / (CAST(sum(s_lat) AS DOUBLE PRECISION) / nullif(sum(c_lat), 0)) AS inv"
+            ),
+            "missing outer parens around avg() rewrite: {rw}"
+        );
+
+        // Re-parse rewritten SQL and verify AST structure is 100.0 / Nested(Divide(...))
+        let reparsed = parse_query(&rw, SqlDialect::Postgres).unwrap();
+        let SetExpr::Select(sel) = reparsed.body.as_ref() else {
+            panic!("expected select");
+        };
+        let SelectItem::ExprWithAlias { expr, .. } = &sel.projection[1] else {
+            panic!("expected aliased inv expr");
+        };
+        match expr {
+            Expr::BinaryOp {
+                op: BinaryOperator::Divide,
+                right,
+                ..
+            } => {
+                assert!(
+                    matches!(right.as_ref(), Expr::Nested(_)),
+                    "right-hand side of 100.0 / avg() must be parenthesized: {expr}"
+                );
+            }
+            other => panic!("expected top-level Divide, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn sorted_projection_aliased_where_and_prewhere_strip_qualifiers() {
+        let cols = sample_base_cols();
+        for sql in [
+            "SELECT e.id, e.service FROM events e WHERE e.status_code = 200",
+            "SELECT e.id, e.service FROM events e PREWHERE e.status_code = 200",
+            "SELECT e.id, e.service FROM events e PREWHERE e.status_code = 200 OR e.status_code = 201 WHERE e.service = 'api'",
+        ] {
+            let parsed = analyze_projection_definition(
+                "events",
+                &cols,
+                sql,
+                Some(&["service".to_string(), "id".to_string()]),
+                SqlDialect::ClickHouse,
+            )
+            .expect("aliased sorted projection definition should succeed");
+            let ParsedProjectionDef::Sorted { proj_schema, .. } = parsed else {
+                panic!("expected sorted projection");
+            };
+            let where_sql = extract_sorted_where_sql(sql, &cols, SqlDialect::ClickHouse)
+                .expect("expected extracted WHERE SQL");
+            assert!(
+                !where_sql.contains("e."),
+                "qualifier 'e.' leaked into where_sql: {where_sql}"
+            );
+            let mat_q = sorted_materialization_query(
+                "events",
+                &proj_schema,
+                Some(&where_sql),
+                SqlDialect::ClickHouse,
+            )
+            .expect("materialization query must parse cleanly");
+            if sql.contains(" OR ") {
+                assert!(
+                    mat_q.to_string().contains("(status_code = 200 OR status_code = 201) AND service = 'api'"),
+                    "OR precedence lost in materialization query: {mat_q}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rollup_clickhouse_alias_and_operator_precedence_preserved() {
+        let cols = sample_base_cols();
+        let proj = make_rollup_proj(
+            &cols,
+            "SELECT service, count(*) AS c, sum(status_code) AS sv FROM events GROUP BY service",
+        );
+
+        let cases = [
+            (
+                "SELECT service, service LIKE 'a%' AS lk, count() AS c FROM events PREWHERE lk = true GROUP BY service ORDER BY service",
+                "(service LIKE 'a%') = true",
+            ),
+            (
+                "SELECT service, service LIKE 'a%' AS lk, count() AS c FROM events WHERE lk = false GROUP BY service ORDER BY service",
+                "(service LIKE 'a%') = false",
+            ),
+            (
+                "SELECT service, service ILIKE 'A%' AS ilk, count() AS c FROM events WHERE ilk = true GROUP BY service ORDER BY service",
+                "(service ILIKE 'A%') = true",
+            ),
+            (
+                "SELECT service, service IS DISTINCT FROM 'api' AS df, count() AS c FROM events WHERE df = true GROUP BY service ORDER BY service",
+                "(service IS DISTINCT FROM 'api') = true",
+            ),
+            (
+                "SELECT service, service IS NOT DISTINCT FROM 'api' AS ndf, count() AS c FROM events WHERE ndf = true GROUP BY service ORDER BY service",
+                "(service IS NOT DISTINCT FROM 'api') = true",
+            ),
+            (
+                "SELECT service, service BETWEEN 'a' AND 'b' AS in_r, count() AS c FROM events WHERE in_r::int = 1 GROUP BY service ORDER BY service",
+                "(service BETWEEN 'a' AND 'b')::INT = 1",
+            ),
+            (
+                "SELECT service, service LIKE 'a%' AS lk, count() AS c FROM events WHERE lk::int = 1 GROUP BY service ORDER BY service",
+                "(service LIKE 'a%')::INT = 1",
+            ),
+            (
+                "SELECT service, service IS DISTINCT FROM 'api' AS df, count() AS c FROM events WHERE df::int = 1 GROUP BY service ORDER BY service",
+                "(service IS DISTINCT FROM 'api')::INT = 1",
+            ),
+            (
+                "SELECT service, NOT service LIKE 'a%' AS nlk, count() AS c FROM events WHERE nlk = true GROUP BY service ORDER BY service",
+                "(NOT (service LIKE 'a%')) = true",
+            ),
+            (
+                "SELECT service, service LIKE 'a%' AS lk, count() AS c FROM events WHERE (NOT lk)::int = 1 GROUP BY service ORDER BY service",
+                "(NOT (service LIKE 'a%'))::INT = 1",
+            ),
+            (
+                "SELECT service, count() AS c FROM events WHERE notEmpty(service) = true GROUP BY service ORDER BY service",
+                "(service <> '') = true",
+            ),
+            (
+                "SELECT service, service LIKE 'a%' AS lk, count() AS c FROM events GROUP BY service HAVING lk = true ORDER BY service",
+                "HAVING (service LIKE 'a%') = true",
+            ),
+        ];
+
+        for (sql, expected_substr) in cases {
+            let q = parse_query(sql, SqlDialect::ClickHouse).unwrap();
+            let rw = is_rollup_compatible_and_rewrite(
+                &q,
+                "events",
+                &cols,
+                &proj,
+                SqlDialect::ClickHouse,
+            )
+            .unwrap_or_else(|| panic!("expected rollup rewrite for `{sql}`"));
+            assert!(
+                rw.contains(expected_substr),
+                "expected `{expected_substr}` in rewritten SQL `{rw}` (from `{sql}`)"
+            );
+            // Re-parse rewritten SQL and confirm top-level BinaryOp(Eq) is preserved.
+            let reparsed = parse_query(&rw, SqlDialect::ClickHouse)
+                .unwrap_or_else(|e| panic!("failed to reparse `{rw}`: {e}"));
+            let SetExpr::Select(sel) = reparsed.body.as_ref() else {
+                panic!("expected SELECT");
+            };
+            let pred = sel.selection.as_ref().or(sel.having.as_ref()).unwrap();
+            assert!(
+                matches!(
+                    pred,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Eq,
+                        ..
+                    }
+                ),
+                "top-level `=` precedence lost after reparse in `{rw}`: {pred:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollup_merge_map_rejects_sum_overflow_and_allows_cancellation() {
+        let cols = vec![
+            SourceColumn {
+                name: "service".into(),
+                type_oid: 25,
+                arrow_type: "Utf8".into(),
+                attnum: Some(1),
+                atttypmod: None,
+            },
+            SourceColumn {
+                name: "sv".into(),
+                type_oid: 20,
+                arrow_type: "Int64".into(),
+                attnum: Some(2),
+                atttypmod: None,
+            },
+        ];
+        let spec = RollupSpec {
+            where_sql: None,
+            group_keys: vec![RollupGroupKey {
+                expr_sql: "service".into(),
+                col_name: "service".into(),
+            }],
+            aggs: vec![RollupAggDef {
+                kind: RollupAggKind::Sum,
+                arg_sql: Some("val".into()),
+                storage_cols: vec!["sv".into()],
+                arg_nullable: true,
+                arg_is_float: false,
+            }],
+        };
+        let arrow_schema = schema::source_arrow_schema(&cols).unwrap();
+
+        // Overflow on push_to_flat rejects cleanly.
+        let mut merger_ov = RollupMergeMap::new(&cols, &spec).unwrap();
+        let b1 = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("gamma")])),
+                Arc::new(Int64Array::from(vec![Some(9_223_372_036_854_775_800)])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("gamma")])),
+                Arc::new(Int64Array::from(vec![Some(100)])),
+            ],
+        )
+        .unwrap();
+        merger_ov.ingest_batch(&b1).unwrap();
+        merger_ov.ingest_batch(&b2).unwrap();
+        let mut fc = vec![
+            FlatColumn::new(ColType::Utf8, 1),
+            FlatColumn::new(ColType::I64, 1),
+        ];
+        let gk = GroupKey {
+            vals: vec![RollupVal::Utf8("gamma".into())],
+            is_bpchar: Arc::new(vec![false]),
+        };
+        let err = merger_ov.groups[&gk][0]
+            .push_to_flat(&mut fc, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SUM overflowed i64"), "got: {err}");
+
+        // Intermediate overflow cancelled by third batch succeeds.
+        let mut merger_ok = RollupMergeMap::new(&cols, &spec).unwrap();
+        let b3 = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("gamma")])),
+                Arc::new(Int64Array::from(vec![Some(-200)])),
+            ],
+        )
+        .unwrap();
+        merger_ok.ingest_batch(&b1).unwrap();
+        merger_ok.ingest_batch(&b2).unwrap();
+        merger_ok.ingest_batch(&b3).unwrap();
+        let mut fc_ok = vec![
+            FlatColumn::new(ColType::Utf8, 1),
+            FlatColumn::new(ColType::I64, 1),
+        ];
+        merger_ok.groups[&gk][0]
+            .push_to_flat(&mut fc_ok, 1)
+            .unwrap();
+        assert!(
+            matches!(merger_ok.groups[&gk][0], RollupAcc::SumI64(Some(v)) if v == 9_223_372_036_854_775_700)
+        );
+    }
+
+    #[test]
+    fn projection_dialect_materialization_and_cross_dialect_guard() {
+        let cols = sample_base_cols();
+
+        // 1. ClickHouse rollup with sum(status_code / 2) infers Float64 (701), NOT Int64 (20).
+        let proj_ch_div = make_rollup_proj_with_dialect(
+            &cols,
+            "SELECT service, sum(status_code / 2) AS sd, count() AS c FROM events GROUP BY service",
+            SqlDialect::ClickHouse,
+        );
+        let sd_col = proj_ch_div
+            .columns
+            .iter()
+            .find(|c| c.name == "sd")
+            .expect("sd column");
+        assert_eq!(
+            sd_col.type_oid, 701,
+            "ClickHouse sum(int/2) must be Float64"
+        );
+        assert_eq!(proj_ch_div.dialect, SqlDialect::ClickHouse);
+        let spec_ch = proj_ch_div.rollup_spec.as_ref().unwrap();
+        let mat_sql = build_materialization_query(
+            "events",
+            spec_ch.where_sql.as_deref(),
+            &spec_ch.group_keys,
+            &spec_ch.aggs,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap()
+        .to_string();
+        assert!(
+            mat_sql.contains(
+                "CASE WHEN count(status_code / 2) = 0 THEN NULL ELSE sum(status_code / 2) END"
+            ),
+            "materialization SUM must preserve NULL for all-NULL groups: {mat_sql}"
+        );
+
+        // Matches ClickHouse query, MUST NOT match Postgres query!
+        let q_ch = parse_query(
+            "SELECT service, sum(status_code / 2) AS sd FROM events GROUP BY service",
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert!(is_rollup_compatible_and_rewrite(
+            &q_ch,
+            "events",
+            &cols,
+            &proj_ch_div,
+            SqlDialect::ClickHouse
+        )
+        .is_some());
+
+        let q_pg = parse_query(
+            "SELECT service, sum(status_code / 2) AS sd FROM events GROUP BY service",
+            SqlDialect::Postgres,
+        )
+        .unwrap();
+        assert!(
+            is_rollup_compatible_and_rewrite(
+                &q_pg,
+                "events",
+                &cols,
+                &proj_ch_div,
+                SqlDialect::Postgres
+            )
+            .is_none(),
+            "ClickHouse sum(v/2) projection must NOT rewrite Postgres query"
+        );
+
+        // 2. Dialect-invariant ClickHouse rollup (no /, %, arithmetic, casts) still serves Postgres queries.
+        let proj_ch_inv = make_rollup_proj_with_dialect(
+            &cols,
+            "SELECT service, month_key, count() AS cnt, sum(latency_ms) AS s_lat FROM events WHERE status_code = 200 GROUP BY service, month_key",
+            SqlDialect::ClickHouse,
+        );
+        let q_pg_inv = parse_query(
+            "SELECT service, count(*) AS cnt, sum(latency_ms) AS s_lat FROM events WHERE status_code = 200 GROUP BY service",
+            SqlDialect::Postgres,
+        )
+        .unwrap();
+        assert!(
+            is_rollup_compatible_and_rewrite(
+                &q_pg_inv,
+                "events",
+                &cols,
+                &proj_ch_inv,
+                SqlDialect::Postgres
+            )
+            .is_some(),
+            "dialect-invariant ClickHouse rollup should still serve Postgres queries"
+        );
+
+        // 3. Sorted projection WHERE with '/' matches same dialect, rejects cross-dialect!
+        let arrow_schema = schema::source_arrow_schema(&cols).unwrap();
+        let q_ch_div_where = parse_query(
+            "SELECT id, service FROM events WHERE status_code / 2 > 100",
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        let SetExpr::Select(sel_ch) = q_ch_div_where.body.as_ref() else {
+            panic!("expected SELECT");
+        };
+        assert!(sorted_projection_where_matches(
+            Some("status_code / 2 > 100"),
+            SqlDialect::ClickHouse,
+            SqlDialect::ClickHouse,
+            sel_ch,
+            &cols,
+            &arrow_schema,
+        ));
+
+        let q_pg_div_where = parse_query(
+            "SELECT id, service FROM events WHERE status_code / 2 > 100",
+            SqlDialect::Postgres,
+        )
+        .unwrap();
+        let SetExpr::Select(sel_pg) = q_pg_div_where.body.as_ref() else {
+            panic!("expected SELECT");
+        };
+        assert!(
+            !sorted_projection_where_matches(
+                Some("status_code / 2 > 100"),
+                SqlDialect::ClickHouse,
+                SqlDialect::Postgres,
+                sel_pg,
+                &cols,
+                &arrow_schema,
+            ),
+            "sorted WHERE with '/' must NOT match across dialects"
+        );
+        assert!(
+            sorted_projection_where_matches(
+                Some("status_code = 200 AND service = 'api'"),
+                SqlDialect::ClickHouse,
+                SqlDialect::Postgres,
+                &{
+                    let q = parse_query(
+                        "SELECT id, service FROM events WHERE status_code = 200 AND service = 'api'",
+                        SqlDialect::Postgres,
+                    )
+                    .unwrap();
+                    match q.body.as_ref() {
+                        SetExpr::Select(s) => s.as_ref().clone(),
+                        _ => unreachable!(),
+                    }
+                },
+                &cols,
+                &arrow_schema,
+            ),
+            "dialect-invariant sorted WHERE should match across dialects"
+        );
+
+        // 4. Backslash LIKE / ILIKE without ESCAPE and dynamic LIKE patterns are NOT dialect-invariant.
+        let proj_ch_like_bs = make_rollup_proj_with_dialect(
+            &cols,
+            r"SELECT service, sum(latency_ms) AS s_lat, count() AS cnt FROM events WHERE service LIKE 'a\\b' GROUP BY service",
+            SqlDialect::ClickHouse,
+        );
+        let q_pg_like_bs = parse_query(
+            r"SELECT service, sum(latency_ms) AS s_lat FROM events WHERE service LIKE 'a\b' GROUP BY service",
+            SqlDialect::Postgres,
+        )
+        .unwrap();
+        assert!(
+            is_rollup_compatible_and_rewrite(
+                &q_pg_like_bs,
+                "events",
+                &cols,
+                &proj_ch_like_bs,
+                SqlDialect::Postgres,
+            )
+            .is_none(),
+            "ClickHouse LIKE with backslash must NOT rewrite Postgres query"
+        );
+
+        let dyn_like = parse_expr_fragment("service LIKE service", SqlDialect::ClickHouse).unwrap();
+        assert!(
+            !expr_is_dialect_invariant(&dyn_like, &cols),
+            "LIKE with non-literal pattern and escape_char=None must NOT be dialect-invariant"
+        );
+        let ilike_bs =
+            parse_expr_fragment(r"service ILIKE 'a\\b'", SqlDialect::ClickHouse).unwrap();
+        assert!(
+            !expr_is_dialect_invariant(&ilike_bs, &cols),
+            "ILIKE with backslash literal and escape_char=None must NOT be dialect-invariant"
+        );
+        let safe_like = parse_expr_fragment("service LIKE 'api%'", SqlDialect::ClickHouse).unwrap();
+        assert!(
+            expr_is_dialect_invariant(&safe_like, &cols),
+            "LIKE with literal pattern without backslash should remain dialect-invariant"
         );
     }
 }

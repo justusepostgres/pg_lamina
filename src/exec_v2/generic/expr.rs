@@ -15,7 +15,7 @@ use arrow::{
     },
     compute::kernels::{self, cmp, numeric},
     datatypes::{
-        DataType, Date32Type, Field, Float64Type, Int64Type, Schema, TimeUnit,
+        DataType, Date32Type, Field, Float32Type, Float64Type, Int64Type, Schema, TimeUnit,
         TimestampMicrosecondType,
     },
     error::ArrowError,
@@ -403,12 +403,210 @@ pub(crate) fn common_type(a: &DataType, b: &DataType) -> Option<DataType> {
     }
 }
 
+fn pg_cast_type_name(dt: &DataType) -> &'static str {
+    match dt {
+        DataType::Int8 | DataType::Int16 => "smallint",
+        DataType::Int32 => "integer",
+        DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "bigint",
+        DataType::Float16 | DataType::Float32 => "real",
+        DataType::Float64 => "double precision",
+        DataType::Boolean => "boolean",
+        DataType::Date32 => "date",
+        DataType::Timestamp(_, _) => "timestamp",
+        _ => "target type",
+    }
+}
+
+fn is_explicit_nonfinite_float_literal(trimmed: &str) -> bool {
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "inf" | "infinity" | "+inf" | "+infinity" | "-inf" | "-infinity" | "nan" | "+nan" | "-nan"
+    )
+}
+
+fn strict_float_to_int_cast(a: &ArrayRef, dt: &DataType) -> R<ArrayRef> {
+    use arrow::datatypes::{
+        Int16Type, Int32Type, Int8Type, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+    };
+    let f64_arr: ArrayRef = match a.data_type() {
+        DataType::Float64 => a.clone(),
+        DataType::Float32 => {
+            let f = a.as_primitive::<Float32Type>();
+            let vals: Vec<Option<f64>> = f.iter().map(|opt| opt.map(|v| v as f64)).collect();
+            Arc::new(Float64Array::from(vals))
+        }
+        DataType::Float16 => kernels::cast::cast(a, &DataType::Float64).map_err(ae)?,
+        _ => return Err(format!("{} out of range", pg_cast_type_name(dt))),
+    };
+    let f = f64_arr.as_primitive::<Float64Type>();
+    let err_msg = || format!("{} out of range", pg_cast_type_name(dt));
+
+    macro_rules! build_int {
+        ($ty:ty, $check:expr, $conv:expr) => {{
+            let mut vals = Vec::with_capacity(f.len());
+            for opt in f.iter() {
+                match opt {
+                    None => vals.push(None),
+                    Some(v) => {
+                        if !v.is_finite() {
+                            return Err(err_msg());
+                        }
+                        let r = v.round_ties_even();
+                        if !$check(r) {
+                            return Err(err_msg());
+                        }
+                        vals.push(Some($conv(r)));
+                    }
+                }
+            }
+            Ok(Arc::new(PrimitiveArray::<$ty>::from(vals)) as ArrayRef)
+        }};
+    }
+
+    match dt {
+        DataType::Int8 => build_int!(
+            Int8Type,
+            |r: f64| r >= (i8::MIN as f64) && r <= (i8::MAX as f64),
+            |r: f64| r as i8
+        ),
+        DataType::Int16 => build_int!(
+            Int16Type,
+            |r: f64| r >= (i16::MIN as f64) && r <= (i16::MAX as f64),
+            |r: f64| r as i16
+        ),
+        DataType::Int32 => build_int!(
+            Int32Type,
+            |r: f64| r >= (i32::MIN as f64) && r <= (i32::MAX as f64),
+            |r: f64| r as i32
+        ),
+        DataType::Int64 => build_int!(
+            Int64Type,
+            |r: f64| r >= (i64::MIN as f64) && r < (i64::MAX as f64),
+            |r: f64| r as i64
+        ),
+        DataType::UInt8 => build_int!(
+            UInt8Type,
+            |r: f64| r >= 0.0 && r <= (u8::MAX as f64),
+            |r: f64| r as u8
+        ),
+        DataType::UInt16 => build_int!(
+            UInt16Type,
+            |r: f64| r >= 0.0 && r <= (u16::MAX as f64),
+            |r: f64| r as u16
+        ),
+        DataType::UInt32 => build_int!(
+            UInt32Type,
+            |r: f64| r >= 0.0 && r <= (u32::MAX as f64),
+            |r: f64| r as u32
+        ),
+        DataType::UInt64 => build_int!(
+            UInt64Type,
+            |r: f64| r >= 0.0 && r < (u64::MAX as f64),
+            |r: f64| r as u64
+        ),
+        _ => Err(err_msg()),
+    }
+}
+
+fn kernel_cast_with_mode(a: &ArrayRef, dt: &DataType, strict: bool) -> R<ArrayRef> {
+    if !strict {
+        return kernels::cast::cast(a, dt).map_err(ae);
+    }
+    let src = a.data_type();
+    if matches!(
+        src,
+        DataType::Float64 | DataType::Float32 | DataType::Float16
+    ) && (is_int(dt) || is_uint(dt))
+    {
+        return strict_float_to_int_cast(a, dt);
+    }
+    if *src == DataType::Float64 && *dt == DataType::Float32 {
+        let f = a.as_primitive::<Float64Type>();
+        let mut vals: Vec<Option<f32>> = Vec::with_capacity(f.len());
+        for opt in f.iter() {
+            match opt {
+                None => vals.push(None),
+                Some(v) => {
+                    let out = v as f32;
+                    if v.is_finite() && !out.is_finite() {
+                        return Err("value out of range: overflow".into());
+                    }
+                    vals.push(Some(out));
+                }
+            }
+        }
+        return Ok(Arc::new(arrow::array::Float32Array::from(vals)));
+    }
+    let opts = kernels::cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let out = kernels::cast::cast_with_options(a, dt, &opts).map_err(|err| {
+        if (is_int(src) || is_uint(src) || is_float(src)) && (is_int(dt) || is_uint(dt)) {
+            format!("{} out of range", pg_cast_type_name(dt))
+        } else if is_str(src)
+            && (is_int(dt) || is_uint(dt) || is_float(dt) || *dt == DataType::Boolean)
+        {
+            format!(
+                "invalid input syntax for type {}: {err}",
+                pg_cast_type_name(dt)
+            )
+        } else {
+            ae(err)
+        }
+    })?;
+    if is_str(src) && matches!(dt, DataType::Float32 | DataType::Float64) {
+        let utf8 = if *src == DataType::Utf8 {
+            a.clone()
+        } else {
+            kernels::cast::cast(a, &DataType::Utf8).map_err(ae)?
+        };
+        let s = utf8.as_string::<i32>();
+        match dt {
+            DataType::Float64 => {
+                let f = out.as_primitive::<Float64Type>();
+                for i in 0..f.len() {
+                    if !f.is_null(i) && !f.value(i).is_finite() {
+                        let trimmed = s.value(i).trim();
+                        if !is_explicit_nonfinite_float_literal(trimmed) {
+                            return Err(format!(
+                                "\"{trimmed}\" is out of range for type {}",
+                                pg_cast_type_name(dt)
+                            ));
+                        }
+                    }
+                }
+            }
+            DataType::Float32 => {
+                let f = out.as_primitive::<Float32Type>();
+                for i in 0..f.len() {
+                    if !f.is_null(i) && !f.value(i).is_finite() {
+                        let trimmed = s.value(i).trim();
+                        if !is_explicit_nonfinite_float_literal(trimmed) {
+                            return Err(format!(
+                                "\"{trimmed}\" is out of range for type {}",
+                                pg_cast_type_name(dt)
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// Cast with lamina semantics (lenient date/time string parsing -> NULL on failure).
 pub(crate) fn cast_arr(a: &ArrayRef, dt: &DataType) -> R<ArrayRef> {
     cast_arr_mode(a, dt, false)
 }
 
-/// Cast with optional strict date/time string parsing (error on invalid non-null temporal strings).
+/// Cast with optional strict parsing/overflow checks (error on invalid/out-of-range non-null inputs).
 pub(crate) fn cast_arr_mode(a: &ArrayRef, dt: &DataType, strict_temporal: bool) -> R<ArrayRef> {
     if a.data_type() == dt {
         return Ok(a.clone());
@@ -484,21 +682,35 @@ pub(crate) fn cast_arr_mode(a: &ArrayRef, dt: &DataType, strict_temporal: bool) 
                 Arc::new(us.unary::<_, Int64Type>(|v| time::floor_div(v, US_PER_SEC))) as ArrayRef
             }
         };
-        return kernels::cast::cast(&v, dt).map_err(ae);
+        return kernel_cast_with_mode(&v, dt, strict_temporal);
     }
     if is_numeric(src) && matches!(dt, DataType::Timestamp(_, _)) && *src != DataType::Boolean {
-        let secs = kernels::cast::cast(a, &DataType::Int64).map_err(ae)?;
-        let ts: TimestampMicrosecondArray = secs
-            .as_primitive::<Int64Type>()
-            .unary(|v| v.saturating_mul(US_PER_SEC));
+        let secs = kernel_cast_with_mode(a, &DataType::Int64, strict_temporal)?;
+        let secs_arr = secs.as_primitive::<Int64Type>();
+        if strict_temporal {
+            for v in secs_arr.iter().flatten() {
+                if v.checked_mul(US_PER_SEC).is_none() {
+                    return Err("timestamp out of range".into());
+                }
+            }
+        }
+        let ts: TimestampMicrosecondArray = secs_arr.unary(|v| v.saturating_mul(US_PER_SEC));
         return Ok(Arc::new(ts));
     }
     if is_numeric(src) && *dt == DataType::Date32 && *src != DataType::Boolean {
-        let days = kernels::cast::cast(a, &DataType::Int64).map_err(ae)?;
-        let d: Date32Array = days.as_primitive::<Int64Type>().unary(|v| v as i32);
+        let days = kernel_cast_with_mode(a, &DataType::Int64, strict_temporal)?;
+        let days_arr = days.as_primitive::<Int64Type>();
+        if strict_temporal {
+            for v in days_arr.iter().flatten() {
+                if i32::try_from(v).is_err() {
+                    return Err("date out of range".into());
+                }
+            }
+        }
+        let d: Date32Array = days_arr.unary(|v| v as i32);
         return Ok(Arc::new(d));
     }
-    kernels::cast::cast(a, dt).map_err(ae)
+    kernel_cast_with_mode(a, dt, strict_temporal)
 }
 
 fn tz_of(dt: &DataType) -> Option<Arc<str>> {
@@ -1196,12 +1408,27 @@ pub(crate) fn eval(e: &Expr, b: &RecordBatch, cx: &Ctx) -> R<CV> {
                     if !is_numeric(v.dt()) {
                         return Err(format!("cannot negate {}", type_name(v.dt())));
                     }
-                    let a = if is_uint(v.dt()) || *v.dt() == DataType::Boolean {
+                    let a = if is_uint(v.dt())
+                        || *v.dt() == DataType::Boolean
+                        || (!cx.ch() && is_int(v.dt()))
+                    {
                         cast_arr(v.inner(), &DataType::Int64)?
                     } else {
                         v.inner().clone()
                     };
-                    Ok(v.wrap(numeric::neg_wrapping(&a).map_err(ae)?))
+                    if cx.ch() {
+                        Ok(v.wrap(numeric::neg_wrapping(&a).map_err(ae)?))
+                    } else {
+                        let out = numeric::neg(&a).map_err(|e| {
+                            let msg = e.to_string();
+                            if msg.contains("Overflow") || msg.contains("overflow") {
+                                "bigint out of range".to_string()
+                            } else {
+                                msg
+                            }
+                        })?;
+                        Ok(v.wrap(out))
+                    }
                 }
                 UnaryOperator::Plus => Ok(v),
                 other => Err(format!("unsupported unary operator {other}")),
@@ -1660,7 +1887,7 @@ pub(crate) fn binop(l: &CV, op: &BinaryOperator, r: &CV, n: usize, cx: &Ctx) -> 
             })
         }
         B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => arith(l, op, r, n, cx),
-        B::DuckIntegerDivide | B::MyIntegerDivide => int_div(l, r, n, false),
+        B::DuckIntegerDivide | B::MyIntegerDivide => int_div(l, r, n, false, !cx.ch()),
         B::StringConcat => concat_cvs(&[l.clone(), r.clone()], n, true, false),
         B::PGRegexMatch | B::PGRegexIMatch | B::PGRegexNotMatch | B::PGRegexNotIMatch => {
             let ci = matches!(op, B::PGRegexIMatch | B::PGRegexNotIMatch);
@@ -1717,22 +1944,42 @@ fn arith(l: &CV, op: &BinaryOperator, r: &CV, n: usize, cx: &Ctx) -> R<CV> {
     };
     let (l, r) = (cast_cv(l, &target)?, cast_cv(r, &target)?);
     let res = datum_op(&l, &r, |a, b| match op {
-        B::Plus => numeric::add_wrapping(a, b),
-        B::Minus => numeric::sub_wrapping(a, b),
-        B::Multiply => numeric::mul_wrapping(a, b),
+        B::Plus => {
+            if cx.ch() {
+                numeric::add_wrapping(a, b)
+            } else {
+                numeric::add(a, b)
+            }
+        }
+        B::Minus => {
+            if cx.ch() {
+                numeric::sub_wrapping(a, b)
+            } else {
+                numeric::sub(a, b)
+            }
+        }
+        B::Multiply => {
+            if cx.ch() {
+                numeric::mul_wrapping(a, b)
+            } else {
+                numeric::mul(a, b)
+            }
+        }
         B::Divide => numeric::div(a, b),
         _ => numeric::rem(a, b),
     });
     res.map_err(|e| {
         if e.contains("Divide by zero") || e.contains("divide by zero") {
             "division by zero".to_string()
+        } else if !cx.ch() && (e.contains("Overflow") || e.contains("overflow")) {
+            "bigint out of range".to_string()
         } else {
             e
         }
     })
 }
 
-fn int_div(l: &CV, r: &CV, n: usize, or_zero: bool) -> R<CV> {
+fn int_div(l: &CV, r: &CV, n: usize, or_zero: bool, checked: bool) -> R<CV> {
     let m = rows_for(&[l, r], n);
     let (a, c) = (f64_or_i64(l, m)?, f64_or_i64(r, m)?);
     let mut out = Vec::with_capacity(m);
@@ -1745,6 +1992,11 @@ fn int_div(l: &CV, r: &CV, n: usize, or_zero: bool) -> R<CV> {
                     } else {
                         return Err("division by zero".into());
                     }
+                } else if checked {
+                    out.push(Some(
+                        x.checked_div(y)
+                            .ok_or_else(|| "bigint out of range".to_string())?,
+                    ));
                 } else {
                     out.push(Some(x.wrapping_div(y)));
                 }
@@ -2227,6 +2479,554 @@ fn iso_week(days: i64) -> i64 {
     let thursday = days - time::iso_weekday(days) + 4;
     let (y, _, _) = time::civil_from_days(thursday);
     (thursday - time::days_from_civil(y, 1, 1)) / 7 + 1
+}
+
+#[derive(Clone, Copy)]
+enum ToCharCase {
+    Upper,
+    Title,
+    Lower,
+}
+
+impl ToCharCase {
+    fn from_token(tok: &str) -> Self {
+        let mut chars = tok.chars();
+        let first = chars.next().unwrap_or('a');
+        if first.is_ascii_lowercase() {
+            Self::Lower
+        } else if chars.any(|c| c.is_ascii_lowercase()) {
+            Self::Title
+        } else {
+            Self::Upper
+        }
+    }
+
+    fn apply(self, title: &str) -> String {
+        match self {
+            Self::Upper => title.to_ascii_uppercase(),
+            Self::Title => title.to_string(),
+            Self::Lower => title.to_ascii_lowercase(),
+        }
+    }
+}
+
+enum ToCharItem {
+    Lit(String),
+    Year4 { fm: bool },
+    IsoYear4 { fm: bool },
+    Year2 { fm: bool },
+    MonthNum { fm: bool },
+    MonthName { case: ToCharCase, fm: bool },
+    MonthAbbr { case: ToCharCase },
+    DayOfMonth { fm: bool },
+    DayOfYear { fm: bool },
+    DayOfWeek,
+    IsoDayOfWeek,
+    DayName { case: ToCharCase, fm: bool },
+    DayAbbr { case: ToCharCase },
+    Hour24 { fm: bool },
+    Hour12 { fm: bool },
+    Minute { fm: bool },
+    Second { fm: bool },
+    Millisecond { fm: bool },
+    Microsecond { fm: bool },
+    Meridiem { upper: bool, dots: bool },
+    Quarter,
+    IsoWeek { fm: bool },
+    WeekOfYear { fm: bool },
+    WeekOfMonth,
+}
+
+fn parse_to_char_format(fmt: &str) -> R<Vec<ToCharItem>> {
+    const UNSUPPORTED_TOKS: &[&str] = &[
+        "Y,YYY", "SSSSS", "B.C.", "A.D.", "IDDD", "SSSS", "IYY", "YYY", "TZH", "TZM", "FF1", "FF2",
+        "FF3", "FF4", "FF5", "FF6", "IY", "RM", "CC", "BC", "AD", "TZ", "OF", "TH", "SP", "TM",
+        "FX", "Y", "I", "J",
+    ];
+    let mut items = Vec::new();
+    let mut fm = false;
+    let mut i = 0usize;
+    let bytes = fmt.as_bytes();
+    while i < bytes.len() {
+        let rest = &fmt[i..];
+        if bytes[i] == b'"' {
+            fm = false;
+            i += 1;
+            let mut lit = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let ch = fmt[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                if ch == '"' {
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' && i < bytes.len() {
+                    let esc = fmt[i..].chars().next().unwrap();
+                    i += esc.len_utf8();
+                    lit.push(esc);
+                } else {
+                    lit.push(ch);
+                }
+            }
+            if !closed {
+                return Err("to_char() unterminated quoted literal in format string".into());
+            }
+            if !lit.is_empty() {
+                items.push(ToCharItem::Lit(lit));
+            }
+            continue;
+        }
+
+        let match_kw = |kw: &str| -> Option<&str> {
+            (rest.len() >= kw.len()
+                && rest.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes()))
+            .then(|| &rest[..kw.len()])
+        };
+
+        if let Some(tok) = match_kw("FM") {
+            let _ = tok;
+            fm = true;
+            i += 2;
+            continue;
+        }
+
+        // Check longer unsupported tokens before shorter supported prefixes where applicable
+        // (e.g., Y,YYY, SSSSS, IDDD, TZH, TZM, FF1..6, IYY, YYY), and check supported tokens
+        // longest-first.
+        if let Some(tok) = match_kw("Y,YYY")
+            .or_else(|| match_kw("SSSSS"))
+            .or_else(|| match_kw("B.C."))
+            .or_else(|| match_kw("A.D."))
+            .or_else(|| match_kw("IDDD"))
+            .or_else(|| match_kw("SSSS"))
+        {
+            return Err(format!("to_char() unsupported format token '{tok}'"));
+        }
+
+        if let Some(tok) = match_kw("MONTH") {
+            items.push(ToCharItem::MonthName {
+                case: ToCharCase::from_token(tok),
+                fm,
+            });
+            i += tok.len();
+            fm = false;
+            continue;
+        }
+        if match_kw("YYYY").is_some() {
+            items.push(ToCharItem::Year4 { fm });
+            i += 4;
+            fm = false;
+            continue;
+        }
+        if match_kw("IYYY").is_some() {
+            items.push(ToCharItem::IsoYear4 { fm });
+            i += 4;
+            fm = false;
+            continue;
+        }
+        if match_kw("HH24").is_some() {
+            items.push(ToCharItem::Hour24 { fm });
+            i += 4;
+            fm = false;
+            continue;
+        }
+        if match_kw("HH12").is_some() {
+            items.push(ToCharItem::Hour12 { fm });
+            i += 4;
+            fm = false;
+            continue;
+        }
+        if let Some(tok) = match_kw("A.M.").or_else(|| match_kw("P.M.")) {
+            items.push(ToCharItem::Meridiem {
+                upper: tok.starts_with(|c: char| c.is_ascii_uppercase()),
+                dots: true,
+            });
+            i += 4;
+            fm = false;
+            continue;
+        }
+        if let Some(tok) = match_kw("IYY")
+            .or_else(|| match_kw("YYY"))
+            .or_else(|| match_kw("TZH"))
+            .or_else(|| match_kw("TZM"))
+            .or_else(|| match_kw("FF1"))
+            .or_else(|| match_kw("FF2"))
+            .or_else(|| match_kw("FF3"))
+            .or_else(|| match_kw("FF4"))
+            .or_else(|| match_kw("FF5"))
+            .or_else(|| match_kw("FF6"))
+        {
+            return Err(format!("to_char() unsupported format token '{tok}'"));
+        }
+        if let Some(tok) = match_kw("MON") {
+            items.push(ToCharItem::MonthAbbr {
+                case: ToCharCase::from_token(tok),
+            });
+            i += 3;
+            fm = false;
+            continue;
+        }
+        if let Some(tok) = match_kw("DAY") {
+            items.push(ToCharItem::DayName {
+                case: ToCharCase::from_token(tok),
+                fm,
+            });
+            i += 3;
+            fm = false;
+            continue;
+        }
+        if match_kw("DDD").is_some() {
+            items.push(ToCharItem::DayOfYear { fm });
+            i += 3;
+            fm = false;
+            continue;
+        }
+
+        let two_char_handled = if match_kw("YY").is_some() {
+            Some((ToCharItem::Year2 { fm }, 2))
+        } else if match_kw("MM").is_some() {
+            Some((ToCharItem::MonthNum { fm }, 2))
+        } else if match_kw("DD").is_some() {
+            Some((ToCharItem::DayOfMonth { fm }, 2))
+        } else if let Some(tok) = match_kw("DY") {
+            Some((
+                ToCharItem::DayAbbr {
+                    case: ToCharCase::from_token(tok),
+                },
+                2,
+            ))
+        } else if match_kw("HH").is_some() {
+            Some((ToCharItem::Hour12 { fm }, 2))
+        } else if match_kw("MI").is_some() {
+            Some((ToCharItem::Minute { fm }, 2))
+        } else if match_kw("SS").is_some() {
+            Some((ToCharItem::Second { fm }, 2))
+        } else if match_kw("MS").is_some() {
+            Some((ToCharItem::Millisecond { fm }, 2))
+        } else if match_kw("US").is_some() {
+            Some((ToCharItem::Microsecond { fm }, 2))
+        } else if let Some(tok) = match_kw("AM").or_else(|| match_kw("PM")) {
+            Some((
+                ToCharItem::Meridiem {
+                    upper: tok.starts_with(|c: char| c.is_ascii_uppercase()),
+                    dots: false,
+                },
+                2,
+            ))
+        } else if match_kw("IW").is_some() {
+            Some((ToCharItem::IsoWeek { fm }, 2))
+        } else if match_kw("WW").is_some() {
+            Some((ToCharItem::WeekOfYear { fm }, 2))
+        } else if match_kw("ID").is_some() {
+            Some((ToCharItem::IsoDayOfWeek, 2))
+        } else {
+            None
+        };
+        if let Some((item, len)) = two_char_handled {
+            items.push(item);
+            i += len;
+            fm = false;
+            continue;
+        }
+
+        if let Some(&unsup) = UNSUPPORTED_TOKS.iter().find(|&&kw| match_kw(kw).is_some()) {
+            let tok = &rest[..unsup.len()];
+            return Err(format!("to_char() unsupported format token '{tok}'"));
+        }
+
+        if match_kw("Q").is_some() {
+            items.push(ToCharItem::Quarter);
+            i += 1;
+            fm = false;
+            continue;
+        }
+        if match_kw("D").is_some() {
+            items.push(ToCharItem::DayOfWeek);
+            i += 1;
+            fm = false;
+            continue;
+        }
+        if match_kw("W").is_some() {
+            items.push(ToCharItem::WeekOfMonth);
+            i += 1;
+            fm = false;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        i += ch.len_utf8();
+        fm = false;
+        if let Some(ToCharItem::Lit(prev)) = items.last_mut() {
+            prev.push(ch);
+        } else {
+            items.push(ToCharItem::Lit(ch.to_string()));
+        }
+    }
+    Ok(items)
+}
+
+fn format_to_char(us: i64, items: &[ToCharItem]) -> String {
+    const MONTH_NAMES: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const MONTH_ABBRS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAY_NAMES: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const DAY_ABBRS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+    let days = time::floor_div(us, US_PER_DAY);
+    let rem_us = us - days * US_PER_DAY;
+    let (year, month, day) = time::civil_from_days(days);
+    let iso_dow = time::iso_weekday(days); // 1=Mon..7=Sun
+    let pg_dow = (iso_dow % 7) + 1; // 1=Sun..7=Sat
+    let doy = time::day_of_year(days);
+    let hour24 = rem_us / time::US_PER_HOUR;
+    let minute = (rem_us % time::US_PER_HOUR) / time::US_PER_MIN;
+    let second = (rem_us % time::US_PER_MIN) / US_PER_SEC;
+    let ms = (rem_us % US_PER_SEC) / 1_000;
+    let us_frac = rem_us % US_PER_SEC;
+
+    let mut out = String::new();
+    for item in items {
+        match *item {
+            ToCharItem::Lit(ref s) => out.push_str(s),
+            ToCharItem::Year4 { fm } => {
+                if fm {
+                    out.push_str(&year.to_string());
+                } else if year >= 0 {
+                    out.push_str(&format!("{year:04}"));
+                } else {
+                    out.push_str(&format!("-{:04}", year.unsigned_abs()));
+                }
+            }
+            ToCharItem::IsoYear4 { fm } => {
+                let thursday = days - iso_dow + 4;
+                let (iy, _, _) = time::civil_from_days(thursday);
+                if fm {
+                    out.push_str(&iy.to_string());
+                } else if iy >= 0 {
+                    out.push_str(&format!("{iy:04}"));
+                } else {
+                    out.push_str(&format!("-{:04}", iy.unsigned_abs()));
+                }
+            }
+            ToCharItem::Year2 { fm } => {
+                let yy = year.rem_euclid(100);
+                if fm {
+                    out.push_str(&yy.to_string());
+                } else {
+                    out.push_str(&format!("{yy:02}"));
+                }
+            }
+            ToCharItem::MonthNum { fm } => {
+                if fm {
+                    out.push_str(&month.to_string());
+                } else {
+                    out.push_str(&format!("{month:02}"));
+                }
+            }
+            ToCharItem::MonthName { case, fm } => {
+                let mut s = case.apply(MONTH_NAMES[(month - 1) as usize]);
+                if !fm && s.len() < 9 {
+                    s.extend(std::iter::repeat(' ').take(9 - s.len()));
+                }
+                out.push_str(&s);
+            }
+            ToCharItem::MonthAbbr { case } => {
+                out.push_str(&case.apply(MONTH_ABBRS[(month - 1) as usize]));
+            }
+            ToCharItem::DayOfMonth { fm } => {
+                if fm {
+                    out.push_str(&day.to_string());
+                } else {
+                    out.push_str(&format!("{day:02}"));
+                }
+            }
+            ToCharItem::DayOfYear { fm } => {
+                if fm {
+                    out.push_str(&doy.to_string());
+                } else {
+                    out.push_str(&format!("{doy:03}"));
+                }
+            }
+            ToCharItem::DayOfWeek => out.push_str(&pg_dow.to_string()),
+            ToCharItem::IsoDayOfWeek => out.push_str(&iso_dow.to_string()),
+            ToCharItem::DayName { case, fm } => {
+                let mut s = case.apply(DAY_NAMES[(iso_dow - 1) as usize]);
+                if !fm && s.len() < 9 {
+                    s.extend(std::iter::repeat(' ').take(9 - s.len()));
+                }
+                out.push_str(&s);
+            }
+            ToCharItem::DayAbbr { case } => {
+                out.push_str(&case.apply(DAY_ABBRS[(iso_dow - 1) as usize]));
+            }
+            ToCharItem::Hour24 { fm } => {
+                if fm {
+                    out.push_str(&hour24.to_string());
+                } else {
+                    out.push_str(&format!("{hour24:02}"));
+                }
+            }
+            ToCharItem::Hour12 { fm } => {
+                let h12 = match hour24 % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                if fm {
+                    out.push_str(&h12.to_string());
+                } else {
+                    out.push_str(&format!("{h12:02}"));
+                }
+            }
+            ToCharItem::Minute { fm } => {
+                if fm {
+                    out.push_str(&minute.to_string());
+                } else {
+                    out.push_str(&format!("{minute:02}"));
+                }
+            }
+            ToCharItem::Second { fm } => {
+                if fm {
+                    out.push_str(&second.to_string());
+                } else {
+                    out.push_str(&format!("{second:02}"));
+                }
+            }
+            ToCharItem::Millisecond { fm } => {
+                if fm {
+                    out.push_str(&ms.to_string());
+                } else {
+                    out.push_str(&format!("{ms:03}"));
+                }
+            }
+            ToCharItem::Microsecond { fm } => {
+                if fm {
+                    out.push_str(&us_frac.to_string());
+                } else {
+                    out.push_str(&format!("{us_frac:06}"));
+                }
+            }
+            ToCharItem::Meridiem { upper, dots } => {
+                let is_pm = hour24 >= 12;
+                let s = match (is_pm, upper, dots) {
+                    (false, true, false) => "AM",
+                    (true, true, false) => "PM",
+                    (false, false, false) => "am",
+                    (true, false, false) => "pm",
+                    (false, true, true) => "A.M.",
+                    (true, true, true) => "P.M.",
+                    (false, false, true) => "a.m.",
+                    (true, false, true) => "p.m.",
+                };
+                out.push_str(s);
+            }
+            ToCharItem::Quarter => {
+                out.push_str(&((month - 1) / 3 + 1).to_string());
+            }
+            ToCharItem::IsoWeek { fm } => {
+                let iw = iso_week(days);
+                if fm {
+                    out.push_str(&iw.to_string());
+                } else {
+                    out.push_str(&format!("{iw:02}"));
+                }
+            }
+            ToCharItem::WeekOfYear { fm } => {
+                let ww = (doy - 1) / 7 + 1;
+                if fm {
+                    out.push_str(&ww.to_string());
+                } else {
+                    out.push_str(&format!("{ww:02}"));
+                }
+            }
+            ToCharItem::WeekOfMonth => {
+                out.push_str(&((day - 1) / 7 + 1).to_string());
+            }
+        }
+    }
+    out
+}
+
+fn eval_to_char(val: &CV, fmt: &CV, refs: &[&CV], m: usize) -> R<CV> {
+    if *val.dt() != DataType::Null
+        && !matches!(
+            val.dt(),
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+        )
+    {
+        return Err(format!(
+            "to_char() unsupported input type {}; only date and timestamp are supported",
+            type_name(val.dt())
+        ));
+    }
+    if *fmt.dt() != DataType::Null && !is_str(fmt.dt()) {
+        return Err(format!(
+            "to_char() unsupported format type {}; expected text",
+            type_name(fmt.dt())
+        ));
+    }
+    let scalar_parsed = if let Some(s) = scalar_str(fmt) {
+        Some(parse_to_char_format(&s)?)
+    } else {
+        None
+    };
+    if *val.dt() == DataType::Null || *fmt.dt() == DataType::Null {
+        let out: StringArray = vec![None::<&str>; m].into();
+        return Ok(wrap_out_kind(refs, Arc::new(out), StrKind::Text));
+    }
+    let us_arr = us_of_array(&val.to_array(m)?)?;
+    if let Some(items) = scalar_parsed {
+        let mut out = Vec::with_capacity(m);
+        for i in 0..m {
+            if us_arr.is_null(i) {
+                out.push(None);
+            } else {
+                out.push(Some(format_to_char(us_arr.value(i), &items)));
+            }
+        }
+        return Ok(wrap_out_kind(
+            refs,
+            Arc::new(StringArray::from(out)),
+            StrKind::Text,
+        ));
+    }
+    let fmt_arr = str_of(fmt, m)?;
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        if us_arr.is_null(i) || fmt_arr.is_null(i) {
+            out.push(None);
+        } else {
+            let items = parse_to_char_format(fmt_arr.value(i))?;
+            out.push(Some(format_to_char(us_arr.value(i), &items)));
+        }
+    }
+    Ok(wrap_out_kind(
+        refs,
+        Arc::new(StringArray::from(out)),
+        StrKind::Text,
+    ))
 }
 
 fn char_len(s: &str) -> i64 {
@@ -3055,10 +3855,14 @@ fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
                 .collect();
             wrap_out(&refs, Arc::new(out))
         }
-        "tostring" | "to_char" | "string" => {
+        "tostring" | "string" => {
             let v = a0()?;
             let out = apply_str_cast(v.inner(), v.str_kind(), StrKind::Text, None)?;
             v.wrap_with_kind(out, StrKind::Text)
+        }
+        "to_char" => {
+            need(2)?;
+            eval_to_char(&args[0], &args[1], &refs, m)?
         }
         "domain" | "domainwithoutwww" | "protocol" | "path" | "querystring" | "topleveldomain"
         | "cutwww" | "cutquerystring" => {
@@ -3098,7 +3902,21 @@ fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
                 v.clone()
             } else if is_int(v.dt()) {
                 let a = i64_of(v, rows_for(&[v], n))?;
-                v.wrap(Arc::new(a.unary::<_, Int64Type>(|x| x.wrapping_abs())))
+                if cx.ch() {
+                    v.wrap(Arc::new(a.unary::<_, Int64Type>(|x| x.wrapping_abs())))
+                } else {
+                    let out: Int64Array = a
+                        .try_unary(|x| {
+                            x.checked_abs().ok_or_else(|| {
+                                ArrowError::ComputeError("bigint out of range".into())
+                            })
+                        })
+                        .map_err(|e| match e {
+                            ArrowError::ComputeError(s) => s,
+                            other => other.to_string(),
+                        })?;
+                    v.wrap(Arc::new(out))
+                }
             } else {
                 v.wrap(map_f64(&f64_of(v, rows_for(&[v], n))?, f64::abs))
             }
@@ -3182,7 +4000,7 @@ fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
         }
         "intdiv" => {
             need(2)?;
-            int_div(&args[0], &args[1], n, or_zero)?
+            int_div(&args[0], &args[1], n, or_zero, !cx.ch())?
         }
         "modulo" | "mod" => {
             need(2)?;
@@ -3203,7 +4021,18 @@ fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
             } else {
                 cast_arr(v.inner(), &DataType::Int64)?
             };
-            v.wrap(numeric::neg_wrapping(&a).map_err(ae)?)
+            if cx.ch() {
+                v.wrap(numeric::neg_wrapping(&a).map_err(ae)?)
+            } else {
+                v.wrap(numeric::neg(&a).map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("Overflow") || msg.contains("overflow") {
+                        "bigint out of range".to_string()
+                    } else {
+                        msg
+                    }
+                })?)
+            }
         }
         "greatest" => greatest_least(&args, true, n, cx)?,
         "least" => greatest_least(&args, false, n, cx)?,
@@ -3340,4 +4169,355 @@ fn call_function(f: &Function, b: &RecordBatch, cx: &Ctx) -> R<CV> {
 #[allow(dead_code)]
 fn _assert_types() {
     let _: Option<PrimitiveArray<Int64Type>> = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{Int16Type, Int32Type};
+
+    #[test]
+    fn strict_cast_mode_rejects_invalid_and_overflow_casts_while_preserving_nulls() {
+        // 1. Float -> Int64/Int32/Int16: NaN, +/-Infinity, 1e25, 1e12, 100000 error in strict mode
+        let bad_f64: ArrayRef = Arc::new(Float64Array::from(vec![Some(f64::NAN)]));
+        assert!(cast_arr_mode(&bad_f64, &DataType::Int64, true)
+            .unwrap_err()
+            .contains("bigint out of range"));
+        assert!(cast_arr_mode(&bad_f64, &DataType::Int64, false)
+            .unwrap()
+            .is_null(0));
+
+        for val in [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e25,
+            9223372036854775808.0,
+        ] {
+            let arr: ArrayRef = Arc::new(Float64Array::from(vec![Some(val)]));
+            assert!(
+                cast_arr_mode(&arr, &DataType::Int64, true)
+                    .unwrap_err()
+                    .contains("bigint out of range"),
+                "expected bigint out of range for {val}"
+            );
+            assert!(cast_arr_mode(&arr, &DataType::Int64, false)
+                .unwrap()
+                .is_null(0));
+        }
+
+        let big_i32: ArrayRef = Arc::new(Float64Array::from(vec![Some(1e12)]));
+        assert!(cast_arr_mode(&big_i32, &DataType::Int32, true)
+            .unwrap_err()
+            .contains("integer out of range"));
+
+        let big_i16_from_i64: ArrayRef = Arc::new(Int64Array::from(vec![Some(100_000)]));
+        assert!(cast_arr_mode(&big_i16_from_i64, &DataType::Int16, true)
+            .unwrap_err()
+            .contains("smallint out of range"));
+        assert!(cast_arr_mode(&big_i16_from_i64, &DataType::Int16, false)
+            .unwrap()
+            .is_null(0));
+
+        // 2. String -> Int/Float/Boolean errors in strict mode
+        let bad_str: ArrayRef = Arc::new(StringArray::from(vec![Some("abc")]));
+        assert!(cast_arr_mode(&bad_str, &DataType::Int64, true)
+            .unwrap_err()
+            .contains("invalid input syntax"));
+        assert!(cast_arr_mode(&bad_str, &DataType::Boolean, true)
+            .unwrap_err()
+            .contains("invalid input syntax"));
+        assert!(cast_arr_mode(&bad_str, &DataType::Float64, true)
+            .unwrap_err()
+            .contains("invalid input syntax"));
+        assert!(cast_arr_mode(&bad_str, &DataType::Int64, false)
+            .unwrap()
+            .is_null(0));
+
+        // 3. Valid casts + special float strings + NULLs succeed in strict mode
+        let special_flt_strs: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("NaN"),
+            Some("Infinity"),
+            Some("-Infinity"),
+            None,
+        ]));
+        let f64_out = cast_arr_mode(&special_flt_strs, &DataType::Float64, true)
+            .expect("'NaN'/'Infinity'/'-Infinity' -> Float64 should succeed in strict mode");
+        let f64_p = f64_out.as_primitive::<Float64Type>();
+        assert!(f64_p.value(0).is_nan());
+        assert!(f64_p.value(1).is_infinite() && f64_p.value(1).is_sign_positive());
+        assert!(f64_p.value(2).is_infinite() && f64_p.value(2).is_sign_negative());
+        assert!(f64_p.is_null(3));
+
+        let mixed_f64: ArrayRef = Arc::new(Float64Array::from(vec![None, Some(42.0)]));
+        let i64_out = cast_arr_mode(&mixed_f64, &DataType::Int64, true).unwrap();
+        let i64_p = i64_out.as_primitive::<Int64Type>();
+        assert!(i64_p.is_null(0));
+        assert_eq!(i64_p.value(1), 42);
+
+        let mixed_str: ArrayRef = Arc::new(StringArray::from(vec![None, Some("123"), Some("-7")]));
+        let i32_out = cast_arr_mode(&mixed_str, &DataType::Int32, true).unwrap();
+        let i32_p = i32_out.as_primitive::<Int32Type>();
+        assert!(i32_p.is_null(0));
+        assert_eq!(i32_p.value(1), 123);
+        assert_eq!(i32_p.value(2), -7);
+
+        let null_arr: ArrayRef = Arc::new(NullArray::new(2));
+        let null_i64 = cast_arr_mode(&null_arr, &DataType::Int64, true).unwrap();
+        assert_eq!(null_i64.len(), 2);
+        assert!(null_i64.is_null(0) && null_i64.is_null(1));
+
+        let valid_i16: ArrayRef = Arc::new(Int64Array::from(vec![Some(-32768), Some(32767), None]));
+        let i16_out = cast_arr_mode(&valid_i16, &DataType::Int16, true).unwrap();
+        let i16_p = i16_out.as_primitive::<Int16Type>();
+        assert_eq!(i16_p.value(0), -32768);
+        assert_eq!(i16_p.value(1), 32767);
+        assert!(i16_p.is_null(2));
+    }
+
+    #[test]
+    fn strict_cast_mode_float_rounding_and_float_overflow() {
+        use arrow::datatypes::{Int16Type, Int32Type};
+
+        // Float64 -> Int* rounds ties to even in strict mode, truncates in lenient mode
+        let flts: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(2.6),
+            Some(-2.6),
+            Some(2.5),
+            Some(3.5),
+            Some(-2.5),
+            Some(-3.5),
+            None,
+        ]));
+        let i32_strict = cast_arr_mode(&flts, &DataType::Int32, true).unwrap();
+        let i32_s = i32_strict.as_primitive::<Int32Type>();
+        assert_eq!(i32_s.value(0), 3);
+        assert_eq!(i32_s.value(1), -3);
+        assert_eq!(i32_s.value(2), 2);
+        assert_eq!(i32_s.value(3), 4);
+        assert_eq!(i32_s.value(4), -2);
+        assert_eq!(i32_s.value(5), -4);
+        assert!(i32_s.is_null(6));
+
+        let i32_lenient = cast_arr_mode(&flts, &DataType::Int32, false).unwrap();
+        let i32_l = i32_lenient.as_primitive::<Int32Type>();
+        assert_eq!(i32_l.value(0), 2);
+        assert_eq!(i32_l.value(1), -2);
+
+        // Rounding across exact Int16/Int32/Int64 boundaries
+        for (val, dt, expected_err) in [
+            (32767.6_f64, DataType::Int16, "smallint out of range"),
+            (32767.5_f64, DataType::Int16, "smallint out of range"),
+            (-32768.6_f64, DataType::Int16, "smallint out of range"),
+            (2147483647.6_f64, DataType::Int32, "integer out of range"),
+            (2147483647.5_f64, DataType::Int32, "integer out of range"),
+            (-2147483648.6_f64, DataType::Int32, "integer out of range"),
+        ] {
+            let arr: ArrayRef = Arc::new(Float64Array::from(vec![Some(val)]));
+            let err = cast_arr_mode(&arr, &dt, true).unwrap_err();
+            assert!(err.contains(expected_err), "for {val} -> {dt:?}: {err}");
+        }
+        // Exactly at tie-even in-range boundary succeeds
+        let ok_bounds_i16: ArrayRef =
+            Arc::new(Float64Array::from(vec![Some(-32768.5), Some(32767.4)]));
+        let i16_b = cast_arr_mode(&ok_bounds_i16, &DataType::Int16, true).unwrap();
+        assert_eq!(i16_b.as_primitive::<Int16Type>().value(0), -32768);
+        assert_eq!(i16_b.as_primitive::<Int16Type>().value(1), 32767);
+
+        let ok_bounds_i32: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(-2147483648.5),
+            Some(2147483647.4),
+        ]));
+        let i32_b = cast_arr_mode(&ok_bounds_i32, &DataType::Int32, true).unwrap();
+        assert_eq!(i32_b.as_primitive::<Int32Type>().value(0), -2147483648);
+        assert_eq!(i32_b.as_primitive::<Int32Type>().value(1), 2147483647);
+
+        // Float64 -> Float32 overflow vs preserving Inf/NaN/underflow
+        let f64_ov: ArrayRef = Arc::new(Float64Array::from(vec![Some(1e100)]));
+        assert_eq!(
+            cast_arr_mode(&f64_ov, &DataType::Float32, true).unwrap_err(),
+            "value out of range: overflow"
+        );
+        let f64_neg_ov: ArrayRef = Arc::new(Float64Array::from(vec![Some(-1e100)]));
+        assert_eq!(
+            cast_arr_mode(&f64_neg_ov, &DataType::Float32, true).unwrap_err(),
+            "value out of range: overflow"
+        );
+        assert!(cast_arr_mode(&f64_ov, &DataType::Float32, false)
+            .unwrap()
+            .as_primitive::<Float32Type>()
+            .value(0)
+            .is_infinite());
+
+        let f64_special: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::NAN),
+            Some(1e-100),
+            None,
+        ]));
+        let f32_ok = cast_arr_mode(&f64_special, &DataType::Float32, true).unwrap();
+        let f32_p = f32_ok.as_primitive::<Float32Type>();
+        assert!(f32_p.value(0).is_infinite() && f32_p.value(0).is_sign_positive());
+        assert!(f32_p.value(1).is_infinite() && f32_p.value(1).is_sign_negative());
+        assert!(f32_p.value(2).is_nan());
+        assert_eq!(f32_p.value(3), 0.0_f32);
+        assert!(f32_p.is_null(4));
+
+        // Utf8 / LargeUtf8 -> Float64 / Float32 overflow vs explicit Inf/NaN literals
+        for (txt, dt, expect_sub) in [
+            (
+                "1e400",
+                DataType::Float64,
+                "\"1e400\" is out of range for type double precision",
+            ),
+            (
+                "-1e400",
+                DataType::Float64,
+                "\"-1e400\" is out of range for type double precision",
+            ),
+            (
+                "1e50",
+                DataType::Float32,
+                "\"1e50\" is out of range for type real",
+            ),
+            (
+                "-1e50",
+                DataType::Float32,
+                "\"-1e50\" is out of range for type real",
+            ),
+        ] {
+            let s_arr: ArrayRef = Arc::new(StringArray::from(vec![Some(txt)]));
+            let err = cast_arr_mode(&s_arr, &dt, true).unwrap_err();
+            assert_eq!(err, expect_sub);
+
+            let ls_arr: ArrayRef = Arc::new(arrow::array::LargeStringArray::from(vec![Some(txt)]));
+            let err_l = cast_arr_mode(&ls_arr, &dt, true).unwrap_err();
+            assert_eq!(err_l, expect_sub);
+        }
+
+        let explicit_lits: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("inf"),
+            Some("Infinity"),
+            Some("+inf"),
+            Some("+INFINITY"),
+            Some("-inf"),
+            Some("-Infinity"),
+            Some("NaN"),
+            Some("  nan "),
+            None,
+        ]));
+        for dt in [DataType::Float32, DataType::Float64] {
+            let out = cast_arr_mode(&explicit_lits, &dt, true).unwrap();
+            assert_eq!(out.len(), 9);
+            assert!(out.is_null(8));
+        }
+    }
+
+    #[test]
+    fn to_char_formats_temporal_and_rejects_invalid_inputs() {
+        let test_ctx = Ctx {
+            dialect: SqlDialect::Postgres,
+            now_us: 0,
+            subq: HashMap::new(),
+            budget: Arc::new(MemoryBudget::new(None)),
+            telemetry: Arc::new(GenericTelemetry::default()),
+            explain_only: false,
+        };
+        let d_2024_02_05 = time::days_from_civil(2024, 2, 5) as i32; // Monday
+        let ts_us = time::days_from_civil(2024, 2, 5) * US_PER_DAY
+            + 14 * time::US_PER_HOUR
+            + 5 * time::US_PER_MIN
+            + 9 * US_PER_SEC
+            + 42_007;
+        let ts_midnight = time::days_from_civil(2023, 1, 1) * US_PER_DAY; // Sunday, IYYY=2022 IW=52
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("dt", DataType::Date32, true),
+            Field::new("ts", TS, true),
+            Field::new("num", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Date32Array::from(vec![Some(d_2024_02_05), None])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(ts_us),
+                    Some(ts_midnight),
+                ])),
+                Arc::new(Int64Array::from(vec![Some(42), Some(7)])),
+            ],
+        )
+        .unwrap();
+
+        let eval_sql = |expr_sql: &str| -> R<CV> {
+            let q = crate::dialect::parse_query(
+                &format!("SELECT {expr_sql} AS r FROM t"),
+                SqlDialect::Postgres,
+            )?;
+            let sqlparser::ast::SetExpr::Select(sel) = q.body.as_ref() else {
+                unreachable!()
+            };
+            let sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } = &sel.projection[0] else {
+                unreachable!()
+            };
+            eval(expr, &batch, &test_ctx)
+        };
+
+        let run_str = |expr_sql: &str| -> Vec<Option<String>> {
+            let cv = eval_sql(expr_sql).unwrap();
+            let arr = cv.to_array(batch.num_rows()).unwrap();
+            let s = arr.as_string::<i32>();
+            s.iter().map(|o| o.map(str::to_string)).collect()
+        };
+
+        assert_eq!(
+            run_str("to_char(dt, 'YYYYMM')"),
+            vec![Some("202402".to_string()), None]
+        );
+        assert_eq!(
+            run_str("to_char(ts, 'YYYY-MM-DD HH24:MI:SS.MS.US')"),
+            vec![
+                Some("2024-02-05 14:05:09.042.042007".to_string()),
+                Some("2023-01-01 00:00:00.000.000000".to_string()),
+            ]
+        );
+        assert_eq!(
+            run_str("to_char(ts, 'HH12:MI am / HH:MI PM')"),
+            vec![
+                Some("02:05 pm / 02:05 PM".to_string()),
+                Some("12:00 am / 12:00 AM".to_string()),
+            ]
+        );
+        assert_eq!(
+            run_str("to_char(ts, 'Month|FMMonth|MON|Day|FMDay|Dy|Q|D|DDD|IW|IYYY|WW|YY')"),
+            vec![
+                Some(
+                    "February |February|FEB|Monday   |Monday|Mon|1|2|036|06|2024|06|24".to_string()
+                ),
+                Some(
+                    "January  |January|JAN|Sunday   |Sunday|Sun|1|1|001|52|2022|01|23".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            run_str("to_char(ts, 'YYYY\"T\"MM\"-\"DD FMDD')"),
+            vec![
+                Some("2024T02-05 5".to_string()),
+                Some("2023T01-01 1".to_string()),
+            ]
+        );
+        assert_eq!(run_str("to_char(NULL, 'YYYYMM')"), vec![None, None]);
+
+        // Error paths: wrong argc, unsupported type, unsupported format token
+        assert!(eval_sql("to_char(dt)").is_err());
+        assert!(eval_sql("to_char(num, '999')")
+            .unwrap_err()
+            .contains("unsupported"));
+        assert!(eval_sql("to_char(ts, 'YYYY-MM-DD TZ')")
+            .unwrap_err()
+            .contains("unsupported format token"));
+        assert!(eval_sql("to_char(ts, 'DDTH')")
+            .unwrap_err()
+            .contains("unsupported format token"));
+    }
 }

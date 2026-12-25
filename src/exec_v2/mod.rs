@@ -161,7 +161,7 @@ pub(crate) fn try_execute_native_multi_with_stats(
     if catalog.len() == 1 {
         if let Some(desc) = catalog.values().next() {
             if let Some(res) =
-                try_execute_fast_path_with_stats(&query, desc, workers, max_memory_mb)?
+                try_execute_fast_path_with_stats(&query, desc, workers, dialect, max_memory_mb)?
             {
                 return Ok(Some(res));
             }
@@ -202,7 +202,9 @@ pub(crate) fn try_execute_native_with_stats(
     let query = parse_query(sql, dialect)?;
     let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
     if !desc.name.is_empty() {
-        if let Some(res) = try_execute_fast_path_with_stats(&query, desc, workers, max_memory_mb)? {
+        if let Some(res) =
+            try_execute_fast_path_with_stats(&query, desc, workers, dialect, max_memory_mb)?
+        {
             return Ok(Some(res));
         }
     }
@@ -426,6 +428,7 @@ fn try_execute_fast_path_with_stats(
     query: &sqlparser::ast::Query,
     desc: &V2TableDesc,
     workers: usize,
+    dialect: SqlDialect,
     max_memory_mb: usize,
 ) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
     let pg_oids = desc.pg_oids_from_parts();
@@ -450,7 +453,7 @@ fn try_execute_fast_path_with_stats(
     }
     let res = match &mut plan.kind {
         NativePlanKind::UngroupedAgg { aggs } => {
-            exec_ungrouped_agg_with_stats(desc, plan.filter.as_ref(), aggs, workers)?
+            exec_ungrouped_agg_with_stats(desc, plan.filter.as_ref(), aggs, workers, dialect)?
         }
         NativePlanKind::GroupBy {
             group_keys,
@@ -472,6 +475,7 @@ fn try_execute_fast_path_with_stats(
             *offset,
             workers,
             max_memory_mb,
+            dialect,
         )?,
         NativePlanKind::ScanSelect {
             projections,
@@ -791,6 +795,7 @@ fn exec_ungrouped_agg_with_stats(
     filter: Option<&NativePred>,
     aggs: &[AggItem],
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<(Vec<Value>, ExecStats), String> {
     let parts_total = desc.total_parts();
     let granules_total = desc.total_granules();
@@ -884,8 +889,14 @@ fn exec_ungrouped_agg_with_stats(
                 col_states.insert(c, st);
             }
         }
-        let rows =
-            build_agg_result_json(aggs, &col_types, total_rows, &col_states, &BTreeMap::new())?;
+        let rows = build_agg_result_json(
+            aggs,
+            &col_types,
+            total_rows,
+            &col_states,
+            &BTreeMap::new(),
+            dialect,
+        )?;
         return Ok((rows, zero_stats(ExecPath::MetadataOnly, "metadata_only")));
     }
 
@@ -898,8 +909,14 @@ fn exec_ungrouped_agg_with_stats(
             && !pred_has_bpchar(desc, f)
         {
             if let Some(n) = dict_fast::count_star_from_code_counts(desc, f, workers)? {
-                let rows =
-                    build_agg_result_json(aggs, &col_types, n, &BTreeMap::new(), &BTreeMap::new())?;
+                let rows = build_agg_result_json(
+                    aggs,
+                    &col_types,
+                    n,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    dialect,
+                )?;
                 return Ok((rows, zero_stats(ExecPath::FastPath, "dict_fast_count")));
             }
         }
@@ -927,6 +944,7 @@ fn exec_ungrouped_agg_with_stats(
                     total_rows,
                     &BTreeMap::new(),
                     &BTreeMap::from([(c, n)]),
+                    dialect,
                 )?;
                 return Ok((rows, zero_stats(ExecPath::MetadataOnly, "dict_distinct")));
             }
@@ -1242,6 +1260,7 @@ fn exec_ungrouped_agg_with_stats(
         total_count_star,
         &merged_cols,
         &distinct_counts,
+        dialect,
     )?;
     Ok((rows, scan_stats))
 }
@@ -1526,6 +1545,7 @@ fn build_agg_result_json(
     count_star: u64,
     cols: &BTreeMap<usize, ColAggState>,
     distincts: &BTreeMap<usize, u64>,
+    dialect: SqlDialect,
 ) -> Result<Vec<Value>, String> {
     let mut fields = Vec::with_capacity(aggs.len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(aggs.len());
@@ -1553,7 +1573,7 @@ fn build_agg_result_json(
                 if col_types[col] == ColType::F64 {
                     fields.push(Field::new(&a.output_name, DataType::Float64, true));
                     let val = if st.count == 0 {
-                        None
+                        dialect.is_clickhouse().then_some(0.0)
                     } else {
                         if st.sum_f64_overflow {
                             return Err("value out of range: overflow".to_string());
@@ -1576,7 +1596,7 @@ fn build_agg_result_json(
                 } else {
                     fields.push(Field::new(&a.output_name, DataType::Int64, true));
                     let val = if st.count == 0 {
-                        None
+                        dialect.is_clickhouse().then_some(0)
                     } else {
                         if add_const != 0 {
                             if let (Some(lo), Some(hi)) = (st.min_i64, st.max_i64) {
@@ -1622,7 +1642,7 @@ fn build_agg_result_json(
                 let st = &cols[&col];
                 fields.push(Field::new(&a.output_name, DataType::Int64, true));
                 let val = if st.count == 0 {
-                    None
+                    dialect.is_clickhouse().then_some(0)
                 } else {
                     Some(
                         i64::try_from(st.sum_i128)
@@ -1635,7 +1655,7 @@ fn build_agg_result_json(
                 let st = &cols[&col];
                 fields.push(Field::new(&a.output_name, DataType::Int64, true));
                 let val = if st.count == 0 {
-                    None
+                    dialect.is_clickhouse().then_some(0)
                 } else {
                     Some(
                         i64::try_from(st.sum_char_len)
@@ -6038,5 +6058,234 @@ mod tests {
             j_exec.granules_scanned + j_exec.granules_pruned,
             j_exec.granules_total
         );
+    }
+
+    #[test]
+    fn test_clickhouse_fast_path_vs_generic_sum_empty_and_all_null() {
+        use test_util::{Col, TestTable};
+
+        fn assert_fp_matches_generic(
+            desc: &V2TableDesc,
+            sql: &str,
+            dialect: SqlDialect,
+            expected_path: ExecPath,
+        ) -> Vec<Value> {
+            let (fp_rows, fp_stats) = try_execute_native_with_stats(sql, desc, 2, dialect, 256)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fp_stats.execution_path, expected_path,
+                "unexpected path for {sql} ({dialect:?}): {fp_stats:?}"
+            );
+            let query = parse_query(sql, dialect).unwrap();
+            let mut cat = CatalogMap::new();
+            cat.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
+            let (gen_rows, gen_stats) =
+                generic::execute_query_multi_with_stats(&query, &cat, dialect, 2, None).unwrap();
+            assert_eq!(gen_stats.execution_path, ExecPath::Generic);
+            assert_eq!(
+                fp_rows, gen_rows,
+                "fast_path vs generic mismatch for {sql} ({dialect:?})\nfp={fp_rows:?}\ngen={gen_rows:?}"
+            );
+            fp_rows
+        }
+
+        // 1. All-NULL table (`metadata_only` & row-scan `ungrouped_agg`) + empty table (`0` parts)
+        let all_null_tbl = TestTable::new(
+            &["id", "i32_n", "i64_n", "f64_n", "txt_n"],
+            vec![vec![
+                Col::I64(vec![1, 2, 3]),
+                Col::I32N(vec![None, None, None]),
+                Col::I64N(vec![None, None, None]),
+                Col::F64N(vec![None, None, None]),
+                Col::StrN(vec![None, None, None]),
+            ]],
+        );
+        let mut empty_desc = all_null_tbl.desc.clone();
+        empty_desc.parts.clear();
+        empty_desc.row_count = 0;
+
+        for (desc, is_empty) in [(&all_null_tbl.desc, false), (&empty_desc, true)] {
+            let meta_sql = "SELECT count(*) AS c, sum(i32_n) AS s32, sum(i64_n) AS s64, sum(i64_n + 1) AS s64p, sum(f64_n) AS sf, avg(f64_n) AS af FROM t";
+            let ch_meta = assert_fp_matches_generic(
+                desc,
+                meta_sql,
+                SqlDialect::ClickHouse,
+                ExecPath::MetadataOnly,
+            );
+            assert_eq!(ch_meta[0]["s32"], 0);
+            assert_eq!(ch_meta[0]["s64"], 0);
+            assert_eq!(ch_meta[0]["s64p"], 0);
+            assert_eq!(ch_meta[0]["sf"], 0.0);
+            assert!(ch_meta[0]["af"].is_null());
+
+            let pg_meta = assert_fp_matches_generic(
+                desc,
+                meta_sql,
+                SqlDialect::Postgres,
+                ExecPath::MetadataOnly,
+            );
+            assert!(pg_meta[0]["s32"].is_null());
+            assert!(pg_meta[0]["s64"].is_null());
+            assert!(pg_meta[0]["s64p"].is_null());
+            assert!(pg_meta[0]["sf"].is_null());
+            assert!(pg_meta[0]["af"].is_null());
+
+            for filter_sql in [
+                "WHERE id > 0", // all-NULL scan or empty scan
+                "WHERE id < 0", // 0-match filter
+            ] {
+                let ung_sql = format!(
+                    "SELECT count(*) AS c, sum(i64_n) AS s64, sum(i64_n + 2) AS s64p, sum(f64_n) AS sf, \
+                     sum(octet_length(txt_n)) AS so, sum(length(txt_n)) AS sc, \
+                     avg(octet_length(txt_n)) AS ao, avg(i64_n) AS ai \
+                     FROM t {filter_sql}"
+                );
+                let ch_ung = assert_fp_matches_generic(
+                    desc,
+                    &ung_sql,
+                    SqlDialect::ClickHouse,
+                    ExecPath::FastPath,
+                );
+                assert_eq!(ch_ung[0]["s64"], 0);
+                assert_eq!(ch_ung[0]["s64p"], 0);
+                assert_eq!(ch_ung[0]["sf"], 0.0);
+                assert_eq!(ch_ung[0]["so"], 0);
+                assert_eq!(ch_ung[0]["sc"], 0);
+                assert!(ch_ung[0]["ao"].is_null());
+                assert!(ch_ung[0]["ai"].is_null());
+
+                let pg_ung = assert_fp_matches_generic(
+                    desc,
+                    &ung_sql,
+                    SqlDialect::Postgres,
+                    ExecPath::FastPath,
+                );
+                assert!(pg_ung[0]["s64"].is_null());
+                assert!(pg_ung[0]["sf"].is_null());
+                assert!(pg_ung[0]["so"].is_null());
+                assert!(pg_ung[0]["sc"].is_null());
+                assert!(pg_ung[0]["ao"].is_null());
+                assert!(pg_ung[0]["ai"].is_null());
+            }
+            let _ = is_empty;
+        }
+
+        // 2. Group-by kernels (`agg_slot_to_key_value`, `format_inline_num_row`, `distinct_num_row`, `run_i32_avg_len_count`, `run_regexp_host_agg`)
+        // Non-null `k32`, `k64` plus nullable `k32_n`, `k64_n`, `grp_txt`, and nullable value columns with negative, all-NULL, and positive groups.
+        let gb_tbl = TestTable::new(
+            &[
+                "k32", "k64", "k32_n", "k64_n", "grp_txt", "i32_n", "i64_n", "f64_n", "txt_n",
+                "url",
+            ],
+            vec![vec![
+                Col::I32(vec![1, 1, 2, 2, 3, 3]),
+                Col::I64(vec![10, 11, 20, 20, 30, 31]),
+                Col::I32N(vec![Some(1), Some(1), Some(2), None, Some(3), Some(3)]),
+                Col::I64N(vec![Some(10), Some(10), Some(20), None, Some(30), Some(30)]),
+                Col::Str(vec![
+                    "g_neg".into(),
+                    "g_neg".into(),
+                    "g_null".into(),
+                    "g_null".into(),
+                    "g_pos".into(),
+                    "g_pos".into(),
+                ]),
+                Col::I32N(vec![Some(-5), Some(-2), None, None, Some(4), Some(6)]),
+                Col::I64N(vec![Some(-5), Some(-2), None, None, Some(4), Some(6)]),
+                Col::F64N(vec![
+                    Some(-1.5),
+                    Some(-0.5),
+                    None,
+                    None,
+                    Some(2.0),
+                    Some(3.0),
+                ]),
+                Col::StrN(vec![
+                    Some("ab".into()),
+                    Some("cde".into()),
+                    None,
+                    None,
+                    Some("x".into()),
+                    Some("yz".into()),
+                ]),
+                Col::StrN(vec![
+                    Some("https://a.example/1".into()),
+                    Some("https://a.example/22".into()),
+                    None,
+                    Some("".into()),
+                    Some("https://b.example/3".into()),
+                    Some("https://b.example/44".into()),
+                ]),
+            ]],
+        );
+
+        let gb_queries = [
+            // run_i64_general (`agg_slot_to_key_value`) + ORDER BY sum(...) ASC
+            "SELECT k32, sum(i64_n) AS si, sum(f64_n) AS sf, sum(octet_length(txt_n)) AS so, sum(length(txt_n)) AS sc, avg(f64_n) AS af FROM t GROUP BY k32 ORDER BY si ASC, k32 ASC",
+            // run_u128_general (`agg_slot_to_key_value`)
+            "SELECT k32, k64, sum(i64_n) AS si, sum(f64_n) AS sf, avg(f64_n) AS af FROM t GROUP BY k32, k64 ORDER BY k32 ASC, k64 ASC",
+            // run_arena_general (`agg_slot_to_key_value`)
+            "SELECT grp_txt, sum(i64_n) AS si, sum(f64_n) AS sf, sum(octet_length(txt_n)) AS so, sum(length(txt_n)) AS sc, avg(i64_n) AS ai FROM t GROUP BY grp_txt ORDER BY grp_txt ASC",
+            // run_u128_inline_num (`format_inline_num_row` with nullable keys)
+            "SELECT k32_n, k64_n, sum(i32_n) AS si, avg(i32_n) AS ai FROM t GROUP BY k32_n, k64_n ORDER BY k32_n ASC NULLS LAST, k64_n ASC NULLS LAST",
+            // run_u128_inline_num_not_null (`format_inline_num_row` with non-null keys + I64 agg)
+            "SELECT k32, k64, sum(i64_n) AS si, avg(i64_n) AS ai FROM t GROUP BY k32, k64 ORDER BY k32 ASC, k64 ASC",
+            // run_u128_radix_inline_num (`format_inline_num_row` with non-null keys + I32 agg)
+            "SELECT k32, k64, sum(i32_n) AS si, avg(i32_n) AS ai FROM t GROUP BY k32, k64 ORDER BY k32 ASC, k64 ASC",
+            // run_i32_distinct_num (`distinct_num_row`)
+            "SELECT k32, count(DISTINCT k64) AS dc, sum(i32_n) AS si, avg(i32_n) AS ai FROM t GROUP BY k32 ORDER BY k32 ASC",
+            // run_i32_avg_len_count (octet_length)
+            "SELECT k32, count(*) AS c, sum(octet_length(txt_n)) AS so, avg(octet_length(txt_n)) AS ao FROM t GROUP BY k32 ORDER BY k32 ASC",
+            // run_i32_avg_len_count (length)
+            "SELECT k32, count(*) AS c, sum(length(txt_n)) AS sc, avg(length(txt_n)) AS ac FROM t GROUP BY k32 ORDER BY k32 ASC",
+            // run_regexp_host_agg (`host_output_row` via fused filter) + fallback `run_arena_general` (unfiltered)
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, sum(octet_length(url)) AS so, count(*) AS c FROM t WHERE url <> '' GROUP BY host ORDER BY host ASC",
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, sum(octet_length(url)) AS so, count(*) AS c FROM t GROUP BY host ORDER BY host ASC NULLS LAST",
+        ];
+
+        for sql in gb_queries {
+            let ch_rows = assert_fp_matches_generic(
+                &gb_tbl.desc,
+                sql,
+                SqlDialect::ClickHouse,
+                ExecPath::FastPath,
+            );
+            let pg_rows = assert_fp_matches_generic(
+                &gb_tbl.desc,
+                sql,
+                SqlDialect::Postgres,
+                ExecPath::FastPath,
+            );
+            // Verify ORDER BY sum(...) ASC places 0 between negative (-7) and positive (10) in ClickHouse,
+            // while Postgres places NULL last.
+            if sql.contains("ORDER BY si ASC, k32 ASC") {
+                assert_eq!(
+                    ch_rows
+                        .iter()
+                        .map(|r| r["k32"].as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![1, 2, 3]
+                );
+                assert_eq!(ch_rows[1]["si"], 0);
+                assert_eq!(ch_rows[1]["sf"], 0.0);
+                assert_eq!(ch_rows[1]["so"], 0);
+                assert_eq!(ch_rows[1]["sc"], 0);
+                assert!(ch_rows[1]["af"].is_null());
+
+                assert_eq!(
+                    pg_rows
+                        .iter()
+                        .map(|r| r["k32"].as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![1, 3, 2]
+                );
+                assert!(pg_rows[2]["si"].is_null());
+                assert!(pg_rows[2]["sf"].is_null());
+                assert!(pg_rows[2]["so"].is_null());
+                assert!(pg_rows[2]["sc"].is_null());
+                assert!(pg_rows[2]["af"].is_null());
+            }
+        }
     }
 }

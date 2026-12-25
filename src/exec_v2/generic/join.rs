@@ -427,7 +427,9 @@ pub(super) fn eval_joined_select(
         }
         window::reject_windows_in_expr(we, "WHERE")?;
         super::reject_grouping_in_expr(we, "WHERE")?;
-        subst_aliases_joined(we, &aliases, &scope);
+        if cx.dialect.is_clickhouse() {
+            subst_aliases_joined(we, &aliases, &scope);
+        }
         rewrite_expr_jcols(we, &scope)?;
     }
 
@@ -491,8 +493,6 @@ pub(super) fn eval_joined_select(
             let mut he = h.clone();
             if cx.dialect.is_clickhouse() {
                 subst_aliases_joined(&mut he, &aliases, &scope);
-            } else {
-                subst_aliases_joined_except_grouping(&mut he, &aliases, &scope);
             }
             super::validate_no_grouping_in_aggs(&he)?;
             rewrite_expr_jcols(&mut he, &scope)?;
@@ -1304,43 +1304,6 @@ fn subst_aliases_joined_rec(
                     *node = rep.clone();
                     visited.insert(k.clone());
                     subst_aliases_joined_rec(node, aliases, scope, visited);
-                    visited.remove(&k);
-                    return false;
-                }
-            }
-        }
-        true
-    });
-}
-
-fn subst_aliases_joined_except_grouping(
-    e: &mut Expr,
-    aliases: &HashMap<String, Expr>,
-    scope: &ColScope,
-) {
-    let mut visited = HashSet::new();
-    subst_aliases_joined_except_grouping_rec(e, aliases, scope, &mut visited);
-}
-
-fn subst_aliases_joined_except_grouping_rec(
-    e: &mut Expr,
-    aliases: &HashMap<String, Expr>,
-    scope: &ColScope,
-    visited: &mut HashSet<String>,
-) {
-    walk_expr_pre_mut(e, &mut |node| {
-        if let Expr::Function(f) = node {
-            if super::is_grouping_call(f) {
-                return false;
-            }
-        }
-        if let Expr::Identifier(id) = node {
-            let k = id.value.to_ascii_lowercase();
-            if !scope.has_unqualified(&k) && !visited.contains(&k) {
-                if let Some(rep) = aliases.get(&k) {
-                    *node = rep.clone();
-                    visited.insert(k.clone());
-                    subst_aliases_joined_except_grouping_rec(node, aliases, scope, visited);
                     visited.remove(&k);
                     return false;
                 }
@@ -2990,7 +2953,9 @@ pub(crate) fn split_pushdown_for_test(
         });
     }
     if let Some(we) = &mut where_expr {
-        subst_aliases_joined(we, &aliases, &scope);
+        if dialect.is_clickhouse() {
+            subst_aliases_joined(we, &aliases, &scope);
+        }
         rewrite_expr_jcols(we, &scope)?;
     }
     let mut residual_where = Vec::new();

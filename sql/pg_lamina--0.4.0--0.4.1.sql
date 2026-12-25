@@ -85,8 +85,11 @@ CREATE TABLE IF NOT EXISTS lamina.projections (
     proj_schema jsonb NOT NULL,
     rollup_spec jsonb,
     created_at timestamptz NOT NULL DEFAULT now(),
+    dialect text NOT NULL DEFAULT 'postgres' CHECK (dialect IN ('clickhouse', 'postgres')),
     UNIQUE (table_id, name)
 );
+ALTER TABLE lamina.projections
+    ADD COLUMN IF NOT EXISTS dialect text NOT NULL DEFAULT 'postgres' CHECK (dialect IN ('clickhouse', 'postgres'));
 CREATE INDEX IF NOT EXISTS lamina_projections_table_idx
     ON lamina.projections (table_id, status);
 REVOKE ALL ON TABLE lamina.projections FROM PUBLIC;

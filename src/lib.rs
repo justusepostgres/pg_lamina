@@ -492,7 +492,8 @@ fn fdw_handler() -> PgBox<pg_sys::FdwRoutine, pgrx::AllocatedByRust> {
 
 #[pg_extern]
 fn fdw_validator(options: Option<Vec<Option<String>>>, catalog: pg_sys::Oid) {
-    fdw::validate_fdw_options(options, catalog).unwrap_or_else(|e| error!("{e}"));
+    fdw::validate_fdw_options_and_access(options, catalog)
+        .unwrap_or_else(|e| fdw::raise_fdw_error(&e));
 }
 
 #[pg_extern]

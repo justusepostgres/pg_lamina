@@ -1106,7 +1106,9 @@ fn eval_select(
     if let Some(fe) = &mut filter_expr {
         window::reject_windows_in_expr(fe, "WHERE")?;
         reject_grouping_in_expr(fe, "WHERE")?;
-        substitute_aliases(fe, &aliases, &schema);
+        if cx.dialect.is_clickhouse() {
+            substitute_aliases(fe, &aliases, &schema);
+        }
     }
     if let Some(h) = &select.having {
         window::reject_windows_in_expr(h, "HAVING")?;
@@ -4607,7 +4609,7 @@ pub(super) fn exec_grouped(
         post_proj.push((rewrite_post(e, None, "SELECT")?, name.clone()));
     }
     let post_having = match having {
-        Some(h) => Some(rewrite_post(h, Some(aliases), "HAVING")?),
+        Some(h) => Some(rewrite_post(h, is_ch.then_some(aliases), "HAVING")?),
         None => None,
     };
     let mut resolved_order = Vec::new();
@@ -11634,6 +11636,276 @@ mod window_tests {
             err_join.contains("lamina.generic_max_memory_mb"),
             "unexpected budget error for JOIN: {err_join}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn postgres_dialect_alias_gates_i64_overflow_and_window_sum_overflow() {
+        let (dir, cat) = make_win_catalog("pg_alias_ov");
+        let run = |sql: &str, c: &CatalogMap, d: SqlDialect| -> Vec<Value> {
+            let q = crate::dialect::parse_query(sql, d).unwrap();
+            execute_query_multi(&q, c, d, 1).unwrap()
+        };
+        let run_err = |sql: &str, c: &CatalogMap, d: SqlDialect| -> String {
+            let q = crate::dialect::parse_query(sql, d).unwrap();
+            execute_query_multi(&q, c, d, 1).unwrap_err()
+        };
+
+        // 1. Postgres rejects SELECT aliases in WHERE and HAVING (single-table & joined),
+        //    while allowing ORDER BY alias & GROUP BY alias; ClickHouse allows WHERE/HAVING aliases.
+        for bad_pg in [
+            "SELECT id + 1 AS x FROM w WHERE x > 2",
+            "SELECT grp, count(*) AS cnt FROM w GROUP BY grp HAVING cnt > 1",
+            "SELECT w.id + 1 AS x FROM w JOIN dim d ON w.ord = d.ord WHERE x > 2",
+            "SELECT d.region_name AS reg, count(*) AS cnt FROM w JOIN dim d ON w.ord = d.ord GROUP BY d.region_name HAVING cnt > 1",
+            "SELECT d.region_name AS reg, count(*) AS cnt FROM w JOIN dim d ON w.ord = d.ord GROUP BY d.region_name HAVING reg = 'North'",
+        ] {
+            let err = run_err(bad_pg, &cat, SqlDialect::Postgres);
+            assert!(!err.is_empty(), "expected PG alias error for `{bad_pg}`");
+        }
+
+        assert!(!run(
+            "SELECT grp, count(*) AS cnt FROM w GROUP BY grp HAVING cnt > 1 ORDER BY grp",
+            &cat,
+            SqlDialect::ClickHouse,
+        )
+        .is_empty());
+        assert!(!run(
+            "SELECT id + 1 AS x FROM w WHERE x > 2 ORDER BY x",
+            &cat,
+            SqlDialect::ClickHouse,
+        )
+        .is_empty());
+        assert!(
+            !run(
+                "SELECT d.region_name AS reg, count(*) AS cnt FROM w JOIN dim d ON w.ord = d.ord GROUP BY d.region_name HAVING cnt > 1",
+                &cat,
+                SqlDialect::ClickHouse,
+            )
+            .is_empty()
+        );
+        assert!(!run(
+            "SELECT grp AS g, count(*) AS cnt FROM w GROUP BY g ORDER BY cnt DESC, g ASC",
+            &cat,
+            SqlDialect::Postgres,
+        )
+        .is_empty());
+
+        // 2. Postgres raises `bigint out of range` on i64 arithmetic / unary minus / abs overflow
+        let schema_ov = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("grp", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let part_dir = dir.join("ov_part");
+        std::fs::create_dir_all(&part_dir).unwrap();
+        let ov_ids: Vec<i64> = vec![1, 2, 3, 4];
+        let ov_grps: [&str; 4] = ["g1", "g1", "g2", "g2"];
+        let ov_vals: Vec<i64> = vec![
+            i64::MIN,
+            i64::MAX,
+            5_000_000_000_000_000_000,
+            5_000_000_000_000_000_000,
+        ];
+        let c0 = write_i64_column(&part_dir, 0, &ov_ids, None, CompressionCodec::Zstd).unwrap();
+        let c1 = write_utf8_column(
+            &part_dir,
+            1,
+            4,
+            |r| Some(ov_grps[r]),
+            CompressionCodec::Zstd,
+        )
+        .unwrap();
+        let c2 = write_i64_column(&part_dir, 2, &ov_vals, None, CompressionCodec::Zstd).unwrap();
+        finalize_part_dir(
+            &part_dir,
+            4,
+            vec![0],
+            vec![
+                meta("id", ColType::I64, ColType::I64.default_pg_oid(), c0),
+                meta("grp", ColType::Utf8, 25, c1),
+                meta("v", ColType::I64, ColType::I64.default_pg_oid(), c2),
+            ],
+            None,
+        )
+        .unwrap();
+        let reader = Arc::new(PartReader::open(&part_dir).unwrap());
+        let mut ov_cat = CatalogMap::new();
+        ov_cat.insert(
+            "ov".into(),
+            Arc::new(V2TableDesc {
+                table_id: 99,
+                name: "ov".into(),
+                schema: schema_ov,
+                sort_keys: vec![0],
+                row_count: 4,
+                parts: vec![reader],
+                pg_oids: vec![20, 25, 20],
+                pruned_parts: 0,
+                pruned_granules: 0,
+            }),
+        );
+
+        for ov_sql in [
+            "SELECT v + 1 AS x FROM ov WHERE id = 2",
+            "SELECT v - 1 AS x FROM ov WHERE id = 1",
+            "SELECT v * -1 AS x FROM ov WHERE id = 1",
+            "SELECT -v AS x FROM ov WHERE id = 1",
+            "SELECT abs(v) AS x FROM ov WHERE id = 1",
+        ] {
+            let err = run_err(ov_sql, &ov_cat, SqlDialect::Postgres);
+            assert!(
+                err.contains("bigint out of range"),
+                "expected bigint out of range for `{ov_sql}`, got: {err}"
+            );
+            // ClickHouse keeps wrapping behavior
+            assert_eq!(run(ov_sql, &ov_cat, SqlDialect::ClickHouse).len(), 1);
+        }
+
+        // 3. Window SUM(bigint) overflow errors with `SUM overflowed i64` instead of wrapping
+        for win_ov_sql in [
+            "SELECT id, sum(v) OVER (PARTITION BY grp ORDER BY id) AS ws FROM ov WHERE grp = 'g2'",
+            "SELECT id, sum(v) OVER (PARTITION BY grp) AS ws FROM ov WHERE grp = 'g2'",
+        ] {
+            for d in [SqlDialect::Postgres, SqlDialect::ClickHouse] {
+                let err = run_err(win_ov_sql, &ov_cat, d);
+                assert!(
+                    err.contains("SUM overflowed i64"),
+                    "expected SUM overflowed i64 for `{win_ov_sql}` ({d:?}), got: {err}"
+                );
+            }
+        }
+
+        // 4. Generic SumAcc (JOIN + GROUP BY, ungrouped JOIN, FILTER, WITH ROLLUP) rejects i64 overflow
+        //    instead of silently wrapping, while allowing intermediate i128 cancellation.
+        let cancel_part_dir = dir.join("cancel_part");
+        std::fs::create_dir_all(&cancel_part_dir).unwrap();
+        let c_ids: Vec<i64> = vec![1, 2, 3, 4];
+        let c_grps: [&str; 4] = ["g2", "g2", "g2", "g1"];
+        let c_vals: Vec<i64> = vec![i64::MAX, 10, -20, 5];
+        let cc0 =
+            write_i64_column(&cancel_part_dir, 0, &c_ids, None, CompressionCodec::Zstd).unwrap();
+        let cc1 = write_utf8_column(
+            &cancel_part_dir,
+            1,
+            4,
+            |r| Some(c_grps[r]),
+            CompressionCodec::Zstd,
+        )
+        .unwrap();
+        let cc2 =
+            write_i64_column(&cancel_part_dir, 2, &c_vals, None, CompressionCodec::Zstd).unwrap();
+        finalize_part_dir(
+            &cancel_part_dir,
+            4,
+            vec![0],
+            vec![
+                meta("id", ColType::I64, ColType::I64.default_pg_oid(), cc0),
+                meta("grp", ColType::Utf8, 25, cc1),
+                meta("v", ColType::I64, ColType::I64.default_pg_oid(), cc2),
+            ],
+            None,
+        )
+        .unwrap();
+        let c_reader = Arc::new(PartReader::open(&cancel_part_dir).unwrap());
+        ov_cat.insert(
+            "ov_cancel".into(),
+            Arc::new(V2TableDesc {
+                table_id: 100,
+                name: "ov_cancel".into(),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("grp", DataType::Utf8, false),
+                    Field::new("v", DataType::Int64, false),
+                ])),
+                sort_keys: vec![0],
+                row_count: 4,
+                parts: vec![c_reader],
+                pg_oids: vec![20, 25, 20],
+                pruned_parts: 0,
+                pruned_granules: 0,
+            }),
+        );
+
+        let dim_part_dir = dir.join("dim_ov_part");
+        std::fs::create_dir_all(&dim_part_dir).unwrap();
+        let d_grps = ["g1", "g2"];
+        let dc0 = write_utf8_column(
+            &dim_part_dir,
+            0,
+            2,
+            |r| Some(d_grps[r]),
+            CompressionCodec::Zstd,
+        )
+        .unwrap();
+        finalize_part_dir(
+            &dim_part_dir,
+            2,
+            vec![0],
+            vec![meta("grp", ColType::Utf8, 25, dc0)],
+            None,
+        )
+        .unwrap();
+        let d_reader = Arc::new(PartReader::open(&dim_part_dir).unwrap());
+        ov_cat.insert(
+            "ov_dim".into(),
+            Arc::new(V2TableDesc {
+                table_id: 101,
+                name: "ov_dim".into(),
+                schema: Arc::new(Schema::new(vec![Field::new("grp", DataType::Utf8, false)])),
+                sort_keys: vec![0],
+                row_count: 2,
+                parts: vec![d_reader],
+                pg_oids: vec![25],
+                pruned_parts: 0,
+                pruned_granules: 0,
+            }),
+        );
+
+        for ov_agg_sql in [
+            "SELECT ov.grp AS grp, sum(ov.v) AS s FROM ov JOIN ov_dim d ON ov.grp = d.grp GROUP BY ov.grp",
+            "SELECT sum(ov.v) AS s FROM ov JOIN ov_dim d ON ov.grp = d.grp WHERE ov.grp = 'g2'",
+            "SELECT grp, sum(v) FILTER (WHERE v > 0) AS s FROM ov GROUP BY grp",
+            "SELECT grp, sum(v) AS s FROM ov GROUP BY ROLLUP(grp)",
+        ] {
+            for d in [SqlDialect::Postgres, SqlDialect::ClickHouse] {
+                let err = run_err(ov_agg_sql, &ov_cat, d);
+                assert!(
+                    err.contains("SUM overflowed i64"),
+                    "expected SUM overflowed i64 for `{ov_agg_sql}` ({d:?}), got: {err}"
+                );
+            }
+        }
+        let err_rollup_ch = run_err(
+            "SELECT grp, sum(v) AS s FROM ov GROUP BY grp WITH ROLLUP",
+            &ov_cat,
+            SqlDialect::ClickHouse,
+        );
+        assert!(
+            err_rollup_ch.contains("SUM overflowed i64"),
+            "expected SUM overflowed i64 for WITH ROLLUP, got: {err_rollup_ch}"
+        );
+
+        // Intermediate overflow cancelled to fit in i64 succeeds on JOIN + GROUP BY and ROLLUP.
+        for d in [SqlDialect::Postgres, SqlDialect::ClickHouse] {
+            let cancel_rows = run(
+                "SELECT c.grp AS grp, sum(c.v) AS s FROM ov_cancel c JOIN ov_dim d ON c.grp = d.grp GROUP BY c.grp ORDER BY c.grp",
+                &ov_cat,
+                d,
+            );
+            assert_eq!(cancel_rows[0]["s"], i64::from(5));
+            assert_eq!(cancel_rows[1]["s"], i64::MAX - 10);
+
+            let rollup_cancel = run(
+                "SELECT grp, sum(v) AS s FROM ov_cancel GROUP BY ROLLUP(grp) ORDER BY grp NULLS LAST",
+                &ov_cat,
+                d,
+            );
+            assert_eq!(rollup_cancel[0]["s"], i64::from(5));
+            assert_eq!(rollup_cancel[1]["s"], i64::MAX - 10);
+            assert_eq!(rollup_cancel[2]["s"], i64::MAX - 5);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

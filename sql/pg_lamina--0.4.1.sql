@@ -278,6 +278,7 @@ CREATE TABLE lamina.projections (
     proj_schema jsonb NOT NULL,
     rollup_spec jsonb,
     created_at timestamptz NOT NULL DEFAULT now(),
+    dialect text NOT NULL DEFAULT 'postgres' CHECK (dialect IN ('clickhouse', 'postgres')),
     UNIQUE (table_id, name)
 );
 CREATE INDEX lamina_projections_table_idx

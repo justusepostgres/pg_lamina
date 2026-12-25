@@ -14,7 +14,7 @@ import uuid
 
 from . import helpers, oracle
 from .isolation import VerusTestContext, sql_literal
-from .pg_client import PsqlError, pg_isready
+from .pg_client import PostgresSession, PsqlError, pg_isready
 from .registry import test_case
 
 
@@ -4463,14 +4463,16 @@ def t2_f10_pg_all_null_f64_aggs(ctx: VerusTestContext) -> None:
         """
     )
     sql = f"SELECT count(*) AS cs, count(f) AS cf, min(f) AS mn, max(f) AS mx, sum(f) AS sm, avg(f) AS av FROM {lname}"
-    oracle.assert_lamina_matches_oracle(
-        ctx.cfg,
-        sql,
-        sql.replace(lname, src),
-        schema=ctx.schema_name,
-        int_cols=("cs", "cf"),
-        float_cols=("mn", "mx", "sm", "av"),
-    )
+    with PostgresSession(ctx.cfg) as sess:
+        sess.execute("SET lamina.sql_dialect = 'postgres';")
+        oracle.assert_lamina_matches_oracle(
+            sess,
+            sql,
+            sql.replace(lname, src),
+            schema=ctx.schema_name,
+            int_cols=("cs", "cf"),
+            float_cols=("mn", "mx", "sm", "av"),
+        )
 
 
 @test_case(
@@ -5554,18 +5556,20 @@ def t2_f12_pg_having_avglen_limit0_empty_offset(ctx: VerusTestContext) -> None:
         SELECT lamina.convert_table({sql_literal(src_empty)}::regclass, {sql_literal(lname_empty)});
         """
     )
-    for eq in (
-        f"SELECT k, v, s FROM {lname_empty}",
-        f"SELECT count(*) AS cs, count(v) AS cv, sum(v) AS sv, min(v) AS mnv FROM {lname_empty}",
-        f"SELECT k, count(*) AS cnt FROM {lname_empty} GROUP BY k",
-    ):
-        oracle.assert_lamina_matches_oracle(
-            ctx.cfg,
-            eq,
-            eq.replace(lname_empty, src_empty),
-            schema=ctx.schema_name,
-            ordered=False,
-        )
+    with PostgresSession(ctx.cfg) as sess:
+        sess.execute("SET lamina.sql_dialect = 'postgres';")
+        for eq in (
+            f"SELECT k, v, s FROM {lname_empty}",
+            f"SELECT count(*) AS cs, count(v) AS cv, sum(v) AS sv, min(v) AS mnv FROM {lname_empty}",
+            f"SELECT k, count(*) AS cnt FROM {lname_empty} GROUP BY k",
+        ):
+            oracle.assert_lamina_matches_oracle(
+                sess,
+                eq,
+                eq.replace(lname_empty, src_empty),
+                schema=ctx.schema_name,
+                ordered=False,
+            )
 
     # 2. run_i32_avg_len_count HAVING COUNT(*) >= 10000 + run_u128_radix_inline_num_16 + LIMIT 0 + OFFSET > n
     src_big = ctx.qname("src_cg4")

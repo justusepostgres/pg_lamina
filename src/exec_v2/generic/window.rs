@@ -1956,7 +1956,7 @@ enum WinAggKind {
 #[derive(Clone)]
 enum WinAggVal {
     Count(i64),
-    SumI64 { sum: i64, seen: bool },
+    SumI64 { sum: i128, seen: bool },
     SumF64 { sum: f64, seen: bool },
     Avg { sum: f64, count: u64 },
     OptVal(Option<Val>),
@@ -1981,8 +1981,8 @@ impl WinAggVal {
         }
     }
 
-    fn combine(kind: WinAggKind, a: &Self, b: &Self) -> Self {
-        match (kind, a, b) {
+    fn combine(kind: WinAggKind, a: &Self, b: &Self) -> R<Self> {
+        Ok(match (kind, a, b) {
             (WinAggKind::Count, WinAggVal::Count(x), WinAggVal::Count(y)) => {
                 WinAggVal::Count(x + y)
             }
@@ -2002,10 +2002,10 @@ impl WinAggVal {
                         seen: *k1,
                     }
                 } else {
-                    WinAggVal::SumI64 {
-                        sum: s1.wrapping_add(*s2),
-                        seen: true,
-                    }
+                    let sum = s1
+                        .checked_add(*s2)
+                        .ok_or_else(|| "SUM overflowed i64".to_string())?;
+                    WinAggVal::SumI64 { sum, seen: true }
                 }
             }
             (
@@ -2085,7 +2085,7 @@ impl WinAggVal {
                 (Some(a), Some(b)) => WinAggVal::OptBool(Some(*a || *b)),
             },
             _ => unreachable!("mismatched WinAggVal"),
-        }
+        })
     }
 }
 
@@ -2251,7 +2251,7 @@ fn eval_window_agg(
             (WinAggKind::SumI64, TypedCol::I64(a)) => {
                 if !a.is_null(gpos) {
                     WinAggVal::SumI64 {
-                        sum: a.value(gpos),
+                        sum: a.value(gpos) as i128,
                         seen: true,
                     }
                 } else {
@@ -2302,7 +2302,7 @@ fn eval_window_agg(
             let mut acc = WinAggVal::identity(kind);
             for pos in 0..p_len {
                 let rv = row_val(p_start + pos);
-                acc = WinAggVal::combine(kind, &acc, &rv);
+                acc = WinAggVal::combine(kind, &acc, &rv)?;
             }
             results.resize(results.len() + p_len, acc);
             continue;
@@ -2337,7 +2337,7 @@ fn eval_window_agg(
             }
             while cur_hi < hi {
                 let v = row_val(p_start + cur_hi);
-                back_agg = WinAggVal::combine(kind, &back_agg, &v);
+                back_agg = WinAggVal::combine(kind, &back_agg, &v)?;
                 back.push(v);
                 cur_hi += 1;
             }
@@ -2345,7 +2345,7 @@ fn eval_window_agg(
                 if front.is_empty() {
                     while let Some(v) = back.pop() {
                         let s = match front.last() {
-                            Some((_, prev)) => WinAggVal::combine(kind, &v, prev),
+                            Some((_, prev)) => WinAggVal::combine(kind, &v, prev)?,
                             None => v.clone(),
                         };
                         front.push((v, s));
@@ -2356,7 +2356,7 @@ fn eval_window_agg(
                 cur_lo += 1;
             }
             let agg = match front.last() {
-                Some((_, f_agg)) => WinAggVal::combine(kind, f_agg, &back_agg),
+                Some((_, f_agg)) => WinAggVal::combine(kind, f_agg, &back_agg)?,
                 None => back_agg.clone(),
             };
             results.push(agg);
@@ -2372,12 +2372,24 @@ fn eval_window_agg(
                 },
             )))
         }
-        WinAggKind::SumI64 => Arc::new(Int64Array::from_iter(results.into_iter().map(
-            |r| match r {
-                WinAggVal::SumI64 { sum, seen } => (!null_if_empty || seen).then_some(sum),
-                _ => unreachable!(),
-            },
-        ))),
+        WinAggKind::SumI64 => {
+            let mut out = Vec::with_capacity(results.len());
+            for r in results {
+                match r {
+                    WinAggVal::SumI64 { sum, seen } => {
+                        if !null_if_empty || seen {
+                            let val =
+                                i64::try_from(sum).map_err(|_| "SUM overflowed i64".to_string())?;
+                            out.push(Some(val));
+                        } else {
+                            out.push(None);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Arc::new(Int64Array::from(out))
+        }
         WinAggKind::SumF64 => Arc::new(Float64Array::from_iter(results.into_iter().map(
             |r| match r {
                 WinAggVal::SumF64 { sum, seen } => (!null_if_empty || seen).then_some(sum),
@@ -2408,4 +2420,100 @@ fn eval_window_agg(
         )),
     };
     Ok((arr, out_sk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec_v2::generic::{GenericTelemetry, MemoryBudget};
+    use arrow::datatypes::{Field, Schema};
+
+    #[test]
+    fn window_sum_i64_uses_i128_and_errors_on_overflow() {
+        let a = WinAggVal::SumI64 {
+            sum: 5_000_000_000_000_000_000,
+            seen: true,
+        };
+        let b = WinAggVal::SumI64 {
+            sum: 5_000_000_000_000_000_000,
+            seen: true,
+        };
+        let c = WinAggVal::SumI64 {
+            sum: -5_000_000_000_000_000_000,
+            seen: true,
+        };
+        let mid = WinAggVal::combine(WinAggKind::SumI64, &a, &b).unwrap();
+        assert!(matches!(
+            mid,
+            WinAggVal::SumI64 {
+                sum: 10_000_000_000_000_000_000,
+                seen: true
+            }
+        ));
+        let back_in_range = WinAggVal::combine(WinAggKind::SumI64, &mid, &c).unwrap();
+        assert!(matches!(
+            back_in_range,
+            WinAggVal::SumI64 {
+                sum: 5_000_000_000_000_000_000,
+                seen: true
+            }
+        ));
+
+        // Full end-to-end eval_window_agg check: overflowing output fails cleanly; cancelling values succeed.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch_ov = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![
+                    5_000_000_000_000_000_000,
+                    5_000_000_000_000_000_000,
+                ])),
+            ],
+        )
+        .unwrap();
+        let spec = AggSpec {
+            func: AggFn::Sum,
+            args: vec![Expr::Identifier(Ident::new("v"))],
+            cond: None,
+        };
+        let frame_full = FramePlan {
+            unit: ResolvedUnit::Rows,
+            start: ResolvedBound::UnboundedPreceding,
+            end: ResolvedBound::UnboundedFollowing,
+            range_asc: true,
+            range_keys: RangeKeyData::None,
+        };
+        let cx = Ctx {
+            dialect: SqlDialect::Postgres,
+            now_us: 0,
+            subq: HashMap::new(),
+            budget: Arc::new(MemoryBudget::new(None)),
+            telemetry: Arc::new(GenericTelemetry::new()),
+            explain_only: false,
+        };
+        let err = eval_window_agg(&batch_ov, 2, &spec, &frame_full, None, &[(0, 2)], &[], &cx)
+            .unwrap_err();
+        assert!(err.contains("SUM overflowed i64"), "{err}");
+
+        let batch_ok = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![
+                    5_000_000_000_000_000_000,
+                    5_000_000_000_000_000_000,
+                    -5_000_000_000_000_000_000,
+                ])),
+            ],
+        )
+        .unwrap();
+        let (arr, _) =
+            eval_window_agg(&batch_ok, 3, &spec, &frame_full, None, &[(0, 3)], &[], &cx).unwrap();
+        let i64a = arr.as_primitive::<Int64Type>();
+        assert_eq!(i64a.value(0), 5_000_000_000_000_000_000);
+    }
 }

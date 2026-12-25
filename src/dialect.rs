@@ -47,6 +47,21 @@ impl SqlDialect {
     pub(crate) fn is_clickhouse(self) -> bool {
         self == SqlDialect::ClickHouse
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SqlDialect::ClickHouse => "clickhouse",
+            SqlDialect::Postgres => "postgres",
+        }
+    }
+
+    pub(crate) fn from_db_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("clickhouse") {
+            SqlDialect::ClickHouse
+        } else {
+            SqlDialect::Postgres
+        }
+    }
 }
 
 /// Parse a single SQL statement with `dialect`. In ClickHouse mode, PostgreSQL-only syntax
@@ -64,7 +79,17 @@ pub(crate) fn parse_statement(sql: &str, dialect: SqlDialect) -> Result<Statemen
     if stmts.len() != 1 {
         return Err("expected a single SQL statement".into());
     }
-    Ok(stmts.remove(0))
+    let mut stmt = stmts.remove(0);
+    match &mut stmt {
+        Statement::Query(q) => fix_distinct_from_precedence(q),
+        Statement::Explain { statement, .. } => {
+            if let Statement::Query(q) = statement.as_mut() {
+                fix_distinct_from_precedence(q);
+            }
+        }
+        _ => {}
+    }
+    Ok(stmt)
 }
 
 /// Parse `sql` into a normalized `Query` ready for native lowering / generic execution.
@@ -77,6 +102,228 @@ pub(crate) fn parse_query(sql: &str, dialect: SqlDialect) -> Result<Query, Strin
         normalize_clickhouse_query(&mut q);
     }
     Ok(q)
+}
+
+// ---------------------------------------------------------------------------------------
+// Precedence repair for sqlparser's `IS [NOT] DISTINCT FROM`
+// ---------------------------------------------------------------------------------------
+// sqlparser-0.62.0 parses `a IS [NOT] DISTINCT FROM <rhs>` via `parse_expr()` (prec 0)
+// instead of `parse_subexpr(Precedence::Is)`, swallowing trailing `AND` / `OR` / `XOR`
+// and `IS ...` operators into `<rhs>`. Repair this bottom-up while leaving parenthesized
+// `Expr::Nested(...)` untouched.
+
+fn fix_distinct_from_precedence(q: &mut Query) {
+    walk_query_exprs_mut(q, &mut fix_distinct_from_expr);
+}
+
+fn is_distinct_prec_binop(op: &BinaryOperator) -> u8 {
+    match op {
+        BinaryOperator::Or => 1,
+        BinaryOperator::Xor => 2,
+        BinaryOperator::And => 3,
+        _ => 6,
+    }
+}
+
+fn unwrap_postfix_is(e: Expr) -> Box<Expr> {
+    match e {
+        Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => inner,
+        _ => unreachable!(),
+    }
+}
+
+fn wrap_postfix_is(tag: u8, inner: Box<Expr>) -> Expr {
+    match tag {
+        0 => Expr::IsNull(inner),
+        1 => Expr::IsNotNull(inner),
+        2 => Expr::IsTrue(inner),
+        3 => Expr::IsFalse(inner),
+        4 => Expr::IsNotTrue(inner),
+        5 => Expr::IsNotFalse(inner),
+        6 => Expr::IsUnknown(inner),
+        7 => Expr::IsNotUnknown(inner),
+        _ => unreachable!(),
+    }
+}
+
+fn fix_distinct_from_expr(e: &mut Expr) {
+    enum Action {
+        LiftBinOp,
+        LiftPostfixIs(u8),
+        LiftIsDistinct(bool),
+    }
+
+    let action = match e {
+        Expr::IsDistinctFrom(_, rhs) | Expr::IsNotDistinctFrom(_, rhs) => match rhs.as_ref() {
+            Expr::BinaryOp {
+                op: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor,
+                ..
+            } => Some(Action::LiftBinOp),
+            Expr::IsDistinctFrom(_, _) => Some(Action::LiftIsDistinct(true)),
+            Expr::IsNotDistinctFrom(_, _) => Some(Action::LiftIsDistinct(false)),
+            Expr::IsNull(_) => Some(Action::LiftPostfixIs(0)),
+            Expr::IsNotNull(_) => Some(Action::LiftPostfixIs(1)),
+            Expr::IsTrue(_) => Some(Action::LiftPostfixIs(2)),
+            Expr::IsFalse(_) => Some(Action::LiftPostfixIs(3)),
+            Expr::IsNotTrue(_) => Some(Action::LiftPostfixIs(4)),
+            Expr::IsNotFalse(_) => Some(Action::LiftPostfixIs(5)),
+            Expr::IsUnknown(_) => Some(Action::LiftPostfixIs(6)),
+            Expr::IsNotUnknown(_) => Some(Action::LiftPostfixIs(7)),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => {
+            if matches!(
+                expr.as_ref(),
+                Expr::BinaryOp {
+                    op: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor,
+                    ..
+                }
+            ) {
+                Some(Action::LiftBinOp)
+            } else {
+                None
+            }
+        }
+        Expr::BinaryOp { op, right, .. } => {
+            let my_p = is_distinct_prec_binop(op);
+            if let Expr::BinaryOp {
+                op: rop @ (BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor),
+                ..
+            } = right.as_ref()
+            {
+                if is_distinct_prec_binop(rop) <= my_p {
+                    Some(Action::LiftBinOp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let Some(act) = action else {
+        return;
+    };
+    let owned = std::mem::replace(e, Expr::Identifier(Ident::new("")));
+    match (owned, act) {
+        (Expr::IsDistinctFrom(lhs, rhs), Action::LiftBinOp) => {
+            let Expr::BinaryOp { left, op, right } = *rhs else {
+                unreachable!();
+            };
+            let mut new_left = Expr::IsDistinctFrom(lhs, left);
+            fix_distinct_from_expr(&mut new_left);
+            *e = Expr::BinaryOp {
+                left: Box::new(new_left),
+                op,
+                right,
+            };
+        }
+        (Expr::IsNotDistinctFrom(lhs, rhs), Action::LiftBinOp) => {
+            let Expr::BinaryOp { left, op, right } = *rhs else {
+                unreachable!();
+            };
+            let mut new_left = Expr::IsNotDistinctFrom(lhs, left);
+            fix_distinct_from_expr(&mut new_left);
+            *e = Expr::BinaryOp {
+                left: Box::new(new_left),
+                op,
+                right,
+            };
+        }
+        (Expr::IsDistinctFrom(lhs, rhs), Action::LiftIsDistinct(outer_distinct)) => {
+            let (inner, rhs2) = match *rhs {
+                Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => (a, b),
+                _ => unreachable!(),
+            };
+            let mut new_left = Expr::IsDistinctFrom(lhs, inner);
+            fix_distinct_from_expr(&mut new_left);
+            *e = if outer_distinct {
+                Expr::IsDistinctFrom(Box::new(new_left), rhs2)
+            } else {
+                Expr::IsNotDistinctFrom(Box::new(new_left), rhs2)
+            };
+        }
+        (Expr::IsNotDistinctFrom(lhs, rhs), Action::LiftIsDistinct(outer_distinct)) => {
+            let (inner, rhs2) = match *rhs {
+                Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => (a, b),
+                _ => unreachable!(),
+            };
+            let mut new_left = Expr::IsNotDistinctFrom(lhs, inner);
+            fix_distinct_from_expr(&mut new_left);
+            *e = if outer_distinct {
+                Expr::IsDistinctFrom(Box::new(new_left), rhs2)
+            } else {
+                Expr::IsNotDistinctFrom(Box::new(new_left), rhs2)
+            };
+        }
+        (Expr::IsDistinctFrom(lhs, rhs), Action::LiftPostfixIs(tag)) => {
+            let inner = unwrap_postfix_is(*rhs);
+            let mut new_left = Expr::IsDistinctFrom(lhs, inner);
+            fix_distinct_from_expr(&mut new_left);
+            *e = wrap_postfix_is(tag, Box::new(new_left));
+        }
+        (Expr::IsNotDistinctFrom(lhs, rhs), Action::LiftPostfixIs(tag)) => {
+            let inner = unwrap_postfix_is(*rhs);
+            let mut new_left = Expr::IsNotDistinctFrom(lhs, inner);
+            fix_distinct_from_expr(&mut new_left);
+            *e = wrap_postfix_is(tag, Box::new(new_left));
+        }
+        (
+            Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            },
+            Action::LiftBinOp,
+        ) => {
+            let Expr::BinaryOp { left, op, right } = *expr else {
+                unreachable!();
+            };
+            let mut new_not = Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr: left,
+            };
+            fix_distinct_from_expr(&mut new_not);
+            *e = Expr::BinaryOp {
+                left: Box::new(new_not),
+                op,
+                right,
+            };
+        }
+        (Expr::BinaryOp { left, op, right }, Action::LiftBinOp) => {
+            let Expr::BinaryOp {
+                left: rl,
+                op: rop,
+                right: rr,
+            } = *right
+            else {
+                unreachable!();
+            };
+            let mut new_left = Expr::BinaryOp {
+                left,
+                op,
+                right: rl,
+            };
+            fix_distinct_from_expr(&mut new_left);
+            *e = Expr::BinaryOp {
+                left: Box::new(new_left),
+                op: rop,
+                right: rr,
+            };
+        }
+        _ => unreachable!(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -735,8 +982,15 @@ fn normalize_setexpr_clauses(body: &mut SetExpr) {
     match body {
         SetExpr::Select(s) => {
             if let Some(pre) = s.prewhere.take() {
+                let wrap_or = |e: Expr| match &e {
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Or | BinaryOperator::Xor,
+                        ..
+                    } => Expr::Nested(Box::new(e)),
+                    _ => e,
+                };
                 s.selection = Some(match s.selection.take() {
-                    Some(w) => bin(pre, BinaryOperator::And, w),
+                    Some(w) => bin(wrap_or(pre), BinaryOperator::And, wrap_or(w)),
                     None => pre,
                 });
             }
@@ -1058,5 +1312,235 @@ mod tests {
                 "expected Postgres parse ok: {good_pg}"
             );
         }
+    }
+
+    #[test]
+    fn is_distinct_from_precedence_repaired_both_dialects() {
+        let get_where = |sql: &str, d: SqlDialect| -> Expr {
+            let q = parse_query(sql, d).unwrap_or_else(|e| panic!("parse failed `{sql}`: {e}"));
+            let SetExpr::Select(sel) = q.body.as_ref() else {
+                panic!("expected SELECT");
+            };
+            sel.selection.clone().expect("expected WHERE expr")
+        };
+
+        for d in [SqlDialect::Postgres, SqlDialect::ClickHouse] {
+            // 1. a IS NOT DISTINCT FROM 1 AND b = 2 -> (a IS NOT DISTINCT FROM 1) AND (b = 2)
+            let w1 = get_where(
+                "SELECT id FROM t WHERE a IS NOT DISTINCT FROM 1 AND b = 2",
+                d,
+            );
+            assert!(
+                matches!(
+                    w1,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::And,
+                        ref left,
+                        ..
+                    } if matches!(left.as_ref(), Expr::IsNotDistinctFrom(_, _))
+                ),
+                "unexpected AST for `{w1}` ({d:?}): {w1:?}"
+            );
+
+            // 2. svc IS NOT DISTINCT FROM NULL OR svc = 'beta_1' -> (svc IS NOT DISTINCT FROM NULL) OR (svc = 'beta_1')
+            let w2 = get_where(
+                "SELECT svc FROM t WHERE svc IS NOT DISTINCT FROM NULL OR svc = 'beta_1'",
+                d,
+            );
+            assert!(
+                matches!(
+                    w2,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Or,
+                        ref left,
+                        ..
+                    } if matches!(left.as_ref(), Expr::IsNotDistinctFrom(_, _))
+                ),
+                "unexpected AST for `{w2}` ({d:?}): {w2:?}"
+            );
+
+            // 3. svc IS DISTINCT FROM 'alpha_1' OR svc IN ('beta_1', 'gamma_1')
+            let w3 = get_where(
+                "SELECT svc FROM t WHERE svc IS DISTINCT FROM 'alpha_1' OR svc IN ('beta_1', 'gamma_1')",
+                d,
+            );
+            assert!(
+                matches!(
+                    w3,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Or,
+                        ref left,
+                        ref right,
+                    } if matches!(left.as_ref(), Expr::IsDistinctFrom(_, _))
+                        && matches!(right.as_ref(), Expr::InList { .. })
+                ),
+                "unexpected AST for `{w3}` ({d:?}): {w3:?}"
+            );
+
+            // 4. a IS DISTINCT FROM b AND c IS DISTINCT FROM d OR e = 1 -> ((a IS DISTINCT FROM b) AND (c IS DISTINCT FROM d)) OR (e = 1)
+            let w4 = get_where(
+                "SELECT id FROM t WHERE a IS DISTINCT FROM b AND c IS DISTINCT FROM d OR e = 1",
+                d,
+            );
+            match &w4 {
+                Expr::BinaryOp {
+                    op: BinaryOperator::Or,
+                    left,
+                    right,
+                } => {
+                    assert!(
+                        matches!(
+                            left.as_ref(),
+                            Expr::BinaryOp {
+                                op: BinaryOperator::And,
+                                left: l2,
+                                right: r2,
+                            } if matches!(l2.as_ref(), Expr::IsDistinctFrom(_, _))
+                                && matches!(r2.as_ref(), Expr::IsDistinctFrom(_, _))
+                        ),
+                        "AND must bind tighter than OR: {w4:?}"
+                    );
+                    assert!(matches!(
+                        right.as_ref(),
+                        Expr::BinaryOp {
+                            op: BinaryOperator::Eq,
+                            ..
+                        }
+                    ));
+                }
+                other => panic!("expected top-level OR, got {other:?}"),
+            }
+
+            // 5. NOT a IS DISTINCT FROM b AND c -> (NOT (a IS DISTINCT FROM b)) AND c
+            let w5 = get_where("SELECT id FROM t WHERE NOT a IS DISTINCT FROM b AND c", d);
+            assert!(
+                matches!(
+                    w5,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::And,
+                        ref left,
+                        ..
+                    } if matches!(
+                        left.as_ref(),
+                        Expr::UnaryOp {
+                            op: UnaryOperator::Not,
+                            expr,
+                        } if matches!(expr.as_ref(), Expr::IsDistinctFrom(_, _))
+                    )
+                ),
+                "NOT must bind tighter than AND: {w5:?}"
+            );
+
+            // 6. x = 1 AND a IS DISTINCT FROM b OR z = 2 -> ((x = 1) AND (a IS DISTINCT FROM b)) OR (z = 2)
+            let w6 = get_where(
+                "SELECT id FROM t WHERE x = 1 AND a IS DISTINCT FROM b OR z = 2",
+                d,
+            );
+            assert!(
+                matches!(
+                    w6,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Or,
+                        ref left,
+                        ..
+                    } if matches!(left.as_ref(), Expr::BinaryOp { op: BinaryOperator::And, .. })
+                ),
+                "AND must bind tighter than lifted OR: {w6:?}"
+            );
+
+            // 7. Explicitly parenthesized RHS a IS DISTINCT FROM (b AND c) stays untouched!
+            let w7 = get_where("SELECT id FROM t WHERE a IS DISTINCT FROM (b AND c)", d);
+            assert!(
+                matches!(
+                    w7,
+                    Expr::IsDistinctFrom(_, ref rhs)
+                        if matches!(
+                            rhs.as_ref(),
+                            Expr::Nested(inner) if matches!(inner.as_ref(), Expr::BinaryOp { op: BinaryOperator::And, .. })
+                        )
+                ),
+                "parenthesized RHS must stay untouched: {w7:?}"
+            );
+
+            // 8. Chained IS TRUE / IS NOT DISTINCT FROM is left-associative
+            let w8 = get_where(
+                "SELECT id FROM t WHERE a IS DISTINCT FROM b IS TRUE AND c = 1",
+                d,
+            );
+            assert!(
+                matches!(
+                    w8,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::And,
+                        ref left,
+                        ..
+                    } if matches!(
+                        left.as_ref(),
+                        Expr::IsTrue(inner) if matches!(inner.as_ref(), Expr::IsDistinctFrom(_, _))
+                    )
+                ),
+                "IS TRUE after IS DISTINCT FROM should wrap IsDistinctFrom: {w8:?}"
+            );
+
+            // 9. HAVING, JOIN ON, and SELECT list expressions are also repaired
+            let q9 = parse_query(
+                "SELECT a IS DISTINCT FROM b AND c AS flag FROM t JOIN u ON t.x IS NOT DISTINCT FROM u.x AND t.y = 1 GROUP BY a, b, c HAVING a IS DISTINCT FROM 1 OR b = 2",
+                d,
+            )
+            .unwrap();
+            let SetExpr::Select(sel9) = q9.body.as_ref() else {
+                panic!("expected SELECT");
+            };
+            let SelectItem::ExprWithAlias { expr: sel_e, .. } = &sel9.projection[0] else {
+                panic!("expected alias");
+            };
+            assert!(matches!(
+                sel_e,
+                Expr::BinaryOp {
+                    op: BinaryOperator::And,
+                    ..
+                }
+            ));
+            let JoinConstraint::On(on_e) = (match &sel9.from[0].joins[0].join_operator {
+                JoinOperator::Join(c) | JoinOperator::Inner(c) => c,
+                other => panic!("unexpected join op: {other:?}"),
+            }) else {
+                panic!("expected ON");
+            };
+            assert!(matches!(
+                on_e,
+                Expr::BinaryOp {
+                    op: BinaryOperator::And,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                sel9.having.as_ref().unwrap(),
+                Expr::BinaryOp {
+                    op: BinaryOperator::Or,
+                    ..
+                }
+            ));
+        }
+
+        // 10. ClickHouse PREWHERE a IS DISTINCT FROM 1 OR b = 2 WHERE c = 3 wraps PREWHERE OR in Nested!
+        let w10 = get_where(
+            "SELECT id FROM t PREWHERE a IS DISTINCT FROM 1 OR b = 2 WHERE c = 3",
+            SqlDialect::ClickHouse,
+        );
+        assert!(
+            matches!(
+                w10,
+                Expr::BinaryOp {
+                    op: BinaryOperator::And,
+                    ref left,
+                    ..
+                } if matches!(
+                    left.as_ref(),
+                    Expr::Nested(inner) if matches!(inner.as_ref(), Expr::BinaryOp { op: BinaryOperator::Or, .. })
+                )
+            ),
+            "PREWHERE OR must be wrapped in Nested before combining with WHERE: {w10:?}"
+        );
     }
 }
