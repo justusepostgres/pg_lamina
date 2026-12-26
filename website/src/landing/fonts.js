@@ -1,0 +1,1 @@
+{const c=document.documentElement.classList,l=["560 9px Ih","420 9px Ih","400 9px Ph","600 9px Ph"].map(f=>document.fonts.load(f));if([...document.fonts].some(f=>f.status!="loaded")){c.add("wait");Promise.race([Promise.all(l),new Promise(r=>setTimeout(r,400))]).catch(()=>{}).then(()=>{c.remove("wait");window.scene?.resize(true)})}}

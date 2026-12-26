@@ -4,12 +4,16 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
+    "dev": "node scripts/build-landing.mjs && astro dev",
+    "build:landing": "node scripts/build-landing.mjs",
+    "build": "node scripts/build-landing.mjs && astro build",
     "preview": "astro preview"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.2",
     "astro": "^7.3.8"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

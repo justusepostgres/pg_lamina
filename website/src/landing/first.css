@@ -1,0 +1,77 @@
+@font-face{font-family:Ih;font-weight:560;src:url(data:font/woff2;base64,{{t560}}) format("woff2")}
+@font-face{font-family:Ih;font-weight:420;src:url(data:font/woff2;base64,{{t420}}) format("woff2")}
+@font-face{font-family:Ph;font-weight:400;src:url(data:font/woff2;base64,{{p400}}) format("woff2")}
+@font-face{font-family:Ph;font-weight:600;src:url(data:font/woff2;base64,{{p600}}) format("woff2")}
+/* Safari decodes even fonts that are already here a moment late: nothing is shown until the letters are. */
+.wait body{opacity:0}
+/* Every colour is one liquid at some depth, over the same light: film(0) is the paper, film(2) scarlet, film(16) the ink. */
+:root{color-scheme:light;--paper:#f7f2ec;--f15:#f5d7cc;--f40:#f2b1a0;--f200:#db2e1d;--f300:#b90a07;--f500:#a80305;--fill:#b20305;--fillhover:#8c0305;--press:#5e0305;--line:#2b030630;--ghost:#f6e3da;--ghostline:#d99583;--t0:#db2e1d;--t1:#b20305;--t2:#500305;--box:#2a0103;--copy:#5e0305;--ink:#2b0306;--soft:#5c2b2a;--deep:#5e0305;--deeper:#430204}
+{{dark}}
+*{box-sizing:border-box;margin:0}
+html{background:var(--paper);color:var(--ink);-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:#0000}
+html.end{background:var(--deeper)}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+body{font:400 18px/1.5 Piazzolla,"P0",Georgia,serif;font-feature-settings:"lnum","kern";overflow-x:clip}
+p{text-wrap:pretty}
+a{color:inherit;text-decoration-color:var(--f200);text-decoration-thickness:1.5px;text-underline-offset:.2em}
+a:hover{color:var(--f500)}a:active{color:var(--f200)}
+:focus-visible{outline:3px solid var(--f200);outline-offset:3px}
+.sr,.skip:not(:focus){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.skip:focus{position:fixed;z-index:9;top:12px;left:12px;background:var(--paper);padding:10px 14px}
+:root{--side:max(20px,env(safe-area-inset-left),env(safe-area-inset-right),calc((100vw - 1320px)/2 + 20px))}
+.wrap{padding-inline:var(--side)}
+.main{display:inline-block;background:var(--fill);color:#fff;text-decoration:none;white-space:nowrap;border:0;border-radius:0;font:600 18px/1 Ph,Piazzolla,serif;padding:16px 22px;cursor:pointer;touch-action:manipulation}
+.main:hover{background:var(--fillhover);color:#fff}.main:active{background:var(--press);color:#fff}
+nav{position:absolute;z-index:3;top:0;right:0;left:0;display:flex;align-items:baseline;justify-content:flex-end;gap:clamp(16px,2.4vw,34px);padding:6px var(--side);font:400 17px/1.4 Ph,Georgia,serif}
+nav a{text-decoration:none;padding:11px 0}nav a:hover,#lamp:hover{text-decoration:underline;color:inherit}nav a:active,#lamp:active{color:var(--f500)}
+#lamp{font:inherit;color:inherit;background:none;border:0;padding:0;min-width:3em;min-height:46px;text-align:right;cursor:pointer;text-underline-offset:.2em}
+
+/* Without WebGL, or with reduced motion: the same four steps, one after the other, with stills. */
+#stage{position:relative}
+#blood,.labels,.hint{display:none}
+h1{font:560 min(28.6vw,66svh)/.98 Ih,Imbue,serif;width:fit-content;margin:40px 0 0 calc(var(--side) - .01em)}
+.beat{padding:0 var(--side) 72px;margin:auto}
+.beat .pic{display:block;width:100%;height:auto;max-width:760px;margin:0 auto 20px}
+.beat .say{max-width:600px}
+.hero .say{font-family:Ph,Georgia,serif;font-size:18px}
+.sub{font:420 clamp(38px,4.6vw,72px)/.95 Ih,Imbue,serif;text-wrap:balance}
+.lede{font-size:20px;line-height:1.4;margin-top:14px}
+.lede b{font-family:Ih,serif;font-weight:560;font-size:1.45em;line-height:.8;color:var(--f500);white-space:nowrap}
+.do{display:flex;align-items:center;gap:24px;margin-top:16px}.do a:not(.main){padding:12px 0}
+.note,.hint{color:var(--soft);font-size:17px;line-height:1.4;margin-top:12px}.hint{margin-top:2px}
+
+/* The stack: pinned for four screens. The title is not pinned; it leaves with the page. */
+.live #stage{height:400svh}
+.live #pin{position:sticky;top:0;height:100svh;overflow:hidden}
+.live h1{position:absolute;top:34px;left:var(--side);margin:0 0 0 -.01em;font-size:min(28.6vw,54svh,412px)}
+.live #blood{display:block;position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y;cursor:grab;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.live #blood:active{cursor:grabbing}
+.live .beat{position:absolute;inset:0;margin:0;padding:0 var(--side);pointer-events:none;display:flex;align-items:center;visibility:hidden}
+.live .beat.on{visibility:visible}
+.live .beat .say{pointer-events:auto;width:min(33vw,450px)}
+.live .beat .pic{display:none!important}
+.live .hero{align-items:flex-end;padding-bottom:26px}
+.live .hero .say{width:min(41vw,540px)}
+.live .hint{display:block}
+@media(max-width:899px){
+ nav{justify-content:space-between;gap:8px;font-size:16px;padding-block:2px}
+ .sub{font-size:min(8.3vw,60px);white-space:nowrap}
+ .live h1{top:42px;font-size:min(28.6vw,34svh)}
+ .live .beat{align-items:flex-end;padding-bottom:20px}.live .hero{padding-bottom:14px}
+ .live .beat .say,.live .hero .say{width:100%;max-width:560px;margin:0 auto}
+ .hero .lede{font-size:18px;line-height:1.36;margin-top:9px}.live .do{margin-top:12px}.note,.hint{font-size:16px;margin-top:9px}.hint{margin-top:0}
+}
+@media(max-width:899px) and (max-height:680px){.live .hint{display:none}.hero .lede{font-size:17px;line-height:1.32}.live .main{padding:14px 20px}}
+@media(min-width:900px) and (max-height:760px){.sub{font-size:44px}.lede{font-size:18px}.live .hero{padding-bottom:14px}}
+/* A phone on its side: text left, stack right. */
+@media(max-height:500px) and (orientation:landscape){
+ nav{justify-content:flex-end;gap:22px;font-size:16px;padding-block:0}
+ .live h1{top:2px;font-size:min(15vw,37svh)}
+ .live .beat,.live .hero{align-items:flex-end;padding-bottom:max(10px,env(safe-area-inset-bottom))}
+ .live .beat .say,.live .hero .say{width:47vw;max-width:460px;margin:0}
+ .sub{font-size:min(4.3vw,36px)}.hero .lede{font-size:16px;line-height:1.3;margin-top:5px}.live .do{margin-top:7px}.live .main{padding:11px 18px}.live .do a:not(.main){padding:8px 0}.note{font-size:15px;margin-top:5px}
+ .live .hint{display:none}
+}
+@media(max-height:500px) and (max-width:760px) and (orientation:landscape){.live h1{font-size:min(12.6vw,37svh)}nav{gap:16px}}
+@media(max-height:309px) and (orientation:landscape){.live h1{font-size:min(12vw,34svh)}.live .hero .sub{font-size:min(4vw,30px)}.live .hero .lede{font-size:15px;line-height:1.26;margin-top:3px}.live .main{padding:9px 16px}.live .do{margin-top:5px}.live .do a:not(.main){padding:5px 0}.note{margin-top:2px}}
+.note span{white-space:nowrap}

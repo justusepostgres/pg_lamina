@@ -1,0 +1,1 @@
+{const r=document.documentElement.dataset.theme;document.currentScript.parentNode.append((r?r=="dark":matchMedia("(prefers-color-scheme: dark)").matches)?"Light":"Dark")}
