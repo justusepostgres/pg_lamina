@@ -1,0 +1,196 @@
+// Making tables: from heaps and from Parquet files, and adding heaps to them.
+namespace lamina.pg
+
+/// A heap that is locked and ready to be read.
+struct Heap { oid: i64, node: i64, name: str, columns: Vec<TableColumn> }
+
+fn plain_name(relation: i64) -> Option<str> needs { Backend } fails { Failed } {
+    let r = sql("SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $$1::oid AND n.nspname NOT IN ('lamina', 'pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'", [number(relation)])?
+    if r.len() == 0 { .None } else { r.at(0, 0) }
+}
+
+/// Lock a relation by name and make sure that the name still means it.
+fn lock_relation(relation: i64, what: str, mode: str) -> str needs { Backend } fails { Failed } {
+    let .Some(name) = plain_name(relation)? else { fail say_no("$what does not exist or is in a reserved schema") }
+    run("LOCK TABLE $name IN $mode MODE")?
+    if !holds("SELECT pg_catalog.to_regclass($$1)::oid = $$2::oid", [text(name), number(relation)])? { fail say_no("${if mode == "ACCESS SHARE" { "schema_table" } else { "source" }} identity changed while acquiring ${if mode == "ACCESS SHARE" { "schema" } else { "conversion" }} lock; retry") }
+    name
+}
+
+fn lock_heap(source: i64) -> Heap needs { Backend } fails { Failed } {
+    let name = lock_relation(source, "source table", "ACCESS EXCLUSIVE")?
+    let r = sql("SELECT c.relkind='r' AND c.relpersistence='p' AND a.amname='heap' AND NOT c.relispartition AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid OR i.inhrelid=c.oid), c.relfilenode::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid=c.relam WHERE c.oid=$$1::oid", [number(source)])?
+    if r.len() == 0 || !r.flag(0, 0) { fail say_no("prototype conversion requires an ordinary logged heap table without inheritance or partitions") }
+    let columns = live_columns(source)?
+    if columns.len() == 0 { fail say_no("zero-column tables are unsupported") }
+    Heap { oid: source, node: r.int(0, 1), name, columns: move columns }
+}
+
+/// The heap may not change under us between statements, which only READ COMMITTED lets us see.
+fn need_read_committed() needs { Backend } fails { Failed } {
+    if ask(.WholeTransactionSnapshot) != 0 { fail say_no("pg_lamina requires READ COMMITTED transaction isolation; REPEATABLE READ and SERIALIZABLE are not supported") }
+}
+
+fn need_table_name(name: str) fails { Failed } {
+    if !lamina.sql.is_simple_name(name) { fail say_no("invalid destination table name '$name'; must match ^[a-z_][a-z0-9_]{0,62}$$") }
+}
+
+fn names_of(cols: [TableColumn], which: [u64]) -> Vec<str> { let out: Vec<str> = Vec.new(); for i in which { out.push(cols[i].name.clone()) }; out }
+
+/// Whether the catalog is still the one of version 0.4.0, which a newer library finds before ALTER EXTENSION UPDATE. It
+/// only has room for new tables.
+fn is_old_catalog() -> bool needs { Backend } fails { Failed } {
+    !holds("SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = 'lamina.parts'::regclass AND attname = 'is_appended' AND NOT attisdropped)", [])?
+}
+
+/// Add a table to the catalog and make room for its files.
+fn new_table(name: str, source: str, rows: i64, cols: [TableColumn], keys: [u64], heap: Option<Heap>) -> i64 needs { Server } fails { Failed } {
+    let oid: Option<str> = .None
+    let node: Option<str> = .None
+    if heap is .Some(h) { oid = number(h.oid); if h.node != 0 { node = number(h.node) } }
+    let sorted: Option<str> = if keys.len() == 0 { .None } else { array(names_of(cols, keys)) }
+    let values: Vec<Option<str>> = [text(name), text(source), number(rows), sorted, text(encode_columns(cols)?), oid]
+    let more: (str, str) = if is_old_catalog()? { ("", "") } else { values.push(node); (", source_relfilenode", ", $$7::oid") }
+    let id = sql("INSERT INTO lamina.tables (name, source_name, row_count, format_version, sort_keys, source_schema, source_relid${more.0}) VALUES ($$1, $$2, $$3::bigint, 2, $$4::text[], $$5::jsonb, $$6::oid${more.1}) RETURNING id", values)?.int(0, 0)
+    prepare_table_dir(id)?
+    id
+}
+
+/// Make a table with the rows of a heap, and follow the heap's changes from now on. Returns the rows.
+pub fn convert(source: i64, name: str, sort_by: [str]) -> i64 needs { Server } fails { Failed } {
+    need_read_committed()?
+    need_table_name(name)?
+    let h = lock_heap(source)?
+    let keys = places_of(h.columns, sort_by)?
+    let id = new_table(name, h.name, 0, h.columns, keys, .Some(h.clone()))?
+    let _ = sql("UPDATE lamina.tables SET delta_table = $$1 WHERE id = $$2::bigint", [text(make_delta(id, h.columns)?), number(id)])?
+    let l = Layout.of(id, h.columns, sort_by, .None)?
+    let pieces = l.load(h.oid, h.name)?
+    let next = l.take_in(pieces, 0, false)?
+    let rows = rows_in(pieces)
+    let _ = sql("UPDATE lamina.tables SET row_count = $$1::bigint WHERE id = $$2::bigint", [number(rows), number(id)])?
+    let _ = sql("INSERT INTO lamina.sync_state (table_id, pending_inserts, needs_rebuild, next_part_id, last_reconciled_at) VALUES ($$1::bigint, 0, false, $$2::bigint, now())", [number(id), number(next)])?
+    follow(h.name, id)?
+    show_in_public(name, h.columns)?
+    rows
+}
+
+/// What the catalog knows about a table.
+struct Known { id: i64, name: str, columns: Vec<TableColumn>, sort_by: Vec<str>, source: str, source_oid: Option<i64>, source_node: Option<i64>, delta: Option<str>, partition_by: Option<str>, rows: i64 }
+
+const KNOWN: str = "SELECT id, name, source_schema::text, to_json(sort_keys)::text, source_name, source_relid::bigint, source_relfilenode::bigint, delta_table, partition_by, row_count, format_version FROM lamina.tables"
+
+/// The table that a condition on `lamina.tables` finds, locked until the transaction ends.
+fn lock_table(condition: str, arg: Option<str>, name: str) -> Known needs { Backend } fails { Failed } {
+    let r = sql("$KNOWN WHERE $condition FOR UPDATE", [arg.clone()])?
+    if r.len() == 0 { fail say_no("lamina v2 table '$name' not found") }
+    if r.int(0, 10) == 1 { fail old_format(r.text(0, 1)) }
+    if r.int(0, 10) != 2 { fail say_no("lamina v2 table '$name' not found") }
+    known_in(r)?
+}
+
+/// The first row of a `KNOWN` query.
+fn known_in(r: Rows) -> Known fails { Failed } {
+    let .Some(schema) = r.at(0, 2) else { fail say_no("missing source_schema on table '${r.text(0, 1)}'") }
+    Known {
+        id: r.int(0, 0), name: r.text(0, 1), columns: decode_columns(schema)?, sort_by: r.list(0, 3), source: r.text(0, 4), source_oid: r.maybe(0, 5), source_node: r.maybe(0, 6),
+        delta: r.at(0, 7), partition_by: r.at(0, 8), rows: r.int(0, 9),
+    }
+}
+
+fn Rows.maybe(r: Rows, row: u64, col: u64) -> Option<i64> { if r.at(row, col) is .None { .None } else { .Some(r.int(row, col)) } }
+
+fn old_format(name: str) -> Failed { say_no("table '$name' uses legacy Format v1 (0.3.x, format_version = 1), which was removed in 0.4.0 and cannot be queried or updated in 0.4.x; delete it from lamina.tables and re-convert from the source heap table (lamina.convert_table) or re-ingest from Parquet (lamina.ingest_parquet) as Format v2") }
+
+/// Lock the table's counters and return the number for its next part.
+fn next_part(table: i64) -> i64 needs { Server } fails { Failed } {
+    let _ = sql("INSERT INTO lamina.sync_state (table_id, next_part_id) VALUES ($$1::bigint, COALESCE((SELECT MAX(part_id) + 1 FROM lamina.parts WHERE table_id = $$1::bigint), 0)) ON CONFLICT (table_id) DO NOTHING", [number(table)])?
+    let r = sql("SELECT next_part_id FROM lamina.sync_state WHERE table_id = $$1::bigint FOR UPDATE", [number(table)])?
+    if r.len() == 0 { fail say_no("missing sync_state row") }
+    let known: Vec<i64> = Vec.new()
+    let p = sql("SELECT part_id FROM lamina.parts WHERE table_id = $$1::bigint", [number(table)])?
+    for i in 0..p.len() { known.push(p.int(i, 0)) }
+    drop_strays(table, r.int(0, 0), known)?
+    r.int(0, 0)
+}
+
+/// Add the rows of a heap to a table as new parts, then `drop`, `truncate` or `keep` the heap. Returns the rows.
+pub fn append(source: i64, name: str, cleanup: str) -> i64 needs { Server } fails { Failed } {
+    need_read_committed()?
+    if cleanup != "drop" && cleanup != "truncate" && cleanup != "keep" { fail say_no("invalid cleanup mode '$cleanup'; expected 'drop', 'truncate', or 'keep'") }
+    // Everybody locks the heap first, then the table, then its counters.
+    let h = lock_heap(source)?
+    let t = lock_table("name = $$1", text(name), name)?
+    if t.source_oid == .Some(h.oid) && t.source != h.name { fail say_no("destination table '$name' has stale source_relid=${h.oid} resolving to '${h.name}' instead of '${t.source}' (common after pg_dump/pg_restore); delete the row from lamina.tables and re-convert") }
+    if t.source_oid == .Some(h.oid) || (t.source_oid is .Some(_) && t.source == h.name) { fail say_no("cannot append linked source heap table '${h.name}' to its own lamina table '$name'") }
+    let first = next_part(t.id)?
+    check_same_columns(t.columns, h.columns)?
+    let l = Layout.of(t.id, h.columns, t.sort_by, t.partition_by)?
+    let pieces = l.load(h.oid, h.name)?
+    base_extended(t.id, pieces)?
+    let next = l.take_in(pieces, first, true)?
+    let rows = rows_in(pieces)
+    let _ = sql("UPDATE lamina.tables SET row_count = row_count + $$1::bigint WHERE id = $$2::bigint", [number(rows), number(t.id)])?
+    let _ = sql("UPDATE lamina.sync_state SET next_part_id = $$1::bigint, last_reconciled_at = now() WHERE table_id = $$2::bigint", [number(next), number(t.id)])?
+    if cleanup == "drop" { run("DROP TABLE ${h.name}")? }
+    if cleanup == "truncate" { as_owner(h.oid, { => run("TRUNCATE TABLE ${h.name}")? })? }
+    rows
+}
+
+/// Make a table from Parquet files. Returns the rows.
+pub fn ingest_parquet(path: str, name: str, sort_by: [str], like: Option<i64>) -> i64 needs { Server } fails { Failed } {
+    need_table_name(name)?
+    let targets: Option<Vec<lamina.ingest.Target>> = .None
+    let cols: Vec<TableColumn> = Vec.new()
+    if like is .Some(relation) {
+        let _ = lock_relation(relation, "schema_table", "ACCESS SHARE")?
+        if !holds("SELECT c.relkind IN ('r','p','v','m','f') FROM pg_catalog.pg_class c WHERE c.oid = $$1::oid", [number(relation)])? { fail say_no("schema_table must be a table, partitioned table, view, or foreign table") }
+        cols = live_columns(relation)?
+        if cols.len() == 0 { fail say_no("zero-column schema_table is unsupported") }
+        let wanted: Vec<lamina.ingest.Target> = Vec.new()
+        for c in cols { wanted.push(lamina.ingest.Target { name: c.name.clone(), col_type: type_of(c.oid)?, pg_oid: c.oid, width: c.width() }) }
+        targets = .Some(move wanted)
+    }
+    try {
+        let files = lamina.ingest.files_at(path)?
+        let s = lamina.ingest.survey(files, targets)?
+        if like is .None { for t in s.targets { cols.push(TableColumn { name: t.name.clone(), oid: t.pg_oid, attnum: .None, typmod: .None }) } }
+        let keys = places_of(cols, sort_by)?
+        let id = new_table(name, "parquet:$path", s.rows.to_i64(), cols, keys, .None)?
+        let options = write_options()
+        let places: Vec<Place> = Vec.new()
+        for p in 0..lamina.ingest.part_ranges(s.rows, options.ram).len() {
+            let at = new_part(id, p.to_i64())?
+            undo_later("${data_directory()?}/${at.name}")?
+            places.push(at)
+        }
+        if s.rows != 0 {
+            let base = data_directory()?
+            let r = lamina.ingest.Request { targets: .Some(s.targets.clone()), sort_by: names_of(cols, keys), options }
+            let made = lamina.ingest.ingest(files, r, { p => (places[p].staged.clone(), "$base/${places[p].name}") }, { _ => () })?
+            let parts: Vec<PartRecord> = Vec.new()
+            for i in 0..made.len() { parts.push(PartRecord { id: i.to_i64(), name: places[i].name.clone(), rows: made[i].rows, bytes: made[i].bytes, granules: granules_in(made[i].rows), key: lamina.partition.Key.of("") }) }
+            add_parts(id, parts, false)?
+        }
+        show_in_public(name, cols)?
+        s.rows.to_i64()
+    } catch {
+        lamina.ingest.IngestError { what } => { fail say_no(what) }
+        lamina.write.WriteError { what } => { fail say_no(what) }
+        std.sys.IoError { path: at, kind } => { fail say_no("$at: $kind") }
+        Failed { what } => { fail Failed { what } }
+    }
+}
+
+/// Column definitions for SQL.
+fn definitions(cols: [TableColumn]) -> str needs { Backend } fails { Failed } {
+    let out: Vec<str> = Vec.new()
+    for c in cols { out.push("${quoted(c.name)} ${sql("SELECT pg_catalog.format_type($$1::oid, $$2::integer)", [number(c.oid.to_i64()), number(c.typmod ?? -1)])?.text(0, 0)}") }
+    std.text.join(out, ", ")
+}
+
+/// Offer the table to ordinary SQL as `public.NAME`, unless that name is taken.
+fn show_in_public(name: str, cols: [TableColumn]) needs { Backend } fails { Failed } {
+    if !holds("SELECT EXISTS (SELECT FROM pg_catalog.pg_foreign_server WHERE srvname = 'lamina_server') AND EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname = 'public') AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = $$1)", [text(name)])? { return }
+    run("CREATE FOREIGN TABLE public.${quoted(name)} (${definitions(cols)?}) SERVER lamina_server OPTIONS (table_name ${literal(name)})")?
+}

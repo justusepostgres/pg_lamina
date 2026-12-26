@@ -1,0 +1,68 @@
+// Run queries against part directories.
+// usage: query NAME=PART_DIR[,PART_DIR...][;NAME=...] FILE [REPEAT] [clickhouse] [explain]
+// LAMINA_MEMORY_MB limits the memory of a query.
+// FILE has one query per line. Every line of output is `number <tab> best ms <tab> rows as JSON`.
+namespace lamina.tools.query
+
+fn rows_json(b: lamina.exec.Batch) -> str {
+    let out: Vec<u8> = Vec.new()
+    out.push('[')
+    for r in 0..b.rows {
+        out.push_str(if r == 0 { "[" } else { ",[" })
+        for i in 0..b.cols.len() {
+            if i != 0 { out.push(',') }
+            lamina.engine.write_json(mut out, b.cols[i], r)
+        }
+        out.push(']')
+    }
+    out.push(']')
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let budget: u64 = 0
+    provide { std.sys.Host } { budget = lamina.engine.cache_budget() }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.Blocks = lamina.cache.MemoryBlocks(budget), lamina.patience.Endless } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: query NAME=PART_DIR[,PART_DIR...][;NAME=...] FILE [REPEAT] [clickhouse] [explain]")
+            return 2
+        }
+        let cat = lamina.plan.Catalog { store: [], tables: [] }
+        for spec in std.text.split(args[0], ";") {
+            let halves = std.text.split(spec, "=")
+            if halves.len() != 2 { std.sys.Stdio.eprintln("expected NAME=PART_DIR, got $spec"); return 2 }
+            let table = lamina.plan.Table { name: halves[0].clone(), parts: [] }
+            for dir in std.text.split(halves[1], ",") {
+                let p = try { lamina.part.open(dir)? } catch {
+                    lamina.format.Corrupt { what } => { std.sys.Stdio.eprintln("corrupt part: $what"); return 1 }
+                    std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 }
+                }
+                table.parts.push(cat.store.len())
+                cat.store.push(move p)
+            }
+            cat.tables.push(move table)
+        }
+        let repeat: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }
+        let words: Vec<str> = args.clone()
+        let options = lamina.engine.Options { clickhouse: words.contains("clickhouse"), now_us: 0, max_memory_mb: std.num.parse_u64(std.sys.Env.var("LAMINA_MEMORY_MB") ?? "0") ?? 0 }
+        let explain = words.contains("explain")
+        let n: u64 = 0
+        let failed: u8 = 0
+        for line in std.text.split(std.sys.Fs.read_text(args[1])?, "\n") {
+            if line.trim().len() == 0 { continue }
+            let best = std.u64.MAX
+            let shown = ""
+            for _ in 0..repeat {
+                let start = std.perf.now_ns()
+                shown = try { if explain { std.text.join(lamina.engine.StatsOut.of(lamina.engine.explain(lamina.engine.read(line, options.clickhouse, [])?, cat, options)?).lines(), "; ") } else { rows_json(lamina.engine.execute(lamina.engine.read(line, options.clickhouse, [])?, cat, options)?.batch) } } catch {
+                    lamina.exec.QueryError { what } => { failed = 1; "error: $what" }
+                }
+                best = std.num.min(best, std.perf.now_ns() - start)
+            }
+            std.sys.Stdio.write_out("$n\t${best / 1000}\t$shown\n")?
+            n = n + 1
+        }
+        failed
+    }
+}

@@ -1,0 +1,162 @@
+// Decompressed blocks kept in memory between queries, within a byte budget.
+namespace lamina.cache
+
+/// A block of an open file. `file` is never reused for other contents while the process runs.
+@derive(Copy, Eq)
+pub struct Key { file: u64, offset: u64 }
+
+/// What a stored block turned into when it was read.
+pub enum Block {
+    Bytes { data: Vec<u8> },
+    /// The values of a dictionary block.
+    Values { column: lamina.exec.Column },
+    /// Rows per dictionary code.
+    Rows { counts: Vec<u32> },
+    /// The first and last granule that hold each dictionary code.
+    Spans { spans: Vec<(u32, u32)> },
+    Tokens { table: lamina.tokens.Table },
+}
+
+/// Where readers look before they decompress a block.
+pub shareable service Blocks default NoBlocks {
+    fn find(k: Key) -> Option<std.sync.Shared<Block>>;
+    /// After a miss: whether the block was wanted before and is worth keeping.
+    fn is_wanted(k: Key) -> bool;
+    fn keep(k: Key, block: std.sync.Shared<Block>);
+}
+
+pub layer NoBlocks: Blocks {
+    fn find(_k: Key) -> Option<std.sync.Shared<Block>> { .None }
+    fn is_wanted(_k: Key) -> bool { false }
+    fn keep(_k: Key, _block: std.sync.Shared<Block>) {}
+}
+
+pub layer MemoryBlocks(budget: u64): Blocks {
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>> = new_shards(budget);
+    defer close_shards(move shards);
+    fn find(k: Key) -> Option<std.sync.Shared<Block>> { find_in(shards, k) }
+    fn is_wanted(k: Key) -> bool { note_miss(shards, k) }
+    fn keep(k: Key, block: std.sync.Shared<Block>) { keep_in(shards, k, block) }
+}
+
+/// What reading a part takes.
+pub bundle Disk = { std.sys.Fs, Blocks }
+
+const SHARDS: u64 = 64
+/// Bookkeeping per block, charged on top of its contents.
+const OVERHEAD: u64 = 128
+
+fn Block.bytes(b: Block) -> u64 {
+    OVERHEAD + match b {
+        .Bytes { data } => data.len(),
+        .Values { column: c } => c.text.data.len() + c.text.offsets.len() * 4 + c.ints.len() * 8,
+        .Rows { counts } => counts.len() * 4,
+        .Spans { spans } => spans.len() * 8,
+        .Tokens { table: t } => t.tokens.data.len() + t.tokens.offsets.len() * 4 + t.postings.len() * 12,
+    }
+}
+
+/// One block. `used` since the hand last passed it.
+linear struct Slot { key: Key, block: std.sync.Shared<Block>, bytes: u64, used: bool }
+
+/// Evicts like a clock: the hand goes round and drops the first block nobody asked for since its last visit.
+/// `seen` remembers keys that were missed once, by hash; a scan that never repeats therefore keeps nothing.
+linear struct Shard { places: std.Map<(u64, u64), u64>, slots: Vec<Slot>, hand: u64, bytes: u64, budget: u64, seen: Vec<u64> }
+
+@overflow(wrap)
+fn Key.hash(k: Key) -> u64 {
+    let h = (k.file * 0x9E37_79B9_7F4A_7C15) ^ (k.offset * 0xC2B2_AE3D_27D4_EB4F)
+    (h ^ (h >> 29)) * 0x1656_67B1_9E37_79F9
+}
+
+/// Independent caches, so that workers rarely wait for each other.
+fn new_shards(budget: u64) -> Vec<std.sync.Shared<std.sync.Mutex<Shard>>> {
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>> = Vec.new_linear()
+    let ghosts = std.num.clamp(budget / (SHARDS * 8192), 256, 4096)
+    for _ in 0..SHARDS {
+        shards.push_linear(std.sync.Shared.new_mutex(Shard { places: std.Map.new(), slots: Vec.new_linear(), hand: 0, bytes: 0, budget: budget / SHARDS, seen: Vec.filled(ghosts, 0) }))
+    }
+    shards
+}
+
+fn Slot.drop(move s: Slot) {
+    let Slot { block, .. } = move s
+    std.sync.Shared.release(move block)
+}
+
+fn Shard.close(move s: Shard) {
+    let Shard { slots, .. } = move s
+    slots.drain_with({ move x => Slot.drop(move x) })
+}
+
+fn close_shards(move shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>>) {
+    shards.drain_with({ move m =>
+        std.sync.Shared.release_mutex_with(move m, { move s => Shard.close(move s) })
+    })
+}
+
+fn find_in(shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>>, k: Key) -> Option<std.sync.Shared<Block>> {
+    shards[k.hash() >> 58].with_mutex({ mut s => s.find(k) })
+}
+
+fn note_miss(shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>>, k: Key) -> bool {
+    let h = k.hash()
+    shards[h >> 58].with_mutex({ mut s => s.is_wanted(h) })
+}
+
+fn keep_in(shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>>, k: Key, block: std.sync.Shared<Block>) {
+    let bytes = block.with({ b => b.bytes() })
+    shards[k.hash() >> 58].with_mutex({ mut s => s.keep(k, block, bytes) })
+}
+
+fn Shard.find(mut s: Shard, k: Key) -> Option<std.sync.Shared<Block>> {
+    if s.places.index_of_opt((k.file, k.offset)) is .Some(at) {
+        let i = s.places.values_view()[at]
+        s.slots[i].used = true
+        return .Some(s.slots[i].block.share())
+    }
+    .None
+}
+
+/// Whether the key with hash `h` was missed before. Either way that is forgotten or remembered now.
+fn Shard.is_wanted(mut s: Shard, h: u64) -> bool {
+    let at = h % s.seen.len()
+    if s.seen[at] == h { s.seen[at] = 0; return true }
+    s.seen[at] = h
+    false
+}
+
+fn Shard.keep(mut s: Shard, k: Key, block: std.sync.Shared<Block>, bytes: u64) {
+    // A block that takes half of the shard would push out everything else.
+    if bytes > s.budget / 2 || s.places.contains((k.file, k.offset)) { return }
+    while s.bytes + bytes > s.budget { s.evict() }
+    let _ = s.places.put((k.file, k.offset), s.slots.len_linear())
+    s.slots.push_linear(Slot { key: k, block: block.share(), bytes, used: false })
+    s.bytes = s.bytes + bytes
+}
+
+fn Shard.evict(mut s: Shard) {
+    while true {
+        if s.hand >= s.slots.len_linear() { s.hand = 0 }
+        if !s.slots[s.hand].used { break }
+        s.slots[s.hand].used = false
+        s.hand = s.hand + 1
+    }
+    // The last slot takes the free place.
+    let last = try { s.slots.pop_linear()? } catch { std.NotFound => { return } }
+    if s.hand < s.slots.len_linear() {
+        let _ = s.places.put((last.key.file, last.key.offset), s.hand)
+        std.mem.swap(mut last, mut s.slots[s.hand])
+    }
+    let _ = s.places.remove((last.key.file, last.key.offset))
+    s.bytes = s.bytes - last.bytes
+    Slot.drop(move last)
+}
+
+/// Bytes to use when nothing is configured: 35% of the machine's memory, less on small ones and none below 3 GiB.
+pub fn automatic_budget(ram: u64) -> u64 {
+    let gib: u64 = 1 << 30
+    if ram < 3 * gib { return 0 }
+    if ram < 6 * gib { return ram / 5 }
+    std.num.clamp(ram / 100 * 35, 256 << 20, 128 * gib)
+}

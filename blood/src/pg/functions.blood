@@ -1,0 +1,115 @@
+// What SQL calls. `ext/pg_lamina.c` has a function for each, with the same numbers.
+namespace lamina.pg
+
+/// Return a value to SQL.
+fn give(value: Option<str>) needs { Backend } fails { Failed } {
+    let c = Cells.new()
+    c.add(value)
+    check(Backend.give(c.bytes).to_i64())?
+}
+
+/// A failure with what was being done in front.
+fn during(what: str, e: Failed) -> Failed { if e.what.len() == 0 { Failed { what: "" } } else { Failed { what: "$what: ${e.what}", is_query: e.is_query } } }
+
+/// The arguments of the call.
+struct Call { args: Vec<Option<str>> }
+
+fn Call.text(c: Call, i: u64, name: str) -> str fails { Failed } { if c.args[i] is .Some(s) { s.clone() } else { fail say_no("$name cannot be NULL") } }
+
+fn Call.number(c: Call, i: u64) -> Option<i64> { if c.args[i] is .Some(s) { .Some(std.num.parse_i64(s) ?? 0) } else { .None } }
+
+/// A `text[]` of column names.
+fn Call.names(c: Call, i: u64) -> Vec<str> fails { Failed } {
+    let out: Vec<str> = Vec.new()
+    if c.args[i] is .Some(s) { for n in read_cells(std.bytes.of_str(s), 0) { if n is .Some(x) { out.push(x.clone()) } else { fail say_no("sort keys cannot contain NULL") } } }
+    out
+}
+
+fn need_v2() needs { Backend } fails { Failed } {
+    if ask(.StorageFormat) == 1 { fail say_no("lamina.storage_format = 'v1' is unsupported; Format v1 was removed in 0.4.0 (use 'auto' or 'v2')") }
+}
+
+/// Parts hold UTF-8, and text goes in and out as the database has it.
+fn need_utf8() needs { Backend } fails { Failed } {
+    if ask(.Utf8) == 0 { fail say_no("pg_lamina needs a database with the encoding UTF8, not ${sql("SELECT pg_catalog.getdatabaseencoding()", [])?.text(0, 0)}") }
+}
+
+fn dispatch(f: i32, c: Call) needs { Server } fails { Failed } {
+    // The first functions are for users, the others are triggers.
+    if f < 22 { if ask(.Superuser) == 0 { fail say_no("pg_lamina requires superuser") } }
+    if f < 22 || f == 29 || f == 30 { need_utf8()? }
+    if f < 8 { need_v2()? }
+    match f {
+        0 => give(number(try { convert(c.number(0) ?? 0, c.text(1, "destination")?, [])? } catch { e => { fail during("conversion failed", e) } }))?,
+        1 => {
+            let keys = c.names(2)?
+            if keys.len() == 0 { fail say_no("at least one sort key is required") }
+            give(number(try { convert(c.number(0) ?? 0, c.text(1, "destination")?, keys)? } catch { e => { fail during("conversion failed", e) } }))?
+        }
+        2 => give(number(try { append(c.number(0) ?? 0, c.text(1, "destination")?, c.text(2, "cleanup")?)? } catch { e => { fail during("append_table failed", e) } }))?,
+        3 => give(number(try { reconcile_by_name(c.text(0, "destination")?, .Compact)? } catch { e => { fail during("compact_table failed", e) } }))?,
+        4 => give(number(try { reconcile_by_name(c.text(0, "destination")?, .Reconcile)? } catch { e => { fail during("flush_table failed", e) } }))?,
+        5 => give(number(try { reconcile_by_name(c.text(0, "destination")?, .Reconcile)? } catch { e => { fail during("reconcile_table failed", e) } }))?,
+        6 => give(number(try { reconcile_all()? } catch { e => { fail during("reconcile_all failed", e) } }))?,
+        7 => {
+            let path = c.text(0, "path")?
+            let name = c.text(1, "destination")?
+            let keys = c.names(2)?
+            give(number(try { ingest_parquet(path, name, keys, c.number(3))? } catch { e => { fail during("direct parquet ingest failed", e) } }))?
+        }
+        8 => check(Backend.give(std.bytes.of_str(try { answer(c.text(0, "sql")?)?.rows } catch { e => { fail during("analytical query failed", e) } })).to_i64())?,
+        9 => give(.Some(try { profile(c.text(0, "sql")?)? } catch { e => { fail during("analytical query failed", e) } }))?,
+        10 => { for l in try { explain(c.text(0, "sql")?)? } catch { e => { fail during("analytical explain failed", e) } } { give(text(l))? } }
+        11 => {
+            let table = c.text(0, "lamina_table")?
+            give(text(try { create_foreign_table(table, c.args[1] ?? table, c.args[2] ?? "public")? } catch { e => { fail during("create_foreign_table failed", e) } }))?
+        }
+        12 => give(number(try { set_partition_by(c.text(0, "table_name")?, c.text(1, "partition_expr")?)? } catch { e => { fail during("set_partition_by failed", e) } }))?,
+        13 => { for v in try { list_partitions(c.text(0, "table_name")?)? } catch { e => { fail during("list_partitions failed", e) } } { give(v)? } }
+        14 => give(number(try { remove_partition(c.text(0, "table_name")?, c.args[1], false)? } catch { e => { fail during("drop_partition failed", e) } }))?,
+        15 => give(number(try { remove_partition(c.text(0, "table_name")?, c.args[1], true)? } catch { e => { fail during("detach_partition failed", e) } }))?,
+        16 => give(number(try { remove_partition(c.text(0, "table_name")?, c.args[1], false)? } catch { e => { fail during("truncate_partition failed", e) } }))?,
+        17 => give(number(try { compact_partition(c.text(0, "table_name")?, c.args[1])? } catch { e => { fail during("compact_partition failed", e) } }))?,
+        18 => give(number(try { create_projection(c.text(0, "table_name")?, c.text(1, "projection_name")?, c.text(2, "query_sql")?, c.names(3)?)? } catch { e => { fail during("create_projection failed", e) } }))?,
+        19 => give(number(try { drop_projection(c.text(0, "table_name")?, c.text(1, "projection_name")?)? } catch { e => { fail during("drop_projection failed", e) } }))?,
+        20 => { for v in try { list_projections(c.text(0, "table_name")?)? } catch { e => { fail during("list_projections failed", e) } } { give(v)? } }
+        21 => give(number(try { refresh_projection(c.text(0, "table_name")?, c.text(1, "projection_name")?)? } catch { e => { fail during("refresh_projection failed", e) } }))?,
+        22 => heap_changed(c.number(0) ?? 0, c.text(1, "event")? == "insert", c.number(2) ?? 0, c.number(3) ?? 0, c.args[4] ?? "_lamina_new")?,
+        23 => after_table_deleted(c.number(0) ?? 0, c.number(1), c.args[2] ?? "", c.args[3])?,
+        24 => before_tables_truncated()?,
+        25 => heap_rewritten()?,
+        26 => ddl_ended()?,
+        27 => heap_dropped(c.number(0) ?? 0)?,
+        28 => catalog_dropped()?,
+        29 => give(number(check_foreign(c.text(0, "table_name")?, c.number(1) ?? 0, c.args[2] == .Some("t"), c.args[3])?))?,
+        30 => {
+            let s = begin_scan(c.text(0, "table_name")?, c.number(1) ?? 0, c.args[2] == .Some("t"), c.args[3] ?? "", c.args[4] ?? "")?
+            give(number(s.table))?
+            give(s.projection)?
+            give(text(s.job))?
+        }
+        31 => end_scan(c.number(0) ?? 0)?,
+        _ => { fail say_no("unknown function $f") }
+    }
+}
+
+/// Hand the message of a failure to the C side.
+fn report(r: Result<(), Failed>) needs { Backend } { if r is .Err(e) { if e.what.len() != 0 { Backend.fail_with(std.bytes.of_str(e.what)) } } }
+
+@export("lamina_call")
+pub fn lamina_call(function: i32, args: [u8]) {
+    provide { Backend, Signals, std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.NoBlocks, lamina.patience.Patience = UntilCancelled } {
+        let c = Call { args: read_cells(args, 0) }
+        let r = try dispatch(function, c)
+        // Work that was cancelled says so itself, but PostgreSQL knows why.
+        if r is .Err(e) { if e.what.len() != 0 && Backend.check_interrupts() < 0 { return } }
+        report(r)
+    }
+}
+
+@export("lamina_transaction_event")
+pub fn lamina_transaction_event(event: i32, sub: u32, parent: u32) {
+    provide { Backend, Signals, std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.NoBlocks, lamina.patience.Patience = UntilCancelled } {
+        report(try at_transaction_event(event, sub.to_i64(), parent.to_i64()))
+    }
+}

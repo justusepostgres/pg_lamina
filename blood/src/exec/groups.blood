@@ -1,0 +1,413 @@
+// The aggregation hash table: rows of 64-bit words, keys first, then aggregate states.
+namespace lamina.exec
+
+/// How a state word is compared.
+@derive(Copy, Eq, Show)
+pub enum Rep { Int, Float, Interned }
+
+@derive(Copy, Eq, Show)
+pub enum StateOp {
+    Count,
+    /// One word; the plan has proved it cannot overflow.
+    SumNarrow,
+    /// Low word, high word.
+    SumWide,
+    SumFloat,
+    Min { rep: Rep },
+    Max { rep: Rep },
+    /// Value and seen flag.
+    First,
+    Last,
+    /// Ordering word, value word, seen flag.
+    Arg { max: bool, rep: Rep },
+    /// Count, mean and squared deviations, as floats.
+    Moments,
+    /// How many input rows have a value, whatever their weight.
+    Rows,
+    /// A count that only `merge` changes, fed by a set of distinct values.
+    Fed,
+}
+
+pub fn StateOp.words(o: StateOp) -> u64 {
+    match o { .SumWide | .First | .Last => 2, .Arg { .. } | .Moments => 3, _ => 1 }
+}
+
+/// One state: its first word, and the input columns that feed it.
+@derive(Copy, Eq)
+pub struct State { op: StateOp, at: u64, arg: Option<u64>, by: Option<u64>, cond: Option<u64> }
+
+/// What is known about a key: the range it stays in, and whether it can be NULL.
+@derive(Copy)
+pub struct KeySpec { range: Option<(i64, i64)>, nullable: bool }
+
+/// Where a key is in a row: a whole word, or `mask` bits from `shift` on that hold its distance from `lo`. A packed
+/// key that can be NULL keeps 0 for that. Whole keys that are NULL set bit `k` of the null word instead.
+@derive(Copy)
+pub struct KeyPart { word: u64, shift: u64, mask: u64, lo: i64, nullable: bool }
+
+pub fn KeyPart.is_whole(p: KeyPart) -> bool { p.mask == std.u64.MAX }
+
+/// Rows are key words, the null word if there is one, then states. `used` is how many bits of each key word hold
+/// keys; `weight` is the input column that says how many rows an input row stands for.
+pub struct Layout { parts: Vec<KeyPart>, used: Vec<u64>, null_word: bool, stride: u64, states: Vec<State>, init: Vec<u64>, weight: Option<u64> = .None }
+
+/// Words that identify a group.
+pub fn Layout.key_words(l: Layout) -> u64 { l.used.len() + (if l.null_word { 1 } else { 0 }) }
+
+/// Give a key its place: beside others if its range is known to be small enough.
+@overflow(wrap)
+fn Layout.place(mut l: Layout, k: KeySpec) {
+    if k.range is .Some(r) {
+        let most = r.1.to_u64() - r.0.to_u64()
+        if r.0 <= r.1 && most < 1u64 << 56 {
+            if k.nullable { most = most + 1 }
+            let bits: u64 = 1
+            while most >> bits != 0 { bits = bits + 1 }
+            let word = std.slice.find_index(l.used, { u => u + bits <= 64 }) ?? l.used.len()
+            if word == l.used.len() { l.used.push(0) }
+            l.parts.push(KeyPart { word, shift: l.used[word], mask: (1u64 << bits) - 1, lo: r.0, nullable: k.nullable })
+            l.used[word] = l.used[word] + bits
+            return
+        }
+    }
+    if k.nullable { l.null_word = true }
+    l.parts.push(KeyPart { word: l.used.len(), shift: 0, mask: std.u64.MAX, lo: 0, nullable: k.nullable })
+    l.used.push(64)
+}
+
+fn Layout.close_keys(mut l: Layout) {
+    l.stride = l.key_words()
+    l.init = Vec.filled(l.stride, 0)
+}
+
+pub fn Layout.new(keys: [KeySpec]) -> Layout {
+    let l = Layout { parts: [], used: [], null_word: false, stride: 0, states: [], init: [] }
+    for k in keys { l.place(k) }
+    l.close_keys()
+    l
+}
+
+/// Rows that start with the key words of `l` and go on with more keys, which are never NULL.
+fn Layout.and_keys(l: Layout, more: [KeySpec]) -> Layout {
+    let out = Layout { parts: l.parts.clone(), used: l.used.clone(), null_word: false, stride: 0, states: [], init: [] }
+    if l.null_word { out.used.push(64) }
+    for k in more { out.place(KeySpec { range: k.range, nullable: false }) }
+    out.close_keys()
+    out
+}
+
+/// Append this table's key words from a row that starts with them but may hold other keys in the spare bits.
+fn Layout.own_key(l: Layout, row: [u64], at: u64, mut out: Vec<u64>) {
+    for i in 0..l.used.len() { out.push(if l.used[i] == 64 { row[at + i] } else { row[at + i] & ((1u64 << l.used[i]) - 1) }) }
+    if l.null_word { out.push(row[at + l.used.len()]) }
+}
+
+/// Put `v` into the key words that start at `at`.
+@inline
+@overflow(wrap)
+fn KeyPart.put(p: KeyPart, mut out: Vec<u64>, at: u64, v: i64) {
+    let w = at + p.word
+    out[w] = out[w] | ((v.to_u64() - p.lo.to_u64() + (if p.nullable { 1 } else { 0 })) & p.mask) << p.shift
+}
+
+/// The key in the row that starts at `at`, `.None` if it is NULL. For whole keys NULL is up to the caller.
+@inline
+@overflow(wrap)
+fn KeyPart.read(p: KeyPart, words: [u64], at: u64) -> Option<u64> {
+    if p.is_whole() { return .Some(words[at + p.word]) }
+    let v = words[at + p.word] >> p.shift & p.mask
+    if p.nullable { if v == 0 { return .None }; v = v - 1 }
+    .Some(v + p.lo.to_u64())
+}
+
+/// The first word of a state with these inputs, adding it if there is none yet.
+pub fn Layout.state(mut l: Layout, op: StateOp, arg: Option<u64>, by: Option<u64>, cond: Option<u64>) -> u64 {
+    for s in l.states { if s.op == op && s.arg == arg && s.by == by && s.cond == cond { return s.at } }
+    let at = l.stride
+    l.states.push(State { op, at, arg, by, cond })
+    let first: u64 = match op {
+        .Min { rep } => if rep == .Interned { 0 } else if rep == .Float { std.f64.to_bits(std.f64.NAN) } else { std.i64.MAX.to_u64() },
+        .Max { rep } => if rep == .Interned { 0 } else if rep == .Float { std.f64.to_bits(std.f64.NEG_INFINITY) } else { std.i64.MIN.to_u64() },
+        _ => 0,
+    }
+    l.init.push(first)
+    for _ in 1..op.words() { l.init.push(0) }
+    l.stride = l.stride + op.words()
+    at
+}
+
+pub struct Groups { count: u64, words: Vec<u64>, priv slots: Vec<u32>, priv shift: u64 }
+
+pub fn Groups.new(l: Layout, capacity: u64) -> Groups {
+    let bits: u64 = 4
+    while (1u64 << bits) * 3 < capacity * 4 { bits = bits + 1 }
+    Groups { count: 0, words: Vec.with_capacity(capacity * l.stride), slots: Vec.filled(1u64 << bits, 0), shift: 64 - bits }
+}
+
+/// Forget every group but keep the memory.
+pub fn Groups.clear(mut g: Groups) {
+    g.count = 0
+    g.words.clear()
+    std.slice.fill(mut g.slots.view_of_mut(), 0)
+}
+
+@inline
+@overflow(wrap)
+pub fn hash_words(w: [u64], at: u64, n: u64) -> u64 {
+    let h: u64 = 0x9E37_79B9_7F4A_7C15
+    for i in 0..n {
+        h = (h ^ w[at + i]) * 0xFF51_AFD7_ED55_8CCD
+        h = h ^ (h >> 32)
+    }
+    h * 0xC4CE_B9FE_1A85_EC53
+}
+
+fn Groups.grow(mut g: Groups, l: Layout) {
+    let bits = 64 - g.shift + 1
+    if g.slots.len() < 1 << 20 { bits = bits + 1 }
+    g.shift = 64 - bits
+    let mask = (1u64 << bits) - 1
+    g.slots = Vec.filled(1u64 << bits, 0)
+    let k = l.key_words()
+    for i in 0..g.count {
+        let at = hash_words(g.words, i * l.stride, k) >> g.shift
+        while g.slots[at] != 0 { at = (at + 1) & mask }
+        g.slots[at] = (i + 1).to_u32()
+    }
+}
+
+/// The group whose key words are `keys[at..at + k]`, adding it if needed.
+@inline
+pub fn Groups.find(mut g: Groups, l: Layout, keys: [u64], at: u64, k: u64) -> u64 {
+    let mask = g.slots.len() - 1
+    let s = hash_words(keys, at, k) >> g.shift
+    while true {
+        let id = g.slots[s].to_u64()
+        if id == 0 { break }
+        let base = (id - 1) * l.stride
+        let i: u64 = 0
+        while i < k && g.words[base + i] == keys[at + i] { i = i + 1 }
+        if i == k { return id - 1 }
+        s = (s + 1) & mask
+    }
+    g.count = g.count + 1
+    g.slots[s] = g.count.to_u32()
+    for i in 0..k { g.words.push(keys[at + i]) }
+    for i in k..l.stride { g.words.push(l.init[i]) }
+    let id = g.count - 1
+    if g.count * 4 > g.slots.len() * 3 { g.grow(l) }
+    id
+}
+
+/// The groups of `rows` rows of key words, `k` apart, adding those that are new.
+fn Groups.find_all(mut g: Groups, l: Layout, keys: [u64], k: u64, rows: u64, mut ids: Vec<u32>) {
+    if k != 1 {
+        for r in 0..rows { ids.push(g.find(l, keys, r * k, k).to_u32()) }
+        return
+    }
+    for r in 0..rows {
+        let key = keys[r]
+        let mask = g.slots.len() - 1
+        let s = hash_words(keys, r, 1) >> g.shift
+        let id: u64 = 0
+        while true {
+            id = g.slots[s].to_u64()
+            if id == 0 || g.words[(id - 1) * l.stride] == key { break }
+            s = (s + 1) & mask
+        }
+        ids.push(if id != 0 { (id - 1).to_u32() } else { g.find(l, keys, r, 1).to_u32() })
+    }
+}
+
+/// Add a group without checking whether it exists.
+@inline
+fn Groups.append(mut g: Groups, l: Layout, keys: [u64], at: u64, k: u64) -> u64 {
+    g.count = g.count + 1
+    for i in 0..k { g.words.push(keys[at + i]) }
+    for i in k..l.stride { g.words.push(l.init[i]) }
+    g.count - 1
+}
+
+/// Keep the groups at `pick`, in that order. The table cannot be searched afterwards.
+fn Groups.keep_only(mut g: Groups, l: Layout, pick: [u32]) {
+    let out: Vec<u64> = Vec.with_capacity(pick.len() * l.stride)
+    for r in pick { for i in 0..l.stride { out.push(g.words[r.to_u64() * l.stride + i]) } }
+    g.words = move out
+    g.count = pick.len()
+}
+
+fn better(max: bool, rep: Rep, a: u64, b: u64, text: Names) -> bool {
+    match rep {
+        .Int => if max { a.to_i64() > b.to_i64() } else { a.to_i64() < b.to_i64() },
+        .Float => {
+            let o = float_cmp(std.f64.from_bits(a), std.f64.from_bits(b))
+            if max { o == .Greater } else { o == .Less }
+        }
+        .Interned => {
+            if b == 0 || a == 0 { return a != 0 }
+            let o = std.bytes.cmp(text.get(a), text.get(b))
+            if max { o == .Greater } else { o == .Less }
+        }
+    }
+}
+
+/// Column `c` as one word per row.
+pub fn words_of(c: Column, r: u64) -> u64 {
+    if c.ty == .Float { canonical(c.float_at(r)) } else { c.int_at(r).to_u64() }
+}
+
+/// Bits that are equal exactly when the floats are equal in SQL.
+pub fn canonical(x: f64) -> u64 {
+    if std.f64.is_nan(x) { return std.f64.to_bits(std.f64.NAN) }
+    std.f64.to_bits(if x == 0.0 { 0.0 } else { x })
+}
+
+@overflow(wrap)
+fn add_wide(mut w: Vec<u64>, at: u64, lo: u64, hi: u64) {
+    let sum = w[at] + lo
+    w[at + 1] = w[at + 1] + hi + (if sum < lo { 1 } else { 0 })
+    w[at] = sum
+}
+
+/// The sum of two floats. Only a sum of finite values can overflow.
+pub fn add_floats(a: f64, b: f64) -> f64 fails { QueryError } {
+    let sum = a + b
+    if !std.f64.is_finite(sum) && std.f64.is_finite(a) && std.f64.is_finite(b) { fail err("value out of range: overflow") }
+    sum
+}
+
+fn add_moment(mut w: Vec<u64>, at: u64, n2: f64, mean2: f64, dev2: f64) {
+    let n1 = std.f64.from_bits(w[at])
+    let mean1 = std.f64.from_bits(w[at + 1])
+    let n = n1 + n2
+    if n2 == 0.0 { return }
+    // The formulas below could overflow without need.
+    if n1 == 0.0 { w[at] = std.f64.to_bits(n2); w[at + 1] = std.f64.to_bits(mean2); w[at + 2] = std.f64.to_bits(dev2); return }
+    let d = mean2 - mean1
+    w[at] = std.f64.to_bits(n)
+    w[at + 1] = std.f64.to_bits(mean1 + d * n2 / n)
+    w[at + 2] = std.f64.to_bits(std.f64.from_bits(w[at + 2]) + dev2 + d * d * n1 * n2 / n)
+}
+
+/// Add `v` times `n`, where `n` is below 2^32.
+@overflow(wrap)
+fn add_times(mut w: Vec<u64>, at: u64, v: i64, n: u64) {
+    let high = (v >> 32) * n.to_i64()
+    add_wide(mut w, at, (v.to_u64() & 0xFFFF_FFFF) * n, 0)
+    add_wide(mut w, at, high.to_u64() << 32, (high >> 32).to_u64())
+}
+
+/// Feed rows that stand for several rows each to a state that adds up. Other states do not care: returns `false`.
+@overflow(wrap)
+fn Groups.weigh(mut g: Groups, stride: u64, s: State, ids: [u32], inputs: [Column], guard: [bool], weights: [i64]) -> bool fails { QueryError } {
+    let n = ids.len()
+    let free = guard.len() == 0
+    let arg = s.arg ?? 0
+    match s.op {
+        .Count => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * stride + s.at; g.words[p] = g.words[p] + weights[r].to_u64() } } }
+        .SumNarrow => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * stride + s.at; g.words[p] = g.words[p] + (inputs[arg].int_at(r) * weights[r]).to_u64() } } }
+        .SumWide => { for r in 0..n { if free || guard[r] { add_times(mut g.words, ids[r].to_u64() * stride + s.at, inputs[arg].int_at(r), weights[r].to_u64()) } } }
+        .SumFloat => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * stride + s.at; g.words[p] = std.f64.to_bits(add_floats(std.f64.from_bits(g.words[p]), inputs[arg].float_at(r) * weights[r].to_f64())?) } } }
+        .Moments => { for r in 0..n { if free || guard[r] { add_moment(mut g.words, ids[r].to_u64() * stride + s.at, weights[r].to_f64(), inputs[arg].float_at(r), 0.0) } } }
+        _ => { return false }
+    }
+    true
+}
+
+/// Feed input rows to every state. `ids[r]` is the group of row `r`.
+@overflow(wrap)
+pub fn Groups.update(mut g: Groups, l: Layout, ids: [u32], inputs: [Column], text: Names) fails { QueryError } {
+    let n = ids.len()
+    for s in l.states {
+        let fed = s.arg is .None
+        let guard: Vec<bool> = Vec.new()
+        // Rows whose input is NULL or whose condition does not hold are skipped.
+        if s.op == .Fed { continue }
+        if s.arg is .Some(a) { if inputs[a].nulls.len() != 0 { for r in 0..n { guard.push(!inputs[a].is_null(r)) } } }
+        for extra in [s.by, s.cond] {
+            let .Some(c) = extra else { continue }
+            if guard.len() == 0 { guard = Vec.filled(n, true) }
+            let is_cond = s.cond == extra
+            for r in 0..n { if inputs[c].is_null(r) || (is_cond && inputs[c].int_at(r) == 0) { guard[r] = false } }
+        }
+        if l.weight is .Some(w) { if g.weigh(l.stride, s, ids, inputs, guard, inputs[w].ints)? { continue } }
+        let free = guard.len() == 0
+        let at = s.at
+        if fed {
+            for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; g.words[p] = g.words[p] + 1 } }
+            continue
+        }
+        let c = inputs[s.arg ?? 0]
+        match s.op {
+            .Count | .Rows => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; g.words[p] = g.words[p] + 1 } } }
+            .SumNarrow => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; g.words[p] = g.words[p] + c.int_at(r).to_u64() } } }
+            .SumWide => { for r in 0..n { if free || guard[r] { let v = c.int_at(r); add_wide(mut g.words, ids[r].to_u64() * l.stride + at, v.to_u64(), (v >> 63).to_u64()) } } }
+            .SumFloat => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; g.words[p] = std.f64.to_bits(add_floats(std.f64.from_bits(g.words[p]), c.float_at(r))?) } } }
+            .Min { rep } => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; let v = words_of(c, r); if better(false, rep, v, g.words[p], text) { g.words[p] = v } } } }
+            .Max { rep } => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; let v = words_of(c, r); if better(true, rep, v, g.words[p], text) { g.words[p] = v } } } }
+            .First => { for r in 0..n { let p = ids[r].to_u64() * l.stride + at; if (free || guard[r]) && g.words[p + 1] == 0 { g.words[p] = words_of(c, r); g.words[p + 1] = 1 } } }
+            .Last => { for r in 0..n { if free || guard[r] { let p = ids[r].to_u64() * l.stride + at; g.words[p] = words_of(c, r); g.words[p + 1] = 1 } } }
+            .Arg { max, rep } => {
+                let by = inputs[s.by ?? 0]
+                for r in 0..n {
+                    if !free && !guard[r] { continue }
+                    let p = ids[r].to_u64() * l.stride + at
+                    let v = words_of(by, r)
+                    if g.words[p + 2] == 0 || better(max, rep, v, g.words[p], text) {
+                        g.words[p] = v
+                        g.words[p + 2] = 1
+                        g.words[p + 1] = words_of(c, r)
+                    }
+                }
+            }
+            .Fed => {}
+            .Moments => { for r in 0..n { if free || guard[r] { add_moment(mut g.words, ids[r].to_u64() * l.stride + at, 1.0, c.float_at(r), 0.0) } } }
+        }
+    }
+}
+
+/// Combine partial rows, `stride` words each, into this table.
+@overflow(wrap)
+pub fn Groups.merge(mut g: Groups, l: Layout, rows: [u64], text: Names) fails { QueryError } {
+    if l.stride == 0 { return }
+    let k = l.key_words()
+    let n = rows.len() / l.stride
+    // Counts and narrow sums only need adding.
+    let plain = std.slice.all(l.states, { s => match s.op { .Count | .SumNarrow | .Fed | .Rows => true, _ => false } })
+    if plain && k == 1 {
+        for r in 0..n {
+            let from = r * l.stride
+            let base = g.find(l, rows, from, 1) * l.stride
+            for i in 1..l.stride { g.words[base + i] = g.words[base + i] + rows[from + i] }
+        }
+        return
+    }
+    for r in 0..n {
+        let from = r * l.stride
+        let before = g.count
+        let base = g.find(l, rows, from, k) * l.stride
+        if g.count != before {
+            for i in k..l.stride { g.words[base + i] = rows[from + i] }
+            continue
+        }
+        for s in l.states {
+            let p = base + s.at
+            let q = from + s.at
+            match s.op {
+                .Count | .SumNarrow | .Fed | .Rows => { g.words[p] = g.words[p] + rows[q] }
+                .SumWide => add_wide(mut g.words, p, rows[q], rows[q + 1]),
+                .SumFloat => { g.words[p] = std.f64.to_bits(add_floats(std.f64.from_bits(g.words[p]), std.f64.from_bits(rows[q]))?) }
+                .Min { rep } => { if better(false, rep, rows[q], g.words[p], text) { g.words[p] = rows[q] } }
+                .Max { rep } => { if better(true, rep, rows[q], g.words[p], text) { g.words[p] = rows[q] } }
+                .First => { if g.words[p + 1] == 0 { g.words[p] = rows[q]; g.words[p + 1] = rows[q + 1] } }
+                .Last => { if rows[q + 1] != 0 { g.words[p] = rows[q]; g.words[p + 1] = 1 } }
+                .Arg { max, rep } => {
+                    if rows[q + 2] != 0 && (g.words[p + 2] == 0 || better(max, rep, rows[q], g.words[p], text)) {
+                        for i in 0..3 { g.words[p + i] = rows[q + i] }
+                    }
+                }
+                .Moments => add_moment(mut g.words, p, std.f64.from_bits(rows[q]), std.f64.from_bits(rows[q + 1]), std.f64.from_bits(rows[q + 2])),
+            }
+        }
+    }
+}

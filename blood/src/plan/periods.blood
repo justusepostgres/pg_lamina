@@ -1,0 +1,115 @@
+// Conditions on the month, year or other period a point in time falls in, as limits for the time itself.
+namespace lamina.plan
+
+/// `[from, to)` in microseconds. `starts` if the period begins at the very value it was asked for.
+@derive(Copy)
+struct Period { from: i64, to: i64, starts: bool }
+
+/// Years for which nothing here can overflow.
+fn is_usual(year: i64) -> bool { year >= 1 && year <= 9999 }
+
+fn months_period(year: i64, month: i64, months: i64) -> Option<Period> {
+    if !is_usual(year) || month < 1 || month > 12 { return .None }
+    let first = lamina.calendar.days_from(year, month, 1)
+    try { .Some(Period { from: lamina.calendar.midnight(first)?, to: lamina.calendar.midnight(lamina.calendar.add_months(first, months)?)?, starts: true }) } catch { std.Overflow => .None }
+}
+
+/// The period of length `unit` that holds `c`.
+fn period_with(unit: lamina.calendar.Unit, c: lamina.exec.Column) -> Option<Period> fails { lamina.exec.QueryError } {
+    if c.ty != .Timestamp && c.ty != .Date && c.ty != .Text { return .None }
+    let at = lamina.exec.cast_to(c, .Timestamp, false)?.int_at(0)
+    if !is_usual(lamina.calendar.civil(lamina.calendar.floor_div(at, lamina.calendar.DAY)).year) { return .None }
+    try {
+        let from = lamina.calendar.truncate(at, unit, 1)?
+        let to = if unit.months() > 0 { lamina.calendar.add_months_us(from, unit.months())? } else { from + unit.fixed_us() }
+        .Some(Period { from, to, starts: from == at })
+    } catch { std.Overflow => .None }
+}
+
+/// The unit that `name` rounds down to.
+fn rounds_to(name: str) -> Option<lamina.calendar.Unit> {
+    match name {
+        "tostartofminute" => .Some(.Minute),
+        "tostartofhour" => .Some(.Hour),
+        "tostartofday" | "todate" | "date" => .Some(.Day),
+        "tomonday" => .Some(.Week),
+        "tostartofmonth" => .Some(.Month),
+        "tostartofquarter" => .Some(.Quarter),
+        "tostartofyear" => .Some(.Year),
+        _ => .None,
+    }
+}
+
+fn text_of(x: lamina.exec.Ex) -> Option<str> {
+    let .Const { c } = x else { return .None }
+    if c.ty != .Text || c.is_null_constant() { return .None }
+    .Some(std.text.ascii_lower_str(std.text.from_utf8_lossy(c.text_at(0))))
+}
+
+/// The column whose period `x` is, and the period that `c` stands for.
+fn period_of(x: lamina.exec.Ex, c: lamina.exec.Column) -> Option<(u64, Period)> fails { lamina.exec.QueryError } {
+    if c.is_null_constant() { return .None }
+    if x is .Cast { x: on, to, .. } {
+        let .Col { i } = on.view() else { return .None }
+        if to.ty != .Date { return .None }
+        let .Some(p) = period_with(.Day, c)? else { return .None }
+        return .Some((i, p))
+    }
+    let .Call { name, args } = x else { return .None }
+    if args.len() == 0 { return .None }
+    let .Col { i } = args[args.len() - 1] else { return .None }
+    let period: Option<Period> = if args.len() == 2 {
+        let .Some(word) = text_of(args[0]) else { return .None }
+        if name == "date_trunc" || name == "datetrunc" {
+            let .Some(unit) = lamina.calendar.Unit.parse(word) else { return .None }
+            period_with(unit, c)?
+        } else if lamina.sql.is_any(name, ["extract_field", "date_part", "datepart"]) && word == "year" && c.ty == .Int {
+            months_period(c.int_at(0), 1, 12)
+        } else { .None }
+    } else if args.len() == 1 {
+        if rounds_to(name) is .Some(unit) { period_with(unit, c)? }
+        else if c.ty != .Int { .None }
+        else if name == "toyear" { months_period(c.int_at(0), 1, 12) }
+        else if name == "toyyyymm" { months_period(lamina.calendar.floor_div(c.int_at(0), 100), lamina.calendar.floor_mod(c.int_at(0), 100), 1) }
+        else { .None }
+    } else { .None }
+    let .Some(p) = period else { return .None }
+    .Some((i, p))
+}
+
+/// A point in time as a value of `ty`; for dates the first day that does not begin before it.
+fn limit(ty: lamina.exec.Ty, us: i64) -> lamina.exec.Column {
+    lamina.exec.Column.int(ty, if ty == .Date { -lamina.calendar.floor_div(-us, lamina.calendar.DAY) } else { us }, 1)
+}
+
+/// The test for `x op c`, if `x` is the period of a stored time.
+fn period_test(x: lamina.exec.Ex, op: lamina.sql.BinOp, c: lamina.exec.Column, cols: [lamina.exec.ScanColumn]) -> Option<Test> fails { lamina.exec.QueryError } {
+    let .Some(found) = period_of(x, c)? else { return .None }
+    let col = found.0
+    let p = found.1
+    let ty = cols[col].ty
+    if cols[col].reads != .Values || (ty != .Date && ty != .Timestamp) { return .None }
+    let from = Test.Compare { col, op: .Ge, v: limit(ty, p.from) }
+    let before = Test.Compare { col, op: .Lt, v: limit(ty, p.from) }
+    let to = Test.Compare { col, op: .Lt, v: limit(ty, p.to) }
+    let after = Test.Compare { col, op: .Ge, v: limit(ty, p.to) }
+    // A constant inside a period may be cut to a date before it is compared, so then the whole period has to stay.
+    match op {
+        .Eq => .Some(.All { of: [move from, move to] }),
+        .Lt => .Some(if p.starts { before } else { to }),
+        .Le => .Some(to),
+        .Gt => .Some(if p.starts { after } else { from }),
+        .Ge => .Some(from),
+        _ => .None,
+    }
+}
+
+/// The test for `l op r`, or for its opposite with `no`, if one side is the period of a stored time.
+fn period_comparison(op: lamina.sql.BinOp, l: lamina.exec.Ex, r: lamina.exec.Ex, no: bool, cols: [lamina.exec.ScanColumn]) -> Option<Test> fails { lamina.exec.QueryError } {
+    let asked = if no { opposite(op) } else { Option.Some(op) }
+    let .Some(o) = asked else { return .None }
+    if r is .Const { c } { return period_test(l, o, c, cols)? }
+    let .Const { c } = l else { return .None }
+    let turned: lamina.sql.BinOp = match o { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => o }
+    period_test(r, turned, c, cols)?
+}

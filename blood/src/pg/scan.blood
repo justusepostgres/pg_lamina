@@ -1,0 +1,87 @@
+// The reading half of a foreign scan. It runs in a thread of its own, which takes turns with PostgreSQL's: it waits for a
+// query, hands over its rows batch by batch, and waits for the next one. `ext/reader.c` is the other side. PostgreSQL is
+// out of reach here, so everything to know about the table comes with the job.
+namespace lamina.pg
+
+extern service Consumer {
+    /// Wait for a query. Twice its length, and one more if only the plan matters; negative when the scan is over.
+    fn wait(scan: u64) -> i64 = "lamina_reader_wait";
+    fn query(scan: u64, mut out: [u8]) = "lamina_reader_query";
+    fn planned(scan: u64, parts: u64, parts_read: u64, granules: u64, granules_read: u64, dropped: i32) = "lamina_reader_planned";
+    /// Column `i` of the batch that `rows` is about to offer.
+    fn column(scan: u64, i: u64, ints: [i64], floats: [f64], offsets: [u32], text: [u8], nulls: [u8]) = "lamina_reader_column";
+    /// Offer a batch, with `is_last` if nothing follows, and wait until it is used up. 0 if no more rows are wanted.
+    fn rows(scan: u64, n: u64, is_last: i32) -> i32 = "lamina_reader_rows";
+    fn failed(scan: u64, why: [u8]) = "lamina_reader_failed";
+}
+
+shareable extern service Scans { fn stops(scan: u64) -> i32 = "lamina_reader_stops"; }
+
+/// Lasts until PostgreSQL ends the scan, for whatever reason.
+layer UntilStopped(scan: u64): lamina.patience.Patience needs { Scans } {
+    fn is_over() -> bool { Scans.stops(scan) != 0 }
+}
+
+@derive(std.Json)
+struct ScanColumn { name: str, oid: u32 }
+
+/// What a scan reads: the parts of a table or projection. Conditions on `converted` columns can't be used, because the
+/// foreign table changes their values.
+@derive(std.Json)
+struct ScanJob { table: str, columns: Vec<ScanColumn>, dirs: Vec<str>, converted: Vec<str>, workers: u64 }
+
+/// Blocks of dictionaries are needed again and again during one scan.
+const SCAN_CACHE_BYTES: u64 = 64 << 20
+
+@export("lamina_read_table")
+pub fn lamina_read_table(scan: u64, job: [u8]) {
+    provide { Consumer, Scans, std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.Blocks = lamina.cache.MemoryBlocks(SCAN_CACHE_BYTES), lamina.patience.Patience = UntilStopped(scan) } {
+        if (try serve_scan(scan, std.text.from_utf8_lossy(job))) is .Err(e) { Consumer.failed(scan, std.bytes.of_str(e.what)) }
+    }
+}
+
+bundle Reading = { Consumer, lamina.patience.Patience, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, lamina.cache.Blocks }
+
+/// Stays alive until here.
+fn keep<T>(_v: T) {}
+
+fn serve_scan(scan: u64, text: str) needs { Reading } fails { Failed } {
+    let job = try { std.json.decode<ScanJob>(text)? } catch { std.json.Bad { .. } => { fail say_no("malformed scan") } }
+    let cols: Vec<TableColumn> = Vec.new()
+    for c in job.columns { cols.push(TableColumn { name: c.name.clone(), oid: c.oid, attnum: .None, typmod: .None }) }
+    let cat = lamina.plan.Catalog { store: [], tables: [] }
+    open_table(mut cat, job.table, cols, job.dirs)?
+    while true {
+        let asked = Consumer.wait(scan)
+        if asked < 0 { return }
+        let bytes: Vec<u8> = Vec.filled((asked >> 1).to_u64(), 0)
+        Consumer.query(scan, mut bytes)
+        let explain = asked & 1 != 0
+        provide { lamina.exec.Meter = lamina.exec.Metered(0, explain, job.workers) } {
+            try { read_table(scan, cat, job, std.text.from_utf8_lossy(bytes), explain)? } catch {
+                lamina.exec.QueryError { what } => Consumer.failed(scan, std.bytes.of_str(what))
+                lamina.sql.SyntaxError { at, what } => Consumer.failed(scan, std.bytes.of_str("cannot parse the SQL at $at: $what"))
+            }
+        }
+    }
+}
+
+fn read_table(scan: u64, cat: lamina.plan.Catalog, job: ScanJob, sql: str, explain: bool) needs { Reading, lamina.exec.Meter } fails { lamina.exec.QueryError, lamina.sql.SyntaxError } {
+    let q = lamina.sql.parse_dialect(sql, false)?
+    let .Some(all) = lamina.plan.simple_scan(q) else { return }
+    let .Some(x) = lamina.plan.simple_scan(lamina.plan.without_conditions_on(q, job.converted)) else { return }
+    let dropped: i32 = if x.1.len() != all.1.len() { 1 } else { 0 }
+    if job.dirs.len() == 0 { Consumer.planned(scan, 0, 0, 0, 0, dropped); return }
+    let s = lamina.plan.open_stream(cat, x.0, x.1, lamina.plan.Env { clickhouse: false, now_us: std.sys.Clock.wall().ns / 1000, ctes: [] })?
+    let st = lamina.exec.Meter.stats()
+    Consumer.planned(scan, st.parts, st.parts_read, st.granules, st.granules_read, dropped)
+    if explain { return }
+    while s.next(cat.store)? is .Some(batches) {
+        for k in 0..batches.len() {
+            let b = batches[k]
+            defer keep(b)
+            for i in 0..b.cols.len() { let c = b.cols[i]; Consumer.column(scan, i, c.ints, c.floats, c.text.offsets, c.text.data, c.nulls) }
+            if Consumer.rows(scan, b.rows, if s.is_done() && k + 1 == batches.len() { 1 } else { 0 }) == 0 { return }
+        }
+    }
+}

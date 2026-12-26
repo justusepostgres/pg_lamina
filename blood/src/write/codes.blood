@@ -1,0 +1,259 @@
+// Numbering the distinct values of a column in ascending order.
+namespace lamina.write
+
+/// A column is given up as unique when nine of ten among its first rows are.
+const TRIAL_ROWS: u64 = 256 << 10
+const NO_CODE: u32 = 0xFFFF_FFFF
+
+/// Codes of all rows and, per code, how often and in which granules it occurs.
+struct Coded {
+    /// Codes of `per` rows each; `per` is a whole number of granules. NULL has code 0.
+    priv parts: Vec<Vec<u32>>,
+    priv per: u64,
+    /// A row that holds the code's value.
+    rows: Vec<u64>,
+    counts: Vec<u32>,
+    first: Vec<u32>,
+    last: Vec<u32>,
+}
+
+fn Coded.len(c: Coded) -> u64 { c.rows.len() }
+
+/// The codes of rows `[from, to)` of one granule.
+fn Coded.codes_in(c: Coded, from: u64, to: u64) -> [u32] {
+    let part = from / c.per
+    c.parts[part][from - part * c.per..to - part * c.per]
+}
+
+/// One worker's rows, coded by first appearance.
+struct Local { codes: Vec<u32>, rows: Vec<u64>, counts: Vec<u32>, first: Vec<u32>, last: Vec<u32> }
+
+fn Local.new(rows: u64) -> Local { Local { codes: Vec.with_capacity(rows), rows: [], counts: [], first: [], last: [] } }
+
+fn Local.meet(mut l: Local, row: u64) -> u64 {
+    l.rows.push(row)
+    l.counts.push(0)
+    l.first.push((row / GRANULE).to_u32())
+    l.last.push(0)
+    l.rows.len() - 1
+}
+
+@inline
+fn Local.add(mut l: Local, code: u64, row: u64) {
+    l.counts[code] = l.counts[code] + 1
+    l.last[code] = (row / GRANULE).to_u32()
+    l.codes.push(code.to_u32())
+}
+
+@overflow(wrap)
+@inline
+fn spot(v: i64, shift: u64) -> u64 { (v.to_u64() * 0x9E37_79B9_7F4A_7C15) >> shift }
+
+/// Code rows `[from, to)`, or give up after more than `most` distinct values.
+fn local_ints(v: [i64], nulls: [u8], from: u64, to: u64, most: u64) -> Option<Local> {
+    let l = Local.new(to - from)
+    let bits: u64 = 10
+    let slots: Vec<u32> = Vec.filled(1 << bits, NO_CODE)
+    let known: Vec<i64> = Vec.new()
+    let before: u64 = 0
+    for row in from..to {
+        if nulls.len() != 0 { if nulls[row] != 0 { l.codes.push(NO_CODE); continue } }
+        let x = v[row]
+        // Sorted and repetitive columns mostly repeat the row before.
+        if known.len() != 0 { if known[before] == x { l.add(before, row); continue } }
+        let at = spot(x, 64 - bits)
+        while slots[at] != NO_CODE && known[slots[at].to_u64()] != x { at = (at + 1) & (slots.len() - 1) }
+        if slots[at] == NO_CODE {
+            if known.len() == most { return .None }
+            before = l.meet(row)
+            slots[at] = before.to_u32()
+            known.push(x)
+            if known.len() * 2 > slots.len() {
+                bits = bits + 1
+                slots = Vec.filled(1 << bits, NO_CODE)
+                for i in 0..known.len() {
+                    let s = spot(known[i], 64 - bits)
+                    while slots[s] != NO_CODE { s = (s + 1) & (slots.len() - 1) }
+                    slots[s] = i.to_u32()
+                }
+            }
+        } else { before = slots[at].to_u64() }
+        l.add(before, row)
+    }
+    .Some(move l)
+}
+
+
+fn local_text(t: Texts, nulls: [u8], from: u64, to: u64, most: u64) -> Option<Local> {
+    let l = Local.new(to - from)
+    let slots: Vec<u32> = Vec.filled(1024, NO_CODE)
+    let hashes: Vec<u64> = Vec.new()
+    // Codes of the entries of shared pieces met so far, which spares hashing them again.
+    let met: Vec<Vec<u32>> = Vec.new()
+    if t.shared.len() != 0 { for _ in t.pieces { met.push([]) } }
+    for row in from..to {
+        if nulls.len() != 0 { if nulls[row] != 0 { l.codes.push(NO_CODE); continue } }
+        let place: (u64, u64) = (0, 0)
+        let again = false
+        if met.len() != 0 {
+            place = place_of(t.at[row])
+            if t.shared[place.0] {
+                again = true
+                if met[place.0].len() == 0 { met[place.0] = Vec.filled(t.pieces[place.0].len(), NO_CODE) }
+                let known = met[place.0][place.1]
+                if known != NO_CODE { l.add(known.to_u64(), row); continue }
+            }
+        }
+        let s = text_at(t, row)
+        let h = lamina.names.hash_bytes(s)
+        let at = h & (slots.len() - 1)
+        while slots[at] != NO_CODE {
+            let c = slots[at].to_u64()
+            if hashes[c] == h { if text_at(t, l.rows[c]) == s { break } }
+            at = (at + 1) & (slots.len() - 1)
+        }
+        let code = slots[at].to_u64()
+        if slots[at] == NO_CODE {
+            if hashes.len() == most { return .None }
+            code = l.meet(row)
+            slots[at] = code.to_u32()
+            hashes.push(h)
+            if hashes.len() * 2 > slots.len() {
+                let mask = slots.len() * 2 - 1
+                slots = Vec.filled(mask + 1, NO_CODE)
+                for i in 0..hashes.len() {
+                    let to = hashes[i] & mask
+                    while slots[to] != NO_CODE { to = (to + 1) & mask }
+                    slots[to] = i.to_u32()
+                }
+            }
+        }
+        if again { met[place.0][place.1] = code.to_u32() }
+        l.add(code, row)
+    }
+    .Some(move l)
+}
+
+struct IntKeys { v: [i64], lists: [Local] }
+
+impl KeyLists for IntKeys {
+    fn size(k: IntKeys, list: u64) -> u64 { k.lists[list].rows.len() }
+    fn rank(k: IntKeys, m: Member) -> u64 { k.v[k.lists[m.list.to_u64()].rows[m.at.to_u64()]].to_u64() ^ (1 << 63) }
+    fn compare(k: IntKeys, a: Member, b: Member) -> Ordering { .Equal }
+}
+
+struct TextKeys { pieces: [lamina.dict.StrValues], at: [u64], lists: [Local] }
+
+/// The first eight bytes as a number.
+fn text_rank(s: [u8]) -> u64 {
+    if s.len() >= 8 { return std.bytes.load_u64_be(s, 0) }
+    let r: u64 = 0
+    for i in 0..8 { r = r << 8 | (if i < s.len() { s[i].to_u64() } else { 0 }) }
+    r
+}
+
+fn TextKeys.at(k: TextKeys, m: Member) -> [u8] { entry_at(k.pieces, k.at, k.lists[m.list.to_u64()].rows[m.at.to_u64()]) }
+
+impl KeyLists for TextKeys {
+    fn size(k: TextKeys, list: u64) -> u64 { k.lists[list].rows.len() }
+    fn rank(k: TextKeys, m: Member) -> u64 { text_rank(k.at(m)) }
+    fn compare(k: TextKeys, a: Member, b: Member) -> Ordering { std.bytes.cmp(k.at(a), k.at(b)) }
+}
+
+/// Ranges of rows for the workers: whole granules, nothing small.
+fn shares(rows: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let workers = if rows < 1 << 18 { 1 } else { std.tasks.Tasks.width() }
+    let per = (granules_for(rows) + workers - 1) / workers * GRANULE
+    let out: Vec<(u64, u64)> = Vec.new()
+    let at: u64 = 0
+    while at < rows { out.push((at, std.num.min(at + per, rows))); at = at + per }
+    out
+}
+
+fn looks_unique(trial: Option<Local>) -> bool {
+    match trial { .None => true, .Some(l) => l.rows.len() * 10 > TRIAL_ROWS * 9 }
+}
+
+/// Codes of a column of numbers, or `.None` if it is mostly unique or has more than `most` values.
+fn codes_of_ints(v: [i64], nulls: [u8], most: u64) -> Option<Coded> needs { std.tasks.Tasks, lamina.patience.Patience } fails { WriteError } {
+    if v.len() >= TRIAL_ROWS { if looks_unique(local_ints(v, nulls, 0, TRIAL_ROWS, most)) { return .None } }
+    let ranges = shares(v.len())
+    let .Some(lists) = all_of(std.tasks.par_map_dynamic(ranges, 1, { r => local_ints(v, nulls, r.0, r.1, most) })) else { return .None }
+    go_on()?
+    let s = merge(IntKeys { v, lists }, lists.len())
+    go_on()?
+    settle_codes(move lists, s, ranges, most)?
+}
+
+fn codes_of_text(t: Texts, nulls: [u8], rows: u64, most: u64) -> Option<Coded> needs { std.tasks.Tasks, lamina.patience.Patience } fails { WriteError } {
+    if rows >= TRIAL_ROWS { if looks_unique(local_text(t, nulls, 0, TRIAL_ROWS, most)) { return .None } }
+    let ranges = shares(rows)
+    let .Some(lists) = all_of(std.tasks.par_map_dynamic(ranges, 1, { r => local_text(t, nulls, r.0, r.1, most) })) else { return .None }
+    go_on()?
+    let s = merge(TextKeys { pieces: t.pieces, at: t.at, lists }, lists.len())
+    go_on()?
+    settle_codes(move lists, s, ranges, most)?
+}
+
+fn all_of(move xs: Vec<Option<Local>>) -> Option<Vec<Local>> {
+    let out: Vec<Local> = Vec.new()
+    for x in move xs { match move x { .Some(l) => out.push(move l), .None => { return .None } } }
+    .Some(move out)
+}
+
+/// What a stretch of codes adds up to.
+struct Totals { rows: Vec<u64>, counts: Vec<u32>, first: Vec<u32>, last: Vec<u32> }
+
+fn totals(lists: [Local], s: Stretch) -> Totals {
+    let n = s.len()
+    let out = Totals { rows: Vec.with_capacity(n), counts: Vec.with_capacity(n), first: Vec.with_capacity(n), last: Vec.with_capacity(n) }
+    for i in 0..n {
+        let from = s.starts[i].to_u64()
+        let to = s.starts[i + 1].to_u64()
+        // Workers have ascending rows, so the first has the first granule and the last the last.
+        let a = s.members[from]
+        let z = s.members[to - 1]
+        out.rows.push(lists[a.list.to_u64()].rows[a.at.to_u64()])
+        out.first.push(lists[a.list.to_u64()].first[a.at.to_u64()])
+        out.last.push(lists[z.list.to_u64()].last[z.at.to_u64()])
+        let sum: u32 = 0
+        for m in s.members[from..to] { sum = sum + lists[m.list.to_u64()].counts[m.at.to_u64()] }
+        out.counts.push(sum)
+    }
+    out
+}
+
+/// Replace every worker's codes by places in the merged list.
+fn settle_codes(move lists: Vec<Local>, stretches: [Stretch], ranges: [(u64, u64)], most: u64) -> Option<Coded> needs { std.tasks.Tasks, lamina.patience.Patience } fails { WriteError } {
+    let bases: Vec<u64> = Vec.new()
+    let n: u64 = 0
+    for s in stretches { bases.push(n); n = n + s.len() }
+    if n > most { return .None }
+    let out = Coded { parts: [], per: if ranges.len() == 0 { GRANULE } else { ranges[0].1 - ranges[0].0 }, rows: Vec.with_capacity(n), counts: Vec.with_capacity(n), first: Vec.with_capacity(n), last: Vec.with_capacity(n) }
+    // A lone short range is not a whole number of granules, but then it is the only one.
+    for t in move std.tasks.par_map_dynamic(stretches, 1, { s => totals(lists, s) }) {
+        out.rows.append_copy(t.rows)
+        out.counts.append_copy(t.counts)
+        out.first.append_copy(t.first)
+        out.last.append_copy(t.last)
+    }
+    go_on()?
+    let ids: Vec<u64> = Vec.from_fn(lists.len(), { l: u64 => l })
+    out.parts = std.tasks.par_map_dynamic(ids, 1, { l => translate(lists[l], l, stretches, bases) })
+    .Some(move out)
+}
+
+fn translate(l: Local, list: u64, stretches: [Stretch], bases: [u64]) -> Vec<u32> {
+    let place: Vec<u32> = Vec.filled(l.rows.len(), 0)
+    for b in 0..stretches.len() {
+        let s = stretches[b]
+        let code = bases[b].to_u32()
+        for i in 0..s.len() {
+            for m in s.members[s.starts[i].to_u64()..s.starts[i + 1].to_u64()] { if m.list.to_u64() == list { place[m.at.to_u64()] = code } }
+            code = code + 1
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(l.codes.len())
+    for c in l.codes { out.push(if c == NO_CODE { 0 } else { place[c.to_u64()] }) }
+    out
+}

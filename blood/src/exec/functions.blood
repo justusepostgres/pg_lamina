@@ -1,0 +1,740 @@
+// Scalar functions, by lower-case name.
+namespace lamina.exec
+
+fn arity(name: str, args: [Column], n: u64) fails { QueryError } {
+    if args.len() != n { fail QueryError { what: "$name() expects $n argument(s), got ${args.len()}" } }
+}
+
+fn all_constant(args: [Column]) -> bool {
+    for a in args { if !a.constant { return false } }
+    true
+}
+
+/// NULL wherever any argument is.
+fn any_null(args: [Column], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for a in args {
+        if a.nulls.len() == 0 { continue }
+        if out.len() == 0 { out = Vec.filled(n, 0) }
+        for i in 0..n { if a.is_null(i) { out[i] = 1 } }
+    }
+    out
+}
+
+fn texts(args: [Column]) -> Vec<Column> fails { QueryError } {
+    let out: Vec<Column> = Vec.new()
+    for a in args { out.push(cast_to(a, .Text, false)?) }
+    out
+}
+
+/// `null_wins`: one NULL makes the result NULL; otherwise NULLs are skipped.
+fn concat(args: [Column], rows: u64, null_wins: bool) -> Column fails { QueryError } {
+    let t = texts(args)?
+    let constant = all_constant(args)
+    let n = if constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0..n {
+        buf.clear()
+        for c in t { if !c.is_null(i) { buf.push_bytes(c.text_at(i)) } }
+        out.push(buf)
+    }
+    settle(Column.of_text(move out, if null_wins { any_null(args, n) } else { Vec.new() }), constant, rows)
+}
+
+fn map_text(v: Column, rows: u64, f: |[u8], mut Vec<u8>| -> ()) -> Column fails { QueryError } {
+    let t = cast_to(v, .Text, false)?
+    let n = if t.constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0..n {
+        buf.clear()
+        if !t.is_null(i) { f(t.text_at(i), mut buf) }
+        out.push(buf)
+    }
+    settle(Column.of_text(move out, t.nulls.clone()), t.constant, rows)
+}
+
+fn count_text(v: Column, rows: u64, f: |[u8]| -> i64) -> Column fails { QueryError } {
+    let t = cast_to(v, .Text, false)?
+    let n = if t.constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(if t.is_null(i) { 0 } else { f(t.text_at(i)) }) }
+    settle(Column.of_ints(.Int, move out, t.nulls.clone()), t.constant, rows)
+}
+
+fn map_float(v: Column, rows: u64, f: |f64| -> f64) -> Column fails { QueryError } {
+    let c = cast_to(v, .Float, false)?
+    for x in mut c.floats { x = f(x) }
+    settle(move c, v.constant, rows)
+}
+
+fn float_pair(name: str, a: Column, b: Column, rows: u64) -> Column fails { QueryError } {
+    let x = cast_to(a, .Float, false)?
+    let y = cast_to(b, .Float, false)?
+    let constant = both_constant(x, y)
+    let n = if constant { 1 } else { rows }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = x.float_at(i)
+        let q = y.float_at(i)
+        out.push(if name == "pow" { std.f64.pow(p, q) } else if name == "log" { std.f64.ln(q) / std.f64.ln(p) } else { p / q })
+    }
+    settle(Column.of_floats(move out, merge_nulls(x, y, n)), constant, rows)
+}
+
+fn as_time(v: Column, cx: Context) -> Column fails { QueryError } { cast_to(v, .Timestamp, cx.clickhouse)? }
+
+/// Integer facts about a point in time, in microseconds.
+fn time_part(v: Column, rows: u64, cx: Context, f: |i64| -> i64) -> Column fails { QueryError } {
+    let t = as_time(v, cx)?
+    for x in mut t.ints { x = f(x) }
+    t.ty = .Int
+    settle(move t, v.constant, rows)
+}
+
+fn time_floor(v: Column, unit: lamina.calendar.Unit, step: i64, as_date: bool, rows: u64, cx: Context) -> Column fails { QueryError } {
+    let t = as_time(v, cx)?
+    for i in 0..t.ints.len() {
+        if is_set(t.nulls, i) { continue }
+        let x = moved(.Timestamp, try lamina.calendar.truncate(t.ints[i], unit, step))?
+        t.ints[i] = if as_date { lamina.calendar.floor_div(x, lamina.calendar.DAY) } else { x }
+    }
+    t.ty = if as_date { .Date } else { .Timestamp }
+    settle(move t, v.constant, rows)
+}
+
+fn day_of(us: i64) -> i64 { lamina.calendar.floor_div(us, lamina.calendar.DAY) }
+
+/// EXTRACT and date_part.
+fn extract(field: str, v: Column, rows: u64, cx: Context) -> Column fails { QueryError } {
+    let f = if field.len() > 4 && field.ends_with("s") { field[0..field.len() - 1].clone() } else { field.clone() }
+    if f == "year" { return time_part(v, rows, cx, { u => lamina.calendar.civil(day_of(u)).year })? }
+    if f == "month" { return time_part(v, rows, cx, { u => lamina.calendar.civil(day_of(u)).month })? }
+    if f == "day" { return time_part(v, rows, cx, { u => lamina.calendar.civil(day_of(u)).day })? }
+    if f == "hour" { return time_part(v, rows, cx, { u => lamina.calendar.floor_mod(u, lamina.calendar.DAY) / lamina.calendar.HOUR })? }
+    if f == "minute" { return time_part(v, rows, cx, { u => lamina.calendar.floor_mod(u, lamina.calendar.HOUR) / lamina.calendar.MINUTE })? }
+    if f == "second" { return time_part(v, rows, cx, { u => lamina.calendar.floor_mod(u, lamina.calendar.MINUTE) / lamina.calendar.SECOND })? }
+    if f == "millisecond" { return time_part(v, rows, cx, { u => lamina.calendar.floor_mod(u, lamina.calendar.MINUTE) / 1000 })? }
+    if f == "microsecond" { return time_part(v, rows, cx, { u => lamina.calendar.floor_mod(u, lamina.calendar.MINUTE) })? }
+    if f == "quarter" { return time_part(v, rows, cx, { u => (lamina.calendar.civil(day_of(u)).month - 1) / 3 + 1 })? }
+    if f == "dow" || f == "dayofweek" {
+        let sunday: i64 = if cx.clickhouse { 7 } else { 0 }
+        return time_part(v, rows, cx, { u => { let d = lamina.calendar.iso_weekday(day_of(u)); if d == 7 { sunday } else { d } } })?
+    }
+    if f == "isodow" { return time_part(v, rows, cx, { u => lamina.calendar.iso_weekday(day_of(u)) })? }
+    if f == "doy" || f == "dayofyear" { return time_part(v, rows, cx, { u => lamina.calendar.day_of_year(day_of(u)) })? }
+    if f == "epoch" { return time_part(v, rows, cx, { u => lamina.calendar.floor_div(u, lamina.calendar.SECOND) })? }
+    if f == "week" { return time_part(v, rows, cx, { u => lamina.calendar.iso_week(day_of(u)).1 })? }
+    fail QueryError { what: "unsupported EXTRACT field $field" }
+}
+
+fn unit_of(name: str, c: Column) -> lamina.calendar.Unit fails { QueryError } {
+    if !c.constant || c.ty != .Text { fail QueryError { what: "$name unit must be a constant string" } }
+    let text = std.text.from_utf8_lossy(c.text_at(0))
+    let .Some(u) = lamina.calendar.Unit.parse(text) else { fail QueryError { what: "unsupported $name unit '$text'" } }
+    u
+}
+
+fn add_units(v: Column, k: Column, unit: lamina.calendar.Unit, sign: i64, rows: u64, cx: Context) -> Column fails { QueryError } {
+    let by = cast_to(k, .Int, true)?
+    let date = v.ty == .Date && (unit.months() > 0 || unit.fixed_us() % lamina.calendar.DAY == 0)
+    let t = if date { v.clone() } else { as_time(v, cx)? }
+    let constant = both_constant(t, by)
+    let n = if constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let nulls = merge_nulls(t, by, n)
+    let ty: Ty = if date { .Date } else { .Timestamp }
+    let size = sign * (if unit.months() > 0 { unit.months() } else if date { unit.fixed_us() / lamina.calendar.DAY } else { unit.fixed_us() })
+    for i in 0..n {
+        if is_set(nulls, i) { out.push(0); continue }
+        let x = t.int_at(i)
+        out.push(moved(ty, try {
+            if unit.months() == 0 { lamina.calendar.add_steps(x, by.int_at(i), size)? }
+            else if date { lamina.calendar.add_months(x, std.i64.checked_mul(by.int_at(i), size)?)? } else { lamina.calendar.add_months_us(x, std.i64.checked_mul(by.int_at(i), size)?)? }
+        })?)
+    }
+    settle(Column.of_ints(ty, move out, move nulls), constant, rows)
+}
+
+fn elapsed(unit: lamina.calendar.Unit, s: i64, e: i64) -> i64 fails { std.Overflow } {
+    if unit.fixed_us() > 0 { return std.i64.checked_sub(e, s)? / unit.fixed_us() }
+    let mo = lamina.calendar.ordinal(e, .Month) - lamina.calendar.ordinal(s, .Month)
+    (if lamina.calendar.add_months_us(s, mo)? > e { mo - 1 } else { mo }) / unit.months()
+}
+
+fn date_diff(name: str, args: [Column], rows: u64, cx: Context) -> Column fails { QueryError } {
+    if args.len() < 3 { fail QueryError { what: "$name() expects (unit, start, end)" } }
+    let unit = unit_of(name, args[0])?
+    let s = as_time(args[1], cx)?
+    let e = as_time(args[2], cx)?
+    let constant = both_constant(s, e)
+    let n = if constant { 1 } else { rows }
+    let nulls = merge_nulls(s, e, n)
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if is_set(nulls, i) { out.push(0); continue }
+        let x = s.int_at(i)
+        let y = e.int_at(i)
+        out.push(try { if name == "age" { elapsed(unit, x, y)? } else { std.i64.checked_sub(lamina.calendar.ordinal(y, unit), lamina.calendar.ordinal(x, unit))? } } catch { std.Overflow => { fail err("interval out of range") } })
+    }
+    settle(Column.of_ints(.Int, move out, move nulls), constant, rows)
+}
+
+fn chars(d: [u8]) -> i64 {
+    let n: i64 = 0
+    for b in d { if b & 0xC0 != 0x80 { n = n + 1 } }
+    n
+}
+
+/// The byte offset of character `k`, or the end.
+fn char_at(d: [u8], k: i64) -> u64 {
+    let at: u64 = 0
+    let left = k
+    while left > 0 && at < d.len() { at = std.num.min(at + char_len(d[at]), d.len()); left = left - 1 }
+    at
+}
+
+fn substring(args: [Column], rows: u64) -> Column fails { QueryError } {
+    let s = cast_to(args[0], .Text, false)?
+    let from = cast_to(args[1], .Int, true)?
+    let len = if args.len() > 2 { cast_to(args[2], .Int, true)? } else { Column.int(.Int, std.i64.MAX, rows) }
+    let constant = all_constant(args)
+    let n = if constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    for i in 0..n {
+        let d = s.text_at(i)
+        let total = chars(d)
+        let off = from.int_at(i)
+        let start = if off > 0 { off - 1 } else if off < 0 { std.num.max(total + off, 0) } else { -1 }
+        let end = std.num.min(std.i64.saturating_add(start, len.int_at(i)), total)
+        let a = std.num.max(start, 0)
+        if s.is_null(i) || end <= a { out.push(b"") } else { out.push(d[char_at(d, a)..char_at(d, end)]) }
+    }
+    settle(Column.of_text(move out, any_null(args, n)), constant, rows)
+}
+
+fn in_chars(set: [u8], d: [u8], at: u64, len: u64) -> bool {
+    let i: u64 = 0
+    while i < set.len() {
+        let l = std.num.min(char_len(set[i]), set.len() - i)
+        if l == len && set[i..i + l] == d[at..at + len] { return true }
+        i = i + l
+    }
+    false
+}
+
+/// `side`: 0 both, 1 start, 2 end.
+fn trim(d: [u8], set: [u8], side: u8) -> [u8] from { d } {
+    let a: u64 = 0
+    let b = d.len()
+    if side != 2 {
+        while a < b {
+            let l = std.num.min(char_len(d[a]), b - a)
+            if !in_chars(set, d, a, l) { break }
+            a = a + l
+        }
+    }
+    if side != 1 {
+        while b > a {
+            let p = b - 1
+            while p > a && d[p] & 0xC0 == 0x80 { p = p - 1 }
+            if !in_chars(set, d, p, b - p) { break }
+            b = p
+        }
+    }
+    d[a..b]
+}
+
+/// 1-based position, 0 when absent.
+fn position(args: [Column], insensitive: bool, count_chars: bool, rows: u64) -> Column fails { QueryError } {
+    let t = texts(args)?
+    let constant = all_constant(args)
+    let n = if constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let h: Vec<u8> = if insensitive { fold(t[0].text_at(i)) } else { t[0].text_at(i).to_vec() }
+        let p: Vec<u8> = if insensitive { fold(t[1].text_at(i)) } else { t[1].text_at(i).to_vec() }
+        if p.len() == 0 { out.push(1); continue }
+        let at = if p.len() > h.len() { h.len() } else { std.bytes.find(h, 0, h.len(), p) }
+        out.push(if at >= h.len() { 0 } else if count_chars { chars(h.view_of()[0..at]) + 1 } else { at.to_i64() + 1 })
+    }
+    settle(Column.of_ints(.Int, move out, any_null(args, n)), constant, rows)
+}
+
+fn replace_text(args: [Column], once: bool, rows: u64) -> Column fails { QueryError } {
+    let t = texts(args)?
+    let constant = all_constant(args)
+    let n = if constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0..n {
+        let d = t[0].text_at(i)
+        let from = t[1].text_at(i)
+        buf.clear()
+        let at: u64 = 0
+        while from.len() > 0 && d.len() - at >= from.len() {
+            let hit = std.bytes.find(d, at, d.len(), from)
+            if hit >= d.len() { break }
+            buf.push_bytes(d[at..hit])
+            buf.push_bytes(t[2].text_at(i))
+            at = hit + from.len()
+            if once { break }
+        }
+        buf.push_bytes(d[at..])
+        out.push(buf)
+    }
+    settle(Column.of_text(move out, any_null(args, n)), constant, rows)
+}
+
+fn padded(args: [Column], left: bool, name: str, rows: u64) -> Column fails { QueryError } {
+    if args.len() != 2 && args.len() != 3 { fail QueryError { what: "$name() expects (string, length[, pad])" } }
+    let s = cast_to(args[0], .Text, false)?
+    let k = cast_to(args[1], .Int, true)?
+    let fill: Vec<u8> = if args.len() == 3 { cast_to(args[2], .Text, false)?.text_at(0).to_vec() } else { b" ".to_vec() }
+    let constant = both_constant(s, k)
+    let n = if constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0..n {
+        let d = s.text_at(i)
+        let have = chars(d)
+        let want = std.num.clamp(k.int_at(i), 0, 1 << 28)
+        if have >= want || fill.len() == 0 { out.push(d[0..char_at(d, want)]); continue }
+        buf.clear()
+        if !left { buf.push_bytes(d) }
+        let at: u64 = 0
+        for _ in have..want {
+            let l = std.num.min(char_len(fill[at]), fill.len() - at)
+            buf.push_bytes(fill.view_of()[at..at + l])
+            at = if at + l >= fill.len() { 0 } else { at + l }
+        }
+        if left { buf.push_bytes(d) }
+        out.push(buf)
+    }
+    settle(Column.of_text(move out, merge_nulls(s, k, n)), constant, rows)
+}
+
+fn round_to(name: str, x: f64, digits: i64) -> f64 {
+    let p = std.f64.pow(10.0, digits.to_f64())
+    let y = if digits == 0 { x } else { x * p }
+    let r = if name == "floor" { std.f64.floor(y) } else if name == "ceil" || name == "ceiling" { std.f64.ceil(y) }
+        else if name == "trunc" || name == "truncate" { std.f64.trunc(y) } else { std.f64.round_ties_even(y) }
+    if digits == 0 { r } else { r / p }
+}
+
+fn is_one(name: str, all: [str]) -> bool {
+    for a in all { if a == name { return true } }
+    false
+}
+
+fn math(name: str, x: f64, clickhouse: bool) -> Option<f64> {
+    if name == "sqrt" { return .Some(std.f64.sqrt(x)) }
+    if name == "cbrt" { return .Some(std.f64.cbrt(x)) }
+    if name == "exp" { return .Some(std.f64.exp(x)) }
+    if name == "ln" || (name == "log" && clickhouse) { return .Some(std.f64.ln(x)) }
+    if name == "log10" || name == "log" { return .Some(std.f64.log10(x)) }
+    if name == "log2" { return .Some(std.f64.log2(x)) }
+    if name == "exp2" { return .Some(std.f64.exp2(x)) }
+    if name == "exp10" { return .Some(std.f64.pow(10.0, x)) }
+    if name == "sin" { return .Some(std.f64.sin(x)) }
+    if name == "cos" { return .Some(std.f64.cos(x)) }
+    if name == "tan" { return .Some(std.f64.tan(x)) }
+    if name == "asin" { return .Some(std.f64.asin(x)) }
+    if name == "acos" { return .Some(std.f64.acos(x)) }
+    if name == "atan" { return .Some(std.f64.atan(x)) }
+    if name == "degrees" { return .Some(x * 180.0 / std.f64.PI) }
+    if name == "radians" { return .Some(x * std.f64.PI / 180.0) }
+    .None
+}
+
+fn coalesce(args: [Column], rows: u64) -> Column fails { QueryError } {
+    if args.len() == 0 { return Column.null(rows) }
+    let conds: Vec<Column> = Vec.new()
+    let vals: Vec<Column> = Vec.new()
+    for k in 0..args.len() - 1 {
+        let a = args[k]
+        let n = if a.constant { 1 } else { rows }
+        let c: Vec<i64> = Vec.with_capacity(n)
+        for i in 0..n { c.push(if a.is_null(i) { 0 } else { 1 }) }
+        conds.push(settle(Column.of_ints(.Bool, move c, []), a.constant, rows))
+        vals.push(a.clone())
+    }
+    choose(conds, vals, args[args.len() - 1], rows)?
+}
+
+fn extreme(args: [Column], op: lamina.sql.BinOp, rows: u64, cx: Context) -> Column fails { QueryError } {
+    if args.len() == 0 { fail err("greatest/least need arguments") }
+    let acc = args[0].clone()
+    for k in 1..args.len() {
+        let p = coerce(acc, args[k], cx)?
+        let padded = p.0.sub.with(p.1.sub) == .Padded
+        let better = if padded { compare(op, p.0.without_padding(), p.1.without_padding(), rows, cx)? } else { compare(op, p.0, p.1, rows, cx)? }
+        if !cx.clickhouse {
+            // PostgreSQL ignores NULL arguments.
+            let n = if better.constant { 1 } else { rows }
+            for i in 0..n { if better.is_null(i) { better.ints[i] = if p.0.is_null(i) { 0 } else { 1 } } }
+            better.nulls = Vec.new()
+        }
+        let merged = choose([better.clone()], [p.0.clone()], p.1, rows)?
+        if cx.clickhouse && better.nulls.len() != 0 { merged.nulls = better.expand().nulls.clone() }
+        acc = move merged
+    }
+    acc
+}
+
+/// Whether the function `name` may return argument `i` of `n` as it is.
+pub fn is_value_of(name: str, i: u64, n: u64) -> bool {
+    match name {
+        "coalesce" | "ifnull" | "nvl" | "greatest" | "least" => true,
+        "if" => i > 0,
+        "multiif" => i % 2 == 1 || i + 1 == n,
+        _ => false,
+    }
+}
+
+/// Call the function `name` with decoded arguments.
+pub fn call(name: str, args: [Column], rows: u64, cx: Context) -> Column fails { QueryError } {
+    let ch = cx.clickhouse
+    if name.len() > 6 {
+        let zero = name.ends_with("orzero") || name.ends_with("ordefault")
+        if zero || name.ends_with("ornull") {
+            let base: str = if name.ends_with("ordefault") { name[0..name.len() - 9].clone() } else { name[0..name.len() - 6].clone() }
+            if is_one(base, ["intdiv", "modulo", "mod"]) && args.len() == 2 {
+                let none = Column.int(.Int, 0, rows)
+                let by_zero = compare(.Eq, args[1], none, rows, cx)?
+                let by = choose([by_zero.clone()], [Column.null(rows)], args[1], rows)?
+                let v = call(base, [args[0].clone(), by], rows, cx)?
+                return if zero { choose([by_zero], [none], v, rows)? } else { v }
+            }
+            let lenient = cx_lenient(cx)
+            let v = call(base, args, rows, lenient)?
+            if !zero { return v }
+            let fill = if v.ty == .Text { Column.str(b"", rows) } else if v.ty == .Float { Column.float(0.0, rows) } else { Column.int(v.ty, 0, rows) }
+            return coalesce([move v, move fill], rows)?
+        }
+    }
+    if is_one(name, ["now", "current_timestamp", "localtimestamp", "now64"]) { return Column.int(.Timestamp, cx.now_us, rows) }
+    if name == "today" || name == "current_date" { return Column.int(.Date, day_of(cx.now_us), rows) }
+    if name == "yesterday" { return Column.int(.Date, day_of(cx.now_us) - 1, rows) }
+    if name == "pi" { return Column.float(std.f64.PI, rows) }
+    if name == "e" { return Column.float(std.f64.E, rows) }
+    if name == "coalesce" || name == "ifnull" || name == "nvl" { return coalesce(args, rows)? }
+    if name == "concat" { return concat(args, rows, ch)? }
+    if args.len() == 0 { fail QueryError { what: "unknown function $name()" } }
+    let a = args[0]
+    if name == "if" { arity(name, args, 3)?; return choose(args[0..1], args[1..2], args[2], rows)? }
+    if name == "multiif" {
+        if args.len() < 3 || args.len() % 2 == 0 { fail err("multiIf expects (cond1, then1, ..., else)") }
+        let conds: Vec<Column> = Vec.new()
+        let vals: Vec<Column> = Vec.new()
+        for k in 0..args.len() / 2 { conds.push(args[k * 2].clone()); vals.push(args[k * 2 + 1].clone()) }
+        return choose(conds, vals, args[args.len() - 1], rows)?
+    }
+    if name == "greatest" { return extreme(args, .Gt, rows, cx)? }
+    if name == "least" { return extreme(args, .Lt, rows, cx)? }
+    if name == "nullif" {
+        arity(name, args, 2)?
+        return choose([compare(.Eq, a, args[1], rows, cx)?], [Column.null(rows)], a, rows)?
+    }
+    if name == "isnull" || name == "isnotnull" {
+        let want = name == "isnull"
+        let n = if a.constant { 1 } else { rows }
+        let out: Vec<i64> = Vec.with_capacity(n)
+        for i in 0..n { out.push(if a.is_null(i) == want { 1 } else { 0 }) }
+        return settle(Column.of_ints(.Bool, move out, []), a.constant, rows)
+    }
+    if is_one(name, ["assumenotnull", "tonullable", "identity", "materialize"]) { return a.clone() }
+    if is_one(name, ["concat_ws", "concatwithseparator"]) { return joined(args, rows, cx)? }
+    if a.ty == .Null && args.len() == 1 { return Column.null(rows) }
+    if time_call(name, args, rows, cx)? is .Some(c) { return c }
+    if text_call(name, args, rows, cx)? is .Some(c) { return c }
+    number_call(name, args, rows, cx)?
+}
+
+/// The same settings with conversions that yield NULL instead of failing.
+fn cx_lenient(cx: Context) -> Context { Context.new(true, cx.now_us) }
+
+fn joined(args: [Column], rows: u64, cx: Context) -> Column fails { QueryError } {
+    if !args[0].constant { fail err("concat_ws separator must be a constant") }
+    if args[0].is_null_constant() {
+        if cx.clickhouse { fail err("concat_ws separator must be a constant") }
+        return cast_to(Column.null(rows), .Text, true)?
+    }
+    let t = texts(args)?
+    let constant = all_constant(args)
+    let n = if constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    let buf: Vec<u8> = Vec.new()
+    for i in 0..n {
+        buf.clear()
+        let first = true
+        for k in 1..t.len() {
+            if t[k].is_null(i) { continue }
+            if !first { buf.push_bytes(t[0].text_at(0)) }
+            first = false
+            buf.push_bytes(t[k].text_at(i))
+        }
+        out.push(buf)
+    }
+    settle(Column.of_text(move out, []), constant, rows)
+}
+
+fn time_call(name: str, args: [Column], rows: u64, cx: Context) -> Option<Column> fails { QueryError } {
+    let a = args[0]
+    if is_one(name, ["todate", "todate32", "date"]) { return .Some(cast_to(a, .Date, cx.clickhouse)?) }
+    if is_one(name, ["todatetime", "todatetime64", "to_timestamp", "fromunixtimestamp", "timestamp"]) { return .Some(as_time(a, cx)?) }
+    if name == "tostartofsecond" { return .Some(time_floor(a, .Second, 1, false, rows, cx)?) }
+    if name == "tostartofminute" { return .Some(time_floor(a, .Minute, 1, false, rows, cx)?) }
+    if name == "tostartoffiveminute" || name == "tostartoffiveminutes" { return .Some(time_floor(a, .Minute, 5, false, rows, cx)?) }
+    if name == "tostartoftenminutes" { return .Some(time_floor(a, .Minute, 10, false, rows, cx)?) }
+    if name == "tostartoffifteenminutes" { return .Some(time_floor(a, .Minute, 15, false, rows, cx)?) }
+    if name == "tostartofhour" { return .Some(time_floor(a, .Hour, 1, false, rows, cx)?) }
+    if name == "tostartofday" { return .Some(time_floor(a, .Day, 1, false, rows, cx)?) }
+    if name == "tomonday" { return .Some(time_floor(a, .Week, 1, true, rows, cx)?) }
+    if name == "tostartofweek" {
+        if args.len() > 1 && args[1].constant && args[1].int_at(0) % 2 == 1 { return .Some(time_floor(a, .Week, 1, true, rows, cx)?) }
+        let d = cast_to(a, .Date, cx.clickhouse)?
+        for x in mut d.ints { x = x - lamina.calendar.iso_weekday(x) % 7 }
+        return .Some(d)
+    }
+    if name == "tostartofmonth" { return .Some(time_floor(a, .Month, 1, true, rows, cx)?) }
+    if name == "tostartofquarter" { return .Some(time_floor(a, .Quarter, 1, true, rows, cx)?) }
+    if name == "tostartofyear" { return .Some(time_floor(a, .Year, 1, true, rows, cx)?) }
+    if name == "date_trunc" || name == "datetrunc" {
+        arity(name, args, 2)?
+        let unit = unit_of(name, a)?
+        let whole_days = unit.months() > 0 || unit.fixed_us() >= lamina.calendar.DAY
+        return .Some(time_floor(args[1], unit, 1, cx.clickhouse && args[1].ty == .Date && whole_days, rows, cx)?)
+    }
+    if name == "to_char" { arity(name, args, 2)?; return .Some(to_char(args[0], args[1], rows)?) }
+    if name == "date_part" || name == "datepart" || name == "extract_field" {
+        arity(name, args, 2)?
+        if !a.constant || a.ty != .Text { fail err("date_part field must be a constant string") }
+        return .Some(extract(std.text.ascii_lower_str(std.text.from_utf8_lossy(a.text_at(0))), args[1], rows, cx)?)
+    }
+    for p in [("toyear", "year"), ("toquarter", "quarter"), ("tomonth", "month"), ("todayofmonth", "day"), ("dayofmonth", "day"),
+        ("todayofweek", "isodow"), ("dayofweek", "isodow"), ("todayofyear", "doy"), ("dayofyear", "doy"), ("toisoweek", "week"),
+        ("toweek", "week"), ("week", "week"), ("tohour", "hour"), ("hour", "hour"), ("tominute", "minute"), ("minute", "minute"),
+        ("tosecond", "second"), ("second", "second"), ("tounixtimestamp", "epoch"), ("unix_timestamp", "epoch")] {
+        if name == p.0 { return .Some(extract(p.1, a, rows, cx)?) }
+    }
+    if name == "toyyyymm" { return .Some(time_part(a, rows, cx, { u => { let c = lamina.calendar.civil(day_of(u)); c.year * 100 + c.month } })?) }
+    if name == "toyyyymmdd" { return .Some(time_part(a, rows, cx, { u => yyyymmdd(u) })?) }
+    if name == "toyyyymmddhhmmss" {
+        return .Some(time_part(a, rows, cx, { u => {
+            let s = lamina.calendar.floor_mod(u, lamina.calendar.DAY) / lamina.calendar.SECOND
+            yyyymmdd(u) * 1_000_000 + s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60
+        } })?)
+    }
+    if name == "torelativedaynum" { return .Some(time_part(a, rows, cx, { u => day_of(u) })?) }
+    if name == "torelativehournum" { return .Some(time_part(a, rows, cx, { u => lamina.calendar.floor_div(u, lamina.calendar.HOUR) })?) }
+    if name == "torelativeminutenum" { return .Some(time_part(a, rows, cx, { u => lamina.calendar.floor_div(u, lamina.calendar.MINUTE) })?) }
+    if is_one(name, ["datediff", "date_diff", "timestampdiff", "age"]) { return .Some(date_diff(name, args, rows, cx)?) }
+    if is_one(name, ["date_add", "dateadd", "timestamp_add", "date_sub", "datesub", "timestamp_sub"]) {
+        arity(name, args, 3)?
+        return .Some(add_units(args[2], args[1], unit_of(name, a)?, if name.contains("sub") { -1 } else { 1 }, rows, cx)?)
+    }
+    let sign: i64 = if name.starts_with("add") { 1 } else if name.starts_with("subtract") { -1 } else { 0 }
+    if sign != 0 {
+        let rest = if sign > 0 { name[3..].clone() } else { name[8..].clone() }
+        if lamina.calendar.Unit.parse(rest) is .Some(u) { arity(name, args, 2)?; return .Some(add_units(a, args[1], u, sign, rows, cx)?) }
+    }
+    .None
+}
+
+fn yyyymmdd(u: i64) -> i64 {
+    let c = lamina.calendar.civil(day_of(u))
+    c.year * 10_000 + c.month * 100 + c.day
+}
+
+fn trim_set(args: [Column]) -> Vec<u8> {
+    if args.len() > 1 && args[1].ty == .Text && !args[1].is_null(0) { args[1].text_at(0).to_vec() } else { b" ".to_vec() }
+}
+
+fn text_call(name: str, args: [Column], rows: u64, cx: Context) -> Option<Column> fails { QueryError } {
+    let a = args[0]
+    let ch = cx.clickhouse
+    if is_one(name, ["char_length", "character_length", "lengthutf8"]) || (name == "length" && !ch) { return .Some(count_text(a, rows, { d => chars(d) })?) }
+    if is_one(name, ["length", "octet_length", "lengthbytes"]) { return .Some(count_text(a, rows, { d => d.len().to_i64() })?) }
+    if name == "empty" || name == "notempty" {
+        let want = name == "empty"
+        return .Some(test_text(cast_to(a, .Text, false)?, rows, { d => (d.len() == 0) == want }))
+    }
+    if is_one(name, ["lower", "lcase", "lowerutf8"]) { return .Some(map_text(a, rows, |d: [u8], mut out: Vec<u8>| -> () { out.push_bytes(fold(d)) })?) }
+    if is_one(name, ["upper", "ucase", "upperutf8"]) { return .Some(map_text(a, rows, |d: [u8], mut out: Vec<u8>| -> () { out.push_str(std.text.from_utf8_lossy(d).upper()) })?) }
+    if name == "reverse" || name == "reverseutf8" {
+        return .Some(map_text(a, rows, |d: [u8], mut out: Vec<u8>| -> () {
+            let end = d.len()
+            while end > 0 {
+                let p = end - 1
+                while p > 0 && d[p] & 0xC0 == 0x80 { p = p - 1 }
+                out.push_bytes(d[p..end])
+                end = p
+            }
+        })?)
+    }
+    if is_one(name, ["substring", "substr", "substringutf8", "mid"]) {
+        if args.len() != 2 && args.len() != 3 { fail QueryError { what: "$name() expects 2 or 3 arguments" } }
+        return .Some(substring(args, rows)?)
+    }
+    if name == "left" || name == "leftutf8" { arity(name, args, 2)?; return .Some(substring([a.clone(), Column.int(.Int, 1, rows), args[1].clone()], rows)?) }
+    if name == "right" || name == "rightutf8" {
+        arity(name, args, 2)?
+        let k = cast_to(args[1], .Int, true)?
+        let s = cast_to(a, .Text, false)?
+        let constant = both_constant(s, k)
+        let n = if constant { 1 } else { rows }
+        let out = lamina.dict.StrValues { offsets: [0], data: [] }
+        for i in 0..n { let d = s.text_at(i); out.push(d[char_at(d, chars(d) - std.num.max(k.int_at(i), 0))..]) }
+        return .Some(settle(Column.of_text(move out, merge_nulls(s, k, n)), constant, rows))
+    }
+    if is_one(name, ["position", "locate", "positionutf8", "strpos", "instr"]) {
+        arity(name, args, 2)?
+        return .Some(position(args, false, name == "positionutf8" || name == "strpos" || !ch, rows)?)
+    }
+    if name == "positioncaseinsensitive" || name == "positioncaseinsensitiveutf8" { arity(name, args, 2)?; return .Some(position(args, true, name.ends_with("utf8"), rows)?) }
+    if is_one(name, ["startswith", "starts_with", "endswith", "ends_with"]) {
+        arity(name, args, 2)?
+        let t = texts(args)?
+        let constant = all_constant(args)
+        let n = if constant { 1 } else { rows }
+        let starts = name.starts_with("start")
+        let out: Vec<i64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let d = t[0].text_at(i)
+            let p = t[1].text_at(i)
+            let hit = d.len() >= p.len() && (if starts { d[0..p.len()] == p } else { d[d.len() - p.len()..] == p })
+            out.push(if hit { 1 } else { 0 })
+        }
+        return .Some(settle(Column.of_ints(.Bool, move out, any_null(args, n)), constant, rows))
+    }
+    let side: u8 = if is_one(name, ["trim", "trimboth", "btrim"]) { 0 } else if is_one(name, ["ltrim", "trimleft"]) { 1 } else if is_one(name, ["rtrim", "trimright"]) { 2 } else { 9 }
+    if side != 9 {
+        let set = trim_set(args)
+        return .Some(map_text(a, rows, |d: [u8], mut out: Vec<u8>| -> () { out.push_bytes(trim(d, set, side)) })?)
+    }
+    if is_one(name, ["replace", "replaceall", "replaceone"]) { arity(name, args, 3)?; return .Some(replace_text(args, name == "replaceone", rows)?) }
+    if name == "repeat" {
+        arity(name, args, 2)?
+        let s = cast_to(a, .Text, false)?
+        let k = cast_to(args[1], .Int, true)?
+        let constant = both_constant(s, k)
+        let n = if constant { 1 } else { rows }
+        let out = lamina.dict.StrValues { offsets: [0], data: [] }
+        let buf: Vec<u8> = Vec.new()
+        for i in 0..n {
+            buf.clear()
+            for _ in 0..std.num.clamp(k.int_at(i), 0, 1 << 20) { buf.push_bytes(s.text_at(i)) }
+            out.push(buf)
+        }
+        return .Some(settle(Column.of_text(move out, merge_nulls(s, k, n)), constant, rows))
+    }
+    if is_one(name, ["lpad", "leftpad", "leftpadutf8", "rpad", "rightpad", "rightpadutf8"]) { return .Some(padded(args, name.starts_with("l"), name, rows)?) }
+    if name == "tostring" || name == "string" { return .Some(cast_to(a, .Text, false)?) }
+    if is_one(name, ["domain", "domainwithoutwww", "protocol", "path", "querystring", "topleveldomain", "cutwww", "cutquerystring"]) {
+        return .Some(map_text(a, rows, |d: [u8], mut out: Vec<u8>| -> () { url_part(name, d, mut out) })?)
+    }
+    .None
+}
+
+fn upto(d: [u8], a: u8, b: u8, c: u8) -> [u8] { d[0..std.num.min(std.bytes.find_byte3(d, 0, d.len(), a, b, c), d.len())] }
+
+/// Where the text after `scheme://` or `//` starts, and the length of the scheme if there is one.
+fn url_start(d: [u8]) -> (u64, Option<u64>) {
+    if d.len() >= 3 {
+        let p = std.bytes.find(d, 0, d.len(), b"://")
+        if p < d.len() { return (p + 3, .Some(p)) }
+    }
+    if std.bytes.starts_with(d, b"//") { return (2, .None) }
+    (0, .None)
+}
+
+fn url_host(d: [u8]) -> [u8] {
+    let s = url_start(d)
+    let rest = d[s.0..]
+    if s.0 == 0 && std.bytes.find_byte_opt(rest, ' ') is .Some(_) { return d[0..0] }
+    let host = upto(rest, '/', '?', '#')
+    if std.bytes.rfind_byte(host, '@') is .Some(p) { host = host[p + 1..] }
+    upto(host, ':', ':', ':')
+}
+
+fn url_part(name: str, d: [u8], mut out: Vec<u8>) {
+    if name == "domain" { out.push_bytes(url_host(d)); return }
+    if name == "domainwithoutwww" {
+        let h = url_host(d)
+        out.push_bytes(if std.bytes.starts_with(h, b"www.") { h[4..] } else { h })
+        return
+    }
+    if name == "protocol" { if url_start(d).1 is .Some(p) { out.push_bytes(d[0..p]) }
+        return
+    }
+    if name == "path" {
+        let rest = d[url_start(d).0..]
+        if std.bytes.find_byte_opt(rest, '/') is .Some(p) { out.push_bytes(upto(rest[p..], '?', '#', '#')) }
+        return
+    }
+    if name == "querystring" { if std.bytes.find_byte_opt(d, '?') is .Some(p) { out.push_bytes(upto(d[p + 1..], '#', '#', '#')) }
+        return
+    }
+    if name == "cutquerystring" { out.push_bytes(upto(d, '?', '?', '?')); return }
+    if name == "cutwww" {
+        let p = if d.len() >= 7 { std.bytes.find(d, 0, d.len(), b"://www.") } else { d.len() }
+        if p >= d.len() { out.push_bytes(d) } else { out.push_bytes(d[0..p + 3]); out.push_bytes(d[p + 7..]) }
+        return
+    }
+    let h = url_host(d)
+    if std.bytes.rfind_byte(h, '.') is .Some(p) { out.push_bytes(h[p + 1..]) } else { out.push_bytes(h) }
+}
+
+fn number_call(name: str, args: [Column], rows: u64, cx: Context) -> Column fails { QueryError } {
+    let a = args[0]
+    if name == "abs" {
+        if a.ty == .Float { return map_float(a, rows, { x => std.f64.abs(x) })? }
+        let c = cast_to(a, .Int, false)?
+        for x in mut c.ints { if x == std.i64.MIN { if !cx.clickhouse { fail err("bigint out of range") } } else if x < 0 { x = -x } }
+        return settle(move c, a.constant, rows)
+    }
+    if name == "sign" {
+        let c = cast_to(a, .Float, false)?
+        let out: Vec<i64> = Vec.with_capacity(c.floats.len())
+        for x in c.floats { out.push(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }) }
+        return settle(Column.of_ints(.Int, move out, c.nulls.clone()), a.constant, rows)
+    }
+    if name == "log" && args.len() == 2 { return float_pair("log", a, args[1], rows)? }
+    if math(name, 1.0, cx.clickhouse) is .Some(_) {
+        return map_float(a, rows, { x => math(name, x, cx.clickhouse) ?? std.f64.NAN })?
+    }
+    if name == "pow" || name == "power" { arity(name, args, 2)?; return float_pair("pow", a, args[1], rows)? }
+    if is_one(name, ["floor", "ceil", "ceiling", "trunc", "truncate", "round", "roundbankers"]) {
+        let digits = if args.len() > 1 && args[1].constant { cast_to(args[1], .Int, true)?.int_at(0) } else { 0 }
+        if a.ty == .Int && digits >= 0 { return a.clone() }
+        return map_float(a, rows, { x => round_to(name, x, digits) })?
+    }
+    if name == "intdiv" {
+        arity(name, args, 2)?
+        return arithmetic(.Div, cast_to(a, .Int, true)?, cast_to(args[1], .Int, true)?, rows, Context.new(false, 0))?
+    }
+    if name == "modulo" || name == "mod" { arity(name, args, 2)?; return arithmetic(.Mod, a, args[1], rows, cx)? }
+    if name == "divide" { arity(name, args, 2)?; return float_pair("div", a, args[1], rows)? }
+    if name == "negate" { return arithmetic(.Sub, Column.int(.Int, 0, rows), a, rows, cx)? }
+    if is_one(name, ["isnan", "isinfinite", "isfinite"]) {
+        let c = cast_to(a, .Float, false)?
+        let out: Vec<i64> = Vec.with_capacity(c.floats.len())
+        for x in c.floats {
+            let hit = if name == "isnan" { std.f64.is_nan(x) } else if name == "isinfinite" { std.f64.is_infinite(x) } else { std.f64.is_finite(x) }
+            out.push(if hit { 1 } else { 0 })
+        }
+        return settle(Column.of_ints(.Bool, move out, c.nulls.clone()), a.constant, rows)
+    }
+    if name.len() > 2 && name.starts_with("to") {
+        let ty = name[2..].clone()
+        if is_one(ty, ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "bool", "decimal32", "decimal64"]) {
+            let to = target_of(lamina.sql.TypeName { name: ty, args: [] }, true)?
+            // ClickHouse reads numbers out of text and cuts fractions.
+            if a.ty == .Text && to.ty == .Int { return cast(cast_to(a, .Float, cx.clickhouse)?, to, true)? }
+            return cast(a, to, true)?
+        }
+    }
+    fail QueryError { what: "unknown function $name()" }
+}

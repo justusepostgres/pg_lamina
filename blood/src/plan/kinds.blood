@@ -1,0 +1,64 @@
+// What kind of query one is, as EXPLAIN names it.
+namespace lamina.plan
+
+/// One table and nothing to compute but aggregates of its columns, or its columns as they are; or anything else.
+@derive(Copy, Eq, Show)
+pub enum Kind { Whole, Groups, Rows, Other }
+
+fn is_column(e: lamina.sql.Expr) -> bool { e is .Column { .. } }
+
+fn is_constant(e: lamina.sql.Expr) -> bool {
+    match e {
+        .Number { .. } | .Text { .. } | .Bool { .. } | .Null | .Typed { .. } => true,
+        .Unary { op: .Neg, x } => x.view() is .Number { .. },
+        .Cast { x, .. } => is_constant(x.view()),
+        _ => false,
+    }
+}
+
+fn is_plain_aggregate(e: lamina.sql.Expr) -> bool {
+    let .Call { call } = e else { return false }
+    let c = call.view()
+    is_aggregate(e) && c.args.len() <= 1 && std.slice.all(c.args, { a => is_column(a) || a is .Star { .. } }) && c.params.len() + c.order.len() + c.within.len() + c.filter.len() == 0
+}
+
+/// Conditions that compare columns with constants.
+fn is_plain_condition(e: lamina.sql.Expr) -> bool {
+    match e {
+        .Binary { op: .And | .Or, l, r } => is_plain_condition(l.view()) && is_plain_condition(r.view()),
+        .Binary { op: .Eq | .Ne | .Lt | .Le | .Gt | .Ge, l, r } => (is_column(l.view()) && is_constant(r.view())) || (is_constant(l.view()) && is_column(r.view())),
+        .Unary { op: .Not, x } => is_plain_condition(x.view()),
+        .IsNull { x, .. } | .IsBool { x, .. } => is_column(x.view()),
+        .InList { x, items, .. } => is_column(x.view()) && std.slice.all(items, { i => is_constant(i) }),
+        .Between { x, lo, hi, .. } => is_column(x.view()) && is_constant(lo.view()) && is_constant(hi.view()),
+        .Like { x, pattern, .. } => is_column(x.view()) && is_constant(pattern.view()),
+        _ => is_column(e),
+    }
+}
+
+pub fn kind_of(q: lamina.sql.Query) -> Kind {
+    let .Select { select } = q.body else { return .Other }
+    let s = select.view()
+    if q.ctes.len() + s.joins.len() + s.qualify.len() + s.windows.len() + s.distinct_on.len() + q.limit_by.len() != 0 || s.from.len() != 1 { return .Other }
+    if s.distinct || s.totals || s.modifier != .None || s.sets.len() > 1 { return .Other }
+    if s.from[0].rel is .Sub { .. } { return .Other }
+    for list in [s.prewhere.view_of(), s.filter.view_of()] { for e in list { if !is_plain_condition(e) { return .Other } } }
+    let aggregates = std.slice.any(s.items, { i => is_aggregate(i.expr) })
+    let grouped = s.grouping != .Plain
+    for i in s.items { if !(is_column(i.expr) || is_plain_aggregate(i.expr) || (i.expr is .Star { .. } && !grouped && !aggregates)) { return .Other } }
+    for o in q.order_by { if !(is_column(o.expr) || is_constant(o.expr) || is_plain_aggregate(o.expr)) { return .Other } }
+    if !grouped { return if aggregates { .Whole } else if s.having.len() == 0 { .Rows } else { .Other } }
+    for set in s.sets { for k in set { if !(is_column(k) || is_constant(k)) { return .Other } } }
+    .Groups
+}
+
+test "kinds of queries" {
+    assert kind_named("SELECT count(*), sum(a) FROM t WHERE b >= 3 AND c LIKE 'x%'") == .Whole
+    assert kind_named("SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n DESC LIMIT 3") == .Groups
+    assert kind_named("SELECT a, b FROM t WHERE a IN (1, -2) ORDER BY a") == .Rows
+    assert kind_named("SELECT a, b * 2 FROM t") == .Other
+    assert kind_named("SELECT a, sum(b * 2) FROM t GROUP BY a") == .Other
+    assert kind_named("SELECT t.a, count(*) FROM t JOIN u ON t.a = u.a GROUP BY t.a") == .Other
+}
+
+fn kind_named(sql: str) -> Kind { try { kind_of(lamina.sql.parse(sql)?) } catch { lamina.sql.SyntaxError { .. } => .Other } }

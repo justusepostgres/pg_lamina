@@ -1,0 +1,112 @@
+// The messages of `engine.sock`: JSON with its length in front, as a little-endian u32.
+namespace lamina.engine
+
+/// Largest request the server accepts.
+pub const MOST_REQUEST: u64 = 16 << 20
+
+/// A rollup by its definition, with the table that this is over.
+@derive(std.Json)
+pub struct Rollup { sql: str, clickhouse: bool, base: lamina.projection.Base }
+
+/// The parts of a table, or those of a projection to read instead. A query over the table is rewritten for a rollup.
+@derive(std.Json)
+pub struct TableInput { table_name: str, part_dirs: Vec<str>, table_id: i64 = 0, pruned_parts: u64 = 0, pruned_granules: u64 = 0, pg_oids: Vec<u32> = [], rollup: Option<Rollup> = .None }
+
+/// A query, or with `evict_prefixes` the directories whose parts should be forgotten.
+@derive(std.Json)
+pub struct Request {
+    evict_prefixes: Option<Vec<str>> = .None,
+    sql: str = "",
+    /// A single table; `tables` goes first.
+    table_name: str = "",
+    part_dirs: Vec<str> = [],
+    tables: Vec<TableInput> = [],
+    workers: u64 = 0,
+    dialect: str = "ClickHouse",
+    generic_max_memory_mb: u64 = 2048,
+    explain_only: bool = false,
+}
+
+/// The tables a request names, wherever it does.
+pub fn Request.inputs(r: Request) -> Vec<TableInput> {
+    if r.tables.len() != 0 { return r.tables.clone() }
+    if r.table_name.len() == 0 && r.part_dirs.len() == 0 { return [] }
+    [TableInput { table_name: r.table_name.clone(), part_dirs: r.part_dirs.clone() }]
+}
+
+/// One value as JSON. Text and dates are strings, and so are the floats that JSON has no numbers for.
+pub fn write_json(mut out: Vec<u8>, c: lamina.exec.Column, r: u64) {
+    if c.is_null(r) || c.ty == .Null { out.push_str("null"); return }
+    match c.ty {
+        .Text => out.push_str(std.json.encode(std.text.from_utf8_lossy(c.text_at(r)))),
+        .Bool => out.push_str(if c.int_at(r) != 0 { "true" } else { "false" }),
+        .Date | .Timestamp => {
+            out.push('"')
+            if c.ty == .Date { lamina.calendar.write_date(mut out, c.int_at(r)) } else { lamina.calendar.write_iso_timestamp(mut out, c.int_at(r)) }
+            out.push('"')
+        }
+        .Float => {
+            let v = c.float_at(r)
+            let special = std.f64.is_nan(v) || std.f64.is_infinite(v)
+            if special { out.push('"') }
+            lamina.exec.write_value(mut out, c, r)
+            if special { out.push('"') }
+        }
+        _ => lamina.exec.write_value(mut out, c, r),
+    }
+}
+
+/// Rows as objects. Of columns with the same name only the last is there.
+fn write_rows(mut out: Vec<u8>, a: Answer) {
+    let shown: Vec<u64> = Vec.new()
+    let labels: Vec<str> = Vec.new()
+    for i in 0..a.names.len() {
+        if !std.slice.any(a.names[i + 1..], { n => n == a.names[i] }) { shown.push(i) }
+        labels.push("${std.json.encode(a.names[i])}:")
+    }
+    out.push('[')
+    for r in 0..a.batch.rows {
+        out.push_str(if r == 0 { "{" } else { ",{" })
+        for k in 0..shown.len() {
+            if k != 0 { out.push(',') }
+            out.push_str(labels[shown[k]])
+            write_json(mut out, a.batch.cols[shown[k]], r)
+        }
+        out.push('}')
+    }
+    out.push(']')
+}
+
+pub enum Response { Done, Rows { a: Answer }, Plan { s: Usage }, Fallback, Failed { what: str } }
+
+pub fn Response.encode(r: Response) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    match r {
+        .Done => out.push_str("{\"Ok\":[]}"),
+        .Rows { a } => {
+            out.push_str("{\"OkWithStats\":{\"rows\":")
+            write_rows(mut out, a)
+            out.push_str(",\"stats\":")
+            out.push_str(std.json.encode(StatsOut.of(a.stats)))
+            out.push_str("}}")
+        }
+        .Plan { s } => { out.push_str("{\"Explain\":"); out.push_str(std.json.encode(StatsOut.of(s))); out.push('}') }
+        .Fallback => out.push_str("\"Fallback\""),
+        .Failed { what } => { out.push_str("{\"Err\":"); out.push_str(std.json.encode(what)); out.push('}') }
+    }
+    out
+}
+
+test "requests need not name every field" {
+    let r = try { std.json.decode<Request>("{\"sql\":\"SELECT 1\",\"workers\":4,\"tables\":[{\"table_name\":\"t\",\"part_dirs\":[\"/a\"]}],\"new\":[1]}")? } catch { std.json.Bad { .. } => Request {} }
+    assert r.sql == "SELECT 1" && r.dialect == "ClickHouse" && r.generic_max_memory_mb == 2048 && !r.explain_only && r.evict_prefixes is .None
+    assert r.inputs().len() == 1 && r.inputs()[0].part_dirs[0] == "/a"
+}
+
+test "rows are objects without repeated names" {
+    let cols: Vec<lamina.exec.Column> = [lamina.exec.Column.int(.Int, 1, 2), lamina.exec.Column.int(.Int, 2, 2), lamina.exec.Column.str(b"a\"b", 2)]
+    let a = Answer { names: ["x", "x", "y"], batch: lamina.exec.Batch { rows: 2, cols: move cols }, stats: Usage { scan: lamina.exec.Stats {} } }
+    let out: Vec<u8> = Vec.new()
+    write_rows(mut out, a)
+    assert std.text.from_utf8_lossy(out) == "[{\"x\":2,\"y\":\"a\\\"b\"},{\"x\":2,\"y\":\"a\\\"b\"}]"
+}

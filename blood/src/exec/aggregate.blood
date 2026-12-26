@@ -1,0 +1,814 @@
+// Parallel grouped aggregation: every worker groups its own rows, then partitions are merged side by side.
+namespace lamina.exec
+
+/// How a finished state becomes a result value.
+@derive(Copy, Eq, Show)
+pub enum Finish {
+    Count,
+    SumNarrow,
+    SumWide,
+    SumFloat,
+    AvgNarrow,
+    AvgWide,
+    AvgFloat,
+    /// A stored value or code.
+    Value,
+    /// Text numbered by the query's interner.
+    Interned,
+    Moments { sample: bool, root: bool },
+    /// Quantile `which` of sample `of`.
+    Quantile { of: u64, which: u64 },
+}
+
+/// One aggregate result: a state, and the word that is 0 when no row reached it.
+@derive(Copy, Eq)
+pub struct Output { finish: Finish, at: u64, seen: Option<u64>, ty: Ty, dict: Option<u64>, sub: SubType = .Plain, shift: Option<Shift> = .None }
+
+/// `by` is added once per row to a narrow sum; `rows` is the state that counted them.
+@derive(Copy, Eq)
+pub struct Shift { by: i64, rows: u64 }
+
+/// Distinct values per group. `into` is the state that receives their number.
+@derive(Eq)
+pub struct DistinctSet { inputs: Vec<u64>, cond: Option<u64>, into: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum QuantileKind { Interpolated, Floor, Continuous, Discrete }
+
+@derive(Copy, Eq)
+pub struct Quantile { level: f64, kind: QuantileKind, desc: bool, ty: Ty }
+
+/// Values kept per group for quantiles over input column `input`.
+@derive(Eq)
+pub struct Sample { input: u64, cond: Option<u64>, skip_nan: bool, wanted: Vec<Quantile> }
+
+/// Which groups to return, in terms of the finished batch.
+pub struct Keep { having: Vec<Ex>, order: Vec<Ex>, dirs: Vec<SortKey>, limit: Option<u64> }
+
+/// Column layout of the finished batch: keys, then `outputs`.
+pub struct Aggregation {
+    filters: Vec<Ex>,
+    keys: Vec<Ex>,
+    inputs: Vec<Ex>,
+    /// Per input: the source column whose plain integers it holds, if it is one.
+    stored: Vec<Option<u64>>,
+    /// Per input: the range its values stay in, if known.
+    ranges: Vec<Option<(i64, i64)>>,
+    layout: Layout,
+    outputs: Vec<Output>,
+    sets: Vec<DistinctSet>,
+    samples: Vec<Sample>,
+    keep: Keep,
+}
+
+const PARTITIONS: u64 = 512
+/// Groups a worker holds before it hands them to the partitions. Small enough to stay in the L2 cache.
+const LOCAL_GROUPS: u64 = 32768
+
+fn partition_of(w: [u64], at: u64, n: u64) -> u64 { (hash_words(w, at, n) >> 20) & (PARTITIONS - 1) }
+
+/// Rows of words in partition order. Partition `i` ends at row `ends[i]`.
+struct Block { words: Vec<u64>, ends: Vec<u32> }
+
+/// Rows on their way to being merged, split by the hash of their first key words.
+struct Spill { blocks: Vec<Block> }
+
+fn Spill.new() -> Spill { Spill { blocks: [] } }
+
+fn Spill.add(mut s: Spill, words: Vec<u64>, stride: u64, keys: u64) {
+    let n = if stride == 0 { 0 } else { words.len() / stride }
+    if n == 0 { return }
+    let parts: Vec<u32> = Vec.with_capacity(n)
+    let ends: Vec<u32> = Vec.filled(PARTITIONS, 0)
+    for r in 0..n {
+        let p = partition_of(words, r * stride, keys)
+        parts.push(p.to_u32())
+        ends[p] = ends[p] + 1
+    }
+    // Turn sizes into starts, then move each start to its end while copying.
+    let sum: u32 = 0
+    for e in mut ends { let size = e; e = sum; sum = sum + size }
+    let out: Vec<u64> = Vec.filled(n * stride, 0)
+    for r in 0..n {
+        let p = parts[r].to_u64()
+        let to = ends[p].to_u64() * stride
+        ends[p] = ends[p] + 1
+        let from = r * stride
+        for i in 0..stride { out[to + i] = words[from + i] }
+    }
+    s.blocks.push(Block { words: move out, ends: move ends })
+}
+
+/// The rows of partition `i`.
+fn Block.part(b: Block, i: u64, stride: u64) -> [u64] from { b } {
+    let from = if i == 0 { 0 } else { b.ends[i - 1].to_u64() }
+    b.words[from * stride..b.ends[i].to_u64() * stride]
+}
+
+/// How many rows partition `i` has.
+fn Spill.rows(s: Spill, i: u64) -> u64 {
+    let n: u64 = 0
+    for b in s.blocks { n = n + b.ends[i].to_u64() - (if i == 0 { 0 } else { b.ends[i - 1].to_u64() }) }
+    n
+}
+
+/// Tables a worker hands over without looking for groups before it tries again.
+const DIRECT_ROUNDS: u64 = 8
+
+/// A worker's table in front of a spill. When hardly any rows share a group it stops looking for them for the
+/// next `direct` tables and passes rows on, only putting neighbours of the same group together.
+struct Front { groups: Groups, rows: u64, direct: u64 }
+
+fn Front.new(l: Layout) -> Front { Front { groups: Groups.new(l, 1024), rows: 0, direct: 0 } }
+
+/// Hand over what the table holds once it is full, or in any case with `all`.
+fn Front.flush(mut f: Front, mut to: Spill, l: Layout, keys: u64, all: bool, names: NameWords, own: Names, at: [u64]) {
+    if !all && f.groups.count < LOCAL_GROUPS { return }
+    if f.direct != 0 { f.direct = f.direct - 1 }
+    else if f.groups.count >= LOCAL_GROUPS && f.rows < f.groups.count * 2 { f.direct = DIRECT_ROUNDS }
+    names.shared.publish(own, mut f.groups.words, l.stride, at)
+    to.add(f.groups.words, l.stride, keys)
+    f.groups.clear()
+    f.rows = 0
+}
+
+/// Enter `rows` rows of key words; `ids` receives the group of each.
+fn Front.enter(mut f: Front, l: Layout, keys: [u64], width: u64, rows: u64, mut ids: Vec<u32>) {
+    ids.clear()
+    f.rows = f.rows + rows
+    if f.direct == 0 { f.groups.find_all(l, keys, width, rows, mut ids); return }
+    for r in 0..rows {
+        let at = r * width
+        let same = r != 0 && keys[at..at + width] == keys[at - width..at]
+        ids.push(if same { ids[r - 1] } else { f.groups.append(l, keys, at, width).to_u32() })
+    }
+}
+
+/// What one worker found. `pairs` holds the rows of sets that fit into one word each, and nothing for the others.
+struct Partial { main: Spill, sets: Vec<Spill>, samples: Vec<Spill>, pairs: Vec<Vec<Bucketed>>, held: u64 = 0 }
+
+fn Spill.bytes(s: Spill) -> u64 {
+    let n: u64 = 0
+    for b in s.blocks { n = n + b.words.len() * 8 + b.ends.len() * 4 }
+    n
+}
+
+/// Take from the budget what the worker has collected since the last time. `more` is held outside the spills.
+fn Partial.hold(mut p: Partial, more: u64) needs { Meter } fails { QueryError } {
+    let now = more + p.main.bytes()
+    for list in [p.sets.view_of(), p.samples.view_of()] { for s in list { now = now + s.bytes() } }
+    if now > p.held { take(now - p.held)?; p.held = now }
+}
+
+/// The shared names, and which words of each table's rows are names: the groups' own, then every set's and sample's.
+linear struct NameWords { shared: SharedNames, main: Vec<u64>, others: Vec<Vec<u64>> }
+
+fn is_plain_text(c: Column) -> bool { c.ty == .Text && c.dict is .None }
+
+fn NameWords.new(p: Aggregation, like: [Column], inputs: [Column]) -> NameWords {
+    let parts = p.layout.parts
+    let keys: Vec<u64> = Vec.new()
+    for k in 0..like.len() { if is_plain_text(like[k]) { keys.push(parts[k].word) } }
+    let main = keys.clone()
+    for o in p.outputs { if o.finish == .Interned && !main.contains(o.at) { main.push(o.at) } }
+    for s in p.layout.states { if s.op is .Arg { rep: .Interned, .. } { if !main.contains(s.at) { main.push(s.at) } } }
+    let others: Vec<Vec<u64>> = Vec.new()
+    for s in p.sets {
+        let one = keys.clone()
+        let all = p.set_layout(s).parts
+        for j in 0..s.inputs.len() { if is_plain_text(inputs[s.inputs[j]]) { one.push(all[parts.len() + j].word) } }
+        others.push(move one)
+    }
+    for _ in p.samples { others.push(keys.clone()) }
+    NameWords { shared: SharedNames.new(), main: move main, others: move others }
+}
+
+/// Names a worker collects before it hands over its groups and starts again.
+const LOCAL_NAME_BYTES: u64 = 16 << 20
+
+/// Replace text that has no dictionary with interned numbers.
+fn intern(move c: Column, mut names: Names) -> Column {
+    if c.ty != .Text || c.dict is .Some(_) { return c }
+    let n = c.text.len()
+    let ids: Vec<i64> = Vec.with_capacity(n)
+    // Rows from a sorted dictionary often repeat the text before them.
+    for i in 0..n {
+        let same = i != 0 && c.text.entry(i) == c.text.entry(i - 1)
+        ids.push(if same { ids[i - 1] } else { names.id(c.text.entry(i)).to_i64() })
+    }
+    Column { ty: .Text, len: c.len, constant: c.constant, ints: move ids, nulls: std.mem.take(mut c.nulls) }
+}
+
+/// Add `cols` to the key words of every row, `width` apart, in the places `parts` gives them.
+fn put_keys(cols: [Column], parts: [KeyPart], rows: u64, width: u64, null_word: u64, mut out: Vec<u64>) {
+    for k in 0..cols.len() {
+        let c = cols[k]
+        let p = parts[k]
+        if !c.constant && c.nulls.len() == 0 && c.ty != .Float && c.ty != .Null {
+            if p.is_whole() { for r in 0..rows { out[r * width + p.word] = c.ints[r].to_u64() } }
+            else { for r in 0..rows { p.put(mut out, r * width, c.ints[r]) } }
+            continue
+        }
+        for r in 0..rows {
+            if c.ty == .Null || c.is_null(r) { if p.is_whole() && p.nullable { out[r * width + null_word] = out[r * width + null_word] | (1u64 << k) } }
+            else if p.is_whole() { out[r * width + p.word] = words_of(c, r) }
+            else { p.put(mut out, r * width, c.int_at(r)) }
+        }
+    }
+}
+
+/// Key words of every row.
+fn key_words(cols: [Column], rows: u64, l: Layout, mut out: Vec<u64>) {
+    let width = l.key_words()
+    out = Vec.filled(rows * width, 0)
+    put_keys(cols, l.parts, rows, width, l.used.len(), mut out)
+}
+
+/// The key words `keys` of every row followed by `values`, for the rows that `cond` and the NULL rule let through.
+/// `picked` receives those rows.
+fn value_words(l: Layout, keys: [u64], key_width: u64, values: [Column], cond: Option<Column>, rows: u64, skip_nan: bool, mut picked: Vec<u32>, mut out: Vec<u64>) {
+    let width = l.key_words()
+    let some = std.slice.any(values, { v => v.nulls.len() != 0 || v.ty == .Null || (skip_nan && v.ty == .Float) })
+    picked.clear()
+    out = Vec.filled(rows * width, 0)
+    for r in 0..rows { for i in 0..key_width { out[r * width + i] = keys[r * key_width + i] } }
+    put_keys(values, l.parts[l.parts.len() - values.len()..], rows, width, 0, mut out)
+    if !some && cond is .None { for r in 0..rows { picked.push(r.to_u32()) }; return }
+    for r in 0..rows {
+        if cond is .Some(c) { if c.is_null(r) || c.int_at(r) == 0 { continue } }
+        let ok = true
+        for v in values { if v.is_null(r) || v.ty == .Null || (skip_nan && v.ty == .Float && std.f64.is_nan(v.float_at(r))) { ok = false } }
+        if !ok { continue }
+        let to = picked.len() * width
+        for i in 0..width { out[to + i] = out[r * width + i] }
+        picked.push(r.to_u32())
+    }
+    out.truncate(picked.len() * width)
+}
+
+/// What the workers of one scan agree on: the next morsel, whether to stop, rows found so far, and the `rank`
+/// after which rows are no longer needed.
+struct Shared { next: std.sync.Atomic<u64>, failed: std.sync.Atomic<u64>, rows: std.sync.Atomic<u64>, bound: std.sync.Atomic<i64> }
+
+/// Rows of a distinct set: the group's key words and the values.
+fn Aggregation.set_layout(p: Aggregation, s: DistinctSet) -> Layout {
+    p.layout.and_keys(Vec.from_fn(s.inputs.len(), { j: u64 => KeySpec { range: p.ranges[s.inputs[j]], nullable: false } }))
+}
+
+/// Rows of a sample: the group's key words, a value, and how often it occurs.
+fn Aggregation.sample_layout(p: Aggregation) -> Layout {
+    let l = p.layout.and_keys([KeySpec { range: .None, nullable: false }])
+    let _ = l.state(.Count, .None, .None, .None)
+    l
+}
+
+fn flush_all(p: Aggregation, mut main: Front, mut fronts: Vec<Front>, layouts: [Layout], mut out: Partial, all: bool, names: NameWords, own: Names) {
+    let width = p.layout.key_words()
+    main.flush(mut out.main, p.layout, width, all, names, own, names.main)
+    for j in 0..layouts.len() {
+        if j < p.sets.len() { fronts[j].flush(mut out.sets[j], layouts[j], layouts[j].key_words(), all, names, own, names.others[j]) }
+        else { fronts[j].flush(mut out.samples[j - p.sets.len()], layouts[j], width, all, names, own, names.others[j]) }
+    }
+}
+
+fn work(p: Aggregation, store: [lamina.part.Part], src: Source, cx: Context, names: NameWords, zones: Option<ZoneMaps>, shared: Shared) -> Partial needs { Access } fails { QueryError } {
+    let out = Partial { main: Spill.new(), sets: [], samples: [], pairs: [] }
+    let l = p.layout
+    let width = l.key_words()
+    let main = Front.new(l)
+    let set_layouts: Vec<Layout> = Vec.new()
+    let set_fronts: Vec<Front> = Vec.new()
+    for s in p.sets { set_layouts.push(p.set_layout(s)); out.sets.push(Spill.new()) }
+    for _ in p.samples { set_layouts.push(p.sample_layout()); out.samples.push(Spill.new()) }
+    for s in set_layouts { set_fronts.push(Front.new(s)) }
+    let pairs: Vec<Collector> = Vec.new()
+    let fits: Vec<bool> = Vec.new()
+    for j in 0..p.sets.len() { pairs.push(Collector.new(true)); fits.push(p.fits_word(j, names)) }
+    let own = Names.new()
+    // Bytes in `pairs`, and how many of them the budget knows of.
+    let paired: u64 = 0
+    let noted: u64 = 0
+    let need: Vec<u64> = Vec.new()
+    for k in p.keys { k.columns(mut need) }
+    for i in p.inputs { i.columns(mut need) }
+    let words: Vec<u64> = Vec.new()
+    let ids: Vec<u32> = Vec.new()
+    let picked: Vec<u32> = Vec.new()
+    let row: Vec<u64> = Vec.new()
+    let chosen: Vec<u32> = Vec.new()
+    let set_ids: Vec<u32> = Vec.new()
+    let reader = src.reader()
+    defer Reader.close(move reader)
+    let total = src.morsels()
+    while shared.failed.load(.Relaxed) == 0 {
+        let m = if reader.is_done() { shared.next.fetch_add(1, .Relaxed) } else { 0 }
+        if m >= total { break }
+        if zones is .Some(z) { if p.sum_up(src, z, m, mut row) { main.groups.merge(l, row, own)?; continue } }
+        let b = if reader.is_done() { reader.load(store, src, m, p.filters, need, cx, mut picked)? } else { reader.more(src, p.filters, cx)? }
+        if b.rows == 0 { continue }
+        let keys: Vec<Column> = Vec.with_capacity(p.keys.len())
+        for k in p.keys { keys.push(intern(eval(k, b, cx)?, mut own)) }
+        let inputs: Vec<Column> = Vec.with_capacity(p.inputs.len())
+        for i in p.inputs { inputs.push(intern(eval(i, b, cx)?, mut own)) }
+        key_words(keys, b.rows, l, mut words)
+        if width == 0 {
+            if main.groups.count == 0 { let _ = main.groups.find(l, words, 0, 0) }
+            ids = Vec.filled(b.rows, 0)
+        } else { main.enter(l, words, width, b.rows, mut ids) }
+        main.groups.update(l, ids, inputs, own)?
+        for j in 0..set_layouts.len() {
+            let is_set = j < p.sets.len()
+            let k = if is_set { j } else { j - p.sets.len() }
+            let from: Vec<u64> = if is_set { p.sets[k].inputs.clone() } else { [p.samples[k].input] }
+            let values: Vec<Column> = Vec.new()
+            for i in from { values.push(inputs[i].clone()) }
+            let cond = if is_set { p.sets[k].cond } else { p.samples[k].cond }
+            let when: Option<Column> = if cond is .Some(c) { Option.Some(inputs[c].clone()) } else { .None }
+            value_words(set_layouts[j], words, width, values, when, b.rows, !is_set && p.samples[k].skip_nan, mut chosen, mut row)
+            if is_set { if fits[j] { pairs[j].add(row); paired = paired + row.len() * 8; continue } }
+            set_fronts[j].enter(set_layouts[j], row, set_layouts[j].key_words(), chosen.len(), mut set_ids)
+            if is_set { continue }
+            let t = set_layouts[j].key_words()
+            for i in 0..chosen.len() {
+                let p = set_ids[i].to_u64() * set_layouts[j].stride + t
+                let n: u64 = if l.weight is .Some(w) { inputs[w].ints[chosen[i].to_u64()].to_u64() } else { 1 }
+                set_fronts[j].groups.words[p] = set_fronts[j].groups.words[p] + n
+            }
+        }
+        // Names are shared by all tables here, so once they are dropped every table has to start again.
+        if paired > noted + (1 << 20) { noted = paired; out.hold(paired)? }
+        let named = own.bytes() != 0
+        let full = main.groups.count >= LOCAL_GROUPS || own.bytes() > LOCAL_NAME_BYTES || std.slice.any(set_fronts, { f => f.groups.count >= LOCAL_GROUPS })
+        if !full { continue }
+        flush_all(p, mut main, mut set_fronts, set_layouts, mut out, named, names, own)
+        out.hold(paired)?
+        take(names.shared.growth())?
+        own.clear()
+    }
+    flush_all(p, mut main, mut set_fronts, set_layouts, mut out, true, names, own)
+    out.hold(paired)?
+    take(names.shared.growth())?
+    for c in mut pairs { out.pairs.push(c.finish()) }
+    out
+}
+
+/// Remove duplicates in partition `i` of set `s`, and return one count per group as rows of the main layout.
+fn count_set(p: Aggregation, s: u64, found: [Partial], i: u64) -> Spill fails { QueryError } {
+    let width = p.layout.key_words()
+    let l = p.set_layout(p.sets[s])
+    let size: u64 = 0
+    for f in found { size = std.num.max(size, f.sets[s].rows(i)) }
+    let unique = Groups.new(l, size)
+    let nothing = Names.new()
+    for f in found { for b in f.sets[s].blocks { unique.merge(l, b.part(i, l.stride), nothing)? } }
+    let counts = Groups.new(p.layout, 64)
+    let at = p.sets[s].into
+    let key: Vec<u64> = Vec.new()
+    for r in 0..unique.count {
+        key.clear()
+        p.layout.own_key(unique.words, r * l.stride, mut key)
+        let id = counts.find(p.layout, key, 0, width)
+        let w = id * p.layout.stride + at
+        counts.words[w] = counts.words[w] + 1
+    }
+    let out = Spill.new()
+    out.add(counts.words, p.layout.stride, width)
+    out
+}
+
+/// Whether a row of set `s`, group and values, is a single word that means the same to all workers.
+fn Aggregation.fits_word(p: Aggregation, s: u64, names: NameWords) -> bool { names.others[s].len() == 0 && p.set_layout(p.sets[s]).key_words() == 1 }
+
+const PAIR_CHUNKS: u64 = 64
+
+/// `count_set` for a set of one-word rows, for one chunk of the splits.
+fn count_pairs(p: Aggregation, s: u64, found: [Vec<Bucketed>], chunk: u64) -> Spill {
+    let width = p.layout.key_words()
+    let at = p.sets[s].into
+    let counts = Groups.new(p.layout, 64)
+    let key: Vec<u64> = Vec.new()
+    let words: Vec<u64> = Vec.new()
+    for i in chunk * (SPLITS / PAIR_CHUNKS)..(chunk + 1) * (SPLITS / PAIR_CHUNKS) {
+        words.clear()
+        sift(found, i, false, mut words)
+        for r in 0..words.len() {
+            key.clear()
+            p.layout.own_key(words, r, mut key)
+            let w = counts.find(p.layout, key, 0, width) * p.layout.stride + at
+            counts.words[w] = counts.words[w] + 1
+        }
+    }
+    let out = Spill.new()
+    out.add(counts.words, p.layout.stride, width)
+    out
+}
+
+fn wide_to_i64(lo: u64, hi: u64) -> i64 fails { QueryError } {
+    if hi != (lo.to_i64() >> 63).to_u64() { fail err("SUM overflowed i64") }
+    lo.to_i64()
+}
+
+/// `x + by * rows` for a 128-bit `x`.
+@overflow(wrap)
+fn add_product(x: (u64, u64), by: i64, rows: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(by.to_u64(), rows)
+    let lo = x.0 + p.lo
+    (lo, x.1 + p.hi - (if by < 0 { rows } else { 0 }) + (if lo < x.0 { 1 } else { 0 }))
+}
+
+test "shifting a wide sum" {
+    assert add_product((5, 0), -3, 2) == ((-1i64).to_u64(), (-1i64).to_u64())
+    assert add_product((std.u64.MAX, 0), 1, 1) == (0, 1)
+}
+
+/// Both words of a small negative sum are large, so take the sign off first: adding them as floats would lose its low bits.
+@overflow(wrap)
+fn wide_to_f64(lo: u64, hi: u64) -> f64 {
+    if hi >> 63 == 0 { return hi.to_f64() * 18446744073709551616.0 + lo.to_f64() }
+    let low = ~lo + 1
+    let high = if low == 0 { ~hi + 1 } else { ~hi }
+    -(high.to_f64() * 18446744073709551616.0 + low.to_f64())
+}
+
+test "wide sums keep their low bits as floats" {
+    assert wide_to_f64((-254_968i64).to_u64(), (-1i64).to_u64()) == -254968.0
+    assert wide_to_f64(0, (-1i64).to_u64()) == -18446744073709551616.0
+    assert wide_to_f64(7, 1) == 18446744073709551616.0
+}
+
+fn finish_column(g: Groups, l: Layout, o: Output, text: Names) -> Column fails { QueryError } {
+    let n = g.count
+    let out = Column { ty: o.ty, len: n, dict: o.dict, sub: o.sub }
+    let w = g.words
+    let is_text = o.finish == .Interned
+    if is_text { out.text = lamina.dict.StrValues { offsets: [0], data: [] } }
+    let any_null = false
+    let nulls: Vec<u8> = Vec.new()
+    for r in 0..n {
+        let base = r * l.stride
+        let p = base + o.at
+        let null = if o.seen is .Some(s) { w[base + s] == 0 } else { false }
+        if o.finish is .Moments { sample, .. } { null = std.f64.from_bits(w[p]) <= (if sample { 1.0 } else { 0.0 }) }
+        nulls.push(if null { 1 } else { 0 })
+        if null { any_null = true }
+        let count = if o.seen is .Some(s) { w[base + s].to_f64() } else { 1.0 }
+        let wide = o.finish == .SumWide || o.finish == .AvgWide
+        let shift = if o.shift is .Some(s) { if wide { 0 } else { s.by * w[base + s.rows].to_i64() } } else { 0 }
+        let sum: (u64, u64) = if !wide { (0, 0) } else if o.shift is .Some(s) { add_product((w[p], w[p + 1]), s.by, w[base + s.rows]) } else { (w[p], w[p + 1]) }
+        match o.finish {
+            .Count => out.ints.push(w[p].to_i64()),
+            .SumNarrow => out.ints.push(w[p].to_i64() + shift),
+            .SumWide => out.ints.push(if null { 0 } else { wide_to_i64(sum.0, sum.1)? }),
+            .SumFloat => out.floats.push(std.f64.from_bits(w[p])),
+            .AvgNarrow => out.floats.push(if null { 0.0 } else { (w[p].to_i64() + shift).to_f64() / count }),
+            .AvgWide => out.floats.push(if null { 0.0 } else { wide_to_f64(sum.0, sum.1) / count }),
+            .AvgFloat => out.floats.push(if null { 0.0 } else { std.f64.from_bits(w[p]) / count }),
+            .Value => { if o.ty == .Float { out.floats.push(std.f64.from_bits(w[p])) } else { out.ints.push(if null { 0 } else { w[p].to_i64() }) } }
+            .Interned => { if null || w[p] == 0 { out.text.push(b"") } else { out.text.push(text.get(w[p])) } }
+            .Quantile { .. } => {}
+            .Moments { sample, root } => {
+                let count = std.f64.from_bits(w[p]) - (if sample { 1.0 } else { 0.0 })
+                let v = if null { 0.0 } else { std.f64.from_bits(w[p + 2]) / count }
+                if v < 0.0 { v = 0.0 }
+                out.floats.push(if root { std.f64.sqrt(v) } else { v })
+            }
+        }
+    }
+    if any_null { out.nulls = move nulls }
+    out
+}
+
+/// Key `k` of every group, shaped like `like`.
+fn key_column(g: Groups, l: Layout, k: u64, like: Column, text: Names) -> Column {
+    let c = Column { ty: like.ty, len: g.count, dict: like.dict, sub: like.sub }
+    let plain_text = c.ty == .Text && c.dict is .None
+    if plain_text { c.text = lamina.dict.StrValues { offsets: [0], data: [] } }
+    let any_null = false
+    let nulls: Vec<u8> = Vec.new()
+    let part = l.parts[k]
+    for r in 0..g.count {
+        let base = r * l.stride
+        let found = part.read(g.words, base)
+        let v = found ?? 0
+        let null = if part.is_whole() { l.null_word && g.words[base + l.used.len()] >> k & 1 != 0 } else { found is .None }
+        if null { any_null = true }
+        if part.nullable { nulls.push(if null { 1 } else { 0 }) }
+        if plain_text { if null { c.text.push(b"") } else { c.text.push(text.get(v)) } }
+        else if c.ty == .Float { c.floats.push(std.f64.from_bits(v)) }
+        else { c.ints.push(v.to_i64()) }
+    }
+    if any_null { c.nulls = move nulls }
+    c
+}
+
+/// The quantile of `vals`, which are sorted by value; each stands for `counts[i]` rows, `n` in all.
+fn quantile_of(vals: [f64], ends: [u64], q: Quantile) -> Option<f64> {
+    if vals.len() == 0 || std.f64.is_nan(q.level) { return .None }
+    let n = ends[ends.len() - 1]
+    let last = n - 1
+    let pos = q.level * last.to_f64()
+    match q.kind {
+        .Interpolated | .Continuous => {
+            let lo = std.num.min(std.f64.floor(pos).to_u64(), last)
+            let hi = std.num.min(std.f64.ceil(pos).to_u64(), last)
+            let a = value_at(vals, ends, if q.desc { last - lo } else { lo })
+            let part = pos - lo.to_f64()
+            if lo == hi || part == 0.0 { return .Some(a) }
+            let b = value_at(vals, ends, if q.desc { last - hi } else { hi })
+            .Some(a + (b - a) * part)
+        }
+        .Floor => .Some(value_at(vals, ends, std.num.min((q.level * n.to_f64()).to_u64(), last))),
+        .Discrete => {
+            let up = std.f64.ceil(q.level * n.to_f64()).to_u64()
+            let at = std.num.min(if up == 0 { 0 } else { up - 1 }, last)
+            .Some(value_at(vals, ends, if q.desc { last - at } else { at }))
+        }
+    }
+}
+
+/// The value at position `at` when every value is repeated by its count. `ends` are running totals.
+fn value_at(vals: [f64], ends: [u64], at: u64) -> f64 {
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ends[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    vals[lo]
+}
+
+/// Quantiles of one sample for the groups of a merged partition.
+fn quantile_columns(p: Aggregation, k: u64, found: [Partial], i: u64, mut main: Groups, ty: Ty) -> Vec<Column> fails { QueryError } {
+    let width = p.layout.key_words()
+    let l = p.sample_layout()
+    let unique = Groups.new(l, 64)
+    let nothing = Names.new()
+    for f in found { for b in f.samples[k].blocks { unique.merge(l, b.part(i, l.stride), nothing)? } }
+    let rows: Vec<(u64, f64, u64)> = Vec.with_capacity(unique.count)
+    for r in 0..unique.count {
+        let at = r * l.stride
+        let word = unique.words[at + width]
+        let v = if ty == .Float { std.f64.from_bits(word) } else { word.to_i64().to_f64() }
+        rows.push((main.find(p.layout, unique.words, at, width), v, unique.words[at + width + 1]))
+    }
+    rows.sort_unstable_by({ (a: (u64, f64, u64), b: (u64, f64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { float_cmp(a.1, b.1) } })
+    let out: Vec<Column> = Vec.new()
+    for q in p.samples[k].wanted {
+        let c = Column { ty: q.ty, len: main.count, nulls: Vec.filled(main.count, 1) }
+        if q.ty == .Float { c.floats = Vec.filled(main.count, 0.0) } else { c.ints = Vec.filled(main.count, 0) }
+        out.push(move c)
+    }
+    let vals: Vec<f64> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    let at: u64 = 0
+    while at < rows.len() {
+        let id = rows[at].0
+        vals.clear()
+        ends.clear()
+        let sum: u64 = 0
+        while at < rows.len() && rows[at].0 == id {
+            sum = sum + rows[at].2
+            vals.push(rows[at].1)
+            ends.push(sum)
+            at = at + 1
+        }
+        for j in 0..out.len() {
+            if quantile_of(vals, ends, p.samples[k].wanted[j]) is .Some(v) {
+                out[j].nulls[id] = 0
+                if out[j].ty == .Float { out[j].floats[id] = v } else { out[j].ints[id] = std.f64.floor(v).to_i64() }
+            }
+        }
+    }
+    out
+}
+
+/// Merge partition `i`, finish its groups, and keep the ones the query can still return.
+fn finish_partition(p: Aggregation, found: [Partial], counted: [Vec<Spill>], i: u64, like: [Column], inputs: [Column], text: Names, cx: Context) -> Batch
+    needs { Access } fails { QueryError } {
+    let l = p.layout
+    let size: u64 = 0
+    for f in found { size = std.num.max(size, f.main.rows(i)) }
+    for c in counted { for one in c { size = std.num.max(size, one.rows(i)) } }
+    // Without keys there is one group even when no row came in.
+    let alone = p.keys.len() == 0 && i == partition_of([], 0, 0)
+    if size == 0 && !alone && i != 0 { return Batch { rows: 0, cols: [] } }
+    let g = Groups.new(l, size)
+    for f in found { for b in f.main.blocks { g.merge(l, b.part(i, l.stride), text)? } }
+    for c in counted { for one in c { for b in one.blocks { g.merge(l, b.part(i, l.stride), text)? } } }
+    let size_now = g.words.len() * 8
+    take(size_now)?
+    if alone && g.count == 0 { let _ = g.find(l, [], 0, 0) }
+    let quantiles: Vec<Vec<Column>> = Vec.new()
+    for k in 0..p.samples.len() { quantiles.push(quantile_columns(p, k, found, i, mut g, inputs[p.samples[k].input].ty)?) }
+    let out = finish_groups(p, move g, move quantiles, like, text, cx)?
+    Meter.give(size_now)
+    take(out.bytes())?
+    out
+}
+
+/// Apply HAVING and LIMIT to complete groups and turn what is left into columns.
+fn finish_groups(p: Aggregation, move g: Groups, move quantiles: Vec<Vec<Column>>, like: [Column], text: Names, cx: Context) -> Batch
+    needs { Access } fails { QueryError } {
+    let l = p.layout
+    // First only the columns that decide which groups stay, then all columns of those.
+    let cut = if p.keep.limit is .Some(n) { g.count > n } else { false }
+    if p.keep.having.len() != 0 || cut {
+        let used: Vec<u64> = Vec.new()
+        for h in p.keep.having { h.columns(mut used) }
+        if cut { for o in p.keep.order { o.columns(mut used) } }
+        let b = Batch { rows: g.count, cols: finished_columns(p, g, like, quantiles, .Some(used), text)? }
+        let picked: Vec<u32> = Vec.from_fn(g.count, { r: u64 => r.to_u32() })
+        for h in p.keep.having {
+            if b.rows == 0 { break }
+            let hit = selected(eval(h, b, cx)?, b.rows)?
+            b = b.gather(hit)
+            picked = Vec.from_fn(hit.len(), { r: u64 => picked[hit[r].to_u64()] })
+        }
+        if p.keep.limit is .Some(n) {
+            if b.rows > n {
+                let order: Vec<Column> = Vec.new()
+                for o in p.keep.order { order.push(eval(o, b, cx)?) }
+                let first = sort_rows(order, p.keep.dirs, b.rows, .Some(n))
+                picked = Vec.from_fn(first.len(), { r: u64 => picked[first[r].to_u64()] })
+            }
+        }
+        g.keep_only(l, picked)
+        for q in mut quantiles { for c in mut q { c = c.gather(picked) } }
+    }
+    Batch { rows: g.count, cols: finished_columns(p, g, like, quantiles, .None, text)? }
+}
+
+/// Keys, then outputs. Columns outside `only` stay empty.
+fn finished_columns(p: Aggregation, g: Groups, like: [Column], quantiles: [Vec<Column>], only: Option<Vec<u64>>, text: Names) -> Vec<Column> fails { QueryError } {
+    let out: Vec<Column> = Vec.new()
+    for k in 0..like.len() + p.outputs.len() {
+        if only is .Some(u) { if !u.contains(k) { out.push(Column.empty(.Null)); continue } }
+        if k < like.len() { out.push(key_column(g, p.layout, k, like[k], text)); continue }
+        let o = p.outputs[k - like.len()]
+        out.push(if o.finish is .Quantile { of, which } { quantiles[of][which].clone() } else { finish_column(g, p.layout, o, text)? })
+    }
+    out
+}
+
+fn collect<T>(move xs: Vec<Result<T, QueryError>>) -> Vec<T> fails { QueryError } {
+    let out: Vec<T> = Vec.with_capacity(xs.len())
+    for x in move xs { match move x { .Ok(v) => out.push(move v), .Err(e) => { fail e } } }
+    out
+}
+
+/// Whether no two source rows share a group: the scan yields each code once and the code is a key.
+fn Aggregation.each_its_own(p: Aggregation, src: Source) -> bool {
+    if src is .Counted { .. } {} else { return false }
+    p.sets.len() == 0 && p.samples.len() == 0 && std.slice.any(p.keys, { k => k is .Col { i: 0 } })
+}
+
+/// The groups, when metadata is enough to tell: zone maps, the size of a dictionary, or its most frequent codes.
+pub fn known(p: Aggregation, store: [lamina.part.Part], src: Source, cx: Context) -> Option<Batch>
+    needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let shape = src.shape()
+    let like: Vec<Column> = Vec.new()
+    for k in p.keys { like.push(eval(k, shape, cx)?) }
+    if src is .Counted { of } {
+        if p.from_dictionary(of) is .Some(words) { return .Some(one_group(p, words, like, cx)?) }
+        return most_frequent(p, store, src, of, like, cx)?
+    }
+    if p.from_zones(store, src, cx)? is .Some(words) { return .Some(one_group(p, words, like, cx)?) }
+    .None
+}
+
+fn one_group(p: Aggregation, words: [u64], like: [Column], cx: Context) -> Batch needs { Access } fails { QueryError } {
+    let g = Groups.new(p.layout, 1)
+    let nothing = Names.new()
+    let _ = g.find(p.layout, [], 0, 0)
+    g.merge(p.layout, words, nothing)?
+    finish_groups(p, move g, [], like, nothing, cx)?
+}
+
+/// Whether every state is one that exists per whole table: no keys, no filters.
+fn Aggregation.is_whole(p: Aggregation) -> bool {
+    p.keys.len() + p.filters.len() + p.sets.len() + p.samples.len() == 0 && std.slice.all(p.layout.states, { s => s.by is .None && s.cond is .None })
+}
+
+/// The one row of an aggregation over a whole coded column. Its smallest code is 0.
+fn Aggregation.from_dictionary(p: Aggregation, of: CodeCounts) -> Option<Vec<u64>> {
+    if !p.is_whole() || of.distinct == 0 { return .None }
+    let w = p.layout.init.clone()
+    for s in p.layout.states {
+        if s.arg is .Some(a) { if p.inputs[a] is .Col { i: 0 } {} else { return .None } }
+        w[s.at] = match s.op {
+            .Count => if s.arg is .None { of.rows } else { of.rows - of.nulls },
+            .Rows => of.distinct,
+            .Min { .. } => 0,
+            .Max { .. } => of.distinct - 1,
+            _ => { return .None }
+        }
+    }
+    .Some(w)
+}
+
+/// The groups with the most rows, if the most frequent codes are enough to find them.
+fn most_frequent(p: Aggregation, store: [lamina.part.Part], src: Source, of: CodeCounts, like: [Column], cx: Context) -> Option<Batch>
+    needs { Access, std.tasks.Tasks } fails { QueryError } {
+    if of.floor == 0 || of.weights.len() == 0 || p.keep.order.len() == 0 || !p.each_its_own(src) { return .None }
+    let .Some(n) = p.keep.limit else { return .None }
+    let .Col { i } = p.keep.order[0] else { return .None }
+    if i < p.keys.len() || !p.keep.dirs[0].desc { return .None }
+    let o = p.outputs[i - p.keys.len()]
+    if o.finish != .Count || !std.slice.any(p.layout.states, { s => s.at == o.at && s.op == .Count && s.arg is .None && s.cond is .None }) { return .None }
+    let got = aggregate_codes(p, store, src, like, cx)?
+    if got.rows < n { return .None }
+    // The parts keep more rows than `n` in all; what counts is the n-th of them.
+    let counts = got.cols[i].ints.clone()
+    counts.sort_unstable()
+    if n != 0 && counts[counts.len() - n].to_u64() <= of.floor { return .None }
+    .Some(move got)
+}
+
+/// Aggregate a counted scan whose rows are groups already, one morsel at a time.
+fn aggregate_codes(p: Aggregation, store: [lamina.part.Part], src: Source, like: [Column], cx: Context) -> Batch
+    needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let morsels: Vec<u64> = Vec.from_fn(src.morsels(), { i: u64 => i })
+    let parts = collect(std.tasks.par_map_dynamic(morsels, 1, { m => try codes_morsel(p, store, src, m, like, cx) }))?
+    let out = Batch { rows: 0, cols: [] }
+    for b in parts { if b.rows != 0 { out.append(b)? } }
+    if out.cols.len() != 0 { return out }
+    finish_groups(p, Groups.new(p.layout, 1), [], like, Names.new(), cx)?
+}
+
+fn codes_morsel(p: Aggregation, store: [lamina.part.Part], src: Source, m: u64, like: [Column], cx: Context) -> Batch needs { Access } fails { QueryError } {
+    let l = p.layout
+    let need: Vec<u64> = Vec.new()
+    for k in p.keys { k.columns(mut need) }
+    for i in p.inputs { i.columns(mut need) }
+    let picked: Vec<u32> = Vec.new()
+    let reader = src.reader()
+    defer Reader.close(move reader)
+    let b = reader.load(store, src, m, p.filters, need, cx, mut picked)?
+    if b.rows == 0 { return Batch { rows: 0, cols: [] } }
+    let keys: Vec<Column> = Vec.new()
+    for k in p.keys { keys.push(eval(k, b, cx)?) }
+    let inputs: Vec<Column> = Vec.new()
+    for i in p.inputs { inputs.push(eval(i, b, cx)?) }
+    let names = Names.new()
+    for c in mut keys { c = intern(c.clone(), mut names) }
+    for c in mut inputs { c = intern(c.clone(), mut names) }
+    let words: Vec<u64> = Vec.new()
+    key_words(keys, b.rows, l, mut words)
+    let g = Groups.new(l, 1)
+    let ids: Vec<u32> = Vec.with_capacity(b.rows)
+    for r in 0..b.rows { ids.push(g.append(l, words, r * l.key_words(), l.key_words()).to_u32()) }
+    g.update(l, ids, inputs, names)?
+    finish_groups(p, move g, [], like, names, cx)?
+}
+
+/// The one row of an aggregation without keys and filters, when zone maps already hold all of its states.
+fn Aggregation.from_zones(p: Aggregation, store: [lamina.part.Part], src: Source, cx: Context) -> Option<Vec<u64>> needs { Access } fails { QueryError } {
+    if !p.is_whole() { return .None }
+    let .Some(z) = p.zones(store, src, cx)? else { return .None }
+    let g = Groups.new(p.layout, 1)
+    let nothing = Names.new()
+    let _ = g.find(p.layout, [], 0, 0)
+    let row: Vec<u64> = Vec.new()
+    for m in 0..src.morsels() {
+        if !p.sum_up(src, z, m, mut row) { return .None }
+        g.merge(p.layout, row, nothing)?
+    }
+    .Some(g.words)
+}
+/// Run the aggregation. The groups come back unordered.
+pub fn aggregate(p: Aggregation, store: [lamina.part.Part], src: Source, cx: Context) -> Batch needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let shape = src.shape()
+    let like: Vec<Column> = Vec.new()
+    for k in p.keys { like.push(eval(k, shape, cx)?) }
+    let inputs: Vec<Column> = Vec.new()
+    for i in p.inputs { inputs.push(eval(i, shape, cx)?) }
+    if Meter.explains() { return Batch { rows: 0, cols: finished_columns(p, Groups.new(p.layout, 1), like, [], .Some([]), Names.new())? } }
+    if p.each_its_own(src) { return aggregate_codes(p, store, src, like, cx)? }
+    let slots: Vec<u64> = Vec.from_fn(PARTITIONS, { i: u64 => i })
+    let zones = p.zones(store, src, cx)?
+    let text = NameWords.new(p, like, inputs)
+    let shared = Shared { next: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), bound: std.sync.Atomic.new(std.i64.MAX) }
+    let workers = workers_for(src.morsels())
+    let results = std.tasks.run_workers(workers) { w =>
+        let r = try work(p, store, src, cx, text, zones, shared)
+        if r is .Err(_) { shared.failed.store(1, .Relaxed) }
+        r
+    }
+    let NameWords { shared: collected, .. } = move text
+    let names = collected.finish()
+    let found = collect(move results)?
+    let counted: Vec<Vec<Spill>> = Vec.new()
+    let chunks: Vec<u64> = Vec.from_fn(PAIR_CHUNKS, { i: u64 => i })
+    for s in 0..p.sets.len() {
+        let pairs: Vec<Vec<Bucketed>> = Vec.new()
+        for f in mut found { pairs.push(std.mem.take(mut f.pairs[s])) }
+        if std.slice.any(pairs, { x => x.len() != 0 }) { counted.push(std.tasks.par_map_dynamic(chunks, 1, { i => count_pairs(p, s, pairs, i) })) }
+        else { counted.push(collect(std.tasks.par_map_dynamic(slots, 1, { i => try count_set(p, s, found, i) }))?) }
+    }
+    let parts = collect(std.tasks.par_map_dynamic(slots, 1, { i => try finish_partition(p, found, counted, i, like, inputs, names, cx) }))?
+    for f in found { Meter.give(f.held) }
+    let out = Batch { rows: 0, cols: [] }
+    for b in parts { if b.rows != 0 { out.append(b)? } }
+    if out.cols.len() == 0 { return parts[0].clone() }
+    out
+}

@@ -1,0 +1,126 @@
+// What one statement may use and what it did: its memory budget and scan statistics.
+namespace lamina.exec
+
+@derive(Copy, Eq, Show)
+pub struct Stats { parts: u64 = 0, parts_read: u64 = 0, granules: u64 = 0, granules_read: u64 = 0, rows: u64 = 0, peak: u64 = 0 }
+
+/// Keeps count for one statement and all its workers.
+pub shareable service Meter default NoMeter {
+    /// Whether the statement is only planned, without reading rows.
+    fn explains() -> bool;
+    /// Most workers for one step of the statement, 0 for any number.
+    fn workers() -> u64;
+    /// Bytes the statement may use, 0 for any number.
+    fn limit() -> u64;
+    /// Count more bytes as used; the answer is how many were before.
+    fn add(bytes: u64) -> u64;
+    /// Count bytes as free again.
+    fn give(bytes: u64);
+    fn used() -> u64;
+    /// Note a table scan: parts and granules there are, and those left to read after pruning.
+    fn scanned(s: Stats);
+    fn stats() -> Stats;
+}
+
+pub layer NoMeter: Meter {
+    fn explains() -> bool { false }
+    fn workers() -> u64 { 0 }
+    fn limit() -> u64 { 0 }
+    fn add(_bytes: u64) -> u64 { 0 }
+    fn give(_bytes: u64) {}
+    fn used() -> u64 { 0 }
+    fn scanned(_s: Stats) {}
+    fn stats() -> Stats { Stats {} }
+}
+
+struct Counters { used: std.sync.Atomic<u64>, peak: std.sync.Atomic<u64>, parts: std.sync.Atomic<u64>, parts_read: std.sync.Atomic<u64>, granules: std.sync.Atomic<u64>, granules_read: std.sync.Atomic<u64>, rows: std.sync.Atomic<u64> }
+
+fn Counters.new() -> Counters {
+    Counters {
+        used: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), parts: std.sync.Atomic.new(0u64), parts_read: std.sync.Atomic.new(0u64),
+        granules: std.sync.Atomic.new(0u64), granules_read: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64),
+    }
+}
+
+fn Counters.add(c: Counters, bytes: u64) -> u64 {
+    let before = c.used.fetch_add(bytes, .Relaxed)
+    // Two workers may both raise the peak; the lower one can win, by at most what one of them took.
+    if before + bytes > c.peak.load(.Relaxed) { c.peak.store(before + bytes, .Relaxed) }
+    before
+}
+
+fn Counters.note(c: Counters, s: Stats) {
+    let _ = c.parts.fetch_add(s.parts, .Relaxed)
+    let _ = c.parts_read.fetch_add(s.parts_read, .Relaxed)
+    let _ = c.granules.fetch_add(s.granules, .Relaxed)
+    let _ = c.granules_read.fetch_add(s.granules_read, .Relaxed)
+    let _ = c.rows.fetch_add(s.rows, .Relaxed)
+}
+
+fn Counters.stats(c: Counters) -> Stats {
+    Stats {
+        parts: c.parts.load(.Relaxed), parts_read: c.parts_read.load(.Relaxed), granules: c.granules.load(.Relaxed), granules_read: c.granules_read.load(.Relaxed),
+        rows: c.rows.load(.Relaxed), peak: c.peak.load(.Relaxed),
+    }
+}
+
+pub layer Metered(most: u64, explain: bool, width: u64): Meter {
+    let c: Counters = Counters.new();
+    fn explains() -> bool { explain }
+    fn workers() -> u64 { width }
+    fn limit() -> u64 { most }
+    fn add(bytes: u64) -> u64 { c.add(bytes) }
+    fn give(bytes: u64) { let _ = c.used.fetch_sub(bytes, .Relaxed) }
+    fn used() -> u64 { c.used.load(.Relaxed) }
+    fn scanned(s: Stats) { c.note(s) }
+    fn stats() -> Stats { c.stats() }
+}
+
+/// What running a statement takes.
+pub bundle Access = { std.sys.Fs, lamina.cache.Blocks, Meter, lamina.patience.Patience }
+
+/// Fail if nobody waits for the answer any more. Asked before every piece of work.
+pub fn go_on() needs { lamina.patience.Patience } fails { QueryError } { if lamina.patience.Patience.is_over() { fail err(lamina.patience.CANCELLED) } }
+
+/// How many workers should share `morsels` pieces of work.
+pub fn workers_for(morsels: u64) -> u64 needs { Meter, std.tasks.Tasks } {
+    let most = std.tasks.Tasks.width()
+    if Meter.workers() != 0 { most = std.num.min(most, Meter.workers()) }
+    std.num.max(std.num.min(most, morsels), 1)
+}
+
+/// Count `bytes` of memory as used, or fail if that is more than the statement may have.
+pub fn take(bytes: u64) needs { Meter } fails { QueryError } {
+    let before = Meter.add(bytes)
+    let limit = Meter.limit()
+    if limit != 0 && before + bytes > limit {
+        Meter.give(bytes)
+        fail QueryError { what: "generic query memory budget exceeded: requested $bytes bytes with $before bytes in use (limit $limit bytes / ${limit >> 20} MiB; increase lamina.generic_max_memory_mb)" }
+    }
+}
+
+/// Everything taken since `before` is gone but for `bytes` of results.
+pub fn keep_only(before: u64, bytes: u64) needs { Meter } fails { QueryError } {
+    Meter.give(Meter.used() - before)
+    take(bytes)?
+}
+
+/// Memory the column's values take.
+pub fn Column.bytes(c: Column) -> u64 { (c.ints.len() + c.floats.len()) * 8 + c.text.data.len() + c.text.offsets.len() * 4 + c.nulls.len() }
+
+pub fn Batch.bytes(b: Batch) -> u64 {
+    let n: u64 = 0
+    for c in b.cols { n = n + c.bytes() }
+    n
+}
+
+test "a statement cannot take more memory than its budget" {
+    provide { Meter = Metered(1000, false, 0) } {
+        let ok = try { take(600)?; true } catch { QueryError { .. } => false }
+        assert ok && Meter.used() == 600
+        let more = try { take(500)?; "" } catch { QueryError { what } => what }
+        assert more == "generic query memory budget exceeded: requested 500 bytes with 600 bytes in use (limit 1000 bytes / 0 MiB; increase lamina.generic_max_memory_mb)"
+        let fits = try { keep_only(0, 900)?; true } catch { QueryError { .. } => false }
+        assert fits && Meter.used() == 900 && Meter.stats().peak == 1100
+    }
+}

@@ -1,0 +1,341 @@
+// What a running query shares between workers: dictionaries, lookup tables, sets and patterns.
+namespace lamina.exec
+
+pub enum DictSource {
+    Ints { values: Vec<i64> },
+    Text { values: lamina.dict.StrValues },
+    StoredInts { path: str, file: u64, index: lamina.dict.IntDict },
+    StoredText { path: str, file: u64, index: lamina.dict.StrDict },
+}
+
+/// Distinct values in ascending order. A code is a position in it.
+pub struct Dict { ty: Ty, count: u64, source: DictSource, tokens: Vec<TokenFile> = [] }
+
+/// Values an expression is tested against. `ints` ascend; `sieve`, if it is not empty, has a bit set for the hash of
+/// each of them.
+pub struct ValueSet { ty: Ty, has_null: bool, ints: Vec<i64>, floats: Vec<f64>, text: std.Map<Vec<u8>, bool>, sieve: Vec<u64> = [] }
+
+/// A set of ascending integers that is quick to say no.
+pub fn ValueSet.of_ints(ty: Ty, move ints: Vec<i64>) -> ValueSet {
+    let bits: u64 = 10
+    while (1u64 << bits) < ints.len() * 16 && bits < 24 { bits = bits + 1 }
+    let sieve: Vec<u64> = Vec.filled(1u64 << (bits - 6), 0)
+    for v in ints { let h = mix(v.to_u64()) & ((1u64 << bits) - 1); sieve[h >> 6] = sieve[h >> 6] | (1u64 << (h & 63)) }
+    ValueSet { ty, has_null: false, ints: move ints, floats: [], text: std.Map.new(), sieve: move sieve }
+}
+
+@inline
+pub fn ValueSet.has_int(s: ValueSet, v: i64) -> bool {
+    if s.sieve.len() != 0 {
+        let h = mix(v.to_u64())
+        if s.sieve[(h >> 6) & (s.sieve.len() - 1)] >> (h & 63) & 1 == 0 { return false }
+    }
+    let at = lower_bound_ints(s.ints, v)
+    at < s.ints.len() && s.ints[at] == v
+}
+
+/// The scan's columns `characters` and `bytes` hold the lengths of its text column `of`. `alone`: the query uses
+/// `of` for nothing but its length and whether it is empty.
+@derive(Copy)
+pub struct Lengths { of: u64, characters: u64, bytes: u64, alone: bool }
+
+pub struct Context {
+    clickhouse: bool,
+    now_us: i64,
+    dicts: Vec<Dict>,
+    tables: Vec<Column>,
+    /// Sets of dictionary codes, one bit per code.
+    masks: Vec<Vec<u64>>,
+    sets: Vec<ValueSet>,
+    lengths: Vec<Lengths>,
+    patterns: Vec<Pattern>,
+}
+
+pub fn Context.new(clickhouse: bool, now_us: i64) -> Context {
+    Context { clickhouse, now_us, dicts: [], tables: [], masks: [], sets: [], lengths: [], patterns: [] }
+}
+
+fn from_corrupt(what: str) -> QueryError { QueryError { what: "corrupt part: $what" } }
+
+pub fn read_at(path: str, off: u64, len: u64) -> Vec<u8> needs { Access } fails { QueryError } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, off, len)?
+    } catch { e => { fail QueryError { what: "read $path: $e" } } }
+}
+
+/// Entries in block `b`.
+pub fn Dict.block_len(d: Dict, b: u64) -> u64 {
+    match d.source {
+        .StoredInts { index, .. } => index.blocks[b].entries,
+        .StoredText { index, .. } => index.blocks[b].entries,
+        _ => d.count,
+    }
+}
+
+pub fn Dict.blocks(d: Dict) -> u64 {
+    match d.source {
+        .StoredInts { index, .. } => index.blocks.len(),
+        .StoredText { index, .. } => index.blocks.len(),
+        _ => if d.count == 0 { 0 } else { 1 },
+    }
+}
+
+/// Codes per block; the last block may be short.
+pub fn Dict.block_size(d: Dict) -> u64 {
+    match d.source {
+        .StoredInts { index, .. } => index.block_size,
+        .StoredText { index, .. } => index.block_size,
+        _ => std.num.max(d.count, 1),
+    }
+}
+
+/// The cached block at `at`, or `make(compressed)`, which the cache keeps if it is wanted often.
+fn stored(path: str, file: u64, at: lamina.dict.Extent, make: |[u8]| -> Result<lamina.cache.Block, lamina.format.Corrupt>) -> std.sync.Shared<lamina.cache.Block>
+    needs { Access } fails { QueryError } {
+    let key = lamina.cache.Key { file, offset: at.off }
+    if lamina.cache.Blocks.find(key) is .Some(block) { return move block }
+    match make(read_at(path, at.off, at.len)?) {
+        .Err(e) => { fail from_corrupt(e.what) }
+        .Ok(b) => {
+            let block = std.sync.Shared.new(b)
+            if lamina.cache.Blocks.is_wanted(key) { lamina.cache.Blocks.keep(key, block) }
+            block
+        }
+    }
+}
+
+fn read_ints(ty: Ty, index: lamina.dict.IntDict, b: u64, comp: [u8]) -> lamina.cache.Block fails { lamina.format.Corrupt } {
+    let raw: Vec<u8> = Vec.new()
+    let out: Vec<i64> = Vec.with_capacity(index.blocks[b].entries)
+    index.decode_block(b, comp, mut raw, mut out)?
+    .Values { column: Column.of_ints(ty, move out, []) }
+}
+
+fn read_text(index: lamina.dict.StrDict, b: u64, comp: [u8]) -> lamina.cache.Block fails { lamina.format.Corrupt } {
+    let raw: Vec<u8> = Vec.new()
+    let out = lamina.dict.StrValues.new()
+    index.decode_block(b, comp, mut raw, mut out)?
+    .Values { column: Column.of_text(move out, []) }
+}
+
+fn read_rows(entries: u64, comp: [u8]) -> lamina.cache.Block fails { lamina.format.Corrupt } {
+    let raw: Vec<u8> = Vec.new()
+    let out: Vec<u32> = Vec.with_capacity(entries)
+    lamina.dict.decode_counts(comp, entries, mut raw, mut out)?
+    .Rows { counts: move out }
+}
+
+fn read_spans(entries: u64, comp: [u8]) -> lamina.cache.Block fails { lamina.format.Corrupt } {
+    let raw: Vec<u8> = Vec.new()
+    let out: Vec<(u32, u32)> = Vec.with_capacity(entries)
+    lamina.dict.decode_spans(comp, entries, mut raw, mut out)?
+    .Spans { spans: move out }
+}
+
+fn on_values(x: lamina.cache.Block, ty: Ty, f: |Column| -> Column) -> Column {
+    if x is .Values { column } { return f(column) }
+    let none = Column.empty(ty)
+    let out = f(none)
+    out.clone()
+}
+
+/// Block `b` of a stored dictionary.
+fn Dict.fetch(d: Dict, b: u64) -> std.sync.Shared<lamina.cache.Block> needs { Access } fails { QueryError } {
+    match d.source {
+        .StoredInts { path, file, index } => stored(path, file, index.blocks[b].values, { c => try read_ints(d.ty, index, b, c) })?,
+        .StoredText { path, file, index } => stored(path, file, index.blocks[b].data, { c => try read_text(index, b, c) })?,
+        _ => { fail err("dictionary is not stored") }
+    }
+}
+
+/// `f` of all values of block `b`, in code order.
+pub fn Dict.with_block(d: Dict, b: u64, f: |Column| -> Column) -> Column needs { Access } fails { QueryError } {
+    let ty = d.ty
+    if d.source is .Ints { values } { return f(Column.of_ints(ty, values.clone(), [])) }
+    if d.source is .Text { values } { return f(Column.of_text(values.clone(), [])) }
+    let found = d.fetch(b)?
+    let out = found.with({ x: lamina.cache.Block => on_values(x, ty, f) })
+    std.sync.Shared.release(move found)
+    out
+}
+
+/// All values of block `b`, in code order.
+pub fn Dict.block(d: Dict, b: u64) -> Column needs { Access } fails { QueryError } { d.with_block(b, { c => c.clone() })? }
+
+/// The integer that `code` stands for.
+pub fn Dict.integer(d: Dict, code: u64) -> i64 needs { Access } fails { QueryError } {
+    let one = d.with_block(code / d.block_size(), { v => Column.int(d.ty, v.ints[code % d.block_size()], 1) })?
+    one.ints[0]
+}
+
+/// How many rows of the part hold each code of block `b`. Only for stored dictionaries that keep counts.
+pub fn Dict.block_rows(d: Dict, b: u64) -> Vec<u32> needs { Access } fails { QueryError } {
+    let n = d.block_len(b)
+    let found = match d.source {
+        .StoredInts { path, file, index } => stored(path, file, index.blocks[b].counts, { c => try read_rows(n, c) })?,
+        .StoredText { path, file, index } => stored(path, file, index.blocks[b].counts, { c => try read_rows(n, c) })?,
+        _ => { fail err("dictionary has no counts") }
+    }
+    let out: Vec<u32> = found.with({ x => match x { .Rows { counts } => counts.clone(), _ => Vec.new() } })
+    std.sync.Shared.release(move found)
+    out
+}
+
+/// The first and last granule of the part that hold each code of block `b`, `(1, 0)` for unused codes; `.None` when
+/// the dictionary does not say.
+pub fn Dict.block_spans(d: Dict, b: u64) -> Option<Vec<(u32, u32)>> needs { Access } fails { QueryError } {
+    let n = d.block_len(b)
+    let at = match d.source { .StoredInts { index, .. } => index.blocks[b].granules, .StoredText { index, .. } => index.blocks[b].granules, _ => { return .None } }
+    if at.len == 0 { return .None }
+    let found = match d.source {
+        .StoredInts { path, file, .. } => stored(path, file, at, { c => try read_spans(n, c) })?,
+        .StoredText { path, file, .. } => stored(path, file, at, { c => try read_spans(n, c) })?,
+        _ => { return .None }
+    }
+    let out: Vec<(u32, u32)> = found.with({ x => match x { .Spans { spans } => spans.clone(), _ => Vec.new() } })
+    std.sync.Shared.release(move found)
+    .Some(move out)
+}
+
+/// The most frequent codes and their row counts, if the dictionary keeps them.
+pub fn Dict.top_codes(d: Dict) -> Vec<(u64, u64)> {
+    match d.source { .StoredInts { index, .. } => index.top_codes.clone(), .StoredText { index, .. } => index.top_codes.clone(), _ => [] }
+}
+
+/// The row count of the most frequent code of block `b`.
+pub fn Dict.most_rows(d: Dict, b: u64) -> u64 {
+    match d.source { .StoredInts { index, .. } => index.blocks[b].max_count, .StoredText { index, .. } => index.blocks[b].max_count, _ => 0 }
+}
+
+/// Whether the dictionary knows how many rows hold each code.
+pub fn Dict.has_counts(d: Dict) -> bool {
+    match d.source { .StoredInts { index, .. } => index.has_counts, .StoredText { index, .. } => index.has_counts, _ => false }
+}
+
+/// How many rows hold any code, and the most frequent codes with their row counts, when the dictionary keeps counts.
+pub fn Dict.totals(d: Dict) -> (u64, Vec<(u64, u64)>) {
+    let rows: u64 = 0
+    match d.source {
+        .StoredInts { index, .. } => { for b in index.blocks { rows = rows + b.rows }; (rows, index.top_codes.clone()) }
+        .StoredText { index, .. } => { for b in index.blocks { rows = rows + b.rows }; (rows, index.top_codes.clone()) }
+        _ => (0, []),
+    }
+}
+
+/// Every value, in code order.
+pub fn Dict.all(d: Dict) -> Column needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let blocks: Vec<u64> = Vec.from_fn(d.blocks(), { i: u64 => i })
+    let parts = collect(std.tasks.par_map_dynamic(blocks, 1, { b => try d.block(b) }))?
+    let out = Column.empty(d.ty)
+    for p in parts { out.append(p)? }
+    out
+}
+
+/// The code of `key`, if the dictionary has it.
+pub fn Dict.code_of(d: Dict, key: Column) -> Option<u64> needs { Access } fails { QueryError } {
+    let at = d.lower_bound(key)?
+    if at >= d.count { return .None }
+    let vals = d.block(at / d.block_size())?
+    if value_cmp(vals, at % d.block_size(), key, 0) == .Equal { Option.Some(at) } else { .None }
+}
+
+/// The first code whose value is not below `key`.
+pub fn Dict.lower_bound(d: Dict, key: Column) -> u64 needs { Access } fails { QueryError } {
+    let size = d.block_size()
+    let b: u64 = 0
+    match d.source {
+        .StoredInts { index, .. } => {
+            let hi = index.blocks.len()
+            while b < hi {
+                let mid = (b + hi) / 2
+                if index.blocks[mid].first <= key.ints[0] { b = mid + 1 } else { hi = mid }
+            }
+        }
+        .StoredText { index, .. } => {
+            let hi = index.blocks.len()
+            while b < hi {
+                let mid = (b + hi) / 2
+                if std.bytes.cmp(index.first_key(mid), key.text_at(0)) != .Greater { b = mid + 1 } else { hi = mid }
+            }
+        }
+        _ => { b = 1 }
+    }
+    if b == 0 || d.count == 0 { return 0 }
+    let vals = d.block(b - 1)?
+    (b - 1) * size + (if d.ty == .Text { lower_bound_text(vals.text, key.text_at(0)) } else { lower_bound_ints(vals.ints, key.ints[0]) })
+}
+
+/// Replace dictionary codes with their values. Other columns are copied.
+pub fn Context.plain(cx: Context, c: Column) -> Column needs { Access } fails { QueryError } {
+    let .Some(id) = c.dict else { return c.clone() }
+    let d = cx.dicts[id]
+    let n = c.ints.len()
+    if c.ty == .Text && n != 0 && c.text.len() == n {
+        return Column { ty: .Text, len: c.len, constant: c.constant, sub: c.sub, text: c.text.clone(), nulls: c.nulls.clone() }
+    }
+    let size = d.block_size()
+    let out = Column { ty: c.ty, len: c.len, constant: c.constant, sub: c.sub, nulls: c.nulls.clone() }
+    if d.source is .Ints { values } {
+        out.ints.reserve(n)
+        for i in 0..n { out.ints.push(if c.nulls.len() != 0 && c.nulls[i] != 0 { 0 } else { values[c.ints[i].to_u64()] }) }
+        return out
+    }
+    if d.source is .Text { values } {
+        out.text = lamina.dict.StrValues { offsets: [0], data: [] }
+        for i in 0..n { if c.nulls.len() != 0 && c.nulls[i] != 0 { out.text.push(b"") } else { out.text.push(values.entry(c.ints[i].to_u64())) } }
+        return out
+    }
+    // Codes that share a block need no sorting.
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    for i in 0..n {
+        if c.nulls.len() != 0 && c.nulls[i] != 0 { continue }
+        lo = std.num.min(lo, c.ints[i].to_u64())
+        hi = std.num.max(hi, c.ints[i].to_u64())
+    }
+    if lo <= hi && hi < d.count && lo / size == hi / size {
+        let from = lo / size * size
+        let pick: Vec<u32> = Vec.from_fn(n, { i: u64 => if c.nulls.len() != 0 && c.nulls[i] != 0 { 0 } else { (c.ints[i].to_u64() - from).to_u32() } })
+        let got = d.with_block(lo / size, { v => v.gather(pick) })?
+        got.nulls = c.nulls.clone()
+        got.sub = c.sub
+        got.len = c.len
+        got.constant = c.constant
+        return got
+    }
+    // Visit codes in order so each block is decoded once.
+    let order: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0..n { if c.nulls.len() == 0 || c.nulls[i] == 0 { order.push((c.ints[i].to_u64(), i)) } }
+    order.sort_unstable_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) })
+    let text = c.ty == .Text
+    let spans: Vec<(u64, u64)> = if text { Vec.filled(n, (0, 0)) } else { Vec.new() }
+    let bytes: Vec<u8> = Vec.new()
+    if !text { out.ints = Vec.filled(n, 0) }
+    let held = std.u64.MAX
+    let vals = Column.empty(c.ty)
+    let last = std.u64.MAX
+    let span: (u64, u64) = (0, 0)
+    for o in order {
+        if o.0 >= d.count { fail err("corrupt part: dictionary code out of range") }
+        if o.0 / size != held {
+            held = o.0 / size
+            vals = d.block(held)?
+        }
+        if text {
+            if o.0 != last {
+                let e = vals.text.entry(o.0 % size)
+                span = (bytes.len(), bytes.len() + e.len())
+                bytes.push_bytes(e)
+                last = o.0
+            }
+            spans[o.1] = span
+        } else { out.ints[o.1] = vals.ints[o.0 % size] }
+    }
+    if text {
+        out.text = lamina.dict.StrValues { offsets: [0], data: [] }
+        for s in spans { out.text.push(bytes.view_of()[s.0..s.1]) }
+    }
+    out
+}

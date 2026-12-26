@@ -1,0 +1,86 @@
+// The tables that a query reads.
+namespace lamina.sql
+
+/// Names of tables, in lower case, sorted and each once. Names that mean a common table expression are left out.
+pub fn tables_of(q: Query) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    in_query(q, [], mut out)
+    std.slice.sort(mut out)
+    let once: Vec<str> = Vec.new()
+    for n in out { if once.len() == 0 || once[once.len() - 1] != n { once.push(n.clone()) } }
+    once
+}
+
+/// `known` are the common table expressions in sight.
+fn in_query(q: Query, known: [str], mut out: Vec<str>) {
+    let names = known.to_vec()
+    for c in q.ctes { in_query(c.query, names, mut out); names.push(c.name.lower()) }
+    in_body(q.body, names, mut out)
+    in_order(q.order_by, names, mut out)
+    for l in q.limit_by { in_expr(l.count, names, mut out); in_all(l.offset, names, mut out); in_all(l.by, names, mut out) }
+    in_all(q.limit, names, mut out)
+    in_all(q.offset, names, mut out)
+}
+
+fn in_body(b: Body, known: [str], mut out: Vec<str>) {
+    match b {
+        .Select { select } => in_select(select.view(), known, mut out),
+        .Nested { query } => in_query(query.view(), known, mut out),
+        .Set { l, r, .. } => { in_body(l.view(), known, mut out); in_body(r.view(), known, mut out) }
+    }
+}
+
+fn in_source(s: Source, known: [str], mut out: Vec<str>) {
+    match s.rel {
+        .Table { name } => { let n = name.lower(); if !std.slice.any(known, { k => k == n }) { out.push(n) } }
+        .Sub { query } => in_query(query.view(), known, mut out),
+    }
+}
+
+fn in_select(s: Select, known: [str], mut out: Vec<str>) {
+    in_all(s.distinct_on, known, mut out)
+    for i in s.items { in_expr(i.expr, known, mut out) }
+    for f in s.from { in_source(f, known, mut out) }
+    for j in s.joins { in_source(j.source, known, mut out); in_all(j.on, known, mut out) }
+    in_all(s.prewhere, known, mut out)
+    in_all(s.filter, known, mut out)
+    for g in s.sets { in_all(g, known, mut out) }
+    in_all(s.having, known, mut out)
+    in_all(s.qualify, known, mut out)
+    for w in s.windows { in_all(w.window.partition, known, mut out); in_order(w.window.order, known, mut out) }
+}
+
+fn in_all(xs: [Expr], known: [str], mut out: Vec<str>) { for x in xs { in_expr(x, known, mut out) } }
+
+fn in_order(xs: [OrderItem], known: [str], mut out: Vec<str>) { for x in xs { in_expr(x.expr, known, mut out) } }
+
+fn in_expr(e: Expr, known: [str], mut out: Vec<str>) {
+    let _ = e.any({ x =>
+        match x {
+            .InQuery { query, .. } => in_query(query.view(), known, mut out),
+            .Scalar { query } => in_query(query.view(), known, mut out),
+            .Exists { query, .. } => in_query(query.view(), known, mut out),
+            _ => {}
+        }
+        false
+    })
+}
+
+fn names_in(text: str) -> str { match try parse(text) { .Ok(q) => std.text.join(tables_of(q), " "), .Err(_) => "?" } }
+
+test "tables are found wherever a query can name them" {
+    assert names_in("SELECT 1") == "" && names_in("SELECT * FROM B, a JOIN b ON true") == "a b"
+    assert names_in("WITH x AS (SELECT * FROM a), y AS (SELECT * FROM x) SELECT * FROM y WHERE i IN (SELECT i FROM c) OR (SELECT max(j) FROM d) > 1") == "a c d"
+    assert names_in("SELECT * FROM (SELECT * FROM a UNION ALL SELECT * FROM b) t ORDER BY (SELECT 1 FROM c)") == "a b c"
+    // A name is only hidden from where the expression is in sight.
+    assert names_in("WITH x AS (SELECT * FROM x) SELECT * FROM x") == "x"
+}
+
+/// Whether a name needs no quotes: `^[a-z_][a-z0-9_]{0,62}`.
+pub fn is_simple_name(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 63 || (b[0] >= '0' && b[0] <= '9') { return false }
+    std.slice.all(b, { c => c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') })
+}
+
+test "simple names" { assert is_simple_name("_a1") && !is_simple_name("1a") && !is_simple_name("A") && !is_simple_name("") }

@@ -1,0 +1,124 @@
+// Writing a part directory: one column after the other, then the bundle and `part.meta`.
+namespace lamina.write
+
+/// What the writer may use: the machine's memory, which limits dictionaries, and whether dictionaries store how
+/// often each value occurs. `codec` is for data that is neither codes nor frames nor short text.
+@derive(Copy)
+pub struct Options { ram: u64 = 0, counts: bool = true, codec: lamina.format.Codec = .Zstd }
+
+/// Most dictionary entries for a column of `rows` rows.
+fn Options.max_entries(o: Options, rows: u64) -> u64 {
+    let most: u64 = if o.ram >= 16 << 30 { 32_000_000 } else if o.ram >= 8 << 30 { 4_000_000 } else { 250_000 }
+    std.num.max(std.num.min(rows * 45 / 100, most), 0xFFFF)
+}
+
+@derive(std.Json)
+pub struct ColumnSpec { name: str, col_type: lamina.format.ColType, pg_oid: u32, nullable: bool }
+
+/// PostgreSQL's type number of `character(n)`.
+const PADDED: u32 = 1042
+
+/// The rows of one column. Bools are 0 and 1, dates days and timestamps microseconds; text is
+/// described by `Texts`. `nulls` has one byte per row, set for NULL, or is empty.
+pub enum Values { Ints { v: Vec<i64> }, Floats { v: Vec<f64> }, Text { t: Texts, rows: u64 } }
+
+pub struct ColumnData { values: Values, nulls: Vec<u8> }
+
+pub fn ColumnData.rows(c: ColumnData) -> u64 { match c.values { .Ints { v } => v.len(), .Floats { v } => v.len(), .Text { rows, .. } => rows } }
+
+/// A part being written to `dir`, which must exist and is not a part until `finish`.
+pub struct PartWriter { priv dir: str, priv rows: u64, priv options: Options, priv columns: Vec<lamina.format.ColumnMeta>, priv members: Vec<lamina.bundle.NewMember>, priv bytes: u64 }
+
+pub fn PartWriter.new(dir: str, rows: u64, o: Options) -> PartWriter {
+    PartWriter { dir: dir.clone(), rows, options: o, columns: [], members: [], bytes: 0 }
+}
+
+/// Write the next column.
+pub fn PartWriter.add(mut p: PartWriter, spec: ColumnSpec, data: ColumnData) needs { Writing } fails { std.sys.IoError, WriteError } {
+    if data.rows() != p.rows { fail wrong("column ${spec.name} has ${data.rows()} rows instead of ${p.rows}") }
+    go_on()?
+    let col = p.columns.len()
+    let path = "${p.dir}/col_$col"
+    let w = match data.values {
+        .Ints { v } => if spec.col_type == .Bool { write_bools(path, v, data.nulls, p.options.codec)? } else { write_ints(path, spec.col_type, v, data.nulls, p.options)? },
+        .Floats { v } => write_floats(path, v, data.nulls, p.options.codec)?,
+        .Text { t, rows } => write_text(path, t, data.nulls, rows, spec.pg_oid == PADDED, p.options)?,
+    }
+    p.columns.push(lamina.format.ColumnMeta {
+        name: spec.name.clone(), col_type: spec.col_type, pg_oid: spec.pg_oid, nullable: spec.nullable,
+        encoding: w.encoding, codec: w.codec, has_nulls: w.has_nulls, data_bytes: w.bytes,
+    })
+    p.bytes = p.bytes + w.bytes
+    p.members.push(lamina.bundle.NewMember { kind: lamina.bundle.MARKS, col: col.to_u32(), bytes: move w.marks })
+    p.members.push(lamina.bundle.NewMember { kind: lamina.bundle.ZONE_MAPS, col: col.to_u32(), bytes: move w.zones })
+    if w.length_marks.len() != 0 {
+        p.members.push(lamina.bundle.NewMember { kind: lamina.bundle.LENGTH_MARKS, col: col.to_u32(), bytes: move w.length_marks })
+        p.members.push(lamina.bundle.NewMember { kind: lamina.bundle.LENGTH_ZONE_MAPS, col: col.to_u32(), bytes: move w.length_zones })
+    }
+}
+
+/// Write what holds the columns together. `index` is the primary index, if the part is sorted. Returns the bytes
+/// of the whole part.
+pub fn PartWriter.finish(move p: PartWriter, sort_keys: [u64], move index: Option<Vec<u8>>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let members: Vec<lamina.bundle.NewMember> = Vec.new()
+    let bytes = p.bytes
+    match move index {
+        .Some(x) => { bytes = bytes + x.len(); members.push(lamina.bundle.NewMember { kind: lamina.bundle.PRIMARY_INDEX, col: lamina.bundle.WHOLE_PART, bytes: move x }) }
+        .None => {}
+    }
+    members.append_move(move p.members)
+    if members.len() != 0 {
+        let head = lamina.bundle.directory(members)
+        bytes = bytes + head.len()
+        let pieces: Vec<Vec<u8>> = [move head]
+        for m in move members { pieces.push(move m.bytes) }
+        let _ = write_file("${p.dir}/part.bundle", pieces)?
+    }
+    let keys: Vec<u64> = Vec.new()
+    for k in sort_keys { keys.push(k) }
+    let meta = lamina.format.encode_meta(lamina.format.PartMeta {
+        version: lamina.format.VERSION, row_count: p.rows, granule_rows: GRANULE.to_u32(), granule_count: granules_for(p.rows).to_u32(), sort_keys: move keys, columns: move p.columns,
+    })
+    bytes = bytes + write_file("${p.dir}/part.meta", [move meta])?
+    sync_dir(p.dir)?
+    bytes
+}
+
+/// Make a finished part visible under its final name.
+pub fn publish(staged: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(dir) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.rename(staged, dir)?
+    sync_dir(parent)?
+}
+
+fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// The primary index of a sorted part: the key columns of the first row of every granule. The part has the `rows`
+/// rows from `from` on of the keys, in `order` if that is not empty.
+pub fn primary_index(types: [lamina.format.ColType], keys: [SortKey], order: [u32], from: u64, rows: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(b"IDX1")
+    out.push_u32_le(types.len().to_u32())
+    out.push_u32_le(granules_for(rows).to_u32())
+    for t in types { out.push(match t { .Bool => 1, .I16 => 2, .I32 => 3, .I64 => 4, .F64 => 5, .Date32 => 6, .TsMicro => 7, .Utf8 => 8 }) }
+    for g in 0..granules_for(rows) {
+        let at = from + g * GRANULE
+        let row = if order.len() == 0 { at } else { order[at].to_u64() }
+        for i in 0..types.len() {
+            let k = keys[i].data
+            if k.nulls.len() != 0 { if k.nulls[row] != 0 { out.push(0); continue } }
+            out.push(1)
+            match k.values {
+                .Ints { v } => if types[i] == .Bool { out.push(if v[row] != 0 { 1 } else { 0 }) } else { push_native(mut out, v[row..row + 1], types[i].int_width()) },
+                .Floats { v } => out.push_u64_le(std.f64.to_bits(v[row])),
+                .Text { t, .. } => { let s = text_at(t, row); out.push_u32_le(s.len().to_u32()); out.push_bytes(s) }
+            }
+        }
+    }
+    out
+}

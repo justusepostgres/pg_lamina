@@ -1,0 +1,295 @@
+// Which partition a row belongs to: the expression of `set_partition_by`, and its values as text.
+namespace lamina.partition
+
+pub struct Invalid { what: str }
+
+fn invalid(what: str) -> Invalid { Invalid { what: what.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Year, Month, Day }
+
+/// What the partition takes from its column: the value, digits of the date, or the first day of a period.
+@derive(Copy, Eq, Show)
+pub enum Rule { Value, YearMonth, YearMonthDay, Year, Start { unit: Unit } }
+
+@derive(Copy, Eq, Show)
+pub struct By { column: u64, rule: Rule }
+
+/// The partition's value as text, empty for NULL.
+@derive(Eq, Show, Ord)
+pub struct Key { is_null: bool, text: str }
+
+pub fn Key.of(text: str) -> Key { Key { is_null: false, text: text.clone() } }
+
+pub fn Key.null() -> Key { Key { is_null: true, text: "" } }
+
+/// For messages.
+pub fn Key.label(k: Key) -> str { if k.is_null { "NULL" } else { "'${k.text}'" } }
+
+/// For names of directories.
+pub fn Key.file_name(k: Key) -> str {
+    if k.is_null { return "NULL" }
+    if k.text.len() == 0 { return "EMPTY" }
+    let out: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(k.text) {
+        if out.len() == 64 { break }
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.'
+        out.push(if plain { b } else { '_' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const PADDED: u32 = 1042
+
+/// The expression as `set_partition_by` takes it.
+pub fn parse(text: str, columns: [lamina.write.ColumnSpec]) -> By fails { Invalid } {
+    let s = text.trim()
+    if s.len() == 0 { fail invalid("partition expression cannot be empty") }
+    let q = try { lamina.sql.parse_dialect("SELECT $s", true)? } catch { lamina.sql.SyntaxError { what, .. } => { fail invalid("invalid partition expression '$s': $what") } }
+    let .Select { select } = q.body else { fail invalid("unsupported partition expression '$s'") }
+    let v = select.view()
+    if v.items.len() != 1 || v.from.len() != 0 || v.items[0].alias is .Some(_) { fail invalid("invalid partition expression '$s': unexpected trailing tokens") }
+    rule_of(v.items[0].expr, s, columns)?
+}
+
+fn rule_of(e: lamina.sql.Expr, s: str, columns: [lamina.write.ColumnSpec]) -> By fails { Invalid } {
+    match e {
+        .Column { .. } => By { column: column_of(e, columns)?, rule: .Value },
+        .Extract { field, x } => {
+            if field.lower() != "year" { fail invalid("unsupported EXTRACT field in partition expression: ${field.upper()}; supported: YEAR") }
+            By { column: date_column(x.get(), "EXTRACT(YEAR FROM ...)", columns)?, rule: .Year }
+        }
+        .Call { call } => {
+            let c = call.view()
+            if c.star || c.distinct || c.params.len() != 0 || c.order.len() != 0 || c.within.len() != 0 || c.filter.len() != 0 || c.over.len() != 0 { fail invalid("unsupported partition expression '$s'") }
+            let simple: Option<(str, Rule)> = match c.name.lower() {
+                "toyyyymm" => .Some(("toYYYYMM()", .YearMonth)),
+                "toyyyymmdd" => .Some(("toYYYYMMDD()", .YearMonthDay)),
+                "toyear" => .Some(("toYear()", .Year)),
+                "tostartofyear" => .Some(("toStartOfYear()", .Start { unit: .Year })),
+                "tostartofmonth" => .Some(("toStartOfMonth()", .Start { unit: .Month })),
+                "tostartofday" => .Some(("toStartOfDay()", .Start { unit: .Day })),
+                _ => .None,
+            }
+            if simple is .Some(x) {
+                if c.args.len() != 1 { fail invalid("${x.0} expects 1 argument") }
+                return By { column: date_column(c.args[0], x.0, columns)?, rule: x.1 }
+            }
+            match c.name.lower() {
+                "date_trunc" | "datetrunc" => {
+                    if c.args.len() != 2 { fail invalid("date_trunc() expects 2 arguments") }
+                    let .Text { text } = c.args[0] else { fail invalid("date_trunc() first argument must be a string literal") }
+                    let word = text.trim().lower()
+                    let unit: Unit = match word {
+                        "year" | "years" => .Year,
+                        "month" | "months" => .Month,
+                        "day" | "days" => .Day,
+                        _ => { fail invalid("unsupported date_trunc unit '$word' in partition expression; supported: 'year', 'month', 'day'") }
+                    }
+                    By { column: date_column(c.args[1], "date_trunc()", columns)?, rule: .Start { unit } }
+                }
+                "date_part" | "datepart" => {
+                    if c.args.len() != 2 { fail invalid("date_part() expects 2 arguments") }
+                    let .Text { text } = c.args[0] else { fail invalid("date_part() first argument must be a string literal") }
+                    if text.trim().lower() != "year" { fail invalid("unsupported date_part field '$text' in partition expression; supported: 'year'") }
+                    By { column: date_column(c.args[1], "date_part()", columns)?, rule: .Year }
+                }
+                _ => { fail invalid("unsupported partition expression '$s'; supported: column, toYYYYMM(col), toYYYYMMDD(col), toYear(col), EXTRACT(YEAR FROM col), date_trunc('year'|'month'|'day', col), toStartOfYear/Month/Day(col)") }
+            }
+        }
+        _ => { fail invalid("unsupported partition expression '$s'") }
+    }
+}
+
+fn column_of(e: lamina.sql.Expr, columns: [lamina.write.ColumnSpec]) -> u64 fails { Invalid } {
+    let .Column { qualifier, name } = e else { fail invalid("partition expression argument must be a column name") }
+    if qualifier.len() != 0 { fail invalid("partition expression argument must be a column name") }
+    let .Some(i) = std.slice.find_index(columns, { c => c.name.lower() == name.lower() }) else { fail invalid("partition column '$name' does not exist") }
+    i
+}
+
+fn date_column(e: lamina.sql.Expr, what: str, columns: [lamina.write.ColumnSpec]) -> u64 fails { Invalid } {
+    let i = column_of(e, columns)?
+    let t = columns[i].col_type
+    if t != .Date32 && t != .TsMicro { fail invalid("$what requires a DATE or TIMESTAMP column, got '${columns[i].name}' (${"$t".replace("ColType.", "")})") }
+    i
+}
+
+/// A partition's name as users write it.
+pub fn By.key_of(b: By, arg: Option<str>, column: lamina.write.ColumnSpec) -> Key {
+    match arg {
+        .None => Key.null(),
+        .Some(s) => Key.of(if b.rule == .Value && column.pg_oid == PADDED { without_spaces(s) } else { s.clone() }),
+    }
+}
+
+fn without_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' { end = end - 1 }
+    s[0..end].clone()
+}
+
+/// The partitions of some rows, in order, and the partition of each row.
+pub struct Groups { keys: Vec<Key>, of: Vec<u32> }
+
+/// Sort rows with the partition column `data` into partitions.
+pub fn By.groups(b: By, column: lamina.write.ColumnSpec, data: lamina.write.ColumnData) -> Groups {
+    let rows = data.rows()
+    let of: Vec<u32> = Vec.with_capacity(rows)
+    let keys: Vec<Key> = Vec.new()
+    let null: Option<u32> = .None
+    match data.values {
+        .Text { t, .. } => {
+            let seen: std.Map<Vec<u8>, u64> = std.Map.new()
+            for r in 0..rows {
+                if is_null(data, r) { of.push(null_group(mut keys, mut null)); continue }
+                let s = lamina.write.text_at(t, r)
+                if column.pg_oid == PADDED { s = trim_end(s) }
+                if seen.index_of_slice_opt(s) is .Some(i) { of.push(seen.values_view()[i].to_u32()); continue }
+                let id = keys.len()
+                keys.push(Key { is_null: false, text: std.text.from_utf8_lossy(s) })
+                let _ = seen.put(std.slice.to_vec(s), id)
+                of.push(id.to_u32())
+            }
+        }
+        _ => {
+            let seen: std.Map<i64, u64> = std.Map.new()
+            // Neighbours are mostly in the same partition.
+            let last: Option<(i64, u32)> = .None
+            for r in 0..rows {
+                if is_null(data, r) { of.push(null_group(mut keys, mut null)); continue }
+                let bits: i64 = match data.values {
+                    .Floats { v } => float_bits(v[r]),
+                    .Ints { v } => b.rule.period(v[r], column.col_type),
+                    .Text { .. } => 0,
+                }
+                if last is .Some(l) { if l.0 == bits { of.push(l.1); continue } }
+                let id: u32 = if seen.index_of_opt(bits) is .Some(i) { seen.values_view()[i].to_u32() } else {
+                    let n = keys.len()
+                    keys.push(Key { is_null: false, text: b.rule.shown(bits, column.col_type) })
+                    let _ = seen.put(bits, n)
+                    n.to_u32()
+                }
+                last = .Some((bits, id))
+                of.push(id)
+            }
+        }
+    }
+    sorted(keys, of)
+}
+
+fn is_null(d: lamina.write.ColumnData, r: u64) -> bool { if d.nulls.len() == 0 { false } else { d.nulls[r] != 0 } }
+
+fn null_group(mut keys: Vec<Key>, mut null: Option<u32>) -> u32 {
+    if null is .Some(n) { return n }
+    let n = keys.len().to_u32()
+    keys.push(Key.null())
+    null = .Some(n)
+    n
+}
+
+fn sorted(keys: [Key], of: [u32]) -> Groups {
+    let order: Vec<u64> = Vec.from_fn(keys.len(), { i: u64 => i })
+    order.sort_by({ (x: u64, y: u64) -> Ordering => keys[x].cmp(keys[y]) })
+    let at: Vec<u32> = Vec.filled(keys.len(), 0)
+    let out: Vec<Key> = Vec.new()
+    for i in 0..order.len() { at[order[i]] = i.to_u32(); out.push(keys[order[i]].clone()) }
+    Groups { keys: move out, of: Vec.from_fn(of.len(), { r: u64 => at[of[r].to_u64()] }) }
+}
+
+fn trim_end(s: [u8]) -> [u8] from { s } {
+    let end = s.len()
+    while end > 0 && s[end - 1] == ' ' { end = end - 1 }
+    s[0..end]
+}
+
+/// Equal for equal floats; all NaN are equal and so are both zeros.
+@overflow(wrap)
+fn float_bits(v: f64) -> i64 { if std.f64.is_nan(v) { std.i64.MAX } else if v == 0.0 { 0 } else { std.f64.to_bits(v).to_i64() } }
+
+/// A number that all values of a partition share.
+fn Rule.period(r: Rule, v: i64, t: lamina.format.ColType) -> i64 {
+    if r == .Value { return v }
+    let days = if t == .TsMicro { lamina.calendar.floor_div(v, lamina.calendar.DAY) } else { v }
+    let c = lamina.calendar.civil(days)
+    match r {
+        .Year | .Start { unit: .Year } => lamina.calendar.days_from(c.year, 1, 1),
+        .YearMonth | .Start { unit: .Month } => days - c.day + 1,
+        _ => days,
+    }
+}
+
+fn Rule.shown(r: Rule, period: i64, t: lamina.format.ColType) -> str {
+    let out: Vec<u8> = Vec.new()
+    match r {
+        .Value => match t {
+            .Bool => out.push_str(if period != 0 { "true" } else { "false" }),
+            .F64 => out.push_str(if period == std.i64.MAX { "NaN" } else { plain_float(std.f64.from_bits(period.to_u64())) }),
+            .Date32 => push_date(mut out, period, "-"),
+            .TsMicro => {
+                let days = lamina.calendar.floor_div(period, lamina.calendar.DAY)
+                push_date(mut out, days, "-")
+                let time: Vec<u8> = Vec.new()
+                lamina.calendar.write_timestamp(mut time, period - days * lamina.calendar.DAY, ' ')
+                out.push_bytes(time[10..])
+            }
+            _ => out.push_str("$period"),
+        },
+        .Year => out.push_str("${lamina.calendar.civil(period).year}"),
+        .YearMonth => { push_date(mut out, period, ""); out.truncate(out.len() - 2) }
+        .YearMonthDay => push_date(mut out, period, ""),
+        .Start { .. } => push_date(mut out, period, "-"),
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn push_date(mut out: Vec<u8>, days: i64, sep: str) {
+    let c = lamina.calendar.civil(days)
+    if c.year < 0 { out.push('-') }
+    push_digits(mut out, if c.year < 0 { -c.year } else { c.year }, 4)
+    out.push_str(sep)
+    push_digits(mut out, c.month, 2)
+    out.push_str(sep)
+    push_digits(mut out, c.day, 2)
+}
+
+fn push_digits(mut out: Vec<u8>, v: i64, width: u64) {
+    let s = "$v"
+    for _ in s.len()..std.num.max(width, s.len()) { out.push('0') }
+    out.push_str(s)
+}
+
+/// The shortest digits that give the number back, never with an exponent.
+fn plain_float(v: f64) -> str {
+    if std.f64.is_infinite(v) { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    let s = "$v"
+    let at: Option<u64> = std.slice.find_index(std.bytes.of_str(s), { b => b == 'e' || b == 'E' })
+    let .Some(e) = at else { return if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s } }
+    let sign = s[e + 1..s.len()].clone()
+    let power = std.num.parse_i64(if sign.starts_with("+") { sign[1..sign.len()].clone() } else { sign }) ?? 0
+    let digits: Vec<u8> = Vec.new()
+    let whole: i64 = 0
+    let seen = false
+    for b in std.bytes.of_str(s)[0..e] {
+        if b == '.' { seen = true; continue }
+        if b == '-' { continue }
+        digits.push(b)
+        if !seen { whole = whole + 1 }
+    }
+    let point = whole + power
+    let out: Vec<u8> = Vec.new()
+    if v < 0.0 { out.push('-') }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point) { out.push('0') }
+        out.push_bytes(digits)
+    } else {
+        for i in 0..std.num.max(point.to_u64(), digits.len()) {
+            if i == point.to_u64() { out.push('.') }
+            out.push(if i < digits.len() { digits[i] } else { '0' })
+        }
+    }
+    let end = out.len()
+    if out.contains('.') { while out[end - 1] == '0' { end = end - 1 }; if out[end - 1] == '.' { end = end - 1 } }
+    std.text.from_utf8_lossy(out[0..end])
+}

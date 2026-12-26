@@ -1,0 +1,96 @@
+// Finding dictionary entries that contain a string, through the token indexes of the parts.
+namespace lamina.exec
+
+/// The token index of one part's column. `map` turns its codes into codes of the query's dictionary; it is empty
+/// when they are the same.
+pub struct TokenFile { path: str, file: u64, map: Vec<i64> }
+
+/// Ascending codes of all entries that contain a needle. Unless `exact`, some of them may not contain it.
+pub struct Candidates { codes: Vec<u32>, exact: bool }
+
+fn read_header(path: str) -> lamina.tokens.Index needs { Access } fails { QueryError } {
+    try {
+        let size = std.sys.Fs.stat(path)?.len
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, lamina.tokens.HEADER))?
+        let len = lamina.tokens.header_len(head, size)?
+        lamina.tokens.decode(std.sys.Fs.read_exact_at(fd, 0, len)?, size)?
+    } catch {
+        lamina.format.Corrupt { what } => { fail from_corrupt(what) }
+        std.sys.IoError { path: p, kind } => { fail err("read $p: $kind") }
+    }
+}
+
+/// The codes whose entry contains `needle`, or `.None` when the indexes cannot tell.
+pub fn Dict.containing(d: Dict, needle: [u8]) -> Option<Candidates> needs { Access, std.tasks.Tasks } fails { QueryError } {
+    if d.tokens.len() == 0 { return .None }
+    let .Some(span) = lamina.tokens.best_span(needle) else { return .None }
+    let key = needle[span.from..span.to]
+    let out: Vec<u32> = Vec.new()
+    for t in d.tokens {
+        let .Some(codes) = t.lookup(key, span.rule)? else { return .None }
+        if t.map.len() == 0 { out.append_copy(codes) } else { for c in codes { out.push(t.map[c.to_u64()].to_u32()) } }
+    }
+    out.sort_unstable()
+    out.dedup()
+    if out.len() != 0 && out[out.len() - 1].to_u64() >= d.count { fail from_corrupt("token index does not fit its dictionary") }
+    .Some(Candidates { codes: move out, exact: key.len() == needle.len() })
+}
+
+fn TokenFile.lookup(t: TokenFile, key: [u8], rule: lamina.tokens.Rule) -> Option<Vec<u32>> needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let index = read_header(t.path)?
+    let tables = index.tables_from(key, rule)
+    if rule == .Contains || rule == .EndsWith {
+        tables = Vec.from_fn(index.tables.len(), { i: u64 => i })
+        if index.blooms is .Some(at) { tables = t.possible(at, tables, key)? }
+    }
+    let found = collect(std.tasks.par_map_dynamic(tables, 1, { i => try t.search(index, i, key, rule) }))?
+    let all: Vec<lamina.tokens.Postings> = Vec.new()
+    for f in found { if f is .Some(p) { all.append_copy(p) } else { return .None } }
+    all.sort_unstable_by({ (a: lamina.tokens.Postings, b: lamina.tokens.Postings) -> Ordering => a.chunk.cmp(b.chunk) })
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i
+        while j < all.len() && all[j].chunk == all[i].chunk { j = j + 1 }
+        t.read_chunk(index, all[i..j], mut out)?
+        i = j
+    }
+    .Some(move out)
+}
+
+/// Those of `tables` whose Bloom filters do not rule out `key`.
+fn TokenFile.possible(t: TokenFile, at: lamina.dict.Extent, tables: [u64], key: [u8]) -> Vec<u64> needs { Access } fails { QueryError } {
+    let bits = lamina.tokens.probes(key)
+    let blooms = stored(t.path, t.file, at, { c => .Ok(.Bytes { data: c.to_vec() }) })?
+    let out: Vec<u64> = Vec.new()
+    blooms.with({ x: lamina.cache.Block => if x is .Bytes { data } { for i in tables { if lamina.tokens.may_hold(data, i, bits) { out.push(i) } } } })
+    std.sync.Shared.release(move blooms)
+    out
+}
+
+/// The postings of matching tokens in table `i`, or `.None` if one of them has none.
+fn TokenFile.search(t: TokenFile, index: lamina.tokens.Index, i: u64, key: [u8], rule: lamina.tokens.Rule) -> Option<Vec<lamina.tokens.Postings>>
+    needs { Access } fails { QueryError } {
+    let r = index.tables[i]
+    let table = stored(t.path, t.file, r.data.at, { c => match try index.decode_table(r, c) { .Ok(x) => .Ok(.Tokens { table: x }), .Err(e) => .Err(e) } })?
+    let out: Vec<lamina.tokens.Postings> = Vec.new()
+    let complete = table.with({ x: lamina.cache.Block => match x { .Tokens { table } => table.find(key, rule, mut out), _ => false } })
+    std.sync.Shared.release(move table)
+    if complete { Option.Some(move out) } else { .None }
+}
+
+/// Add the codes of `wanted`, which are all in the same chunk.
+fn TokenFile.read_chunk(t: TokenFile, index: lamina.tokens.Index, wanted: [lamina.tokens.Postings], mut out: Vec<u32>) needs { Access } fails { QueryError } {
+    let p = index.chunks[wanted[0].chunk.to_u64()]
+    let chunk = stored(t.path, t.file, p.at, { c => match try lamina.tokens.unpack(p, c) { .Ok(x) => .Ok(.Bytes { data: x }), .Err(e) => .Err(e) } })?
+    let r: Result<(), lamina.format.Corrupt> = chunk.with({ x: lamina.cache.Block => read_all(index, wanted, x, mut out) })
+    std.sync.Shared.release(move chunk)
+    if r is .Err(e) { fail from_corrupt(e.what) }
+}
+
+fn read_all(index: lamina.tokens.Index, wanted: [lamina.tokens.Postings], x: lamina.cache.Block, mut out: Vec<u32>) -> Result<(), lamina.format.Corrupt> {
+    if x is .Bytes { data } { for w in wanted { if (try index.read_codes(w, data, mut out)) is .Err(e) { return .Err(e) } } }
+    .Ok(())
+}

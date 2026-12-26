@@ -1,0 +1,6 @@
+# PostgreSQL 17 and 19 beside the 18 of the host. The base must have the host's glibc, because liblamina.a comes from there.
+FROM docker.io/library/ubuntu:26.04
+RUN apt-get update -q && apt-get install -yq --no-install-recommends postgresql-common ca-certificates gcc make python3 perl libc6-dev libicu-dev \
+ && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
+ && apt-get install -yq --no-install-recommends postgresql-17 postgresql-server-dev-17 postgresql-19 postgresql-server-dev-19 \
+ && chmod -R a+w /usr/share/postgresql/17/extension /usr/lib/postgresql/17/lib

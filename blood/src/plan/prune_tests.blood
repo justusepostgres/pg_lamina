@@ -1,0 +1,122 @@
+namespace lamina.plan
+
+fn number_of(v: i64) -> lamina.exec.Column { lamina.exec.Column.int(.Int, v, 1) }
+
+fn word_of(s: str) -> lamina.exec.Column { lamina.exec.Column.str(std.bytes.of_str(s), 1) }
+
+fn text_key(mut out: Vec<u8>, s: str) {
+    out.push(1)
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(std.bytes.of_str(s))
+}
+
+/// Granules that begin with (1, "a"), (1, "c"), (2, "a  "), (2, "b"), (2, NULL), (NULL, "a").
+fn sample_index() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_bytes(b"IDX1")
+    b.push_u32_le(2)
+    b.push_u32_le(6)
+    b.push(2)
+    b.push(8)
+    let rows: [(u16, str)] = [(1, "a"), (1, "c"), (2, "a  "), (2, "b"), (2, "-"), (0, "a")]
+    for r in rows {
+        if r.0 == 0 { b.push(0) } else { b.push(1); b.push_u16_le(r.0) }
+        if r.1 == "-" { b.push(0) } else { text_key(mut b, r.1) }
+    }
+    b
+}
+
+fn granules_of(b: [u8], want: [lamina.exec.Column], padded: [bool], granules: u64) -> (u64, u64) {
+    try { index_range(b, want, padded, granules)? } catch { lamina.format.Corrupt { .. } => (99, 99) }
+}
+
+test "the primary index finds granules by the first keys" {
+    let b = sample_index()
+    assert granules_of(b, [number_of(0)], [false], 6) == (0, 0)
+    assert granules_of(b, [number_of(1)], [false], 6) == (0, 2)
+    assert granules_of(b, [number_of(2)], [false], 6) == (1, 5)
+    assert granules_of(b, [number_of(3)], [false], 6) == (4, 5)
+    assert granules_of(b, [number_of(-1)], [false], 6) == (0, 0)
+    assert granules_of(b, [number_of(2), word_of("a")], [false, true], 6) == (1, 3)
+    assert granules_of(b, [number_of(2), word_of("a")], [false, false], 6) == (1, 2)
+    assert granules_of(b, [number_of(2), word_of("bb")], [false, false], 6) == (3, 4)
+    assert granules_of(b, [number_of(1), word_of("b")], [false, false], 6) == (0, 1)
+    assert granules_of(b, [number_of(1)], [false], 7) == (99, 99)
+    assert granules_of(b.view_of()[0..b.len() - 1], [number_of(9)], [false], 6) == (99, 99)
+}
+
+/// Zone map of a text granule as the writer stores it.
+fn text_zone_of(empty: bool, lo: str, hi: str, hi_len: u16) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push_u32_le(0)
+    b.push_u16_le(lo.len().to_u16() | (if empty { 0x8000 } else { 0 }))
+    b.push_u16_le(hi_len)
+    for s in [lo.clone(), hi.clone()] {
+        b.push_bytes(std.bytes.of_str(s))
+        for _ in s.len()..16 { b.push(0) }
+    }
+    b
+}
+
+fn allows(z: [u8], op: lamina.sql.BinOp, v: str, padded: bool) -> bool { span_text(z, 0, std.bytes.of_str(v), padded).allows(op) }
+
+test "text zone maps" {
+    let z = text_zone_of(false, "bb", "dd", 2)
+    assert !allows(z, .Eq, "b", false) && allows(z, .Eq, "bb", false) && allows(z, .Eq, "dd", false) && !allows(z, .Eq, "dda", false)
+    assert !allows(z, .Lt, "bb", false) && allows(z, .Le, "bb", false) && !allows(z, .Gt, "dd", false) && allows(z, .Ge, "dd", false)
+    let same = text_zone_of(false, "bb", "bb", 2)
+    assert !allows(same, .Ne, "bb", false) && allows(same, .Ne, "b", false)
+    // 16 bytes may be the start of something longer.
+    let long = text_zone_of(false, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", 16)
+    assert allows(long, .Ne, "aaaaaaaaaaaaaaaa", false)
+    let open = text_zone_of(true, "b", "", 0xFFFF)
+    assert allows(open, .Eq, "", false) && allows(open, .Eq, "a", false) && allows(open, .Gt, "zzz", false)
+    let spaces = text_zone_of(false, "ab  ", "ab  ", 4)
+    assert allows(spaces, .Eq, "ab", true) && !allows(spaces, .Ne, "ab ", true) && !allows(spaces, .Eq, "ab", false)
+    assert may_start_with(z, 0, b"c") && may_start_with(z, 0, b"b") && may_start_with(z, 0, b"d") && !may_start_with(z, 0, b"a") && !may_start_with(z, 0, b"e") && !may_start_with(z, 0, b"de")
+}
+
+fn holds_for(op: lamina.sql.BinOp, x: i64, v: i64) -> bool {
+    match op { .Eq => x == v, .Ne => x != v, .Lt => x < v, .Le => x <= v, .Gt => x > v, _ => x >= v }
+}
+
+test "comparisons that rule each other out" {
+    let ops: [lamina.sql.BinOp] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+    for a in ops {
+        for b in ops {
+            for v in [2i64, 4, 6] {
+                // Even constants, so that there is a number between any two.
+                let some = false
+                for x in 0i64..9 { if holds_for(a, x, 4) && holds_for(b, x, v) { some = true } }
+                assert contradict((a, number_of(4)), (b, number_of(v)), false) == !some
+            }
+        }
+    }
+}
+
+fn period_text(x: lamina.exec.Ex, c: lamina.exec.Column) -> str {
+    let .Some(f) = (try { period_of(x, c)? } catch { lamina.exec.QueryError { .. } => .None }) else { return "none" }
+    let out: Vec<u8> = Vec.new()
+    lamina.calendar.write_timestamp(mut out, f.1.from, ' ')
+    out.push_bytes(b" to ")
+    lamina.calendar.write_timestamp(mut out, f.1.to, ' ')
+    if f.1.starts { out.push_bytes(b" starts") }
+    std.text.from_utf8_lossy(out)
+}
+
+fn call_on_column(name: str, first: Option<str>) -> lamina.exec.Ex {
+    let args: Vec<lamina.exec.Ex> = Vec.new()
+    if first is .Some(s) { args.push(.Const { c: word_of(s) }) }
+    args.push(.Col { i: 0 })
+    .Call { name: name.clone(), args: move args }
+}
+
+test "periods as limits" {
+    assert period_text(call_on_column("date_trunc", .Some("month")), word_of("2023-12-01")) == "2023-12-01 00:00:00 to 2024-01-01 00:00:00 starts"
+    assert period_text(call_on_column("date_trunc", .Some("quarter")), word_of("2023-05-02")) == "2023-04-01 00:00:00 to 2023-07-01 00:00:00"
+    assert period_text(call_on_column("extract_field", .Some("year")), number_of(2024)) == "2024-01-01 00:00:00 to 2025-01-01 00:00:00 starts"
+    assert period_text(call_on_column("extract_field", .Some("month")), number_of(4)) == "none"
+    assert period_text(call_on_column("toyyyymm", .None), number_of(202402)) == "2024-02-01 00:00:00 to 2024-03-01 00:00:00 starts"
+    assert period_text(call_on_column("toyyyymm", .None), number_of(202413)) == "none"
+    assert period_text(call_on_column("tomonday", .None), word_of("1969-12-31")) == "1969-12-29 00:00:00 to 1970-01-05 00:00:00"
+}

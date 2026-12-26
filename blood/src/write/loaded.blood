@@ -1,0 +1,114 @@
+// A whole column in memory, handed out in any order to the parts that get it.
+namespace lamina.write
+
+/// Some rows of a column. Numbers of all kinds are `i64`, floats by their bits. Text is in pieces, and `at` tells the
+/// entry of each row, counting pieces from the chunk's base. `nulls` is as in `ColumnData`.
+pub struct Chunk { numbers: Vec<i64>, at: Vec<u64>, nulls: Vec<u8>, rows: u64 }
+
+/// `starts` are the first rows of the chunks and the number of all rows. Chunk `s` calls piece `bases[s]` 0.
+pub struct Loaded { priv pieces: Vec<lamina.dict.StrValues>, priv shared: Vec<bool>, priv bases: Vec<u64>, priv chunks: Vec<Chunk>, priv starts: Vec<u64>, priv target: lamina.format.ColType, priv has_nulls: bool, priv finder: Vec<u32> }
+
+/// Rows per entry of `Loaded.finder`.
+const FINDER_SHIFT: u64 = 12
+
+pub fn Loaded.new(target: lamina.format.ColType) -> Loaded { Loaded { pieces: [], shared: [], bases: [], chunks: [], starts: [0], target, has_nulls: false, finder: [] } }
+
+/// Add a piece of text and return its number. A `shared` one is a dictionary, whose entries many rows use.
+pub fn Loaded.add_piece(mut l: Loaded, move p: lamina.dict.StrValues, shared: bool) -> u64 {
+    l.pieces.push(move p)
+    l.shared.push(shared)
+    l.pieces.len() - 1
+}
+
+/// Add rows whose text is in the pieces from `base` on.
+pub fn Loaded.add(mut l: Loaded, move s: Chunk, base: u64) {
+    if s.rows == 0 { return }
+    if s.nulls.len() != 0 { l.has_nulls = true }
+    let first = l.rows()
+    let end = first + s.rows
+    // The finder tells for every 4096th row in which chunk it is.
+    while l.finder.len() << FINDER_SHIFT < end { l.finder.push(l.chunks.len().to_u32()) }
+    l.starts.push(end)
+    l.bases.push(base)
+    l.chunks.push(move s)
+}
+
+pub fn Loaded.pieces(l: Loaded) -> u64 { l.pieces.len() }
+
+pub fn Loaded.rows(l: Loaded) -> u64 { l.starts[l.starts.len() - 1] }
+
+/// The chunk with `row` and the row's place in it.
+@inline
+fn Loaded.find(l: Loaded, row: u64) -> (u64, u64) {
+    let s = l.finder[row >> FINDER_SHIFT].to_u64()
+    while l.starts[s + 1] <= row { s = s + 1 }
+    (s, row - l.starts[s])
+}
+
+/// Where row `i` of the result comes from. Without an `order` the rows stay as they are.
+@inline
+fn Loaded.source(l: Loaded, order: [u32], i: u64) -> (u64, u64) { l.find(if order.len() == 0 { i } else { order[i].to_u64() }) }
+
+/// Rows written by one worker at a time.
+const FILL_SHARE: u64 = 1 << 16
+
+/// The column as the writer wants it, still without rows. `fill` adds those of one part after the other.
+pub fn Loaded.frame(mut l: Loaded) -> ColumnData {
+    let values: Values = match l.target {
+        .Utf8 => .Text { t: Texts { pieces: std.mem.replace(mut l.pieces, []), at: [], shared: std.mem.replace(mut l.shared, []) }, rows: 0 },
+        .F64 => .Floats { v: [] },
+        _ => .Ints { v: [] },
+    }
+    ColumnData { values: move values, nulls: [] }
+}
+
+/// Replace the rows of `data` by rows `[from, to)` of the sorted column.
+pub fn Loaded.fill(l: Loaded, order: [u32], from: u64, to: u64, mut data: ColumnData) needs { std.tasks.Tasks } {
+    data.values = match move std.mem.replace(mut data.values, .Ints { v: [] }) {
+        .Ints { .. } => .Ints { v: l.ints(order, from, to) },
+        .Floats { .. } => .Floats { v: l.floats(order, from, to) },
+        .Text { t, .. } => .Text { t: Texts { pieces: move t.pieces, at: l.places(order, from, to), shared: move t.shared }, rows: to - from },
+    }
+    data.nulls = l.missing(order, from, to)
+}
+
+fn Loaded.ints(l: Loaded, order: [u32], from: u64, to: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let out: Vec<i64> = Vec.filled(to - from, 0)
+    std.tasks.par_for_chunks_mut(mut out, FILL_SHARE, { (i: u64, mut slots: [i64]) -> () =>
+        for k in 0..slots.len() { let p = l.source(order, from + i * FILL_SHARE + k); slots[k] = l.chunks[p.0].numbers[p.1] }
+    })
+    out
+}
+
+fn Loaded.floats(l: Loaded, order: [u32], from: u64, to: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let out: Vec<f64> = Vec.filled(to - from, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, FILL_SHARE, { (i: u64, mut slots: [f64]) -> () =>
+        for k in 0..slots.len() { let p = l.source(order, from + i * FILL_SHARE + k); slots[k] = std.f64.from_bits(l.chunks[p.0].numbers[p.1].to_u64()) }
+    })
+    out
+}
+
+fn Loaded.places(l: Loaded, order: [u32], from: u64, to: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = Vec.filled(to - from, 0)
+    std.tasks.par_for_chunks_mut(mut out, FILL_SHARE, { (i: u64, mut slots: [u64]) -> () =>
+        for k in 0..slots.len() {
+            let p = l.source(order, from + i * FILL_SHARE + k)
+            let at = l.chunks[p.0].at[p.1]
+            slots[k] = if at == NO_TEXT { at } else { at + place(l.bases[p.0], 0) }
+        }
+    })
+    out
+}
+
+fn Loaded.missing(l: Loaded, order: [u32], from: u64, to: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    if !l.has_nulls { return [] }
+    let out: Vec<u8> = Vec.filled(to - from, 0)
+    std.tasks.par_for_chunks_mut(mut out, FILL_SHARE, { (i: u64, mut slots: [u8]) -> () =>
+        for k in 0..slots.len() {
+            let p = l.source(order, from + i * FILL_SHARE + k)
+            if l.chunks[p.0].nulls.len() != 0 { slots[k] = l.chunks[p.0].nulls[p.1] }
+        }
+    })
+    // The writer takes no flags to mean no NULL.
+    if std.slice.any(out, { x => x != 0 }) { out } else { [] }
+}

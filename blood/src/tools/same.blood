@@ -1,0 +1,173 @@
+// Check that two part directories hold the same bytes once decompressed.
+// usage: same PART_DIR PART_DIR
+namespace lamina.tools.same
+
+/// The differences found so far.
+struct Report { n: u64 }
+
+fn Report.note(mut r: Report, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    r.n = r.n + 1
+    if r.n <= 40 { std.sys.Stdio.write_out("differs: $what\n")? }
+}
+
+fn file(dir: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/$name")? { return .None }
+    .Some(std.sys.Fs.read("$dir/$name")?)
+}
+
+fn unzip(codec: lamina.format.Codec, d: [u8], want: u64) -> Vec<u8> fails { lamina.format.Corrupt } {
+    let out: Vec<u8> = Vec.new()
+    lamina.granule.decompress(codec, d, want, mut out)?
+    out
+}
+
+/// Whether two granules of plain numbers of `width` bytes differ at most in what is stored for NULL.
+fn same_values(p: [u8], q: [u8], rows: u64, width: u64) -> bool {
+    let from = 1 + (rows + 7) / 8
+    if width == 0 || p.len() != q.len() || p.len() != from + rows * width || p[..from] != q[..from] || p[0] & 1 == 0 { return false }
+    for i in 0..rows {
+        if (p[1 + i / 8] >> (i % 8).to_u8()) & 1 == 0 { continue }
+        if p[from + i * width..from + (i + 1) * width] != q[from + i * width..from + (i + 1) * width] { return false }
+    }
+    true
+}
+
+/// Compare the granules of one file and the way they are packed into blocks. `width` is that of plain numbers, else 0.
+fn Report.granules(mut r: Report, what: str, rows: u64, width: u64, codecs: (lamina.format.Codec, lamina.format.Codec), a: ([u8], [u8]), b: ([u8], [u8])) needs { std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let x = lamina.format.decode_marks(a.0)?
+    let y = lamina.format.decode_marks(b.0)?
+    if x.len() != y.len() { r.note("$what: ${x.len()} and ${y.len()} granules")?; return }
+    let at: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    let p: Vec<u8> = Vec.new()
+    let q: Vec<u8> = Vec.new()
+    for g in 0..x.len() {
+        let m = x[g]
+        let n = y[g]
+        if m.block_offset != at.0 { lamina.granule.decompress(codecs.0, a.1[m.block_offset..m.block_offset + m.compressed_len], m.uncompressed_len, mut p)?; at.0 = m.block_offset }
+        if n.block_offset != at.1 { lamina.granule.decompress(codecs.1, b.1[n.block_offset..n.block_offset + n.compressed_len], n.uncompressed_len, mut q)?; at.1 = n.block_offset }
+        if m.offset_in_block != n.offset_in_block || m.uncompressed_len != n.uncompressed_len { r.note("$what: granule $g is packed differently")? }
+        let one = p[m.offset_in_block..m.offset_in_block + m.granule_len]
+        let two = q[n.offset_in_block..n.offset_in_block + n.granule_len]
+        if one != two && !same_values(one, two, std.num.min(rows - g * lamina.format.GRANULE_ROWS, lamina.format.GRANULE_ROWS), width) { r.note("$what: granule $g and maybe more")?; return }
+    }
+}
+
+fn Report.members(mut r: Report, what: str, a: lamina.part.Part, b: lamina.part.Part, kind: u8, col: u64) -> Option<([u8], [u8])> from { a, b } needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let x = a.member(kind, col)
+    let y = b.member(kind, col)
+    if x is .Some(p) { if y is .Some(q) { return .Some((p, q)) } }
+    if x.is_some() != y.is_some() { r.note("$what: only one part has it")? }
+    .None
+}
+
+fn Report.column(mut r: Report, a: lamina.part.Part, b: lamina.part.Part, col: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let c = a.meta.columns[col]
+    let d = b.meta.columns[col]
+    if c.name != d.name || c.col_type != d.col_type || c.pg_oid != d.pg_oid || c.nullable != d.nullable || c.has_nulls != d.has_nulls { r.note("${c.name}: description")? }
+    if c.encoding != d.encoding { r.note("${c.name}: ${c.encoding} and ${d.encoding}")?; return }
+    if c.codec != d.codec { r.note("${c.name}: ${c.codec} and ${d.codec}")? }
+    if r.members("${c.name} zones", a, b, lamina.bundle.ZONE_MAPS, col)? is .Some(z) { if z.0 != z.1 { r.note("${c.name}: zone maps")? } }
+    if r.members("${c.name} length zones", a, b, lamina.bundle.LENGTH_ZONE_MAPS, col)? is .Some(z) { if z.0 != z.1 { r.note("${c.name}: length zone maps")? } }
+    if r.members("${c.name} marks", a, b, lamina.bundle.MARKS, col)? is .Some(m) {
+        let x = std.sys.Fs.read("${a.dir}/col_$col.bin")?
+        let y = std.sys.Fs.read("${b.dir}/col_$col.bin")?
+        r.granules(c.name, a.meta.row_count, if c.encoding != .Plain { 0 } else if c.col_type == .F64 { 8 } else { c.col_type.int_width() }, (c.codec, d.codec), (m.0, x), (m.1, y))?
+    }
+    if r.members("${c.name} length marks", a, b, lamina.bundle.LENGTH_MARKS, col)? is .Some(m) {
+        let x = std.sys.Fs.read("${a.dir}/col_$col.lbin")?
+        let y = std.sys.Fs.read("${b.dir}/col_$col.lbin")?
+        r.granules("${c.name} lengths", a.meta.row_count, 0, (.Zstd, .Zstd), (m.0, x), (m.1, y))?
+    }
+    for ext in ["dict", "idict", "tidx", "bf"] {
+        let x = file(a.dir, "col_$col.$ext")?
+        let y = file(b.dir, "col_$col.$ext")?
+        if x.is_some() != y.is_some() { r.note("${c.name}: only one part has .$ext")?; continue }
+        let .Some(p) = x else { continue }
+        let .Some(q) = y else { continue }
+        if !(match ext { "dict" => same_text(p, q)?, "idict" => same_ints(p, q)?, "tidx" => same_words(p, q)?, _ => same_packed(p, q)? }) { r.note("${c.name}: .$ext")? }
+    }
+}
+
+/// A length and one Zstd frame.
+fn same_packed(a: [u8], b: [u8]) -> bool fails { lamina.format.Corrupt } {
+    let n = lamina.format.read_u32(a, 0)
+    n == lamina.format.read_u32(b, 0) && unzip(.Zstd, a[4..], n)? == unzip(.Zstd, b[4..], n)?
+}
+
+/// Zstd frames whose decompressed length is not written down.
+fn same_frames(a: [u8], b: [u8], x: lamina.dict.Extent, y: lamina.dict.Extent) -> bool {
+    let p = std.compress.zstd.decompress(a[x.off..x.off + x.len], 1 << 28) ?? []
+    let q = std.compress.zstd.decompress(b[y.off..y.off + y.len], 1 << 28) ?? [0]
+    p == q
+}
+
+fn same_text(a: [u8], b: [u8]) -> bool fails { lamina.format.Corrupt } {
+    let x = lamina.dict.decode_str(a[0..lamina.dict.str_header_len(a, a.len())?], a.len())?
+    let y = lamina.dict.decode_str(b[0..lamina.dict.str_header_len(b, b.len())?], b.len())?
+    if x.layout != y.layout || x.blocks.len() != y.blocks.len() || x.has_counts != y.has_counts || x.top_codes != y.top_codes { return false }
+    if x.layout == .Monolithic { return same_packed(a, b)? }
+    for i in 0..x.blocks.len() {
+        let p = x.blocks[i]
+        let q = y.blocks[i]
+        if p.entries != q.entries || p.rows != q.rows || p.bytes_sum != q.bytes_sum || p.max_count != q.max_count || p.decoded_len != q.decoded_len || p.encoded_len != q.encoded_len || x.first_key(i) != y.first_key(i) { return false }
+        if !same_frames(a, b, p.data, q.data) || !same_frames(a, b, p.granules, q.granules) { return false }
+        if x.has_counts { if !same_frames(a, b, p.counts, q.counts) { return false } }
+    }
+    true
+}
+
+fn same_ints(a: [u8], b: [u8]) -> bool fails { lamina.format.Corrupt } {
+    let x = lamina.dict.decode_int(a[0..lamina.dict.int_header_len(a)?], a.len())?
+    let y = lamina.dict.decode_int(b[0..lamina.dict.int_header_len(b)?], b.len())?
+    if x.count != y.count || x.has_counts != y.has_counts || x.top_codes != y.top_codes || x.blocks.len() != y.blocks.len() { return false }
+    for i in 0..x.blocks.len() {
+        let p = x.blocks[i]
+        let q = y.blocks[i]
+        if p.first != q.first || p.entries != q.entries || p.rows != q.rows || p.max_count != q.max_count { return false }
+        if !same_frames(a, b, p.values, q.values) || !same_frames(a, b, p.granules, q.granules) { return false }
+        if x.has_counts { if !same_frames(a, b, p.counts, q.counts) { return false } }
+    }
+    true
+}
+
+fn same_words(a: [u8], b: [u8]) -> bool fails { lamina.format.Corrupt } {
+    let x = lamina.tokens.decode(a[0..lamina.tokens.header_len(a, a.len())?], a.len())?
+    let y = lamina.tokens.decode(b[0..lamina.tokens.header_len(b, b.len())?], b.len())?
+    if x.codes != y.codes || x.chunks.len() != y.chunks.len() || x.tables.len() != y.tables.len() { return false }
+    let .Some(p) = x.blooms else { return false }
+    let .Some(q) = y.blooms else { return false }
+    if a[p.off..p.off + p.len] != b[q.off..q.off + q.len] { return false }
+    for i in 0..x.chunks.len() { if x.chunks[i].raw_len != y.chunks[i].raw_len || !same_frames(a, b, x.chunks[i].at, y.chunks[i].at) { return false } }
+    for i in 0..x.tables.len() {
+        if x.tables[i].entries != y.tables[i].entries || x.tables[i].token_bytes != y.tables[i].token_bytes || x.tables[i].data.raw_len != y.tables[i].data.raw_len { return false }
+        if !same_frames(a, b, x.tables[i].data.at, y.tables[i].data.at) { return false }
+    }
+    true
+}
+
+fn run(from: str, to: str) -> u64 needs { lamina.cache.Disk, std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let a = lamina.part.open(from)?
+    let b = lamina.part.open(to)?
+    let r = Report { n: 0 }
+    if a.meta.row_count != b.meta.row_count || a.meta.granule_count != b.meta.granule_count || a.meta.sort_keys != b.meta.sort_keys || a.meta.columns.len() != b.meta.columns.len() { r.note("part.meta")?; return r.n }
+    if r.members("primary index", a, b, lamina.bundle.PRIMARY_INDEX, lamina.bundle.WHOLE_PART.to_u64())? is .Some(x) { if x.0 != x.1 { r.note("primary index")? } }
+    let sizes: (u64, u64) = (0, 0)
+    for col in 0..a.meta.columns.len() {
+        r.column(a, b, col)?
+        sizes.0 = sizes.0 + a.meta.columns[col].data_bytes
+        sizes.1 = sizes.1 + b.meta.columns[col].data_bytes
+    }
+    std.sys.Stdio.write_out("${a.meta.columns.len()} columns, ${r.n} differences, ${sizes.0} and ${sizes.1} bytes\n")?
+    r.n
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host, lamina.cache.NoBlocks } {
+        let args = std.os.args()
+        if args.len() != 2 { std.sys.Stdio.eprintln("usage: same PART_DIR PART_DIR"); return 2 }
+        try { if run(args[0], args[1])? == 0 { 0 } else { 1 } } catch {
+            lamina.format.Corrupt { what } => { std.sys.Stdio.eprintln("corrupt part: $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}

@@ -1,0 +1,124 @@
+// The order of the rows in a sorted table: ascending by the key columns, NULL last, equal rows as they came.
+namespace lamina.write
+
+/// One key column. `padded` text compares without the spaces at its end.
+pub struct SortKey { data: ColumnData, padded: bool }
+
+/// How a key adds to the 64 bits that rows are compared by first: its values less `least` in `bits` bits, after one
+/// bit for NULL if there are any. Keys after a `cut` one do not take part.
+@derive(Copy)
+struct Digit { least: u64, bits: u64, nullable: bool, used: u64, cut: bool }
+
+struct Rows { keys: [SortKey], digits: [Digit], rows: u64, per: u64 }
+
+/// Bits that compare as unsigned numbers like the values of the key: PostgreSQL's order for floats, where NaN is
+/// greatest and both zeros are equal.
+@overflow(wrap)
+@inline
+fn key_bits(k: SortKey, row: u64) -> u64 {
+    match k.data.values {
+        .Ints { v } => v[row].to_u64() ^ (1 << 63),
+        .Floats { v } => if std.f64.is_nan(v[row]) { std.u64.MAX } else if v[row] == 0.0 { 1 << 63 } else { float_rank(std.f64.to_bits(v[row])) },
+        .Text { t, .. } => text_rank(key_text(k, t, row)),
+    }
+}
+
+fn key_text(k: SortKey, t: Texts, row: u64) -> [u8] from { t } { if k.padded { trim_end(text_at(t, row)) } else { text_at(t, row) } }
+
+@inline
+fn is_null(k: SortKey, row: u64) -> bool { if k.data.nulls.len() == 0 { false } else { k.data.nulls[row] != 0 } }
+
+/// The least and greatest bits of a key.
+fn span(k: SortKey, rows: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    if k.data.values is .Text { .. } { return (0, std.u64.MAX) }
+    let ids: Vec<u64> = Vec.from_fn(granules_for(rows), { g: u64 => g })
+    let out: (u64, u64) = (std.u64.MAX, 0)
+    for x in std.tasks.par_map_dynamic(ids, 64, { g =>
+        let r = rows_of(g, rows)
+        let m: (u64, u64) = (std.u64.MAX, 0)
+        for row in r.0..r.1 {
+            if is_null(k, row) { continue }
+            let b = key_bits(k, row)
+            m.0 = std.num.min(m.0, b)
+            m.1 = std.num.max(m.1, b)
+        }
+        m
+    }) { out.0 = std.num.min(out.0, x.0); out.1 = std.num.max(out.1, x.1) }
+    if out.0 > out.1 { (0, 0) } else { out }
+}
+
+fn digits_of(keys: [SortKey], rows: u64) -> Vec<Digit> needs { std.tasks.Tasks } {
+    let out: Vec<Digit> = Vec.new()
+    let free: u64 = 64
+    for k in keys {
+        if free == 0 { break }
+        let s = span(k, rows)
+        let nullable = k.data.nulls.len() != 0
+        if nullable { free = free - 1 }
+        let bits = 64 - std.u64.leading_zeros(s.1 - s.0)
+        let used = std.num.min(bits, free)
+        // Eight bytes of text say nothing about what follows them.
+        let cut = used < bits || k.data.values is .Text { .. }
+        free = free - used
+        out.push(Digit { least: s.0, bits, nullable, used, cut })
+        if cut { break }
+    }
+    out
+}
+
+/// The row that worker `m.list` counts as `m.at`.
+@inline
+fn Rows.row(r: Rows, m: Member) -> u64 { m.list.to_u64() * r.per + m.at.to_u64() }
+
+impl KeyLists for Rows {
+    fn size(r: Rows, list: u64) -> u64 { std.num.min(r.rows - list * r.per, r.per) }
+
+    @overflow(wrap)
+    fn rank(r: Rows, m: Member) -> u64 {
+        let row = r.row(m)
+        let out: u64 = 0
+        let left: u64 = 64
+        for i in 0..r.digits.len() {
+            let d = r.digits[i]
+            let null = d.nullable && is_null(r.keys[i], row)
+            if d.nullable { left = left - 1; if null { out = out | (1u64 << left) } }
+            if d.used == 0 { continue }
+            left = left - d.used
+            if !null { out = out | (((key_bits(r.keys[i], row) - d.least) >> (d.bits - d.used)) << left) }
+        }
+        out
+    }
+
+    fn compare(r: Rows, a: Member, b: Member) -> Ordering {
+        let x = r.row(a)
+        let y = r.row(b)
+        // Keys before the last digit are equal when the ranks are.
+        let from = if r.digits.len() == 0 { 0 } else if r.digits[r.digits.len() - 1].cut { r.digits.len() - 1 } else { r.digits.len() }
+        for i in from..r.keys.len() {
+            let o = compare_key(r.keys[i], x, y)
+            if o != .Equal { return o }
+        }
+        x.cmp(y)
+    }
+}
+
+fn compare_key(k: SortKey, x: u64, y: u64) -> Ordering {
+    let p = is_null(k, x)
+    let q = is_null(k, y)
+    if p || q { return if p && q { .Equal } else if p { .Greater } else { .Less } }
+    match k.data.values {
+        .Text { t, .. } => std.bytes.cmp(key_text(k, t, x), key_text(k, t, y)),
+        _ => key_bits(k, x).cmp(key_bits(k, y)),
+    }
+}
+
+/// The rows in the order of `keys`, by their numbers before sorting.
+pub fn sorted_rows(keys: [SortKey], rows: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let digits = digits_of(keys, rows)
+    let ranges = shares(rows)
+    if ranges.len() == 0 { return [] }
+    let r = Rows { keys, digits, rows, per: ranges[0].1 - ranges[0].0 }
+    let out: Vec<u32> = Vec.with_capacity(rows)
+    for s in merge(r, ranges.len()) { for m in s.members { out.push(r.row(m).to_u32()) } }
+    out
+}

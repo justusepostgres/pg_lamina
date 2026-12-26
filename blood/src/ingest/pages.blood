@@ -1,0 +1,242 @@
+// The pages of one column chunk, decompressed and decoded.
+namespace lamina.ingest
+
+const MAX_PAGE: u64 = 1 << 31
+
+const PLAIN: u64 = 0
+const PLAIN_DICTIONARY: u64 = 2
+const RLE: u64 = 3
+const BIT_PACKED: u64 = 4
+const DELTA_NUMBERS: u64 = 5
+const DELTA_LENGTHS: u64 = 6
+const DELTA_TEXT: u64 = 7
+const RLE_DICTIONARY: u64 = 8
+const BYTE_STREAM_SPLIT: u64 = 9
+
+/// The fields of all kinds of page headers.
+@derive(Copy)
+struct Page {
+    kind: u64 = 0, plain: u64 = 0, packed: u64 = 0,
+    values: u64 = 0, encoding: u64 = 0, level_encoding: u64 = 3,
+    // Version 2 stores the levels in front, never compressed.
+    level_bytes: u64 = 0, repetition_bytes: u64 = 0, compressed: bool = true,
+}
+
+const DATA: u64 = 0
+const DICTIONARY: u64 = 2
+const DATA_V2: u64 = 3
+
+fn decode_page(d: [u8], mut at: u64) -> Page fails { IngestError } {
+    let p = Page {}
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { break }
+        match id {
+            1 => { p.kind = count(d, mut at)? }
+            2 => { p.plain = count(d, mut at)? }
+            3 => { p.packed = count(d, mut at)? }
+            5 | 7 | 8 => { decode_counts(d, mut at, id, mut p)? }
+            _ => { skip(d, mut at, ty, 0)? }
+        }
+    }
+    if p.plain > MAX_PAGE || p.values > MAX_PAGE { fail wrong("a page is too large") }
+    p
+}
+
+fn decode_counts(d: [u8], mut at: u64, kind: i64, mut p: Page) fails { IngestError } {
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { return }
+        if id == 1 { p.values = count(d, mut at)? }
+        else if kind == 8 && id == 4 || kind != 8 && id == 2 { p.encoding = count(d, mut at)? }
+        else if kind == 5 && id == 3 { p.level_encoding = count(d, mut at)? }
+        else if kind == 8 && id == 5 { p.level_bytes = count(d, mut at)? }
+        else if kind == 8 && id == 6 { p.repetition_bytes = count(d, mut at)? }
+        else { if kind == 8 && id == 7 { p.compressed = ty == TRUE }; skip(d, mut at, ty, 0)? }
+    }
+}
+
+/// The rows of one chunk. The first piece of text is the dictionary if `shared`.
+struct Decoded { rows: lamina.write.Chunk, pieces: Vec<lamina.dict.StrValues>, shared: bool }
+
+fn unpack(codec: u64, d: [u8], want: u64, mut out: Vec<u8>) fails { IngestError } {
+    out.clear()
+    if want == 0 { return }
+    let done = try {
+        match codec {
+            1 => { let _ = snappy.decompress_into(d, want, mut out)? }
+            2 => { let _ = std.compress.gzip.decompress_into(d, want, mut out)? }
+            4 => { let _ = brotli.decompress_into(d, want, mut out)? }
+            5 => { unpack_hadoop(d, want, mut out)? }
+            6 => { let _ = std.compress.zstd.decompress_into(d, want, mut out)? }
+            7 => { let _ = lz4.decompress_block_into(d, want, mut out)? }
+            _ => { fail wrong("compression method $codec is not supported") }
+        }
+        true
+    } catch {
+        IngestError { what } => { fail wrong(what) }
+        _ => false
+    }
+    if !done || out.len() != want { fail wrong("a page does not decompress") }
+}
+
+/// The old LZ4 method: blocks with two big-endian lengths in front, as Hadoop writes them, or a plain block or
+/// frame from other writers.
+fn unpack_hadoop(d: [u8], want: u64, mut out: Vec<u8>) fails { IngestError } {
+    let at: u64 = 0
+    let ok = true
+    while ok && at < d.len() {
+        if d.len() - at < 8 { ok = false; continue }
+        let plain = std.bytes.load_u32_be(d, at).to_u64()
+        let packed = std.bytes.load_u32_be(d, at + 4).to_u64()
+        at = at + 8
+        if packed > d.len() - at || plain > want - out.len() { ok = false; continue }
+        let before = out.len()
+        ok = try { let _ = lz4.decompress_block_into(d[at..at + packed], plain, mut out)?; out.len() - before == plain } catch { _ => false }
+        at = at + packed
+    }
+    if ok && out.len() == want { return }
+    out.clear()
+    let framed = try { let _ = lz4.decompress_frame_into(d, want, mut out)?; out.len() == want } catch { _ => false }
+    if framed { return }
+    out.clear()
+    try { let _ = lz4.decompress_block_into(d, want, mut out)? } catch { _ => { fail wrong("a page does not decompress") } }
+}
+
+/// Decode a chunk of `rows` rows as `t` asks.
+fn decode_rows(c: Column, chunk: Chunk, d: [u8], rows: u64, t: Target) -> Decoded fails { IngestError } {
+    if chunk.values != rows { fail wrong("the column has ${chunk.values} values in a row group of $rows rows") }
+    let text = t.col_type == .Utf8
+    let out = Decoded { rows: lamina.write.Chunk { numbers: [], at: [], nulls: [], rows }, pieces: [], shared: false }
+    if text { out.rows.at = Vec.with_capacity(rows) } else { out.rows.numbers = Vec.with_capacity(rows) }
+    if c.kind == .Nothing {
+        if text { out.rows.at = Vec.filled(rows, lamina.write.NO_TEXT) } else { out.rows.numbers = Vec.filled(rows, 0) }
+        out.rows.nulls = Vec.filled(rows, 1)
+        return out
+    }
+    let dictionary: Vec<i64> = Vec.new()
+    let entries: u64 = 0
+    let buffer: Vec<u8> = Vec.new()
+    let codes: Vec<u32> = Vec.new()
+    let levels: Vec<u32> = Vec.new()
+    let at: u64 = 0
+    let done: u64 = 0
+    while done < rows {
+        let p = decode_page(d, mut at)?
+        if p.packed > d.len() - at { fail wrong("truncated page") }
+        let body = d[at..at + p.packed]
+        at = at + p.packed
+        if p.kind == DICTIONARY {
+            if entries != 0 || done != 0 { fail wrong("a dictionary in an unexpected place") }
+            if chunk.codec != 0 { unpack(chunk.codec, body, p.plain, mut buffer)? }
+            let raw: [u8] = if chunk.codec != 0 { buffer } else { body }
+            entries = p.values
+            if text {
+                out.shared = true
+                out.pieces.push(read_text(c, PLAIN, raw, entries, t)?)
+            } else { read_numbers(c, PLAIN, raw, entries, t, mut dictionary)? }
+            continue
+        }
+        if p.kind != DATA && p.kind != DATA_V2 { continue }
+        if p.values > rows - done { fail wrong("the pages have more values than the row group has rows") }
+        let front = if p.kind == DATA_V2 { p.level_bytes + p.repetition_bytes } else { 0 }
+        if front > body.len() || front > p.plain { fail wrong("truncated page") }
+        let zipped = chunk.codec != 0 && (p.kind == DATA || p.compressed)
+        if zipped { unpack(chunk.codec, body[front..], p.plain - front, mut buffer)? }
+        let raw: [u8] = if zipped { buffer } else { body[front..] }
+
+        // Which rows are there.
+        levels.clear()
+        let from: u64 = 0
+        if c.optional {
+            if p.kind == DATA_V2 { packed_numbers(body[p.repetition_bytes..front], 1, p.values, mut levels)? }
+            else if p.level_encoding == RLE {
+                let n = length_prefix(raw, 0)?
+                packed_numbers(raw[4..4 + n], 1, p.values, mut levels)?
+                from = 4 + n
+            } else if p.level_encoding == BIT_PACKED {
+                // The oldest form has its bits in the opposite order.
+                from = (p.values + 7) / 8
+                if from > raw.len() { fail wrong("truncated page") }
+                for i in 0..p.values { levels.push((raw[i / 8] >> (7 - (i % 8)).to_u8()).to_u32() & 1) }
+            } else { fail wrong("unknown encoding of the NULLs") }
+        }
+        let present: u64 = if c.optional { 0 } else { p.values }
+        for l in levels { present = present + l.to_u64() }
+        let values = raw[from..]
+        let start = if text { out.rows.at.len() } else { out.rows.numbers.len() }
+
+        if p.encoding == PLAIN_DICTIONARY || p.encoding == RLE_DICTIONARY {
+            codes.clear()
+            if present != 0 {
+                if values.len() == 0 { fail wrong("truncated page") }
+                packed_numbers(values[1..], values[0].to_u64(), present, mut codes)?
+            }
+            for x in codes { if x.to_u64() >= entries { fail wrong("a value is missing from the dictionary") } }
+            if text { for x in codes { out.rows.at.push(x.to_u64()) } } else { for x in codes { out.rows.numbers.push(dictionary[x.to_u64()]) } }
+        } else if text {
+            let v = read_text(c, p.encoding, values, present, t)?
+            let piece = out.pieces.len()
+            for i in 0..present { out.rows.at.push(lamina.write.place(piece, i)) }
+            out.pieces.push(move v)
+        } else { read_numbers(c, p.encoding, values, present, t, mut out.rows.numbers)? }
+
+        if present != p.values {
+            if out.rows.nulls.len() == 0 { out.rows.nulls = Vec.filled(rows, 0) }
+            for i in 0..p.values { if levels[i] == 0 { out.rows.nulls[done + i] = 1 } }
+            if text { spread(mut out.rows.at, start, present, levels, lamina.write.NO_TEXT) } else { spread(mut out.rows.numbers, start, present, levels, 0) }
+        }
+        done = done + p.values
+    }
+    out
+}
+
+/// `n` values for a text column, whatever the file stores.
+fn read_text(c: Column, encoding: u64, d: [u8], n: u64, t: Target) -> lamina.dict.StrValues fails { IngestError } {
+    if c.kind == .Utf8 || c.kind == .Binary { return t.cut(checked_text(c, page_text(c, encoding, d, n)?)?)? }
+    let v: Vec<i64> = Vec.new()
+    page_numbers(c, encoding, d, n, mut v)?
+    trim_bits(c, mut v, 0)
+    t.cut(text_of(c, v)?)?
+}
+
+/// Append `n` values for a column of any other type.
+fn read_numbers(c: Column, encoding: u64, d: [u8], n: u64, t: Target, mut out: Vec<i64>) fails { IngestError } {
+    if c.kind == .Utf8 { numbers_of(t.col_type, checked_text(c, page_text(c, encoding, d, n)?)?, mut out)?; return }
+    let from = out.len()
+    page_numbers(c, encoding, d, n, mut out)?
+    convert(c, t.col_type, mut out, from)?
+}
+
+fn length_prefix(d: [u8], at: u64) -> u64 fails { IngestError } {
+    if d.len() < at + 4 { fail wrong("truncated page") }
+    let n = std.bytes.load_u32_le(d, at).to_u64()
+    if n > d.len() - at - 4 { fail wrong("truncated page") }
+    n
+}
+
+/// Move the last `present` values apart so that rows without one get `none`.
+fn spread<T: std.Copy + std.Clone>(mut v: Vec<T>, start: u64, present: u64, levels: [u32], none: T) {
+    v.append_move(Vec.filled(levels.len() - present, none.clone()))
+    let from = present
+    let row = levels.len()
+    while row > 0 {
+        row = row - 1
+        if levels[row] != 0 { from = from - 1; let x = v[start + from].clone(); v[start + row] = move x } else { v[start + row] = none.clone() }
+    }
+}
+
+/// Text must be UTF-8 without NUL. Bytes that do not claim to be text are repaired instead.
+fn checked_text(c: Column, move v: lamina.dict.StrValues) -> lamina.dict.StrValues fails { IngestError } {
+    if std.slice.any(v.data, { b => b == 0 }) { fail wrong("text contains a NUL byte, which PostgreSQL cannot store") }
+    if std.bytes.is_ascii(v.data) { return v }
+    let good = true
+    for i in 0..v.len() { if !std.bytes.is_valid_utf8(v.entry(i)) { good = false; break } }
+    if good { return v }
+    if c.kind == .Utf8 { fail wrong("text is not valid UTF-8") }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    for i in 0..v.len() { out.push(std.bytes.of_str(std.text.from_utf8_lossy(v.entry(i)))) }
+    out
+}

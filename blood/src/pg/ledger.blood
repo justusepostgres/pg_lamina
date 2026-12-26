@@ -1,0 +1,144 @@
+// What to do with files when the transaction ends. Files do not follow transactions, so every change to them is noted
+// here with the subtransaction that made it: new files disappear if it fails, old ones once it has committed.
+namespace lamina.pg
+
+@derive(Copy, Eq, std.Json)
+enum Act {
+    /// Remove `path` after the commit.
+    Remove,
+    /// The same, unless somebody still reads `table`; then leave it to whoever finds it unread later.
+    Retire,
+    /// Remove `path` if this fails.
+    Undo,
+    /// Remove the directory `path` after the commit if it is empty then.
+    Prune,
+    /// `other` was moved to `path` to make room. Move it back if this fails.
+    Stash,
+    /// After the commit, tell the reconciler that this database has changes...
+    Dirty,
+    /// ...or no longer has, if it was told before.
+    Clean,
+    /// After the commit, ask the reconciler to drop the triggers of `table` on relation `relation`.
+    Detach,
+    /// We hold the exclusive lock on the files of `table`.
+    Hold,
+}
+
+@derive(Eq, std.Json)
+struct Entry { act: Act, seq: u64 = 0, sub: i64 = 0, path: str = "", other: str = "", table: i64 = 0, relation: i64 = 0, inode: u64 = 0, dev: u64 = 0 }
+
+@derive(std.Json)
+struct Ledger { entries: Vec<Entry> = [] }
+
+fn Ledger.next(l: Ledger) -> u64 { if l.entries.len() == 0 { 1 } else { l.entries[l.entries.len() - 1].seq + 1 } }
+
+/// Note something for subtransaction `sub`.
+fn Ledger.add(mut l: Ledger, sub: i64, move e: Entry) {
+    e.seq = l.next()
+    e.sub = sub
+    l.entries.push(move e)
+}
+
+/// Entries of the subtransaction now belong to its parent.
+fn Ledger.keep(mut l: Ledger, sub: i64, parent: i64) { for i in 0..l.entries.len() { if l.entries[i].sub == sub { l.entries[i].sub = parent } } }
+
+/// Take out the entries of a subtransaction that failed.
+fn Ledger.drop_sub(mut l: Ledger, sub: i64) -> Ledger {
+    let out = Ledger {}
+    let rest: Vec<Entry> = Vec.new()
+    for e in move std.mem.take(mut l.entries) { if e.sub == sub { out.entries.push(move e) } else { rest.push(move e) } }
+    l.entries = move rest
+    out
+}
+
+fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with("$dir/") }
+
+/// Whether the files of the entry were moved away after it was made, so that `path` now has newer ones.
+fn Ledger.is_replaced(l: Ledger, e: Entry) -> bool { std.slice.any(l.entries, { s => s.act == .Stash && s.seq > e.seq && is_within(e.path, s.other) }) }
+
+fn Ledger.holds(l: Ledger, table: i64) -> bool { std.slice.any(l.entries, { e => e.act == .Hold && e.table == table }) }
+
+/// Tables whose files should go, and which nobody has locked for that yet.
+fn Ledger.to_lock(l: Ledger) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    for e in l.entries { if e.act == .Retire && !l.holds(e.table) && !out.contains(e.table) && !l.is_replaced(e) { out.push(e.table) } }
+    out.sort()
+    out
+}
+
+/// What a commit asks for. `later` are files that somebody may still read.
+struct Done { remove: Vec<str> = [], later: Vec<Entry> = [], prune: Vec<str> = [], detach: Vec<(i64, i64)> = [], dirty: bool = false }
+
+fn add_once(mut v: Vec<str>, s: str) { if !v.contains(s) { v.push(s.clone()) } }
+
+fn Ledger.commit(l: Ledger) -> Done {
+    let out = Done {}
+    for e in l.entries {
+        match e.act {
+            .Stash => add_once(mut out.remove, e.path),
+            .Remove => if !l.is_replaced(e) { add_once(mut out.remove, e.path) },
+            .Retire => if !l.is_replaced(e) { if l.holds(e.table) { add_once(mut out.remove, e.path) } else if !std.slice.any(out.later, { x => x.path == e.path }) { out.later.push(e.clone()) } },
+            .Prune => add_once(mut out.prune, e.path),
+            .Detach => if !out.detach.contains((e.relation, e.table)) { out.detach.push((e.relation, e.table)) },
+            .Dirty => { out.dirty = true }
+            .Clean => { out.dirty = false }
+            .Undo | .Hold => {}
+        }
+    }
+    out
+}
+
+/// What a failure asks for: files to remove, then directories to move back.
+struct Undone { remove: Vec<str> = [], restore: Vec<(str, str)> = [] }
+
+fn Ledger.abort(l: Ledger) -> Undone {
+    let out = Undone {}
+    let seen: Vec<str> = Vec.new()
+    for e in l.entries {
+        if e.act == .Undo { add_once(mut out.remove, e.path) }
+        // Only the first directory that was moved away is the one from before.
+        if e.act == .Stash { if seen.contains(e.other) { add_once(mut out.remove, e.path) } else { seen.push(e.other.clone()); out.restore.push((e.path.clone(), e.other.clone())) } }
+    }
+    out
+}
+
+test "a subtransaction that fails undoes only its own changes" {
+    let l = Ledger {}
+    l.add(1, Entry { act: .Undo, path: "/a" })
+    l.add(2, Entry { act: .Undo, path: "/b" })
+    l.add(3, Entry { act: .Undo, path: "/c" })
+    l.add(2, Entry { act: .Remove, path: "/old" })
+    l.keep(3, 2)
+    let failed = l.drop_sub(2).abort()
+    assert failed.remove == ["/b", "/c"] && l.entries.len() == 1
+    assert l.commit().remove.len() == 0 && l.abort().remove == ["/a"]
+}
+
+test "files that readers may use are removed only under a lock" {
+    let l = Ledger {}
+    l.add(1, Entry { act: .Retire, path: "/t/1", table: 7 })
+    assert l.to_lock() == [7i64] && l.commit().remove.len() == 0 && l.commit().later.len() == 1
+    l.add(1, Entry { act: .Hold, table: 7 })
+    assert l.to_lock().len() == 0 && l.commit().remove == ["/t/1"] && l.commit().later.len() == 0
+}
+
+test "a directory that made room twice comes back once" {
+    let l = Ledger {}
+    l.add(1, Entry { act: .Retire, path: "/t", table: 7 })
+    l.add(1, Entry { act: .Stash, path: "/s1", other: "/t" })
+    l.add(1, Entry { act: .Undo, path: "/t/0" })
+    l.add(1, Entry { act: .Stash, path: "/s2", other: "/t" })
+    let u = l.abort()
+    assert u.remove == ["/t/0", "/s2"] && u.restore == [("/s1", "/t")]
+    // The commit removes what was moved away, not what replaced it.
+    assert l.commit().remove == ["/s1", "/s2"] && l.commit().later.len() == 0
+}
+
+test "the last word on changes counts" {
+    let l = Ledger {}
+    l.add(1, Entry { act: .Dirty })
+    l.add(1, Entry { act: .Clean })
+    assert !l.commit().dirty
+    l.add(1, Entry { act: .Dirty })
+    assert l.commit().dirty
+}

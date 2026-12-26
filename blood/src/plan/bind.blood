@@ -1,0 +1,534 @@
+// Names to columns, syntax to executable expressions.
+namespace lamina.plan
+
+/// A named result: the output of a subquery, a CTE or a whole statement.
+pub struct Relation { names: Vec<str>, batch: lamina.exec.Batch }
+
+/// Rows of a table, in one or more parts of the store.
+/// `columns` are the names and types for a table without parts; otherwise the parts tell.
+pub struct Table { name: str, parts: Vec<u64>, columns: Vec<(str, lamina.format.ColType)> = [] }
+
+/// Everything a query can read. `store` holds the parts of all tables.
+pub struct Catalog { store: Vec<lamina.part.Part>, tables: Vec<Table> }
+
+/// Settings and the named results visible to a query.
+pub struct Env { clickhouse: bool, now_us: i64, ctes: Vec<(str, Relation)> }
+
+/// A column that names can refer to. `hidden` ones need a qualifier.
+pub struct Field { qualifier: str, name: str, col: u64, hidden: bool }
+
+/// How names resolve. `aliases` are the select list's names, usable where the clause allows them.
+pub struct Scope { fields: Vec<Field>, aliases: Vec<(str, lamina.sql.Expr)> }
+
+/// Qualifier of a column that already is resolved; its name is the position.
+const RESOLVED: str = "#"
+
+pub fn column_at(i: u64) -> lamina.sql.Expr { .Column { qualifier: RESOLVED.clone(), name: "$i" } }
+
+fn fail_with(what: str) -> lamina.exec.QueryError { lamina.exec.QueryError { what: what.clone() } }
+
+pub fn Scope.find(s: Scope, qualifier: str, name: str) -> Option<u64> fails { lamina.exec.QueryError } {
+    let got: Option<u64> = .None
+    for f in s.fields {
+        if f.name != name { continue }
+        if qualifier.len() == 0 { if f.hidden { continue } } else if f.qualifier != qualifier { continue }
+        if got is .Some(g) { if g != f.col { fail fail_with("column reference \"$name\" is ambiguous") } }
+        got = .Some(f.col)
+    }
+    got
+}
+
+fn Scope.alias(s: Scope, name: str) -> Option<lamina.sql.Expr> {
+    for a in s.aliases { if a.0 == name { return .Some(a.1.clone()) } }
+    .None
+}
+
+fn Scope.resolve_at(s: Scope, e: lamina.sql.Expr, use_aliases: bool, depth: u64) -> lamina.sql.Expr fails { lamina.exec.QueryError } {
+    let problem: Option<lamina.exec.QueryError> = .None
+    let out = e.rewrite({ x =>
+        let .Column { qualifier, name } = x else { return .None }
+        if qualifier == RESOLVED || problem is .Some(_) { return .Some(x.clone()) }
+        match try s.find(qualifier, name) {
+            .Ok(.Some(i)) => { return .Some(column_at(i)) }
+            .Ok(.None) => {}
+            .Err(why) => { problem = .Some(why.clone()); return .Some(x.clone()) }
+        }
+        if use_aliases && qualifier.len() == 0 && depth < 16 {
+            if s.alias(name) is .Some(a) {
+                match try s.resolve_at(a, true, depth + 1) {
+                    .Ok(r) => { return .Some(r.clone()) }
+                    .Err(why) => { problem = .Some(why.clone()) }
+                }
+            }
+        }
+        if problem is .None {
+            let full = if qualifier.len() == 0 { name.clone() } else { "$qualifier.$name" }
+            problem = .Some(fail_with("column \"$full\" does not exist"))
+        }
+        .Some(x.clone())
+    })
+    if problem is .Some(why) { fail why }
+    out
+}
+
+/// `e` with every name replaced by a column position, so equal expressions have equal trees.
+pub fn Scope.resolve(s: Scope, e: lamina.sql.Expr, use_aliases: bool) -> lamina.sql.Expr fails { lamina.exec.QueryError } {
+    s.resolve_at(e, use_aliases, 0)?
+}
+
+/// The same for HAVING and ORDER BY. ClickHouse prefers aliases to columns there, but not in aggregates and windows.
+pub fn Scope.resolve_late(s: Scope, e: lamina.sql.Expr, clickhouse: bool) -> lamina.sql.Expr fails { lamina.exec.QueryError } {
+    if !clickhouse { return s.resolve(e, false)? }
+    let problem: Option<lamina.exec.QueryError> = .None
+    let named = e.rewrite({ x =>
+        let inner: Option<lamina.sql.Expr> = match x {
+            .Column { qualifier, name } if qualifier.len() == 0 => s.alias(name),
+            .Call { call } if is_aggregate(x) || call.view().over.len() != 0 => .Some(x.clone()),
+            _ => .None,
+        }
+        let .Some(i) = inner else { return .None }
+        match try s.resolve(i, true) { .Ok(r) => .Some(r.clone()), .Err(why) => { problem = .Some(why.clone()); .Some(x.clone()) } }
+    })
+    if problem is .Some(why) { fail why }
+    s.resolve(named, true)?
+}
+
+/// Builds expressions over one input batch layout.
+pub struct Binder {
+    cx: lamina.exec.Context,
+    /// Types of the input columns.
+    shape: lamina.exec.Batch,
+    /// Expressions that already are input columns: group keys, aggregates, window results.
+    ready: Vec<(lamina.sql.Expr, u64)>,
+    /// When set, a plain column is an error unless `ready` covers it.
+    grouped: bool,
+    subqueries: Vec<(lamina.sql.Query, Relation)>,
+}
+
+pub fn Binder.new(env: Env, move shape: lamina.exec.Batch) -> Binder {
+    Binder { cx: lamina.exec.Context.new(env.clickhouse, env.now_us), shape: move shape, ready: [], grouped: false, subqueries: [] }
+}
+
+/// A one-row column as a constant.
+fn constant(c: lamina.exec.Column) -> lamina.exec.Ex {
+    let k = c.clone()
+    k.constant = true
+    .Const { c: move k }
+}
+
+fn box(move x: lamina.exec.Ex) -> Box<lamina.exec.Ex> { Box.new(move x) }
+
+/// The value of an expression without columns, or `.None` if it reads any.
+pub fn Binder.constant_of(b: Binder, x: lamina.exec.Ex) -> Option<lamina.exec.Column> needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let used: Vec<u64> = Vec.new()
+    x.columns(mut used)
+    if used.len() != 0 { return .None }
+    .Some(lamina.exec.eval(x, lamina.exec.Batch { rows: 1, cols: [] }, b.cx)?)
+}
+
+fn Binder.text_constant(b: Binder, x: lamina.exec.Ex, what: str) -> str needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    if b.constant_of(x)? is .Some(c) { if c.ty == .Text && !c.is_null(0) { return std.text.from_utf8_lossy(c.text_at(0)) } }
+    fail fail_with("$what must be a constant")
+}
+
+/// The type `x` evaluates to.
+pub fn Binder.type_of(b: Binder, x: lamina.exec.Ex) -> lamina.exec.Column needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    lamina.exec.eval(x, b.shape, b.cx)?
+}
+
+/// Run a subquery once, however often it is mentioned.
+fn Binder.run(mut b: Binder, q: lamina.sql.Query, cat: Catalog, env: Env) -> Relation needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    for s in b.subqueries { if s.0 == q { return s.1.clone() } }
+    let r = run_query(q, cat, env)?
+    b.subqueries.push((q.clone(), r.clone()))
+    r
+}
+
+fn number(text: str) -> lamina.exec.Column fails { lamina.exec.QueryError } {
+    let whole: Option<i64> = try { Option.Some(std.num.parse_i64_bytes(text)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+    if whole is .Some(v) { return lamina.exec.Column.int(.Int, v, 1) }
+    try { lamina.exec.Column.float(std.num.parse_f64_bytes(text)?, 1) } catch {
+        std.Malformed { .. } => { fail fail_with("invalid number $text") }
+    }
+}
+
+pub fn Binder.bind_all(mut b: Binder, xs: [lamina.sql.Expr], cat: Catalog, env: Env) -> Vec<lamina.exec.Ex>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out: Vec<lamina.exec.Ex> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(b.bind(x, cat, env)?) }
+    out
+}
+
+/// Bind and fold: an expression without columns becomes its value.
+pub fn Binder.bind(mut b: Binder, e: lamina.sql.Expr, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    for r in b.ready { if r.0 == e { return .Col { i: r.1 } } }
+    let x = b.bind_node(e, cat, env)?
+    if x is .Const { .. } { return x }
+    if b.constant_of(x)? is .Some(c) {
+        let k = c.clone()
+        k.sub = b.sub_of(x)
+        return constant(k)
+    }
+    x
+}
+
+/// The type of text or floats `x` gives, as `choose` and `cast` will tell when it runs.
+fn Binder.sub_of(b: Binder, x: lamina.exec.Ex) -> lamina.exec.SubType {
+    match x {
+        .Col { i } => b.shape.cols[i].sub,
+        .Const { c } => c.sub,
+        .Cast { to, .. } => to.sub,
+        .Neg { x } => if b.sub_of(x.view()) == .Real { .Real } else { .Plain },
+        .Case { results, otherwise, .. } => {
+            let all: Vec<lamina.exec.Ex> = results.clone()
+            all.push(otherwise.get())
+            b.sub_of_all(all)
+        }
+        .Call { name, args } => {
+            if name == "nullif" { return b.sub_of(args[0]) }
+            if name.starts_with("tofloat32") { return .Real }
+            let all: Vec<lamina.exec.Ex> = Vec.new()
+            for i in 0..args.len() { if lamina.exec.is_value_of(name, i, args.len()) { all.push(args[i].clone()) } }
+            b.sub_of_all(all)
+        }
+        _ => .Plain,
+    }
+}
+
+/// The type of values that share a column.
+fn Binder.sub_of_all(b: Binder, xs: [lamina.exec.Ex]) -> lamina.exec.SubType {
+    let out: Option<lamina.exec.SubType> = .None
+    for x in xs {
+        // NULL has no type, but NULL::text has.
+        if x is .Const { c } { if c.ty == .Null { continue } }
+        let s = b.sub_of(x)
+        out = .Some(if out is .Some(o) { o.with(s) } else { s })
+    }
+    out ?? .Plain
+}
+
+fn is_null(x: lamina.exec.Ex) -> bool { if x is .Const { c } { c.is_null_constant() } else { false } }
+
+/// Whether `x` is character(n) text, whose trailing spaces are padding.
+fn Binder.is_padded(b: Binder, x: lamina.exec.Ex) -> bool { b.sub_of(x) == .Padded }
+
+/// Text loses its padding when it shares a column with text that has none.
+fn Binder.settle_padding(b: Binder, mut xs: Vec<lamina.exec.Ex>) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    if b.sub_of_all(xs) == .Padded { return }
+    for x in mut xs { if b.is_padded(x) { x = b.unpadded(x)? } }
+}
+
+fn Binder.unpadded(b: Binder, x: lamina.exec.Ex) -> lamina.exec.Ex needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let cut: lamina.exec.Ex = .Call { name: "rtrim", args: [x.clone()] }
+    if b.constant_of(cut)? is .Some(c) { constant(c) } else { cut }
+}
+
+/// Bind something another expression works on; padding does not count there.
+fn Binder.operand(mut b: Binder, e: lamina.sql.Expr, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let x = b.bind(e, cat, env)?
+    if b.is_padded(x) { b.unpadded(x)? } else { x }
+}
+
+/// Bind two sides of a comparison.
+fn Binder.pair(mut b: Binder, l: lamina.sql.Expr, r: lamina.sql.Expr, cat: Catalog, env: Env) -> (lamina.exec.Ex, lamina.exec.Ex)
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let x = b.bind(l, cat, env)?
+    let y = b.bind(r, cat, env)?
+    let cut = b.sub_of(x).trims(b.sub_of(y))
+    if cut.0 { x = b.unpadded(x)? }
+    if cut.1 { y = b.unpadded(y)? }
+    (move x, move y)
+}
+
+fn Binder.bind_node(mut b: Binder, e: lamina.sql.Expr, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    match e {
+        .Column { qualifier, name } => {
+            if qualifier != RESOLVED { fail fail_with("column \"$name\" does not exist") }
+            if b.grouped { fail fail_with("every selected column must appear in the GROUP BY clause or be used in an aggregate function") }
+            let i = try { std.num.parse_u64(name)? } catch { std.Malformed { .. } | std.Overflow => { fail fail_with("bad column position") } }
+            .Col { i }
+        }
+        .Star { .. } => { fail fail_with("* is not allowed here") }
+        .Number { text } => constant(number(text)?),
+        .Text { text } => {
+            let c = lamina.exec.Column.str(text, 1)
+            c.sub = .Literal
+            constant(c)
+        }
+        .Bool { value } => constant(lamina.exec.Column.bool(value, 1)),
+        .Null => constant(lamina.exec.Column.null(1)),
+        .Typed { ty, text } => {
+            if ty.name == "interval" { fail fail_with("INTERVAL can only be added to or subtracted from a date") }
+            constant(lamina.exec.cast(lamina.exec.Column.str(text, 1), lamina.exec.target_of(ty, env.clickhouse)?, false)?)
+        }
+        .Interval { .. } => { fail fail_with("INTERVAL can only be added to or subtracted from a date") }
+        .Unary { op, x } => {
+            // The smallest integer has no positive counterpart.
+            if op == .Neg { if x.view() is .Number { text } { return constant(number("-$text")?) } }
+            let v = b.operand(x.view(), cat, env)?
+            match op { .Not => .Not { x: box(move v) }, .Neg => .Neg { x: box(move v) }, .Plus => v }
+        }
+        .Binary { op, l, r } => b.binary(op, l.view(), r.view(), cat, env)?,
+        .IsNull { x, negated } => .IsNull { x: box(b.operand(x.view(), cat, env)?), negated },
+        .IsBool { x, value, negated } => .IsBool { x: box(b.operand(x.view(), cat, env)?), value, negated },
+        .IsDistinct { l, r, negated } => .Distinct { l: box(b.operand(l.view(), cat, env)?), r: box(b.operand(r.view(), cat, env)?), negated },
+        .InList { x, items, negated } => b.in_list(x.view(), items, negated, cat, env)?,
+        .InQuery { x, query, negated } => {
+            let v = b.bind(x.view(), cat, env)?
+            let r = b.run(query.view(), cat, env)?
+            if r.batch.cols.len() != 1 { fail fail_with("subquery has too many columns") }
+            let cut = b.sub_of(v).trims(r.batch.cols[0].sub)
+            if cut.0 { v = b.unpadded(v)? }
+            // Nothing was read, so any value may be in there.
+            if lamina.exec.Meter.explains() { return .Distinct { l: box(v.clone()), r: box(v.clone()), negated: true } }
+            b.member(move v, if cut.1 { r.batch.cols[0].without_padding() } else { r.batch.cols[0].clone() }, negated)?
+        }
+        .Between { x, lo, hi, negated } => {
+            let a = b.compare(.Ge, x.view(), lo.view(), cat, env)?
+            let z = b.compare(.Le, x.view(), hi.view(), cat, env)?
+            let both: lamina.exec.Ex = .Binary { op: .And, l: box(move a), r: box(move z) }
+            if negated { .Not { x: box(move both) } } else { both }
+        }
+        .Like { x, pattern, escape, insensitive, negated } => {
+            if escape is .Some(s) { if s != "\\" { fail fail_with("only ESCAPE '\\' is supported") } }
+            // LIKE does see padding.
+            let v = b.bind(x.view(), cat, env)?
+            let p = b.operand(pattern.view(), cat, env)?
+            b.like(move v, move p, escape is .None, insensitive, negated)?
+        }
+        .Case { subject, arms, otherwise } => {
+            let on: Option<lamina.exec.Ex> = if subject.len() == 0 { .None } else { Option.Some(b.operand(subject[0], cat, env)?) }
+            let conds: Vec<lamina.exec.Ex> = Vec.new()
+            let results: Vec<lamina.exec.Ex> = Vec.new()
+            for a in arms {
+                let c = b.operand(a.cond, cat, env)?
+                conds.push(if on is .Some(s) { .Binary { op: .Eq, l: box(s.clone()), r: box(move c) } } else { c })
+                results.push(b.bind(a.then, cat, env)?)
+            }
+            results.push(if otherwise.len() == 0 { constant(lamina.exec.Column.null(1)) } else { b.bind(otherwise[0], cat, env)? })
+            b.settle_padding(mut results)?
+            let last = results.pop() ?? constant(lamina.exec.Column.null(1))
+            .Case { conds: move conds, results: move results, otherwise: box(move last) }
+        }
+        .Cast { x, ty, lenient } => {
+            let to = lamina.exec.target_of(ty, env.clickhouse)?
+            // A cast to character(n) without a length changes nothing about such text.
+            let v = if to.sub == .Padded && to.width is .None { b.bind(x.view(), cat, env)? } else { b.operand(x.view(), cat, env)? }
+            .Cast { x: box(move v), to, lenient: lenient || env.clickhouse }
+        }
+        .Extract { field, x } => .Call { name: "extract_field", args: [constant(lamina.exec.Column.str(field, 1)), b.operand(x.view(), cat, env)?] },
+        .Call { call } => b.call(call.view(), cat, env)?,
+        .Scalar { query } => {
+            let r = b.run(query.view(), cat, env)?
+            if r.batch.cols.len() != 1 { fail fail_with("subquery must return only one column") }
+            if r.batch.rows > 1 { fail fail_with("more than one row returned by a subquery used as an expression") }
+            if r.batch.rows == 1 { constant(r.batch.cols[0].gather([0])) } else {
+                let c = lamina.exec.Column.null(1)
+                constant(if r.batch.cols[0].ty == .Null { c } else { lamina.exec.cast_to(c, r.batch.cols[0].ty, true)? })
+            }
+        }
+        .Exists { query, negated } => constant(lamina.exec.Column.bool((b.run(query.view(), cat, env)?.batch.rows > 0) != negated, 1)),
+        .Tuple { items } => {
+            if items.len() == 1 { return b.operand(items[0], cat, env)? }
+            fail fail_with("row values are only supported with IN")
+        }
+        .Array { .. } | .Index { .. } => { fail fail_with("arrays are not supported") }
+    }
+}
+
+/// Whether an integer literal is above (`true`) or below (`false`) all 64-bit integers.
+fn beyond_integers(e: lamina.sql.Expr) -> Option<bool> {
+    if e is .Unary { op: .Neg, x } { return if x.view() is .Number { text } { beyond_i64(text, true) } else { .None } }
+    if e is .Number { text } { beyond_i64(text, false) } else { .None }
+}
+
+fn beyond_i64(text: str, negative: bool) -> Option<bool> {
+    if !std.slice.all(std.bytes.of_str(text), { c => c >= '0' && c <= '9' }) { return .None }
+    let signed = if negative { "-$text" } else { text.clone() }
+    try { let _ = std.num.parse_i64_bytes(signed)?; .None } catch { std.Malformed { .. } => .None, std.Overflow => .Some(!negative) }
+}
+
+/// `l op r`. An integer that is compared with a literal beyond all integers must not be rounded to a float.
+fn Binder.compare(mut b: Binder, op: lamina.sql.BinOp, l: lamina.sql.Expr, r: lamina.sql.Expr, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let sides = b.pair(l, r, cat, env)?
+    if beyond_integers(r) is .Some(above) {
+        if b.type_of(sides.0)?.ty == .Int { return outside(sides.0, match op { .Ne => true, .Lt | .Le => above, .Gt | .Ge => !above, _ => false }) }
+    }
+    if beyond_integers(l) is .Some(above) {
+        if b.type_of(sides.1)?.ty == .Int { return outside(sides.1, match op { .Ne => true, .Gt | .Ge => above, .Lt | .Le => !above, _ => false }) }
+    }
+    .Binary { op, l: box(sides.0.clone()), r: box(sides.1.clone()) }
+}
+
+/// `holds` for every value of `x`, and NULL for NULL.
+fn outside(x: lamina.exec.Ex, holds: bool) -> lamina.exec.Ex {
+    .Binary { op: if holds { .Ge } else { .Lt }, l: box(x.clone()), r: box(constant(lamina.exec.Column.int(.Int, std.i64.MIN, 1))) }
+}
+
+fn Binder.binary(mut b: Binder, op: lamina.sql.BinOp, l: lamina.sql.Expr, r: lamina.sql.Expr, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if op == .Add || op == .Sub {
+        let swapped = op == .Add && l is .Interval { .. }
+        let span = if swapped { l } else { r }
+        if span is .Interval { text, unit } {
+            let .Some(s) = lamina.calendar.parse_interval(text, unit) else { fail fail_with("invalid INTERVAL '$text' $unit") }
+            let sign: i64 = if op == .Sub { -1 } else { 1 }
+            let on = b.operand(if swapped { r } else { l }, cat, env)?
+            return .Interval { x: box(move on), months: s.months * sign, us: s.us * sign }
+        }
+    }
+    if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+        return b.compare(op, l, r, cat, env)?
+    }
+    let x = b.operand(l, cat, env)?
+    let y = b.operand(r, cat, env)?
+    if op == .RegexMatch || op == .RegexIMatch {
+        let p = b.text_constant(y, "regular expression")?
+        return b.matches(move x, p, op == .RegexIMatch)?
+    }
+    .Binary { op, l: box(move x), r: box(move y) }
+}
+
+fn Binder.matches(mut b: Binder, move x: lamina.exec.Ex, pattern: str, insensitive: bool) -> lamina.exec.Ex fails { lamina.exec.QueryError } {
+    b.cx.patterns.push(lamina.exec.compile_pattern(pattern, insensitive, !b.cx.clickhouse)?)
+    .Matches { x: box(move x), pattern: b.cx.patterns.len() - 1, negated: false }
+}
+
+fn Binder.like(mut b: Binder, move x: lamina.exec.Ex, move p: lamina.exec.Ex, unescaped: bool, insensitive: bool, negated: bool) -> lamina.exec.Ex
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Some(c) = b.constant_of(p)? else { return .LikeRow { x: box(move x), pattern: box(move p), insensitive, negated } }
+    if c.is_null_constant() { return constant(lamina.exec.cast_to(lamina.exec.Column.null(1), .Bool, true)?) }
+    let t = lamina.exec.cast_to(c, .Text, false)?
+    if unescaped && !b.cx.clickhouse && std.bytes.find_byte_opt(t.text_at(0), '\\') is .Some(_) {
+        fail fail_with("escaped LIKE patterns without ESCAPE clause are unsupported (add ESCAPE '\\')")
+    }
+    .Like { x: box(move x), pattern: lamina.exec.LikePattern.parse(t.text_at(0), insensitive), negated }
+}
+
+/// `x [NOT] IN values`, with `values` already evaluated.
+fn Binder.member(mut b: Binder, move x: lamina.exec.Ex, values: lamina.exec.Column, negated: bool) -> lamina.exec.Ex
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let ty = b.type_of(x)?.ty
+    let .Some(t) = lamina.exec.common(ty, values.ty) else { fail fail_with("incompatible types ${ty.sql()} and ${values.ty.sql()}") }
+    let set = lamina.exec.ValueSet.of(lamina.exec.cast_to(values, t, b.cx.clickhouse)?)
+    b.cx.sets.push(move set)
+    .InSet { x: box(move x), set: b.cx.sets.len() - 1, negated }
+}
+
+fn Binder.in_list(mut b: Binder, x: lamina.sql.Expr, items: [lamina.sql.Expr], negated: bool, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if x is .Tuple { items: left } {
+        let any: Option<lamina.exec.Ex> = .None
+        for i in items {
+            let .Tuple { items: right } = i else { fail fail_with("IN needs a row of ${left.len()} values") }
+            if right.len() != left.len() { fail fail_with("IN needs a row of ${left.len()} values") }
+            let every: Option<lamina.exec.Ex> = .None
+            for k in 0..left.len() {
+                let sides = b.pair(left[k], right[k], cat, env)?
+                let same: lamina.exec.Ex = .Binary { op: .Eq, l: box(sides.0.clone()), r: box(sides.1.clone()) }
+                every = .Some(if every is .Some(p) { .Binary { op: .And, l: box(p.clone()), r: box(move same) } } else { same })
+            }
+            let .Some(row) = move every else { fail fail_with("IN needs values") }
+            any = .Some(if any is .Some(p) { .Binary { op: .Or, l: box(p.clone()), r: box(move row) } } else { row })
+        }
+        let .Some(all) = move any else { fail fail_with("IN needs values") }
+        return if negated { .Not { x: box(move all) } } else { all }
+    }
+    let v = b.bind(x, cat, env)?
+    let near: Vec<lamina.sql.Expr> = Vec.new()
+    let is_int = b.type_of(v)?.ty == .Int
+    for i in items { if !is_int || beyond_integers(i) is .None { near.push(i.clone()) } }
+    if near.len() == 0 { return outside(v, negated) }
+    let bound = b.bind_all(near, cat, env)?
+    // The left side says whether padding counts; if it is a literal, the first item that is none does.
+    let sub = b.sub_of(v)
+    for i in bound { if sub == .Literal { sub = b.sub_of(i) } }
+    let padded = sub == .Padded
+    if padded || b.is_padded(v) { v = b.unpadded(v)? }
+    let ty = b.type_of(v)?.ty
+    let list = lamina.exec.Column.empty(.Null)
+    let row_wise: Vec<lamina.exec.Ex> = Vec.new()
+    let wide = ty
+    let parts: Vec<lamina.exec.Column> = Vec.new()
+    for item in bound {
+        let i = item.clone()
+        if b.is_padded(i) || (padded && b.type_of(i)?.ty == .Text) { i = b.unpadded(i)? }
+        if b.constant_of(i)? is .Some(c) {
+            // Text literals take the type of the left side.
+            let typed = if c.ty == .Text && ty != .Text { lamina.exec.cast_to(c, ty, b.cx.clickhouse)? } else { c }
+            let .Some(t) = lamina.exec.common(wide, typed.ty) else { fail fail_with("incompatible types ${ty.sql()} and ${typed.ty.sql()}") }
+            wide = t
+            parts.push(move typed)
+        } else { row_wise.push(i.clone()) }
+    }
+    for p in parts { list.append(lamina.exec.cast_to(p, wide, b.cx.clickhouse)?)? }
+    let out: Option<lamina.exec.Ex> = if parts.len() == 0 { .None } else { Option.Some(b.member(v.clone(), list, false)?) }
+    for r in row_wise {
+        let same: lamina.exec.Ex = .Binary { op: .Eq, l: box(v.clone()), r: box(r.clone()) }
+        out = .Some(if out is .Some(p) { .Binary { op: .Or, l: box(p.clone()), r: box(move same) } } else { same })
+    }
+    let .Some(any) = move out else { fail fail_with("IN needs values") }
+    if negated { .Not { x: box(move any) } } else { any }
+}
+
+fn Binder.call(mut b: Binder, c: lamina.sql.Call, cat: Catalog, env: Env) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let name = c.name
+    if c.over.len() != 0 { fail fail_with("window function $name() is not allowed in this context") }
+    if aggregate_name(name) is .Some(_) { fail fail_with("aggregate function $name() is not allowed in this context") }
+    if c.star || c.distinct || c.filter.len() != 0 || c.within.len() != 0 || c.order.len() != 0 || c.params.len() != 0 {
+        fail fail_with("$name() is not an aggregate function")
+    }
+    let args: Vec<lamina.exec.Ex> = Vec.with_capacity(c.args.len())
+    // The size in bytes counts padding.
+    let sizes = c.name == "octet_length" || c.name == "lengthbytes" || (c.name == "length" && env.clickhouse)
+    // concat() takes the text form of its arguments, which has the padding; `||` converts to text, which has not.
+    let whole = sizes || (c.name == "concat" && !env.clickhouse)
+    for i in 0..c.args.len() { args.push(if whole || lamina.exec.is_value_of(name, i, c.args.len()) { b.bind(c.args[i], cat, env)? } else { b.operand(c.args[i], cat, env)? }) }
+    if lamina.exec.is_value_of(name, 1, 3) {
+        let at: Vec<u64> = Vec.new()
+        let values: Vec<lamina.exec.Ex> = Vec.new()
+        for i in 0..args.len() { if lamina.exec.is_value_of(name, i, args.len()) { at.push(i); values.push(args[i].clone()) } }
+        b.settle_padding(mut values)?
+        for k in 0..at.len() { args[at[k]] = values[k].clone() }
+    }
+    match name {
+        "nullif" if args.len() == 2 => {
+            let whole = b.bind(c.args[0], cat, env)?
+            if b.is_padded(whole) {
+                let same = lamina.exec.Ex.Binary { op: .Eq, l: box(args[0].clone()), r: box(args[1].clone()) }
+                return .Case { conds: [same], results: [constant(lamina.exec.Column.null(1))], otherwise: box(move whole) }
+            }
+        }
+        "replaceregexpall" | "regexp_replace" | "replaceregexpone" => {
+            if args.len() < 3 || args.len() > 4 { fail fail_with("$name() expects (string, pattern, replacement)") }
+            let all = name == "replaceregexpall" || (name == "regexp_replace" && env.clickhouse)
+            if name == "regexp_replace" && args.len() == 4 { if b.text_constant(args[3], "flags")?.contains("g") { all = true } }
+            let template = b.text_constant(args[2], "replacement")?
+            b.cx.patterns.push(lamina.exec.compile_pattern(b.text_constant(args[1], "regular expression")?, false, !env.clickhouse)?)
+            return .Replace { x: box(args[0].clone()), pattern: b.cx.patterns.len() - 1, template, all }
+        }
+        "match" | "regexp_like" | "rlike" => {
+            if args.len() != 2 { fail fail_with("$name() expects 2 arguments") }
+            let p = b.text_constant(args[1], "regular expression")?
+            return b.matches(args[0].clone(), p, false)?
+        }
+        "extract" | "regexp_extract" | "regexp_substr" => {
+            if args.len() < 2 || args.len() > 3 { fail fail_with("$name() expects (string, pattern)") }
+            let group: Option<u64> = .None
+            if args.len() == 3 { if b.constant_of(args[2])? is .Some(g) { if g.ty == .Int && g.ints[0] >= 0 { group = .Some(g.ints[0].to_u64()) } } }
+            b.cx.patterns.push(lamina.exec.compile_pattern(b.text_constant(args[1], "regular expression")?, false, !env.clickhouse)?)
+            return .Capture { x: box(args[0].clone()), pattern: b.cx.patterns.len() - 1, group }
+        }
+        "like" | "notlike" | "ilike" | "notilike" => {
+            if args.len() != 2 { fail fail_with("$name() expects 2 arguments") }
+            return b.like(args[0].clone(), args[1].clone(), false, name.ends_with("ilike"), name.starts_with("not"))?
+        }
+        _ => {}
+    }
+    .Call { name: name.clone(), args: move args }
+}

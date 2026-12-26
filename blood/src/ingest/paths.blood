@@ -1,0 +1,109 @@
+// Which files a path means: one file, all Parquet files of a directory, or a pattern in the last part of the path.
+namespace lamina.ingest
+
+@derive(Copy)
+struct Span { from: u32, to: u32 }
+
+enum Token { Star, Any, One { c: u32 }, Class { negated: bool, items: Vec<Span> } }
+
+fn Token.takes(t: Token, c: u32) -> bool {
+    match t {
+        .Star => false,
+        .Any => true,
+        .One { c: own } => own == c,
+        .Class { negated, items } => std.slice.any(items, { s => c >= s.from && c <= s.to }) != negated,
+    }
+}
+
+fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c in s.chars() { let x: u32 = c; out.push(x) }
+    out
+}
+
+/// The class that starts after the `[` at `at - 1`, and where it ends. An unclosed `[` stands for itself.
+fn class_at(p: [u32], from: u64) -> Option<(Token, u64)> {
+    let at = from
+    let negated = false
+    if at < p.len() { if p[at] == '!' || p[at] == '^' { negated = true; at = at + 1 } }
+    let items: Vec<Span> = Vec.new()
+    let first = at
+    while at < p.len() {
+        if p[at] == ']' && at != first { return .Some((.Class { negated, items: move items }, at + 1)) }
+        let range = at + 2 < p.len() && p[at + 1] == '-' && p[at + 2] != ']'
+        items.push(Span { from: p[at], to: if range { p[at + 2] } else { p[at] } })
+        at = at + (if range { 3 } else { 1 })
+    }
+    .None
+}
+
+fn tokens_of(pattern: str) -> Vec<Token> {
+    let p = chars_of(pattern)
+    let out: Vec<Token> = Vec.new()
+    let at: u64 = 0
+    while at < p.len() {
+        if p[at] == '[' {
+            match class_at(p, at + 1) {
+                .Some(x) => { at = x.1; out.push(move x.0); continue }
+                .None => {}
+            }
+        }
+        out.push(if p[at] == '*' { .Star } else if p[at] == '?' { .Any } else { .One { c: p[at] } })
+        at = at + 1
+    }
+    out
+}
+
+/// Whether `name` fits a pattern of `*`, `?` and `[a-z]`, `[!a-z]` or `[^a-z]`.
+pub fn fits(pattern: str, name: str) -> bool {
+    let p = tokens_of(pattern)
+    let s = chars_of(name)
+    let i: u64 = 0
+    let k: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while k < s.len() {
+        if i < p.len() {
+            if p[i] is .Star { star = .Some((i, k)); i = i + 1; continue }
+            if p[i].takes(s[k]) { i = i + 1; k = k + 1; continue }
+        }
+        let .Some(x) = star else { return false }
+        star = .Some((x.0, x.1 + 1))
+        i = x.0 + 1
+        k = x.1 + 1
+    }
+    while i < p.len() { if p[i] is .Star { i = i + 1 } else { return false } }
+    true
+}
+
+/// `File` or `Directory` behind links, `None` if nothing is there.
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind)
+}
+
+pub fn files_at(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, IngestError } {
+    if path.len() == 0 { fail wrong("the input path is empty") }
+    let kind = kind_of(path)?
+    if kind == .Some(.File) { return [path.clone()] }
+    let is_pattern = path.contains("*") || path.contains("?") || path.contains("[")
+    let whole = kind == .Some(.Dir)
+    if !whole && !is_pattern { fail wrong("the input path does not exist: $path") }
+    let dir = if whole { path.clone() } else { std.path.parent(path) ?? "." }
+    let pattern = if whole { "*" } else { std.path.file_name(path) ?? path.clone() }
+    let out: Vec<str> = Vec.new()
+    for e in std.sys.Fs.list(dir)? {
+        if whole && !lower(e.name).ends_with(".parquet") { continue }
+        let file = std.path.join(dir, e.name)
+        if fits(pattern, e.name) && kind_of(file)? == .Some(.File) { out.push(move file) }
+    }
+    out.sort()
+    if out.len() == 0 { fail wrong("no files found for $path") }
+    out
+}
+
+/// `s` with ASCII letters in lower case.
+fn lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for b in std.bytes.of_str(s) { out.push(std.text.ascii_lower(b)) }
+    std.text.from_utf8_lossy(out)
+}

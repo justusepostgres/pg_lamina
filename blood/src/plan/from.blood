@@ -1,0 +1,285 @@
+// FROM: tables, subqueries and the joins between them.
+namespace lamina.plan
+
+/// One relation in FROM. Its columns are `start..start + width` of all input columns.
+struct Leaf { kind: lamina.sql.JoinKind, table: Option<Table>, batch: lamina.exec.Batch, start: u64, width: u64, on: Vec<lamina.sql.Expr> }
+
+/// Everything a SELECT reads. Without FROM that is one row without columns.
+struct From { scope: Scope, leaves: Vec<Leaf> }
+
+fn leaf_of(s: lamina.sql.Source, kind: lamina.sql.JoinKind, start: u64, cat: Catalog, env: Env) -> (Leaf, Vec<Field>)
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out = Leaf { kind, table: .None, batch: lamina.exec.Batch { rows: 0, cols: [] }, start, width: 0, on: [] }
+    let names: Vec<str> = Vec.new()
+    let alias = s.alias.clone()
+    match s.rel {
+        .Sub { query } => {
+            let r = run_query(query.view(), cat, env)?
+            names = r.names.clone()
+            out.batch = r.batch.clone()
+        }
+        .Table { name } => {
+            if alias.len() == 0 { alias = name.clone() }
+            let found = false
+            for i in 0..env.ctes.len() {
+                let c = env.ctes[env.ctes.len() - 1 - i]
+                if !found && c.0 == name { found = true; names = c.1.names.clone(); out.batch = c.1.batch.clone() }
+            }
+            if !found {
+                for t in cat.tables {
+                    if t.name != name { continue }
+                    found = true
+                    if t.parts.len() == 0 {
+                        if t.columns.len() == 0 { fail fail_with("table has no data") }
+                        for c in t.columns { names.push(c.0.clone()); out.batch.cols.push(lamina.exec.Column.empty(lamina.exec.ty_of(c.1))) }
+                        break
+                    }
+                    out.table = .Some(t.clone())
+                    for c in cat.store[t.parts[0]].meta.columns { names.push(c.name.clone()) }
+                }
+            }
+            if !found { fail fail_with("relation \"$name\" does not exist") }
+        }
+    }
+    names = renamed(names, s.columns)?
+    out.width = names.len()
+    let fields: Vec<Field> = Vec.new()
+    for i in 0..names.len() { fields.push(Field { qualifier: alias.clone(), name: names[i].clone(), col: start + i, hidden: false }) }
+    (move out, move fields)
+}
+
+fn Leaf.type_of(l: Leaf, col: u64, cat: Catalog) -> lamina.exec.Ty {
+    if l.table is .Some(t) { lamina.exec.ty_of(cat.store[t.parts[0]].meta.columns[col - l.start].col_type) } else { l.batch.cols[col - l.start].ty }
+}
+
+fn Leaf.rows(l: Leaf, cat: Catalog) -> u64 {
+    let .Some(t) = l.table else { return l.batch.rows }
+    let n: u64 = 0
+    for p in t.parts { n = n + cat.store[p].meta.granule_count.to_u64() * lamina.exec.MORSEL }
+    n
+}
+
+fn from_of(s: lamina.sql.Select, cat: Catalog, env: Env) -> From needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out = From { scope: Scope { fields: [], aliases: [] }, leaves: [] }
+    if s.from.len() == 0 {
+        out.leaves.push(Leaf { kind: .Cross, table: .None, batch: lamina.exec.Batch { rows: 1, cols: [] }, start: 0, width: 0, on: [] })
+        return out
+    }
+    let first = leaf_of(s.from[0], .Cross, 0, cat, env)?
+    out.scope.fields = first.1.clone()
+    let next = first.0.width
+    out.leaves.push(first.0.clone())
+    for j in s.joins {
+        if j.kind != .Inner && j.kind != .Left && j.kind != .Cross { fail fail_with("only INNER, LEFT and CROSS joins are supported") }
+        let made = leaf_of(j.source, j.kind, next, cat, env)?
+        let leaf = made.0.clone()
+        let mine = made.1.clone()
+        if mine.len() != 0 && std.slice.any(out.scope.fields, { f => f.qualifier.len() != 0 && f.qualifier == mine[0].qualifier }) {
+            fail fail_with("table name \"${mine[0].qualifier}\" specified more than once")
+        }
+        next = next + leaf.width
+        // USING gives one unqualified column for both sides; the originals stay reachable by table name.
+        let shared: Vec<Field> = Vec.new()
+        for name in j.using_cols {
+            let right_scope = Scope { fields: mine.clone(), aliases: [] }
+            let l = out.scope.find("", name)?
+            let r = right_scope.find("", name)?
+            let .Some(a) = l else { fail fail_with("column \"$name\" specified in USING clause does not exist in left table") }
+            let .Some(b) = r else { fail fail_with("column \"$name\" specified in USING clause does not exist in right table") }
+            let owner: u64 = 0
+            for i in 0..out.leaves.len() { if a >= out.leaves[i].start { owner = i } }
+            let x = out.leaves[owner].type_of(a, cat)
+            let y = leaf.type_of(b, cat)
+            if x != y { fail fail_with("incompatible types ${x.sql()} and ${y.sql()} in USING") }
+            leaf.on.push(.Binary { op: .Eq, l: Box.new(column_at(a)), r: Box.new(column_at(b)) })
+            shared.push(Field { qualifier: "", name: name.clone(), col: a, hidden: false })
+        }
+        for f in mut out.scope.fields { if std.slice.any(shared, { s => s.name == f.name }) { f.hidden = true } }
+        for f in mut mine { if std.slice.any(shared, { s => s.name == f.name }) { f.hidden = true } }
+        for f in out.scope.fields { shared.push(f.clone()) }
+        for f in mine { shared.push(f.clone()) }
+        out.scope.fields = move shared
+        for x in j.on { out.scope.resolve(x, false)?.conjuncts(mut leaf.on) }
+        out.leaves.push(move leaf)
+    }
+    out
+}
+
+/// Which leaf an input column belongs to.
+fn owner_of(leaves: [Leaf], col: u64) -> u64 {
+    for i in 0..leaves.len() { if col >= leaves[i].start && col < leaves[i].start + leaves[i].width { return i } }
+    0
+}
+
+/// `l = r` with one side on already joined leaves and the other on leaf `at`, as (joined side, leaf's side).
+fn key_pair(x: lamina.sql.Expr, at: u64, leaf: |u64| -> u64) -> Option<(lamina.sql.Expr, lamina.sql.Expr)> {
+    let .Binary { op: .Eq, l, r } = x else { return .None }
+    let a = columns_used([l.get()])
+    let b = columns_used([r.get()])
+    if a.len() == 0 || b.len() == 0 { return .None }
+    if std.slice.all(a, { c => leaf(c) < at }) && std.slice.all(b, { c => leaf(c) == at }) { return .Some((l.get(), r.get())) }
+    if std.slice.all(b, { c => leaf(c) < at }) && std.slice.all(a, { c => leaf(c) == at }) { return .Some((r.get(), l.get())) }
+    .None
+}
+
+/// The order to join in: with inner joins only, stream the largest relation and join connected ones first.
+fn join_order(leaves: [Leaf], conds: [lamina.sql.Expr], cat: Catalog) -> Vec<u64> {
+    let given: Vec<u64> = Vec.from_fn(leaves.len(), { i: u64 => i })
+    if std.slice.any(leaves, { l => l.kind == .Left }) { return given }
+    let out: Vec<u64> = Vec.new()
+    let first: u64 = 0
+    for i in given { if leaves[i].rows(cat) > leaves[first].rows(cat) { first = i } }
+    out.push(first)
+    while out.len() < leaves.len() {
+        let next: Option<u64> = .None
+        for i in given {
+            if out.contains(i) || next is .Some(_) { continue }
+            for c in conds {
+                let rank: Vec<u64> = Vec.from_fn(leaves.len(), { k: u64 => if out.contains(k) { 0 } else if k == i { 1 } else { 2 } })
+                if key_pair(c, 1, { col => rank[owner_of(leaves, col)] }) is .Some(_) { next = .Some(i) }
+            }
+        }
+        if next is .None { for i in given { if next is .None && !out.contains(i) { next = .Some(i) } } }
+        out.push(next ?? 0)
+    }
+    out
+}
+
+/// Columns `cols` of one leaf as a source of rows.
+fn Leaf.open(l: Leaf, cols: [u64], cat: Catalog, mut cx: lamina.exec.Context) -> lamina.exec.Source
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if l.table is .Some(t) { return scan(cat, t, Vec.from_fn(cols.len(), { i: u64 => cols[i] - l.start }), mut cx)? }
+    let out: Vec<lamina.exec.Column> = Vec.new()
+    for c in cols { out.push(l.batch.cols[c - l.start].clone()) }
+    .Memory { batch: lamina.exec.Batch { rows: l.batch.rows, cols: move out } }
+}
+
+/// Bind the filters of one source, drop granules they rule out, and put cheap filters first.
+fn Binder.filters(mut b: Binder, conds: [lamina.sql.Expr], mut src: lamina.exec.Source, cat: Catalog, env: Env) -> Vec<lamina.exec.Ex>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out = b.bind_all(conds, cat, env)?
+    prune(cat, mut src, out, b.cx)?
+    for f in mut out { f = prepare(f, b.shape, src.evaluations(), mut b.cx)? }
+    prune_codes(cat, mut src, out, b.cx)?
+    prune_blooms(cat, mut src, out)?
+    out.sort_by({ (x: lamina.exec.Ex, y: lamina.exec.Ex) -> Ordering => cost_of(x).cmp(cost_of(y)) })
+    mark_sure(cat, mut src, out, b.cx)?
+    out
+}
+
+/// `x` as the plain type `t`.
+fn as_key(x: lamina.exec.Ex, from: lamina.exec.Column, t: lamina.exec.Ty) -> lamina.exec.Ex {
+    if from.ty == t && (from.dict is .None || t == .Text) { return x.clone() }
+    .Cast { x: box(x.clone()), to: lamina.exec.Target { ty: t }, lenient: false }
+}
+
+/// Build the source of a query with joins. `used` lists the input columns of the joined row, grouped by leaf in
+/// `order`; `conds` and every leaf's `on` are numbered by position in it, and `later` holds the positions the rest
+/// of the query reads.
+fn Binder.join(mut b: Binder, leaves: [Leaf], order: [u64], used: [u64], conds: [lamina.sql.Expr], later: [u64], cat: Catalog, env: Env) -> lamina.exec.Source
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let n = order.len()
+    let at: Vec<u64> = Vec.new()
+    for u in used { let o = owner_of(leaves, u); at.push(std.slice.find_index(order, { x => x == o }) ?? 0) }
+    let outer = Vec.from_fn(n, { k: u64 => leaves[order[k]].kind == .Left })
+
+    // Put every condition as early as it can run.
+    let own: Vec<Vec<lamina.sql.Expr>> = Vec.filled(n, [])
+    let on: Vec<Vec<lamina.sql.Expr>> = Vec.filled(n, [])
+    let after: Vec<Vec<lamina.sql.Expr>> = Vec.filled(n, [])
+    let all = conds.to_vec()
+    for k in 0..n { if !outer[k] { for x in leaves[order[k]].on { all.push(x.clone()) } } }
+    for x in all {
+        let refs = columns_used([x.clone()])
+        let last: u64 = 0
+        for r in refs { last = std.num.max(last, at[r]) }
+        let single = std.slice.all(refs, { r => at[r] == last })
+        if single && !outer[last] { own[last].push(x.clone()) } else if outer[last] { after[last].push(x.clone()) } else { on[last].push(x.clone()) }
+    }
+    for k in 0..n {
+        if !outer[k] { continue }
+        for x in leaves[order[k]].on {
+            let refs = columns_used([x.clone()])
+            if refs.len() != 0 && std.slice.all(refs, { r => at[r] == k }) { own[k].push(x.clone()) } else { on[k].push(x.clone()) }
+        }
+    }
+    let read = later.to_vec()
+    for k in 0..n { for list in [on[k].clone(), after[k].clone()] { for r in columns_used(list) { if !read.contains(r) { read.push(r) } } } }
+
+    let base = lamina.exec.Source.Memory { batch: lamina.exec.Batch { rows: 0, cols: [] } }
+    let base_filters: Vec<lamina.exec.Ex> = Vec.new()
+    let shape: Vec<lamina.exec.Column> = Vec.new()
+    let nullable: Vec<bool> = Vec.new()
+    let steps: Vec<lamina.exec.JoinStep> = Vec.new()
+    for k in 0..n {
+        let mine: Vec<u64> = Vec.new()
+        for i in 0..used.len() { if at[i] == k { mine.push(i) } }
+        let first = shape.len()
+        let src = leaves[order[k]].open(Vec.from_fn(mine.len(), { i: u64 => used[mine[i]] }), cat, mut b.cx)?
+        b.shape = src.shape()
+        renumber_all(mut own[k], mine)
+        let filters = b.filters(own[k], mut src, cat, env)?
+        for c in b.shape.cols { shape.push(c.clone()) }
+        if k == 0 {
+            for i in 0..mine.len() { nullable.push(src.nullable(i)) }
+            note_scan(cat, src, true)
+            base = move src
+            base_filters = move filters
+            continue
+        }
+        let need: Vec<u64> = Vec.new()
+        for i in 0..mine.len() { if read.contains(mine[i]) { need.push(i) } }
+        note_scan(cat, src, true)
+        let rows = lamina.exec.scan_rows(lamina.exec.RowScan { filters: move filters, order: [], dirs: [], limit: .None, need: move need }, cat.store, src, b.cx)?
+        for i in 0..mine.len() { nullable.push(outer[k] || src.nullable(i) || rows.cols[i].nulls.len() != 0) }
+
+        // Split the conditions into hash keys and the rest.
+        let left: Vec<lamina.exec.Ex> = Vec.new()
+        let keys: Vec<lamina.exec.Column> = Vec.new()
+        let rest: Vec<lamina.sql.Expr> = Vec.new()
+        let whole = lamina.exec.Batch { rows: 0, cols: shape.clone() }
+        let part = b.shape.clone()
+        for x in on[k] {
+            let .Some(pair) = key_pair(x, k, { c => at[c] }) else { rest.push(x.clone()); continue }
+            b.shape = whole.clone()
+            let l = b.bind(pair.0, cat, env)?
+            let l_sub = b.sub_of(l)
+            b.shape = part.clone()
+            let r = b.bind(renumber(pair.1, mine), cat, env)?
+            let cut = l_sub.trims(b.sub_of(r))
+            if cut.0 { l = b.unpadded(l)? }
+            if cut.1 { r = b.unpadded(r)? }
+            b.shape = whole.clone()
+            let l_type = b.type_of(l)?
+            b.shape = part.clone()
+            let r_type = b.type_of(r)?
+            let .Some(t) = lamina.exec.common(l_type.ty, r_type.ty) else { fail fail_with("incompatible types ${l_type.ty.sql()} and ${r_type.ty.sql()}") }
+            left.push(as_key(l, l_type, t))
+            keys.push(lamina.exec.values(as_key(r, r_type, t), rows, b.cx)?)
+        }
+        b.shape = whole.clone()
+        let step = lamina.exec.JoinStep.build(outer[k], move rows, first, keys)
+        lamina.exec.take(step.index_bytes())?
+        for i in 0..left.len() {
+            // A dictionary's values are looked up in the build side once, not per row.
+            if left[i] is .Col { i: c } {
+                if whole.cols[c].ty == .Text && whole.cols[c].dict is .Some(d) {
+                    if b.cx.dicts[d].count <= base.rows() {
+                        b.cx.tables.push(step.numbers(b.cx.dicts[d].all()?))
+                        step.keys.push(.Lookup { col: c, table: b.cx.tables.len() - 1 })
+                        continue
+                    }
+                }
+            }
+            step.keys.push(prepare(left[i], b.shape, base.rows(), mut b.cx)?)
+        }
+        for x in b.bind_all(rest, cat, env)? { step.rest.push(prepare(x, b.shape, base.rows(), mut b.cx)?) }
+        for x in b.bind_all(after[k], cat, env)? { step.after.push(prepare(x, b.shape, base.rows(), mut b.cx)?) }
+        steps.push(move step)
+    }
+    let reads: Vec<u64> = Vec.new()
+    for i in 0..used.len() { if at[i] == 0 && read.contains(i) { reads.push(i) } }
+    let joined = lamina.exec.Batch { rows: 0, cols: move shape }
+    b.shape = joined.clone()
+    .Join { base: Box.new(move base), filters: move base_filters, reads: move reads, steps: move steps, shape: move joined, nullable: move nullable }
+}

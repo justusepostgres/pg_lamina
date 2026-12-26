@@ -1,0 +1,569 @@
+// Table scans: which granules to read, and one sorted dictionary per coded column.
+namespace lamina.plan
+
+/// PostgreSQL's type id of character(n).
+const BPCHAR: u32 = 1042
+const VARCHAR: u32 = 1043
+
+fn corrupt(p: lamina.part.Part, col: u64, what: str) -> lamina.exec.QueryError { fail_with("corrupt part: ${p.meta.columns[col].name}: $what") }
+
+fn is_coded(e: lamina.format.Encoding) -> bool { e == .DictU16 || e == .DictU32 || e == .IntDictU16 || e == .IntDictU32 }
+
+/// The token index of a column, if it has one.
+fn token_files(p: lamina.part.Part, col: u64) -> Vec<lamina.exec.TokenFile> needs { lamina.exec.Access } {
+    let path = "${p.dir}/col_$col.tidx"
+    if (try std.sys.Fs.stat(path)) is .Err(_) { return [] }
+    [lamina.exec.TokenFile { path, file: p.file_id(col, .Tokens), map: [] }]
+}
+
+/// The dictionary of one column of one part, as stored.
+fn stored_dict(p: lamina.part.Part, col: u64) -> (lamina.exec.Dict, bool) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let meta = p.meta.columns[col]
+    let ty = lamina.exec.ty_of(meta.col_type)
+    try {
+        if meta.encoding == .DictU16 || meta.encoding == .DictU32 {
+            let index = p.str_dict(col)?
+            let sorted = index.sorted
+            (lamina.exec.Dict { ty, count: index.count, source: .StoredText { path: "${p.dir}/col_$col.dict", file: p.file_id(col, .Dictionary), index: move index }, tokens: token_files(p, col) }, sorted)
+        } else {
+            let index = p.int_dict(col)?
+            (lamina.exec.Dict { ty, count: index.count, source: .StoredInts { path: "${p.dir}/col_$col.idict", file: p.file_id(col, .Dictionary), index: move index } }, true)
+        }
+    } catch {
+        lamina.format.Corrupt { what } => { fail corrupt(p, col, what) }
+        std.sys.IoError { path, kind } => { fail fail_with("read $path: $kind") }
+    }
+}
+
+/// One sorted dictionary over the values of `parts`, and for each part the new code of every old one.
+pub fn merge_values(ty: lamina.exec.Ty, parts: [lamina.exec.Column]) -> (lamina.exec.Dict, Vec<Vec<i64>>) {
+    let order: Vec<(u32, u32)> = Vec.new()
+    for p in 0..parts.len() { for i in 0..parts[p].len { order.push((p.to_u32(), i.to_u32())) } }
+    order.sort_unstable_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => lamina.exec.value_cmp(parts[a.0.to_u64()], a.1.to_u64(), parts[b.0.to_u64()], b.1.to_u64()) })
+    let maps: Vec<Vec<i64>> = Vec.new()
+    for p in parts { maps.push(Vec.filled(p.len, 0)) }
+    let ints: Vec<i64> = Vec.new()
+    let text = lamina.dict.StrValues { offsets: [0], data: [] }
+    let count: u64 = 0
+    let last: Option<(u32, u32)> = .None
+    for o in order {
+        let c = parts[o.0.to_u64()]
+        let at = o.1.to_u64()
+        let same = if last is .Some(l) { lamina.exec.value_cmp(parts[l.0.to_u64()], l.1.to_u64(), c, at) == .Equal } else { false }
+        if !same {
+            count = count + 1
+            if ty == .Text { text.push(c.text_at(at)) } else { ints.push(c.int_at(at)) }
+        }
+        maps[o.0.to_u64()][at] = (count - 1).to_i64()
+        last = .Some(o)
+    }
+    let source: lamina.exec.DictSource = if ty == .Text { .Text { values: move text } } else { .Ints { values: move ints } }
+    (lamina.exec.Dict { ty, count, source: move source }, move maps)
+}
+
+/// Scan columns `cols` of a table. Dictionaries go into `cx`.
+pub fn scan(cat: Catalog, table: Table, cols: [u64], mut cx: lamina.exec.Context) -> lamina.exec.Source
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let parts: Vec<lamina.exec.PartScan> = Vec.new()
+    let morsels: Vec<lamina.exec.Morsel> = Vec.new()
+    for p in table.parts {
+        for g in 0..cat.store[p].meta.granule_count.to_u64() {
+            morsels.push(lamina.exec.Morsel { part: parts.len(), granule: g, rows: cat.store[p].meta.rows_in(g) })
+        }
+        parts.push(lamina.exec.PartScan { part: p, remap: [], local: [] })
+    }
+    let out: Vec<lamina.exec.ScanColumn> = Vec.new()
+    for col in cols {
+        let meta = cat.store[table.parts[0]].meta.columns[col]
+        let ty = lamina.exec.ty_of(meta.col_type)
+        let bounds: (i64, i64) = match meta.col_type {
+            .Bool => (0, 1), .I16 => (-32768, 32767), .I32 | .Date32 => (-2147483648, 2147483647), _ => (std.i64.MIN, std.i64.MAX),
+        }
+        let info = lamina.exec.ScanColumn { at: col, ty, dict: .None, sub: if meta.pg_oid == BPCHAR { .Padded } else if meta.pg_oid == VARCHAR { .Varchar } else { .Plain }, nullable: false, bounds }
+        let coded: u64 = 0
+        for p in table.parts {
+            let m = cat.store[p].meta.columns[col]
+            if m.has_nulls { info.nullable = true }
+            if is_coded(m.encoding) { coded = coded + 1 }
+        }
+        if coded == table.parts.len() {
+            let first = stored_dict(cat.store[table.parts[0]], col)?
+            if parts.len() == 1 && first.1 {
+                cx.dicts.push(first.0.clone())
+                parts[0].remap.push([])
+            } else {
+                let vals: Vec<lamina.exec.Column> = Vec.new()
+                let tokens: Vec<lamina.exec.TokenFile> = Vec.new()
+                for p in table.parts {
+                    let d = stored_dict(cat.store[p], col)?.0
+                    for t in d.tokens { tokens.push(t.clone()) }
+                    vals.push(d.all()?)
+                }
+                let merged = merge_values(ty, vals)
+                // The indexes help only if every part has one.
+                if tokens.len() == parts.len() {
+                    for i in 0..parts.len() { tokens[i].map = merged.1[i].clone() }
+                    merged.0.tokens = move tokens
+                }
+                cx.dicts.push(merged.0.clone())
+                for i in 0..parts.len() { parts[i].remap.push(merged.1[i].clone()) }
+            }
+            info.dict = .Some(cx.dicts.len() - 1)
+            for p in mut parts { p.local.push(.None) }
+        } else {
+            for p in mut parts {
+                p.remap.push([])
+                if is_coded(cat.store[p.part].meta.columns[col].encoding) {
+                    let d = stored_dict(cat.store[p.part], col)?
+                    if d.1 { cx.dicts.push(d.0.clone()) } else {
+                        // The header of a small dictionary doesn't say how many entries it has.
+                        let v = d.0.all()?
+                        cx.dicts.push(lamina.exec.Dict { ty, count: v.len, source: .Text { values: v.text.clone() } })
+                    }
+                    p.local.push(.Some(cx.dicts.len() - 1))
+                } else { p.local.push(.None) }
+            }
+        }
+        if ty == .Int || ty == .Date || ty == .Timestamp { info.bounds = zone_bounds(cat, table.parts, col, bounds)? }
+        out.push(info)
+    }
+    .Table { parts: move parts, cols: move out, morsels: move morsels }
+}
+
+/// Give a table scan the stored lengths of its text columns as further columns. `alone` says which columns the query
+/// uses for nothing else.
+pub fn add_lengths(cat: Catalog, mut src: lamina.exec.Source, alone: [bool], mut cx: lamina.exec.Context) {
+    let .Table { parts, cols, morsels } = src else { return }
+    let more = cols.clone()
+    let ps = parts.clone()
+    for i in 0..cols.len() {
+        if cols[i].ty != .Text || cols[i].sub == .Padded || !std.slice.all(parts, { p => cat.store[p.part].has_lengths(cols[i].at) }) { continue }
+        cx.lengths.push(lamina.exec.Lengths { of: i, characters: more.len(), bytes: more.len() + 1, alone: alone[i] })
+        let one = lamina.exec.ScanColumn { at: cols[i].at, ty: .Int, dict: .None, sub: .Plain, nullable: cols[i].nullable, bounds: (0, 0xFFFF_FFFF), reads: .Characters }
+        more.push(one)
+        one.reads = .Bytes
+        more.push(one)
+        for p in mut ps { for _ in 0..2 { p.remap.push([]); p.local.push(.None) } }
+    }
+    src = .Table { parts: move ps, cols: move more, morsels: morsels.clone() }
+}
+
+/// A scan of one coded column as a scan over its dictionary, when that knows how many rows hold each code.
+/// At first it has only the most frequent codes; `with_all_codes` adds the rest.
+pub fn counted(cat: Catalog, src: lamina.exec.Source, cx: lamina.exec.Context) -> Option<lamina.exec.Source>
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, morsels } = src else { return .None }
+    let .Some(id) = cols[0].dict else { return .None }
+    let out = lamina.exec.CodeCounts { col: cols[0], step: lamina.exec.MORSEL, decode: false, distinct: cx.dicts[id].count, rows: 0, nulls: 0, codes: [], weights: [], floor: 0xFFFF_FFFF }
+    for m in morsels { out.rows = out.rows + m.rows }
+    if out.rows > 0xFFFF_FFFF || out.distinct > out.rows || out.distinct == 0 { return .None }
+    let known: u64 = 0
+    for p in parts {
+        let d = stored_dict(cat.store[p.part], cols[0].at)?.0
+        if !d.has_counts() { return .None }
+        let t = d.totals()
+        known = known + t.0
+        if parts.len() != 1 || p.remap[0].len() != 0 { continue }
+        for c in t.1 {
+            out.codes.push(c.0.to_u32())
+            out.weights.push(c.1.to_u32())
+            out.floor = std.num.min(out.floor, c.1)
+        }
+        if out.codes.len() == out.distinct { out.floor = 0 }
+    }
+    if known > out.rows { fail corrupt(cat.store[parts[0].part], cols[0].at, "more counted rows than rows") }
+    out.nulls = out.rows - known
+    .Some(.Counted { of: move out })
+}
+
+/// Whether evaluating `x` takes the values of a coded column, not just its codes.
+fn reads_values(x: lamina.exec.Ex) -> bool {
+    if x is .Col { .. } { return true }
+    let children: Vec<lamina.exec.Ex> = Vec.new()
+    let _ = x.map({ c => children.push(c.clone()); c.clone() })
+    for c in children { if reads_values(c) { return true } }
+    false
+}
+
+/// Read the row counts of all codes that pass `filters`, for a scan that evaluates `xs`. `table` is the scan that
+/// `src` was made from.
+pub fn with_all_codes(cat: Catalog, table: lamina.exec.Source, src: lamina.exec.Source, filters: [lamina.exec.Ex], xs: [lamina.exec.Ex], cx: lamina.exec.Context) -> lamina.exec.Source
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let .Counted { of } = src else { return src.clone() }
+    let .Table { parts, .. } = table else { return src.clone() }
+    if of.floor == 0 { return src.clone() }
+    if parts.len() == 1 && parts[0].remap[0].len() == 0 {
+        for f in filters {
+            // NULL passes none of these filters.
+            if codes_of(f, cx) is .Some(few) { return few_codes(of, cx.dicts[of.col.dict ?? 0], few.1)? }
+        }
+    }
+    let weights: Vec<u32> = Vec.new()
+    for p in parts {
+        let d = stored_dict(cat.store[p.part], of.col.at)?.0
+        let blocks: Vec<u64> = Vec.from_fn(d.blocks(), { i: u64 => i })
+        let found = lamina.exec.collect(std.tasks.par_map_dynamic(blocks, 1, { b => try d.block_rows(b) }))?
+        let map = p.remap[0]
+        if map.len() == 0 && parts.len() == 1 {
+            weights.reserve(of.distinct)
+            for f in found { weights.append_copy(f) }
+            break
+        }
+        if weights.len() == 0 { weights = Vec.filled(of.distinct, 0) }
+        let at: u64 = 0
+        for f in found {
+            for n in f {
+                let to = if map.len() == 0 { at } else { map[at].to_u64() }
+                weights[to] = weights[to] + n
+                at = at + 1
+            }
+        }
+    }
+    let known: u64 = 0
+    for w in weights { known = known + w.to_u64() }
+    if weights.len() != of.distinct || known + of.nulls != of.rows { fail corrupt(cat.store[parts[0].part], of.col.at, "row counts do not add up") }
+    let all = of.clone()
+    all.codes.clear()
+    all.weights = move weights
+    all.floor = 0
+    let d = cx.dicts[of.col.dict ?? 0]
+    if d.source is .StoredText { .. } {
+        if std.slice.any(xs, { x => !(x is .Col { .. }) && reads_values(x) }) { all.decode = true; all.step = d.block_size() }
+    }
+    .Counted { of: move all }
+}
+
+/// The counted scan `of` reduced to `codes`, which ascend.
+fn few_codes(of: lamina.exec.CodeCounts, d: lamina.exec.Dict, codes: [u32]) -> lamina.exec.Source needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let out = of.clone()
+    out.codes = codes.to_vec()
+    out.weights = Vec.with_capacity(codes.len())
+    let held = std.u64.MAX
+    let rows: Vec<u32> = Vec.new()
+    for c in codes {
+        let b = c.to_u64() / d.block_size()
+        if b != held { rows = d.block_rows(b)?; held = b }
+        out.weights.push(rows[c.to_u64() % d.block_size()])
+    }
+    out.rows = 0
+    for w in out.weights { out.rows = out.rows + w.to_u64() }
+    out.nulls = 0
+    out.floor = 0
+    .Counted { of: move out }
+}
+
+/// What a zone map says about a comparison: the granule's smallest and largest value.
+struct Zone { empty: bool, lo: i64, hi: i64 }
+
+fn zone_of(bytes: [u8], g: u64, rows: u64) -> Zone {
+    let z = g * lamina.format.FIXED_ZONE_BYTES
+    Zone {
+        empty: lamina.format.read_u32(bytes, z) == rows,
+        lo: lamina.format.read_u64(bytes, z + 4).to_i64(),
+        hi: lamina.format.read_u64(bytes, z + 12).to_i64(),
+    }
+}
+
+/// The smallest and largest value of an integer column, from its zone maps; `otherwise` if it has none.
+fn zone_bounds(cat: Catalog, parts: [u64], col: u64, otherwise: (i64, i64)) -> (i64, i64) fails { lamina.exec.QueryError } {
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for p in parts {
+        let part = cat.store[p]
+        let bytes = try { part.zone_bytes(col)? } catch { lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") } }
+        for g in 0..part.meta.granule_count.to_u64() {
+            let z = zone_of(bytes, g, part.meta.rows_in(g))
+            if z.empty { continue }
+            lo = std.num.min(lo, z.lo)
+            hi = std.num.max(hi, z.hi)
+        }
+    }
+    if lo > hi { otherwise } else { (lo, hi) }
+}
+
+/// `column op value`, whichever side the column is on.
+pub fn comparison(x: lamina.exec.Ex) -> Option<(lamina.sql.BinOp, u64, lamina.exec.Column)> {
+    let .Binary { op, l, r } = x else { return .None }
+    if l.view() is .Col { i } { if r.view() is .Const { c } { return .Some((op, i, c.clone())) } }
+    if r.view() is .Col { i } {
+        if l.view() is .Const { c } {
+            let turned: lamina.sql.BinOp = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
+            return .Some((turned, i, c.clone()))
+        }
+    }
+    .None
+}
+
+/// The constant as a value of type `ty`, when comparing in `ty` means the same as SQL's comparison.
+pub fn as_type(c: lamina.exec.Column, ty: lamina.exec.Ty) -> Option<lamina.exec.Column> fails { lamina.exec.QueryError } {
+    if c.is_null_constant() { return .None }
+    if c.ty == ty { return .Some(c.clone()) }
+    if c.ty == .Text && ty != .Text { return .Some(lamina.exec.cast_to(c, ty, false)?) }
+    .None
+}
+
+/// More codes than this are in most granules anyway.
+const MOST_CODES: u64 = 32_768
+
+/// The ascending codes that a prepared filter lets through, and their column, if they are few.
+pub fn codes_of(f: lamina.exec.Ex, cx: lamina.exec.Context) -> Option<(u64, Vec<u32>)> {
+    match f {
+        .CodeRange { col, lo, hi, negated: false } => if lo > hi || hi - lo > MOST_CODES { .None } else { .Some((col, Vec.from_fn(hi - lo, { i: u64 => (lo + i).to_u32() }))) },
+        .InMask { col, mask, negated: false } => {
+            let out: Vec<u32> = Vec.new()
+            let m = cx.masks[mask].view_of()
+            for w in 0..m.len() {
+                let bits = m[w]
+                while bits != 0 {
+                    out.push((w * 64 + std.u64.trailing_zeros(bits)).to_u32())
+                    bits = bits & (bits - 1)
+                }
+                if out.len() > MOST_CODES { return .None }
+            }
+            .Some((col, move out))
+        }
+        .InSet { x, set, negated: false } => {
+            let .Code { col } = x.view() else { return .None }
+            .Some((col, Vec.from_fn(cx.sets[set].ints.len(), { i: u64 => cx.sets[set].ints[i].to_u32() })))
+        }
+        _ => .None,
+    }
+}
+
+/// Which granules of a part can hold any of `codes`, which ascend; `.None` when its dictionary does not say.
+fn granules_with(d: lamina.exec.Dict, codes: [u32], granules: u64) -> Option<Vec<bool>> needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    if d.source is .StoredText { index, .. } { if index.block_size == 0 { return .None } }
+    let out: Vec<bool> = Vec.filled(granules, false)
+    let held = std.u64.MAX
+    let spans: Vec<(u32, u32)> = Vec.new()
+    for c in codes {
+        let b = c.to_u64() / d.block_size()
+        if b != held {
+            let .Some(s) = d.block_spans(b)? else { return .None }
+            spans = move s
+            held = b
+        }
+        let s = spans[c.to_u64() % d.block_size()]
+        for g in s.0.to_u64()..std.num.min(s.1.to_u64() + 1, granules) { out[g] = true }
+    }
+    .Some(move out)
+}
+
+/// Drop granules that hold none of the dictionary codes a prepared filter lets through.
+pub fn prune_codes(cat: Catalog, mut src: lamina.exec.Source, filters: [lamina.exec.Ex], cx: lamina.exec.Context) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, morsels } = src else { return }
+    let left = morsels.clone()
+    for f in filters {
+        let .Some(want) = codes_of(f, cx) else { continue }
+        let .Some(id) = cols[want.0].dict else { continue }
+        for p in 0..parts.len() {
+            let part = cat.store[parts[p].part]
+            let map = parts[p].remap[want.0]
+            let granules = part.meta.granule_count.to_u64()
+            let found: Option<Vec<bool>> = .None
+            if map.len() == 0 { found = granules_with(cx.dicts[id], want.1, granules)? } else {
+                let own: Vec<u32> = Vec.new()
+                for i in 0..map.len() { if (try want.1.binary_search(map[i].to_u32())) is .Ok(_) { own.push(i.to_u32()) } }
+                found = granules_with(stored_dict(part, cols[want.0].at)?.0, own, granules)?
+            }
+            if found is .Some(keep) { left.retain({ m => m.part != p || keep[m.granule] }) }
+        }
+    }
+    src = .Table { parts: parts.clone(), cols: cols.clone(), morsels: move left }
+}
+
+/// Per morsel, how early its rows can come in this order (see `lamina.exec.rank`), from zone maps. Empty if unknown.
+pub fn order_bounds(cat: Catalog, src: lamina.exec.Source, by: lamina.exec.Ex, dir: lamina.exec.SortKey) -> Vec<i64> fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, morsels } = src else { return [] }
+    let .Col { i } = by else { return [] }
+    let c = cols[i]
+    if c.dict is .Some(_) || c.reads != .Values || (c.ty != .Int && c.ty != .Date && c.ty != .Timestamp) || (dir.nulls_first && c.nullable) { return [] }
+    let zones: Vec<[u8]> = Vec.new()
+    for p in parts { zones.push(try { cat.store[p.part].zone_bytes(c.at)? } catch { lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") } }) }
+    let out: Vec<i64> = Vec.with_capacity(morsels.len())
+    for m in morsels {
+        let z = zone_of(zones[m.part], m.granule, m.rows)
+        out.push(if z.empty { std.i64.MAX } else { lamina.exec.rank(if dir.desc { z.hi } else { z.lo }, dir.desc) })
+    }
+    out
+}
+
+/// Whether prepared filter `f` lets code `c` of column `col` through; `.None` if it looks at anything else.
+pub fn lets_through(f: lamina.exec.Ex, col: u64, c: u64, cx: lamina.exec.Context) -> Option<bool> {
+    match f {
+        .CodeRange { col: k, lo, hi, negated } => if k == col { .Some((c >= lo && c < hi) != negated) } else { .None },
+        .InMask { col: k, mask, negated } => if k == col { .Some((cx.masks[mask][c >> 6] >> (c & 63) & 1 != 0) != negated) } else { .None },
+        _ => .None,
+    }
+}
+
+/// For rows sorted by a coded column and filtered by nothing else: the first `n` codes, with repeats, in order.
+pub fn first_codes(src: lamina.exec.Source, filters: [lamina.exec.Ex], by: lamina.exec.Ex, dir: lamina.exec.SortKey, n: u64, cx: lamina.exec.Context) -> Option<Vec<i64>>
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, .. } = src else { return .None }
+    let .Col { i } = by else { return .None }
+    let .Some(id) = cols[i].dict else { return .None }
+    let d = cx.dicts[id]
+    if parts.len() != 1 || parts[0].remap[i].len() != 0 || !d.has_counts() || n == 0 { return .None }
+    if dir.nulls_first && cols[i].nullable { return .None }
+    let size = d.block_size()
+    let out: Vec<i64> = Vec.new()
+    // Give up if the first rows do not come soon.
+    for k in 0..std.num.min(d.blocks(), 16) {
+        let b = if dir.desc { d.blocks() - 1 - k } else { k }
+        let counts = d.block_rows(b)?
+        for j in 0..counts.len() {
+            let at = if dir.desc { counts.len() - 1 - j } else { j }
+            let code = b * size + at
+            let ok = true
+            for f in filters {
+                let .Some(yes) = lets_through(f, i, code, cx) else { return .None }
+                if !yes { ok = false }
+            }
+            if ok { for _ in 0..std.num.min(counts[at].to_u64(), n - out.len()) { out.push(code.to_i64()) } }
+            if out.len() == n { return .Some(move out) }
+        }
+    }
+    .None
+}
+
+/// Sort codes of column `col` so that those in the fewest granules come first.
+fn narrowest_first(src: lamina.exec.Source, col: u64, d: lamina.exec.Dict, mut codes: Vec<i64>) needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let .Table { parts, .. } = src else { return }
+    if parts.len() != 1 || parts[0].remap[col].len() != 0 { return }
+    let size = d.block_size()
+    let widths = lamina.exec.collect(std.tasks.par_map_dynamic(codes, 1, { c => try span_of(d, c.to_u64() / size, c.to_u64() % size) }))?
+    let order: Vec<(u64, i64)> = Vec.from_fn(codes.len(), { i: u64 => (widths[i], codes[i]) })
+    order.sort_unstable()
+    codes = Vec.from_fn(order.len(), { i: u64 => order[i].1 })
+}
+
+/// How many granules lie between the first and the last one that hold code `at` of block `b`.
+fn span_of(d: lamina.exec.Dict, b: u64, at: u64) -> u64 needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    if d.block_spans(b)? is .Some(s) { return if s[at].0 > s[at].1 { 0 } else { (s[at].1 - s[at].0).to_u64() } }
+    0
+}
+
+/// For groups that are cut to any `n` of them: a filter on one key that leaves at least `n` groups whole.
+pub fn some_groups(cat: Catalog, src: lamina.exec.Source, filters: [lamina.exec.Ex], keys: [lamina.exec.Ex], n: u64, mut cx: lamina.exec.Context) -> Option<lamina.exec.Ex>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let .Table { cols, .. } = src else { return .None }
+    let on: Option<u64> = .None
+    for k in keys {
+        let .Col { i } = k else { continue }
+        let known = if cols[i].dict is .Some(_) { true } else { on is .None && (cols[i].ty == .Int || cols[i].ty == .Date || cols[i].ty == .Timestamp) }
+        if known && (on is .None || cols[i].dict is .Some(_)) { on = .Some(i) }
+    }
+    let .Some(col) = on else { return .None }
+    if n == 0 || n > 4096 { return .None }
+    let need: Vec<u64> = Vec.new()
+    for k in keys { k.columns(mut need) }
+    let most = n * 64
+    for _ in 0..3 {
+        let p = lamina.exec.RowScan { filters: filters.to_vec(), order: [], dirs: [], limit: .Some(most), need: need.clone() }
+        let b = lamina.exec.scan_rows(p, cat.store, src, cx)?
+        if b.rows == 0 { return .None }
+        let some: Vec<u32> = Vec.new()
+        for r in 0..b.rows { if !b.cols[col].is_null(r) { some.push(r.to_u32()) } }
+        let vals: Vec<lamina.exec.Column> = Vec.new()
+        for k in keys { vals.push(lamina.exec.eval(k, b, cx)?.expand().gather(some)) }
+        let first = lamina.exec.distinct_rows(vals, some.len())
+        if first.len() >= n {
+            let found: Vec<i64> = Vec.from_fn(first.len(), { i: u64 => b.cols[col].int_at(some[first[i].to_u64()].to_u64()) })
+            if cols[col].dict is .Some(id) { narrowest_first(src, col, cx.dicts[id], mut found)? }
+            let picked: Vec<i64> = Vec.from_fn(n, { i: u64 => found[i] })
+            picked.sort_unstable()
+            picked.dedup()
+            if cols[col].dict is .Some(id) {
+                cx.masks.push(mask_of(Vec.from_fn(picked.len(), { i: u64 => picked[i].to_u32() }), cx.dicts[id].count))
+                return .Some(.InMask { col, mask: cx.masks.len() - 1, negated: false })
+            }
+            cx.sets.push(lamina.exec.ValueSet.of_ints(cols[col].ty, move picked))
+            return .Some(.InSet { x: box(.Col { i: col }), set: cx.sets.len() - 1, negated: false })
+        }
+        if b.rows < most { return .None }
+        most = most * 32
+    }
+    .None
+}
+
+/// The column a filter looks at, and the smallest and largest value that surely pass it.
+fn value_range(f: lamina.exec.Ex, cols: [lamina.exec.ScanColumn], cx: lamina.exec.Context) -> Option<(u64, i64, i64)> needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    if f is .CodeRange { col, lo, hi, negated: false } {
+        let c = cols[col]
+        let .Some(d) = c.dict else { return .None }
+        if (c.ty != .Int && !c.ty.is_temporal()) || lo >= hi { return .None }
+        return .Some((col, cx.dicts[d].integer(lo)?, cx.dicts[d].integer(hi - 1)?))
+    }
+    let .Some(t) = lamina.exec.zone_test(f, cols) else { return .None }
+    if !lamina.exec.keeps_values(cols[t.1]) { return .None }
+    let v = t.2
+    match t.0 {
+        .Eq => .Some((t.1, v, v)), .Le => .Some((t.1, std.i64.MIN, v)), .Ge => .Some((t.1, v, std.i64.MAX)),
+        .Lt => if v == std.i64.MIN { .None } else { .Some((t.1, std.i64.MIN, v - 1)) },
+        // Only one side of the value; good enough for lengths and counts, where it is 0.
+        .Ne | .Gt => if v == std.i64.MAX { .None } else { .Some((t.1, v + 1, std.i64.MAX)) },
+        _ => .None,
+    }
+}
+
+/// `mark_sure` for a set of codes of an integer column, where a granule holds a single value.
+fn mark_mask(store: [lamina.part.Part], parts: [lamina.exec.PartScan], c: lamina.exec.ScanColumn, d: lamina.exec.Dict, mask: [u64], bit: u64, mut out: Vec<lamina.exec.Morsel>)
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    if c.ty != .Int && !c.ty.is_temporal() { return }
+    let last: Option<(i64, bool)> = .None
+    for p in 0..parts.len() {
+        let bytes = try { store[parts[p].part].zone_bytes(c.at)?.to_vec() } catch { lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") } }
+        for m in mut out {
+            if m.part != p { continue }
+            let z = lamina.exec.read_zone(bytes, .Values, m)
+            if z.nulls != 0 || z.lo != z.hi { continue }
+            let known = if last is .Some(l) { l.0 == z.lo } else { false }
+            if !known {
+                let .Some(code) = d.code_of(lamina.exec.Column.int(d.ty, z.lo, 1))? else { continue }
+                last = .Some((z.lo, mask[code >> 6] >> (code & 63) & 1 != 0))
+            }
+            if last is .Some(l) { if l.1 { m.sure = m.sure | bit } }
+        }
+    }
+}
+
+/// Note in every morsel which filters all of its rows pass, as far as zone maps tell.
+pub fn mark_sure(cat: Catalog, mut src: lamina.exec.Source, filters: [lamina.exec.Ex], cx: lamina.exec.Context) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, morsels } = src else { return }
+    let out = morsels.clone()
+    for i in 0..std.num.min(filters.len(), 64) {
+        if filters[i] is .InMask { col, mask, negated: false } {
+            if cols[col].dict is .Some(d) { mark_mask(cat.store, parts, cols[col], cx.dicts[d], cx.masks[mask], 1u64 << i, mut out)? }
+            continue
+        }
+        let .Some(t) = value_range(filters[i], cols, cx)? else { continue }
+        let c = cols[t.0]
+        for p in 0..parts.len() {
+            let part = cat.store[parts[p].part]
+            let bytes: Vec<u8> = Vec.new()
+            if c.reads == .Values {
+                bytes = try { part.zone_bytes(c.at)?.to_vec() } catch { lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") } }
+            } else if part.length_zones(c.at) is .Some(z) { bytes = z.to_vec() } else { continue }
+            for m in mut out {
+                if m.part != p { continue }
+                let z = lamina.exec.read_zone(bytes, c.reads, m)
+                if z.nulls == 0 && z.lo >= t.1 && z.hi <= t.2 { m.sure = m.sure | (1u64 << i) }
+            }
+        }
+    }
+    src = .Table { parts: parts.clone(), cols: cols.clone(), morsels: move out }
+}
+
+/// Note how much of a table the scan `src` reads; nothing if the answer came from metadata.
+fn note_scan(cat: Catalog, src: lamina.exec.Source, reads: bool) needs { lamina.exec.Meter } {
+    let .Table { parts, morsels, .. } = src else { return }
+    let granules: u64 = 0
+    for p in parts { granules = granules + cat.store[p.part].meta.granule_count.to_u64() }
+    let rows: u64 = 0
+    let used: Vec<bool> = Vec.filled(parts.len(), false)
+    if reads { for m in morsels { rows = rows + m.rows; used[m.part] = true } }
+    let count: u64 = 0
+    for u in used { if u { count = count + 1 } }
+    lamina.exec.Meter.scanned(lamina.exec.Stats { parts: parts.len(), parts_read: count, granules, granules_read: if reads { morsels.len() } else { 0 }, rows })
+}

@@ -1,0 +1,193 @@
+// Hash joins: the build side is held in memory, the other side streams past it.
+namespace lamina.exec
+
+/// Marks "no matching row" in a list of positions.
+const NO_ROW: u32 = 0xFFFF_FFFF
+/// Candidate pairs collected before the remaining join conditions run on them.
+const PAIRS: u64 = 65536
+
+/// One join. Its columns follow the ones joined before it, from position `first`.
+pub struct JoinStep {
+    /// Keep rows without a match, with NULLs on this side.
+    outer: bool,
+    rows: Batch,
+    first: u64,
+    /// What must equal the build keys, over the rows joined so far.
+    keys: Vec<Ex>,
+    /// Join conditions besides the keys, over the joined row.
+    rest: Vec<Ex>,
+    /// Conditions on the finished join.
+    after: Vec<Ex>,
+    names: lamina.names.Interner,
+    /// Key words of every build row.
+    words: Vec<u64>,
+    /// Row chains by hash. A row number is stored plus one, so 0 ends a chain.
+    heads: Vec<u32>,
+    next: Vec<u32>,
+    /// The most build rows one row can match.
+    most: u64,
+}
+
+fn bucket(words: [u64], at: u64, n: u64, buckets: u64) -> u64 { hash_words(words, at, n) & (buckets - 1) }
+
+/// Hash `rows` by `keys`, which are plain values. Rows with a NULL key can never match.
+pub fn JoinStep.build(outer: bool, move rows: Batch, first: u64, keys: [Column]) -> JoinStep {
+    let n = rows.rows
+    let width = keys.len()
+    let buckets: u64 = 16
+    while buckets < n { buckets = buckets * 2 }
+    let s = JoinStep {
+        outer, rows: move rows, first, keys: [], rest: [], after: [], names: lamina.names.Interner.new(),
+        words: Vec.filled(n * width, 0), heads: Vec.filled(buckets, 0), next: Vec.filled(n, 0), most: if width == 0 { n } else { 0 },
+    }
+    if width == 0 { return s }
+    let usable: Vec<bool> = Vec.filled(n, true)
+    for k in 0..width {
+        let c = keys[k]
+        for r in 0..n {
+            if c.ty == .Null || c.is_null(r) { usable[r] = false; continue }
+            s.words[r * width + k] = if c.ty == .Text { s.names.id(c.text_at(r)) } else { words_of(c, r) }
+        }
+    }
+    let sizes: Vec<u32> = Vec.filled(buckets, 0)
+    // Insert backwards so that every chain lists its rows in order.
+    for i in 0..n {
+        let r = n - 1 - i
+        if !usable[r] { continue }
+        let b = bucket(s.words, r * width, width, buckets)
+        s.next[r] = s.heads[b]
+        s.heads[b] = (r + 1).to_u32()
+        sizes[b] = sizes[b] + 1
+        s.most = std.num.max(s.most, sizes[b].to_u64())
+    }
+    s
+}
+
+/// Memory that the join needs besides the rows.
+pub fn JoinStep.index_bytes(s: JoinStep) -> u64 { s.words.len() * 8 + (s.heads.len() + s.next.len()) * 4 + s.names.text.data.len() }
+
+/// The number this join gives each value of a text key; 0 when no build row has it.
+pub fn JoinStep.numbers(s: JoinStep, values: Column) -> Column {
+    let out: Vec<i64> = Vec.with_capacity(values.len)
+    for r in 0..values.len { out.push(if values.is_null(r) { 0 } else { s.names.find(values.text_at(r)).to_i64() }) }
+    Column.of_ints(.Int, move out, values.nulls.clone())
+}
+
+/// `n` NULLs that still have the type and dictionary of `c`.
+fn nulls_like(c: Column, n: u64) -> Column {
+    let out = Column { ty: c.ty, len: n, dict: c.dict, sub: c.sub, nulls: Vec.filled(n, 1) }
+    if c.ty == .Float { out.floats = Vec.filled(n, 0.0) }
+    else if c.ty == .Text && c.dict is .None { out.text = lamina.dict.StrValues { offsets: Vec.filled(n + 1, 0), data: [] } }
+    else { out.ints = Vec.filled(n, 0) }
+    out
+}
+
+/// The rows at `pick`, where `NO_ROW` gives NULL.
+pub fn Column.gather_optional(c: Column, pick: [u32]) -> Column {
+    if c.len == 0 { return nulls_like(c, pick.len()) }
+    let missing = false
+    let safe: Vec<u32> = Vec.with_capacity(pick.len())
+    for p in pick {
+        if p == NO_ROW { missing = true; safe.push(0) } else { safe.push(p) }
+    }
+    if !missing { return c.gather(pick) }
+    let out = if c.constant { c.gather(safe).expand() } else { c.gather(safe) }
+    if out.nulls.len() == 0 { out.nulls = Vec.filled(pick.len(), 0) }
+    for i in 0..pick.len() { if pick[i] == NO_ROW { out.nulls[i] = 1 } }
+    out
+}
+
+/// Left and right positions of joined rows.
+struct Pairs { left: Vec<u32>, right: Vec<u32> }
+
+/// Move the pairs that meet the remaining conditions to `out`.
+fn JoinStep.settle(s: JoinStep, b: Batch, mut found: Pairs, mut out: Pairs, cx: Context) needs { Access } fails { QueryError } {
+    let n = found.left.len()
+    if n == 0 { return }
+    if s.rest.len() == 0 {
+        out.left.append_copy(found.left)
+        out.right.append_copy(found.right)
+        // Fail before a cross join fills the memory.
+        take(out.left.len() * 8)?
+        Meter.give(out.left.len() * 8)
+    } else {
+        let used: Vec<u64> = Vec.new()
+        for x in s.rest { x.columns(mut used) }
+        let t = Batch { rows: n, cols: Vec.from_fn(b.cols.len(), { i: u64 => Column.empty(.Null) }) }
+        for u in used {
+            let mine = u >= s.first && u < s.first + s.rows.cols.len()
+            t.cols[u] = if mine { s.rows.cols[u - s.first].gather(found.right) } else { b.cols[u].gather(found.left) }
+        }
+        let keep: Vec<bool> = Vec.filled(n, true)
+        for x in s.rest {
+            let hit: Vec<bool> = Vec.filled(n, false)
+            for k in selected(eval(x, t, cx)?, n)? { hit[k.to_u64()] = true }
+            for i in 0..n { keep[i] = keep[i] && hit[i] }
+        }
+        for i in 0..n { if keep[i] { out.left.push(found.left[i]); out.right.push(found.right[i]) } }
+    }
+    found.left.clear()
+    found.right.clear()
+}
+
+/// Join the first rows of `b`, all if they do not match too many others, and say how many those are. The columns from
+/// `first` on are filled in.
+pub fn JoinStep.join(s: JoinStep, b: Batch, cx: Context) -> (Batch, u64) needs { Access } fails { QueryError } {
+    let width = s.keys.len()
+    let words: Vec<u64> = Vec.filled(b.rows * width, 0)
+    let usable: Vec<bool> = Vec.filled(b.rows, true)
+    for k in 0..width {
+        let c = values(s.keys[k], b, cx)?
+        for r in 0..b.rows {
+            if c.ty == .Null || c.is_null(r) { usable[r] = false; continue }
+            words[r * width + k] = if c.ty == .Text { s.names.find(c.text_at(r)) } else { words_of(c, r) }
+        }
+    }
+    let found = Pairs { left: [], right: [] }
+    let all = Pairs { left: [], right: [] }
+    let done = b.rows
+    for r in 0..b.rows {
+        if all.left.len() >= PAIRS { done = r; break }
+        if width == 0 {
+            for q in 0..s.rows.rows {
+                found.left.push(r.to_u32())
+                found.right.push(q.to_u32())
+                if found.left.len() == PAIRS { s.settle(b, mut found, mut all, cx)? }
+            }
+            continue
+        }
+        if !usable[r] { continue }
+        let at = s.heads[bucket(words, r * width, width, s.heads.len())]
+        while at != 0 {
+            let q = (at - 1).to_u64()
+            let same = true
+            for k in 0..width { if s.words[q * width + k] != words[r * width + k] { same = false } }
+            if same { found.left.push(r.to_u32()); found.right.push(at - 1) }
+            at = s.next[q]
+        }
+        if found.left.len() >= PAIRS { s.settle(b, mut found, mut all, cx)? }
+    }
+    s.settle(b, mut found, mut all, cx)?
+    if s.outer {
+        // Pairs are in order of the left row, so rows without one can be slotted in.
+        let full = Pairs { left: Vec.with_capacity(all.left.len()), right: Vec.with_capacity(all.left.len()) }
+        let i: u64 = 0
+        for r in 0..done {
+            let first = i
+            while i < all.left.len() && all.left[i].to_u64() == r { full.left.push(all.left[i]); full.right.push(all.right[i]); i = i + 1 }
+            if i == first { full.left.push(r.to_u32()); full.right.push(NO_ROW) }
+        }
+        all = move full
+    }
+    // Rows that match many others can become far more than there were.
+    let size = all.left.len() * 8 * (1 + s.rows.cols.len())
+    take(size)?
+    Meter.give(size)
+    let out = b.gather(all.left)
+    for c in 0..s.rows.cols.len() { out.cols[s.first + c] = s.rows.cols[c].gather_optional(all.right) }
+    for f in s.after {
+        if out.rows == 0 { break }
+        out = out.gather(selected(eval(f, out, cx)?, out.rows)?)
+    }
+    (move out, done)
+}

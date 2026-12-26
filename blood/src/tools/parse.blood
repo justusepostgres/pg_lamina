@@ -1,0 +1,19 @@
+// Parse a file of queries, one per line, and report the first failure.
+namespace lamina.tools.parse
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let text = std.sys.Fs.read_text(args[0])?
+        let n: u64 = 0
+        for line in std.text.split(text, "\n") {
+            if line.len() == 0 { continue }
+            n = n + 1
+            try { let _ = lamina.sql.parse(line)? } catch {
+                lamina.sql.SyntaxError { at, what } => { std.sys.Stdio.eprintln("query $n at $at: $what"); return 1 }
+            }
+        }
+        std.sys.Stdio.write_out("parsed $n queries\n")?
+        0
+    }
+}

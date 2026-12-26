@@ -1,0 +1,89 @@
+namespace lamina.granule
+
+fn header(flags: u8, rows: u32, width: u8, scale: u64, base: i64) -> Vec<u8> {
+    let h: Vec<u8> = Vec.new()
+    h.push(flags)
+    h.push_u32_le(rows)
+    h.push(width)
+    h.push_u64_le(scale)
+    h.push_u64_le(base.to_u64())
+    h
+}
+
+test "constant granule repeats its base" {
+    let src = header(0, 3, 0, 1, -7)
+    let out: Vec<u8> = Vec.new()
+    expand_for(8, src, mut out)?
+    let s = Sum {}
+    add_ints(out, 3, 8, mut s)?
+    assert s.count == 3
+    let wide = s.to_i128()
+    assert wide.0.to_i64() == -21
+    assert wide.1 == -1
+}
+
+test "byte offsets apply scale and base" {
+    let src = header(0, 3, 1, 10, 100)
+    src.push(0)
+    src.push(1)
+    src.push(5)
+    let out: Vec<u8> = Vec.new()
+    expand_for(4, src, mut out)?
+    let s = Sum {}
+    add_ints(out, 3, 4, mut s)?
+    assert s.to_i128().0 == 360
+}
+
+test "delta varints and nulls" {
+    // Offsets 2, null (repeats 2), 1: zigzag deltas +2, 0, -1.
+    let src = header(3, 3, 1, 1, 50)
+    src.push(0b101)
+    src.push(4)
+    src.push(0)
+    src.push(1)
+    let out: Vec<u8> = Vec.new()
+    expand_for(2, src, mut out)?
+    let s = Sum {}
+    add_ints(out, 3, 2, mut s)?
+    assert s.count == 2
+    assert s.to_i128().0 == 103
+}
+
+test "bad granules are refused, not read past" {
+    let out: Vec<u8> = Vec.new()
+    let short = header(0, 9, 8, 1, 0)
+    assert (try expand_for(8, short, mut out)) is .Err(_)
+    let huge = header(0, 9000, 0, 1, 0)
+    assert (try expand_for(8, huge, mut out)) is .Err(_)
+    let odd = header(0, 1, 3, 1, 0)
+    assert (try expand_for(8, odd, mut out)) is .Err(_)
+}
+
+test "varint limits" {
+    assert varint(b"\x80", 0) is .None
+    let .Some(v) = varint(b"\xAC\x02", 0) else { assert false; return }
+    assert v.0 == 300 && v.1 == 2
+}
+
+test "sums carry between halves" {
+    let s = Sum { hi: 1, lo: std.u64.MAX, count: 1 }
+    let w = s.to_i128()
+    assert w.0 == 0xFFFF_FFFF && w.1 == 1
+}
+
+test "codes beyond the dictionary are not in a mask" {
+    let picks: Vec<u32> = Vec.new()
+    // The codes 1, 64 and 65535, of which a dictionary of 64 values has only the first.
+    let src: Vec<u8> = [0, 1, 0, 64, 0, 255, 255]
+    pick_codes(src, 3, 2, 0, 0, [2u64], false, mut picks)?
+    assert picks == [0u32]
+    pick_codes(src, 3, 2, 0, 0, [2u64], true, mut picks)?
+    assert picks == [1u32, 2]
+}
+
+test "a length that leaves its number is refused" {
+    let src: Vec<u8> = [2, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    let nulls: Vec<u8> = Vec.new()
+    let out = lamina.dict.StrValues.new()
+    assert (try strings(src, 2, mut out, mut nulls)) is .Err(_)
+}

@@ -1,0 +1,260 @@
+// What a Parquet file says about itself: columns, row groups and where their pages are.
+namespace lamina.ingest
+
+/// How a column stores its values.
+@derive(Copy, Eq, Show)
+pub enum Physical { Bool, Int32, Int64, Int96, Float, Double, Bytes, Fixed }
+
+/// What the stored values mean. `Other` cannot be read.
+@derive(Copy, Eq, Show)
+pub enum Kind { Bool, I8, I16, I32, I64, U8, U16, U32, U64, Half, Float, Double, Date, DayMillis, Seconds, Millis, Micros, Nanos, Utf8, Binary, Nothing, Other }
+
+pub struct Column {
+    name: str,
+    kind: Kind,
+    physical: Physical,
+    /// Bytes of a `Fixed` value.
+    width: u64,
+    optional: bool,
+    /// Which chunk of every row group belongs to the column.
+    leaf: u64,
+    /// Whether times are moments, counted from UTC, and not what a clock shows.
+    utc: bool = false,
+}
+
+@derive(Copy)
+struct Chunk { codec: u64 = 0, values: u64 = 0, start: u64 = 0, len: u64 = 0, elsewhere: bool = false }
+
+struct Group { rows: u64, chunks: Vec<Chunk> }
+
+pub struct File { path: str, rows: u64, columns: Vec<Column>, priv groups: Vec<Group> }
+
+/// One entry of the schema, which lists a tree depth first.
+struct Element { physical: Option<Physical> = .None, width: u64 = 0, repetition: u64 = 0, name: str = "", children: u64 = 0, converted: Option<u64> = .None, logical: Option<Kind> = .None, utc: bool = false }
+
+const TAIL: u64 = 8
+const REQUIRED: u64 = 0
+const REPEATED: u64 = 2
+
+pub fn open(path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError, IngestError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size < TAIL + 4 { fail wrong("$path is not a Parquet file") }
+    let tail = std.sys.Fs.read_exact_at(fd, size - TAIL, TAIL)?
+    if tail[4..8] != b"PAR1" { fail wrong("$path is not a Parquet file") }
+    let n = std.bytes.load_u32_le(tail, 0).to_u64()
+    if n > size - TAIL - 4 { fail wrong("$path has a damaged footer") }
+    let d = std.sys.Fs.read_exact_at(fd, size - TAIL - n, n)?
+    try { decode_footer(path, d, size)? } catch { IngestError { what } => { fail wrong("$path: $what") } }
+}
+
+fn decode_footer(path: str, d: [u8], size: u64) -> File fails { IngestError } {
+    let f = File { path: path.clone(), rows: 0, columns: [], groups: [] }
+    let schema: Vec<Element> = Vec.new()
+    let arrow: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { break }
+        if id == 2 && ty == LIST { for _ in 0..list(d, mut at)?.0 { schema.push(decode_element(d, mut at)?) } }
+        else if id == 3 && ty == 6 { f.rows = count(d, mut at)? }
+        else if id == 4 && ty == LIST { for _ in 0..list(d, mut at)?.0 { f.groups.push(decode_group(d, mut at, size)?) } }
+        else if id == 5 && ty == LIST { for _ in 0..list(d, mut at)?.0 { if arrow_schema(d, mut at)? is .Some(x) { arrow.clear(); arrow.push_bytes(x) } } }
+        else { skip(d, mut at, ty, 0)? }
+    }
+    let leaves: u64 = 0
+    f.columns = columns_of(schema, mut leaves)?
+    if arrow.len() != 0 { apply_hints(arrow, mut f.columns)? }
+    let sum: u64 = 0
+    for g in f.groups {
+        if g.chunks.len() != leaves { fail wrong("a row group has ${g.chunks.len()} columns instead of $leaves") }
+        if g.rows > 0xFFFF_FFFF { fail wrong("a row group is too large") }
+        sum = sum + g.rows
+    }
+    if sum != f.rows { fail wrong("the file has ${f.rows} rows but its row groups have $sum") }
+    f
+}
+
+/// The Arrow schema, if the pair of key and value at `at` is that.
+fn arrow_schema(d: [u8], mut at: u64) -> Option<[u8]> from { d } fails { IngestError } {
+    let id: i64 = 0
+    let ours = false
+    let value: Option<[u8]> = .None
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { return if ours { value } else { .None } }
+        if id == 1 && ty == BINARY { ours = binary(d, mut at)? == std.bytes.of_str(ARROW_KEY) }
+        else if id == 2 && ty == BINARY { value = .Some(binary(d, mut at)?) }
+        else { skip(d, mut at, ty, 0)? }
+    }
+}
+
+fn physical_of(code: u64) -> Physical fails { IngestError } {
+    match code { 0 => .Bool, 1 => .Int32, 2 => .Int64, 3 => .Int96, 4 => .Float, 5 => .Double, 6 => .Bytes, 7 => .Fixed, _ => { fail wrong("unknown column type $code") } }
+}
+
+fn decode_element(d: [u8], mut at: u64) -> Element fails { IngestError } {
+    let e = Element {}
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { return e }
+        match id {
+            1 => { e.physical = .Some(physical_of(count(d, mut at)?)?) }
+            2 => { e.width = count(d, mut at)? }
+            3 => { e.repetition = count(d, mut at)? }
+            4 => { e.name = std.text.from_utf8_lossy(binary(d, mut at)?) }
+            5 => { e.children = count(d, mut at)? }
+            6 => { let c = count(d, mut at)?; e.converted = .Some(c); if e.logical is .None { e.utc = c == 9 || c == 10 } }
+            10 => { e.logical = .Some(decode_logical(d, mut at, mut e.utc)?) }
+            _ => { skip(d, mut at, ty, 0)? }
+        }
+    }
+}
+
+/// The meaning a column declares, and for a time whether it counts from `utc`. It is a union: a struct with one field.
+fn decode_logical(d: [u8], mut at: u64, mut utc: bool) -> Kind fails { IngestError } {
+    let kind: Kind = .Other
+    let id: i64 = 0
+    utc = false
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { return kind }
+        if ty == STRUCT && id == 8 { kind = decode_unit(d, mut at, mut utc)?; continue }
+        if ty == STRUCT && id == 10 { kind = decode_width(d, mut at)?; continue }
+        kind = match id { 1 | 12 => .Utf8, 4 | 13 | 14 => .Binary, 6 => .Date, 11 => .Nothing, 15 => .Half, _ => .Other }
+        skip(d, mut at, ty, 0)?
+    }
+}
+
+fn decode_unit(d: [u8], mut at: u64, mut utc: bool) -> Kind fails { IngestError } {
+    let kind: Kind = .Other
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { return kind }
+        if id == 1 { utc = ty == TRUE }
+        if id != 2 || ty != STRUCT { skip(d, mut at, ty, 0)?; continue }
+        let unit: i64 = 0
+        loop {
+            let t = field(d, mut at, mut unit)?
+            if t == STOP { break }
+            kind = match unit { 1 => .Millis, 2 => .Micros, 3 => .Nanos, _ => .Other }
+            skip(d, mut at, t, 0)?
+        }
+    }
+}
+
+fn decode_width(d: [u8], mut at: u64) -> Kind fails { IngestError } {
+    let bits: u8 = 0
+    let signed = false
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { break }
+        if id == 1 && ty == BYTE { bits = next_byte(d, mut at)? } else {
+            if id == 2 { signed = ty == TRUE }
+            skip(d, mut at, ty, 0)?
+        }
+    }
+    match bits {
+        8 => if signed { .I8 } else { .U8 },
+        16 => if signed { .I16 } else { .U16 },
+        32 => if signed { .I32 } else { .U32 },
+        64 => if signed { .I64 } else { .U64 },
+        _ => .Other,
+    }
+}
+
+fn Element.kind(e: Element) -> Kind {
+    let .Some(p) = e.physical else { return .Other }
+    let declared: Option<Kind> = if e.logical is .Some(k) { .Some(k) } else if e.converted is .Some(c) {
+        .Some(match c {
+            0 | 19 => .Utf8, 4 | 20 => .Binary, 6 => .Date, 9 => .Millis, 10 => .Micros,
+            11 => .U8, 12 => .U16, 13 => .U32, 14 => .U64, 15 => .I8, 16 => .I16, 17 => .I32, 18 => .I64, _ => .Other,
+        })
+    } else { .None }
+    if declared is .Some(k) {
+        let fits = match k {
+            .Utf8 => p == .Bytes,
+            .Binary => p == .Bytes || p == .Fixed,
+            .Half => p == .Fixed && e.width == 2,
+            .Date | .I8 | .I16 | .I32 | .U8 | .U16 | .U32 => p == .Int32,
+            .Millis | .Micros | .Nanos | .I64 | .U64 => p == .Int64,
+            .Nothing => true,
+            _ => false,
+        }
+        return if fits { k } else { .Other }
+    }
+    match p { .Bool => .Bool, .Int32 => .I32, .Int64 => .I64, .Int96 => .Nanos, .Float => .Float, .Double => .Double, .Bytes => .Binary, .Fixed => if e.width == 0 { .Other } else { .Binary } }
+}
+
+/// The columns below the root. Nested ones count their leaves but cannot be read.
+fn columns_of(schema: [Element], mut leaves: u64) -> Vec<Column> fails { IngestError } {
+    let out: Vec<Column> = Vec.new()
+    if schema.len() == 0 { fail wrong("no schema") }
+    let i: u64 = 1
+    for _ in 0..schema[0].children {
+        if i >= schema.len() { fail wrong("truncated schema") }
+        let e = schema[i]
+        let first = leaves
+        // Entries still to come below this column.
+        let open: u64 = 1
+        while open != 0 {
+            if i >= schema.len() || schema[i].children > schema.len() { fail wrong("truncated schema") }
+            open = open - 1 + schema[i].children
+            if schema[i].children == 0 { leaves = leaves + 1 }
+            i = i + 1
+        }
+        let nested = e.children != 0 || e.repetition == REPEATED
+        out.push(Column { name: e.name.clone(), kind: if nested { .Other } else { e.kind() }, physical: e.physical ?? .Bytes, width: e.width, optional: e.repetition != REQUIRED, leaf: first, utc: e.utc })
+    }
+    if i != schema.len() { fail wrong("the schema has entries outside its tree") }
+    out
+}
+
+fn decode_group(d: [u8], mut at: u64, size: u64) -> Group fails { IngestError } {
+    let g = Group { rows: 0, chunks: [] }
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { return g }
+        if id == 1 && ty == LIST { for _ in 0..list(d, mut at)?.0 { g.chunks.push(decode_chunk(d, mut at, size)?) } }
+        else if id == 3 { g.rows = count(d, mut at)? }
+        else { skip(d, mut at, ty, 0)? }
+    }
+}
+
+fn decode_chunk(d: [u8], mut at: u64, size: u64) -> Chunk fails { IngestError } {
+    let c = Chunk {}
+    let id: i64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { break }
+        if id == 1 { c.elsewhere = true }
+        if id == 3 && ty == STRUCT { decode_chunk_place(d, mut at, mut c)? } else { skip(d, mut at, ty, 0)? }
+    }
+    if c.start > size || c.len > size - c.start { fail wrong("a column lies outside the file") }
+    c
+}
+
+fn decode_chunk_place(d: [u8], mut at: u64, mut c: Chunk) fails { IngestError } {
+    let id: i64 = 0
+    let dictionary: u64 = 0
+    loop {
+        let ty = field(d, mut at, mut id)?
+        if ty == STOP { break }
+        match id {
+            4 => { c.codec = count(d, mut at)? }
+            5 => { c.values = count(d, mut at)? }
+            7 => { c.len = count(d, mut at)? }
+            9 => { c.start = count(d, mut at)? }
+            11 => { dictionary = count(d, mut at)? }
+            _ => { skip(d, mut at, ty, 0)? }
+        }
+    }
+    // Some writers put 0 when there is no dictionary.
+    if dictionary != 0 && dictionary < c.start { c.start = dictionary }
+}

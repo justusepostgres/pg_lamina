@@ -1,0 +1,150 @@
+// The name of an output column without an alias: its expression, spelled in one normal way.
+namespace lamina.sql
+
+/// Words of the grammar, shown in upper case wherever they are not the name of a function.
+fn is_keyword(w: str) -> bool { is_any(w, [
+    "and", "as", "asc", "between", "both", "by", "case", "cast", "current", "desc", "distinct", "else", "end", "escape", "exists", "extract",
+    "filter", "first", "following", "for", "from", "group", "groups", "having", "ilike", "in", "inner", "interval", "is", "join", "last",
+    "leading", "like", "limit", "not", "null", "nulls", "offset", "on", "or", "order", "over", "partition", "position", "preceding", "range",
+    "row", "rows", "select", "substr", "substring", "then", "trailing", "trim", "unbounded", "union", "when", "where", "within",
+]) }
+
+/// Keywords written directly before their parenthesis, like a function.
+fn is_called(w: str) -> bool { is_any(w, ["cast", "extract", "position", "substr", "substring", "trim"]) }
+
+/// Second words of type names, as in `DOUBLE PRECISION` and `TIMESTAMP WITH TIME ZONE`.
+fn is_type_tail(w: str) -> bool { is_any(w, ["precision", "varying", "with", "without", "time", "zone"]) }
+
+fn is_aggregate(w: str) -> bool { is_any(w, ["count", "sum", "avg", "min", "max"]) }
+
+pub fn is_any(w: str, list: [str]) -> bool {
+    for x in list { if x == w { return true } }
+    false
+}
+
+/// What the token before the current one was, as far as spacing cares.
+@derive(Copy, Eq)
+enum Before { Start, Open, Tight, Operand, Function, Keyword, Operator, Comma }
+
+@derive(Copy, Eq)
+enum Typed { No, First, More }
+
+/// Spell `toks`, which come from `sql`.
+fn spell(toks: [Token], sql: str, clickhouse: bool) -> str {
+    let out = ""
+    let before: Before = .Start
+    let typed: Typed = .No
+    // For each open parenthesis: does it belong to CAST, whose AS starts a type, or to a type itself?
+    let casts: Vec<bool> = Vec.new()
+    let in_type: u64 = 0
+    let field = false
+    let interval: u64 = 0
+    let sole = toks.len() > 1 && is_sole_aggregate(toks)
+    for i in 0..toks.len() {
+        let t = toks[i]
+        let opens = i + 1 < toks.len() && toks[i + 1].tok is .Punct { text } && text == "("
+        if interval > 0 { interval = interval - 1 }
+        match t.tok {
+            .End => { }
+            .Word { text } => {
+                let written: str = sql[t.at..t.at + text.len()].clone()
+                let is_type = before != .Tight && (typed == .First || (typed == .More && is_type_tail(text)))
+                let literal = i + 1 < toks.len() && toks[i + 1].tok is .Text { .. } && is_any(text, ["date", "timestamp", "time"])
+                let key = before != .Tight && (is_keyword(text) || literal)
+                if before != .Start && before != .Open && before != .Tight { out.push(" ") }
+                if is_type {
+                    out.push(written.upper())
+                    typed = .More
+                    before = .Operand
+                } else if field || (interval == 1 && !key) {
+                    out.push(written.upper())
+                    before = .Operand
+                } else if key {
+                    out.push(written.upper())
+                    before = if opens && is_called(text) { .Function } else if text == "null" || text == "end" { .Operand } else { .Keyword }
+                    if text == "interval" { interval = 3 }
+                    if text == "as" && casts.len() != 0 && casts[casts.len() - 1] { typed = .First }
+                } else if text == "true" || text == "false" {
+                    out.push(text)
+                    before = .Operand
+                } else {
+                    out.push(if clickhouse && opens && text == "length" { "octet_length" } else if sole { text.clone() } else { written })
+                    before = if opens { .Function } else { .Operand }
+                }
+                if !is_type && text != "as" { typed = .No }
+                field = false
+            }
+            .Quoted { .. } | .Number { .. } => {
+                if before != .Start && before != .Open && before != .Tight { out.push(if in_type != 0 { "" } else { " " }) }
+                match t.tok {
+                    .Quoted { text } => {
+                        let q = if std.bytes.of_str(sql)[t.at] == '`' { "`" } else { "\"" }
+                        out.push(q)
+                        out.push(text.replace(q, "$q$q"))
+                        out.push(q)
+                    }
+                    .Number { text } => out.push(text),
+                    _ => { }
+                }
+                before = if opens && t.tok is .Quoted { .. } { .Function } else { .Operand }
+                typed = .No
+            }
+            .Text { text } => {
+                if before != .Start && before != .Open && before != .Tight { out.push(" ") }
+                out.push("'")
+                out.push(text.replace("'", "''"))
+                out.push("'")
+                before = .Operand
+                typed = .No
+            }
+            .Punct { text } => {
+                if text == "(" || text == "[" {
+                    let tight = before == .Start || before == .Open || before == .Tight || before == .Function || typed == .More
+                        || (before == .Operand && (text == "[" || is_closing(toks, i)))
+                    if !tight { out.push(" ") }
+                    out.push(text)
+                    casts.push(text == "(" && i > 0 && toks[i - 1].tok is .Word { text } && text == "cast")
+                    if in_type != 0 || typed == .More { in_type = in_type + 1 }
+                    field = i > 0 && toks[i - 1].tok is .Word { text } && text == "extract"
+                    if clickhouse && i > 0 && toks[i - 1].tok is .Word { text } && text == "count" && is_closing(toks, i + 2) { out.push("*") }
+                    before = .Open
+                    typed = .No
+                } else if text == ")" || text == "]" {
+                    out.push(text)
+                    if casts.len() != 0 { casts.truncate(casts.len() - 1) }
+                    if in_type != 0 { in_type = in_type - 1 }
+                    before = .Operand
+                    typed = .No
+                } else if text == "," {
+                    out.push(",")
+                    before = .Comma
+                } else if text == "." || text == "::" {
+                    out.push(text)
+                    // The word after `::` is a type; the one after a dot is a name as written.
+                    before = if text == "." { .Tight } else { .Open }
+                    typed = if text == "::" { .First } else { .No }
+                } else {
+                    if before != .Start && before != .Open && before != .Tight { out.push(" ") }
+                    out.push(if text == "!=" { "<>" } else { text })
+                    let sign = (text == "-" || text == "+") && before != .Operand
+                    let star = text == "*" && before != .Operand
+                    before = if sign { .Tight } else if star { .Operand } else { .Operator }
+                    typed = .No
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Is the token before `i` a closing parenthesis?
+fn is_closing(toks: [Token], i: u64) -> bool { i > 0 && i <= toks.len() && toks[i - 1].tok is .Punct { text } && (text == ")" || text == "]") }
+
+/// One plain aggregate over a column or `*`, which is shown in lower case.
+fn is_sole_aggregate(toks: [Token]) -> bool {
+    let .Word { text } = toks[0].tok else { return false }
+    if !is_aggregate(text) || !is_closing(toks, toks.len()) { return false }
+    let words: u64 = 0
+    for t in toks { match t.tok { .Word { text } => { if text != "distinct" { words = words + 1 } }, .Punct { text } => { if text == "." { return false } }, _ => { } } }
+    words <= 2 && toks.len() <= 5
+}

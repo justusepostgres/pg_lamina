@@ -1,0 +1,329 @@
+// Integer (`IDK1`) and string (monolithic, `LDK2`, `LDK3`, `LDK4`) dictionaries.
+// Only headers stay resident; value blocks are read on demand.
+namespace lamina.dict
+
+const MAX_BLOCK_ENTRIES: u64 = 65_536
+const MAX_BLOCK_BYTES: u64 = 256 << 20
+const TOP_CODES_MAX: u64 = 65
+const INT_HEADER: u64 = 25
+const INT_ENTRY: u64 = 56
+const STR_HEADER: u64 = 25
+const NO_CODE: u64 = 0xFFFF_FFFF
+
+fn corrupt(what: str) -> lamina.format.Corrupt {
+    lamina.format.Corrupt { what: what.clone() }
+}
+
+fn valid_geometry(count: u64, block_size: u64, blocks: u64) -> bool {
+    block_size != 0 && block_size <= MAX_BLOCK_ENTRIES && block_size % 64 == 0 && blocks == (count + block_size - 1) / block_size
+}
+
+fn in_file(off: u64, len: u64, file_len: u64) -> bool {
+    off <= file_len && len <= file_len - off
+}
+
+/// Where a compressed block sits in the dictionary file.
+@derive(Copy)
+pub struct Extent { off: u64, len: u64 }
+
+@derive(Copy)
+pub struct IntBlock { values: Extent, first: i64, entries: u64, rows: u64, max_count: u64, counts: Extent, granules: Extent }
+
+pub struct IntDict { count: u64, block_size: u64, has_counts: bool, top_codes: Vec<(u64, u64)>, blocks: Vec<IntBlock> }
+
+/// Bytes of the header and index, given the fixed first 25 bytes.
+pub fn int_header_len(head: [u8]) -> u64 fails { lamina.format.Corrupt } {
+    if head.len() < INT_HEADER || head[0..4] != b"IDK1" || head[4] > 1 { fail corrupt("corrupt integer dictionary header") }
+    let top = lamina.format.read_u32(head, 21)
+    if top > TOP_CODES_MAX { fail corrupt("corrupt integer dictionary header") }
+    INT_HEADER + top * 8 + lamina.format.read_u32(head, 13) * INT_ENTRY
+}
+
+pub fn decode_int(h: [u8], file_len: u64) -> IntDict fails { lamina.format.Corrupt } {
+    if h.len() != int_header_len(h)? { fail corrupt("truncated integer dictionary index") }
+    let has_counts = h[4] & 1 == 0
+    let count = lamina.format.read_u32(h, 5)
+    let block_size = lamina.format.read_u32(h, 9)
+    let n = lamina.format.read_u32(h, 13)
+    let top = lamina.format.read_u32(h, 21)
+    if !valid_geometry(count, block_size, n) || (!has_counts && top != 0) { fail corrupt("corrupt integer dictionary geometry") }
+    let top_codes = read_top_codes(h, INT_HEADER, top, count)?
+    let blocks: Vec<IntBlock> = Vec.with_capacity(n)
+    for b in 0..n {
+        let e = INT_HEADER + top * 8 + b * INT_ENTRY
+        let x = IntBlock {
+            values: Extent { off: lamina.format.read_u64(h, e), len: lamina.format.read_u32(h, e + 8) },
+            first: lamina.format.read_u64(h, e + 12).to_i64(),
+            max_count: lamina.format.read_u32(h, e + 20),
+            rows: lamina.format.read_u64(h, e + 24),
+            counts: Extent { off: lamina.format.read_u64(h, e + 32), len: lamina.format.read_u32(h, e + 40) },
+            granules: Extent { off: lamina.format.read_u64(h, e + 44), len: lamina.format.read_u32(h, e + 52) },
+            entries: std.num.min(block_size, count - b * block_size),
+        }
+        let ok = in_file(x.values.off, x.values.len, file_len)
+            && (if has_counts { in_file(x.counts.off, x.counts.len, file_len) } else { x.counts.len == 0 && x.max_count == 0 && x.rows == 0 })
+            && in_file(x.granules.off, x.granules.len, file_len)
+            && x.max_count <= x.rows
+            && (b == 0 || blocks[b - 1].first < x.first)
+        if !ok { fail corrupt("corrupt integer dictionary block $b") }
+        blocks.push(x)
+    }
+    IntDict { count, block_size, has_counts, top_codes: move top_codes, blocks: move blocks }
+}
+
+fn read_top_codes(h: [u8], at: u64, n: u64, count: u64) -> Vec<(u64, u64)> fails { lamina.format.Corrupt } {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let code = lamina.format.read_u32(h, at + i * 8)
+        if code >= count { fail corrupt("corrupt dictionary top codes") }
+        out.push((code, lamina.format.read_u32(h, at + i * 8 + 4)))
+    }
+    out
+}
+
+/// Append one block's values to `out`. They must ascend strictly, across blocks too.
+pub fn IntDict.decode_block(d: IntDict, idx: u64, comp: [u8], mut raw: Vec<u8>, mut out: Vec<i64>) fails { lamina.format.Corrupt } {
+    let b = d.blocks[idx]
+    raw.clear()
+    try { let _ = std.compress.zstd.decompress_into(comp, b.entries * 10, mut raw)? } catch {
+        _ => { fail corrupt("integer dictionary block: zstd failed") }
+    }
+    let v = b.first
+    out.push(v)
+    let pos: u64 = 0
+    for _ in 1..b.entries {
+        let .Some(step) = lamina.granule.varint(raw, pos) else { fail corrupt("corrupt integer dictionary block") }
+        pos = step.1
+        let room = room_above(v)
+        if step.0 == 0 || step.0 > room { fail corrupt("integer dictionary values do not ascend") }
+        v = wrapping_add(v, step.0)
+        out.push(v)
+    }
+    if pos != raw.len() { fail corrupt("trailing bytes in integer dictionary block") }
+    if idx + 1 < d.blocks.len() && v >= d.blocks[idx + 1].first { fail corrupt("integer dictionary blocks overlap") }
+}
+
+/// How far `v` can grow before it leaves `i64`.
+@overflow(wrap)
+fn room_above(v: i64) -> u64 { 0x7FFF_FFFF_FFFF_FFFFu64 - v.to_u64() }
+
+@overflow(wrap)
+fn wrapping_add(v: i64, d: u64) -> i64 { (v.to_u64() + d).to_i64() }
+
+/// Per-code row counts of a block (`entries` varints).
+pub fn decode_counts(comp: [u8], entries: u64, mut raw: Vec<u8>, mut out: Vec<u32>) fails { lamina.format.Corrupt } {
+    raw.clear()
+    try { let _ = std.compress.zstd.decompress_into(comp, entries * 10, mut raw)? } catch {
+        _ => { fail corrupt("dictionary counts: zstd failed") }
+    }
+    let pos: u64 = 0
+    for _ in 0..entries {
+        let .Some(step) = lamina.granule.varint(raw, pos) else { fail corrupt("corrupt dictionary counts") }
+        pos = step.1
+        if step.0 > 0xFFFF_FFFF { fail corrupt("corrupt dictionary counts") }
+        out.push(step.0.to_u32())
+    }
+    if pos != raw.len() { fail corrupt("trailing bytes in dictionary counts") }
+}
+
+/// The first and last granule that hold each code of a block (`entries` pairs of varints); `(1, 0)` if none does.
+pub fn decode_spans(comp: [u8], entries: u64, mut raw: Vec<u8>, mut out: Vec<(u32, u32)>) fails { lamina.format.Corrupt } {
+    raw.clear()
+    try { let _ = std.compress.zstd.decompress_into(comp, entries * 10, mut raw)? } catch {
+        _ => { fail corrupt("dictionary granule spans: zstd failed") }
+    }
+    let pos: u64 = 0
+    for _ in 0..entries {
+        let .Some(first) = lamina.granule.varint(raw, pos) else { fail corrupt("corrupt dictionary granule spans") }
+        let .Some(more) = lamina.granule.varint(raw, first.1) else { fail corrupt("corrupt dictionary granule spans") }
+        pos = more.1
+        if first.0 > 0xFFFF_FFFF || more.0 > 0xFFFF_FFFF - first.0 || (first.0 == 0 && more.0 != 0) { fail corrupt("corrupt dictionary granule spans") }
+        out.push(if first.0 == 0 { (1, 0) } else { ((first.0 - 1).to_u32(), (first.0 - 1 + more.0).to_u32()) })
+    }
+    if pos != raw.len() { fail corrupt("trailing bytes in dictionary granule spans") }
+}
+
+@derive(Copy, Eq)
+pub enum StrLayout { Monolithic, Ldk2, Ldk3, Ldk4 }
+
+@derive(Copy)
+pub struct StrBlock { data: Extent, decoded_len: u64, encoded_len: u64, entries: u64, rows: u64, bytes_sum: u64, max_count: u64, counts: Extent, granules: Extent, key_at: u64, key_len: u64 }
+
+pub struct StrDict {
+    layout: StrLayout,
+    count: u64,
+    block_size: u64,
+    empty_code: Option<u64>,
+    sorted: bool,
+    has_counts: bool,
+    top_codes: Vec<(u64, u64)>,
+    blocks: Vec<StrBlock>,
+    priv keys: Vec<u8>,
+}
+
+/// Decoded entries of one block: entry `i` is `data[offsets[i]..offsets[i + 1]]`.
+pub struct StrValues { offsets: Vec<u32>, data: Vec<u8> }
+
+pub fn StrValues.new() -> StrValues { StrValues { offsets: Vec.new(), data: Vec.new() } }
+
+pub fn StrValues.len(v: StrValues) -> u64 { if v.offsets.len() == 0 { 0 } else { v.offsets.len() - 1 } }
+
+pub fn StrValues.push(mut v: StrValues, bytes: [u8]) {
+    v.data.push_bytes(bytes)
+    v.offsets.push(v.data.len().to_u32())
+}
+
+pub fn StrValues.entry(v: StrValues, i: u64) -> [u8] {
+    v.data[v.offsets[i].to_u64()..v.offsets[i + 1].to_u64()]
+}
+
+fn layout_of(head: [u8]) -> StrLayout {
+    if head.len() < STR_HEADER { return .Monolithic }
+    if head[0..4] == b"LDK2" { return .Ldk2 }
+    if head[0..4] == b"LDK3" { return .Ldk3 }
+    if head[0..4] == b"LDK4" { return .Ldk4 }
+    .Monolithic
+}
+
+fn extra_len(l: StrLayout) -> u64 { if l == .Ldk4 { 8 } else { 0 } }
+
+/// Bytes to read before `decode_str`: header, top codes and index, or the whole
+/// file for the monolithic layout. `head` is the first 33 bytes (or the whole file).
+pub fn str_header_len(head: [u8], file_len: u64) -> u64 fails { lamina.format.Corrupt } {
+    let l = layout_of(head)
+    if l == .Monolithic { return file_len }
+    if head.len() < STR_HEADER + extra_len(l) { fail corrupt("truncated dictionary header") }
+    let top = if l == .Ldk4 { lamina.format.read_u32(head, 29) } else { 0 }
+    if top > TOP_CODES_MAX { fail corrupt("corrupt dictionary header") }
+    let n = STR_HEADER + extra_len(l) + top * 8 + lamina.format.read_u32(head, 21)
+    if n > file_len { fail corrupt("dictionary index runs past the file") }
+    n
+}
+
+/// Decode the header. A monolithic dictionary is one block that covers the file.
+pub fn decode_str(h: [u8], file_len: u64) -> StrDict fails { lamina.format.Corrupt } {
+    if h.len() != str_header_len(h, file_len)? { fail corrupt("truncated dictionary index") }
+    let l = layout_of(h)
+    if l == .Monolithic {
+        if h.len() < 4 { fail corrupt("truncated dictionary") }
+        let size = lamina.format.read_u32(h, 0)
+        if size < 8 || size > MAX_BLOCK_BYTES { fail corrupt("corrupt dictionary length") }
+        let one = StrBlock {
+            data: Extent { off: 4, len: file_len - 4 }, decoded_len: size, encoded_len: 0, entries: 0, rows: 0, bytes_sum: 0,
+            max_count: 0, counts: Extent { off: 0, len: 0 }, granules: Extent { off: 0, len: 0 }, key_at: 0, key_len: 0,
+        }
+        return StrDict {
+            layout: l, count: 0, block_size: 0, empty_code: .None, sorted: false, has_counts: false,
+            top_codes: Vec.new(), blocks: [one], keys: Vec.new(),
+        }
+    }
+    let flags = h[4]
+    let empty = lamina.format.read_u32(h, 5)
+    let count = lamina.format.read_u32(h, 9)
+    let block_size = lamina.format.read_u32(h, 13)
+    let n = lamina.format.read_u32(h, 17)
+    let has_counts = l != .Ldk2 && flags & 2 != 0
+    if !valid_geometry(count, block_size, n) || (empty != NO_CODE && empty >= count) { fail corrupt("corrupt dictionary geometry") }
+    let top = if l == .Ldk4 { lamina.format.read_u32(h, 29) } else { 0 }
+    let at = STR_HEADER + extra_len(l)
+    let top_codes = read_top_codes(h, at, top, count)?
+    at = at + top * 8
+    let fixed: u64 = match l { .Ldk4 => 72, .Ldk3 => 56, _ => 24 }
+    let blocks: Vec<StrBlock> = Vec.new()
+    let keys: Vec<u8> = Vec.new()
+    for b in 0..n {
+        if h.len() - at < fixed { fail corrupt("truncated dictionary index entry $b") }
+        let wide = l != .Ldk2
+        let key_len = lamina.format.read_u32(h, at + 20)
+        let x = StrBlock {
+            data: Extent { off: lamina.format.read_u64(h, at), len: lamina.format.read_u32(h, at + 8) },
+            decoded_len: lamina.format.read_u32(h, at + 12),
+            entries: lamina.format.read_u32(h, at + 16),
+            encoded_len: if wide { lamina.format.read_u32(h, at + 24) } else { 0 },
+            rows: if wide { lamina.format.read_u64(h, at + 28) } else { 0 },
+            bytes_sum: if wide { lamina.format.read_u64(h, at + 36) } else { 0 },
+            counts: if wide { Extent { off: lamina.format.read_u64(h, at + 44), len: lamina.format.read_u32(h, at + 52) } } else { Extent { off: 0, len: 0 } },
+            max_count: if l == .Ldk4 { lamina.format.read_u32(h, at + 56) } else { 0 },
+            granules: if l == .Ldk4 { Extent { off: lamina.format.read_u64(h, at + 60), len: lamina.format.read_u32(h, at + 68) } } else { Extent { off: 0, len: 0 } },
+            key_at: keys.len(),
+            key_len,
+        }
+        if x.entries != std.num.min(block_size, count - b * block_size)
+            || x.decoded_len > MAX_BLOCK_BYTES || x.encoded_len > MAX_BLOCK_BYTES
+            || !in_file(x.data.off, x.data.len, file_len)
+            || (has_counts && !in_file(x.counts.off, x.counts.len, file_len))
+            || !in_file(x.granules.off, x.granules.len, file_len)
+            || h.len() - at - fixed < key_len {
+            fail corrupt("corrupt dictionary index entry $b")
+        }
+        keys.push_bytes(h[at + fixed..at + fixed + key_len])
+        blocks.push(x)
+        at = at + fixed + key_len
+    }
+    if at != h.len() { fail corrupt("trailing bytes in dictionary index") }
+    StrDict {
+        layout: l, count, block_size, empty_code: if empty == NO_CODE { .None } else { .Some(empty) }, sorted: flags & 1 != 0,
+        has_counts, top_codes: move top_codes, blocks: move blocks, keys: move keys,
+    }
+}
+
+pub fn StrDict.first_key(d: StrDict, b: u64) -> [u8] {
+    let x = d.blocks[b]
+    d.keys[x.key_at..x.key_at + x.key_len]
+}
+
+/// Decode block `idx` into `out`, replacing what it held.
+pub fn StrDict.decode_block(d: StrDict, idx: u64, comp: [u8], mut raw: Vec<u8>, mut out: StrValues) fails { lamina.format.Corrupt } {
+    let b = d.blocks[idx]
+    let front_coded = d.layout == .Ldk3 || d.layout == .Ldk4
+    let want = if front_coded { b.encoded_len } else { b.decoded_len }
+    raw.clear()
+    try { let _ = std.compress.zstd.decompress_into(comp, want, mut raw)? } catch {
+        _ => { fail corrupt("dictionary block: zstd failed") }
+    }
+    if raw.len() != want { fail corrupt("dictionary block has the wrong length") }
+    out.offsets.clear()
+    out.data.clear()
+    if front_coded {
+        decode_front_coded(raw, b.entries, mut out)?
+        if (b.entries + 1) * 4 + out.data.len() != b.decoded_len { fail corrupt("front-coded block has the wrong length") }
+        return
+    }
+    let at: u64 = if d.layout == .Monolithic { 4 } else { 0 }
+    let n = if d.layout == .Monolithic { lamina.format.read_u32(raw, 0) } else { b.entries }
+    if raw.len() < at + (n + 1) * 4 { fail corrupt("corrupt dictionary block offsets") }
+    let data_at = at + (n + 1) * 4
+    let prev: u64 = 0
+    for i in 0..n + 1 {
+        let o = lamina.format.read_u32(raw, at + i * 4)
+        if (i == 0 && o != 0) || o < prev { fail corrupt("corrupt dictionary block offsets") }
+        prev = o
+        out.offsets.push(o.to_u32())
+    }
+    if prev != raw.len() - data_at { fail corrupt("corrupt dictionary block length") }
+    out.data.push_bytes(raw.view_of()[data_at..])
+}
+
+/// `entries x (shared prefix varint | suffix length varint | suffix)`.
+fn decode_front_coded(raw: [u8], entries: u64, mut out: StrValues) fails { lamina.format.Corrupt } {
+    let pos: u64 = 0
+    let prev_at: u64 = 0
+    out.offsets.push(0)
+    for _ in 0..entries {
+        let .Some(a) = lamina.granule.varint(raw, pos) else { fail corrupt("corrupt front-coded dictionary block") }
+        let .Some(b) = lamina.granule.varint(raw, a.1) else { fail corrupt("corrupt front-coded dictionary block") }
+        let start = out.data.len()
+        if a.0 > start - prev_at || b.0 > raw.len() - b.1 || start + a.0 + b.0 > MAX_BLOCK_BYTES {
+            fail corrupt("corrupt front-coded dictionary block")
+        }
+        for k in 0..a.0 {
+            let c = out.data[prev_at + k]
+            out.data.push(c)
+        }
+        out.data.push_bytes(raw[b.1..b.1 + b.0])
+        pos = b.1 + b.0
+        prev_at = start
+        out.offsets.push(out.data.len().to_u32())
+    }
+    if pos != raw.len() { fail corrupt("trailing bytes in front-coded dictionary block") }
+}

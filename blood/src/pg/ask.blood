@@ -1,0 +1,232 @@
+// Queries: find the tables and their parts, and let the server or this process answer.
+namespace lamina.pg
+
+/// A table that a query names, with the parts it has now.
+struct Found { id: i64, name: str, columns: Vec<TableColumn>, sort_by: Vec<str>, parts: Vec<str>, is_parquet: bool }
+
+fn find_tables(names: [str]) -> Vec<Found> needs { Backend } fails { Failed } {
+    let r = sql("$KNOWN WHERE name = ANY($$1::text[]) ORDER BY id", [array(names)])?
+    let out: Vec<Found> = Vec.new()
+    let ids: Vec<i64> = Vec.new()
+    for i in 0..r.len() {
+        if r.int(i, 10) == 1 { fail old_format(r.text(i, 1)) }
+        if r.int(i, 10) != 2 { continue }
+        ids.push(r.int(i, 0))
+        out.push(Found { id: r.int(i, 0), name: r.text(i, 1), columns: decode_columns(r.at(i, 2) ?? "[]")?, sort_by: r.list(i, 3), parts: [], is_parquet: r.text(i, 4).starts_with("parquet:") })
+    }
+    for n in names { if !std.slice.any(out, { t => t.name == n }) { fail say_no("lamina v2 table '$n' not found") } }
+    let p = sql("SELECT table_id, rel_path FROM lamina.parts WHERE table_id = ANY($$1::bigint[]) ORDER BY table_id, part_id", [numbers(ids)])?
+    for i in 0..p.len() { if std.slice.find_index(ids, { x => x == p.int(i, 0) }) is .Some(at) { out[at].parts.push(p.text(i, 1)) } }
+    out
+}
+
+/// Find the tables and keep their files until `unpin`.
+fn pin_tables(names: [str]) -> Vec<Found> needs { Backend } fails { Failed } {
+    let first = find_tables(names)?
+    while true {
+        for t in first { check(Backend.pin(t.id).to_i64())? }
+        // Only what the catalog says now, after the lock, is safe.
+        let again = find_tables(names)?
+        let same = again.len() == first.len()
+        for i in 0..std.num.min(again.len(), first.len()) { if again[i].id != first[i].id { same = false } }
+        if same { return again }
+        unpin(first)?
+        first = move again
+    }
+    []
+}
+
+fn unpin(tables: [Found]) needs { Backend } fails { Failed } { for t in tables { check(Backend.unpin(t.id).to_i64())? } }
+
+/// Why the part `name` may be missing, and what helps.
+fn missing_part(t: Found, name: str) -> Failed needs { Backend } fails { Failed } {
+    if ask(.WholeTransactionSnapshot) != 0 && !holds_now("SELECT EXISTS (SELECT FROM lamina.parts WHERE table_id = $$1::bigint AND rel_path = $$2 UNION ALL SELECT FROM lamina.projection_parts WHERE rel_path = $$2)", [number(t.id), text(name)])? {
+        return say_no("could not serialize access due to a concurrent change of lamina table '${t.name}': its files from before that are gone; retry the transaction")
+    }
+    let dir = "${data_directory()?}/$name"
+    let head = "missing Format v2 part data for table '${t.name}' at '$dir/part.meta'; Format v2 part files under $$PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump"
+    if ask(.InRecovery) != 0 { return say_no("$head. This PostgreSQL instance is currently in recovery (streaming standby or WAL PITR), where part files are not replicated via WAL and writes are disallowed; restore the full $$PGDATA directory (including $$PGDATA/pg_lamina/) or promote/rebuild on the primary") }
+    let why = "$head (common after pg_dump/pg_restore, streaming replication, or WAL PITR)"
+    if t.is_parquet { return say_no("$why. This table has no linked source heap table to rebuild from; restore $$PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)") }
+    let linked = holds("SELECT EXISTS (SELECT FROM lamina.tables t JOIN pg_catalog.pg_class c ON c.oid = t.source_relid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE t.id = $$1::bigint AND c.relkind IN ('r', 'p') AND n.nspname NOT IN ('lamina', 'pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND pg_catalog.format('%I.%I', n.nspname, c.relname) = t.source_name)", [number(t.id)])?
+    if linked { return say_no("$why. For heap-backed tables, run lamina.reconcile_table('${t.name}') or lamina.compact_table('${t.name}') to rebuild non-appended parts from the linked source heap (or delete the row from lamina.tables and re-convert)") }
+    say_no("$why. The linked source heap table is missing or has a stale source_relid (common after pg_dump/pg_restore or DROP TABLE); restore $$PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert from the source heap with lamina.convert_table(...)")
+}
+
+/// The answer to a query as the server words it, and where it came from.
+struct Reply { rows: str, stats: str, by_server: bool, projection: Option<str> = .None, catalog_ms: f64 = 0.0 }
+
+/// Cut the server's answer into rows and statistics.
+fn read_reply(bytes: [u8], explain: bool) -> Option<Reply> fails { Failed } {
+    let s = std.text.from_utf8_lossy(bytes)
+    if explain {
+        if s.starts_with("{\"Explain\":") { return .Some(Reply { rows: "", stats: s[11..s.len() - 1].clone(), by_server: true }) }
+    } else if s.starts_with("{\"OkWithStats\":{\"rows\":") {
+        let at = std.text.rfind(s, ",\"stats\":") ?? 0
+        return .Some(Reply { rows: s[23..at].clone(), stats: s[at + 9..s.len() - 2].clone(), by_server: true })
+    }
+    if s.starts_with("{\"Err\":") { fail say_no(try { std.json.decode<str>(s[7..s.len() - 1].clone())? } catch { std.json.Bad { .. } => "the query server failed" }) }
+    .None
+}
+
+/// Add a table to those that a query in this process can read. Without parts it has no rows.
+fn open_table(mut cat: lamina.plan.Catalog, name: str, cols: [TableColumn], dirs: [str]) needs { lamina.cache.Disk } fails { Failed } {
+    let t = lamina.plan.Table { name: name.lower(), parts: [] }
+    for c in cols { t.columns.push((c.name.clone(), type_of(c.oid)?)) }
+    for d in dirs {
+        let p = try { lamina.part.open(d)? } catch {
+            lamina.format.Corrupt { what } => { fail say_no("corrupt part $d: $what") }
+            std.sys.IoError { path, kind } => { fail say_no("open $path: $kind") }
+        }
+        for k in 0..std.num.min(cols.len(), p.meta.columns.len()) { p.meta.columns[k].pg_oid = cols[k].oid }
+        t.parts.push(cat.store.len())
+        cat.store.push(move p)
+    }
+    cat.tables.push(move t)
+}
+
+fn answer_query(text: str, tables: [Found], explain: bool) -> Reply needs { Server } fails { Failed } {
+    let clickhouse = ask(.SqlDialect) == 0
+    let memory = ask(.MaxMemoryMb).to_u64()
+    let workers = ask(.QueryWorkers).to_u64()
+    let inputs: Vec<lamina.engine.TableInput> = Vec.new()
+    // The tables, or what is read instead of them.
+    let shown: Vec<Found> = Vec.new()
+    let used: Option<str> = .None
+    for i in 0..tables.len() {
+        let t = tables[i].clone()
+        let rollup: Option<lamina.engine.Rollup> = .None
+        if tables.len() == 1 {
+            if choose_projection(text, t, clickhouse)? is .Some(p) {
+                used = .Some(p.name.clone())
+                t.parts = p.parts.clone()
+                t.columns = p.columns.clone()
+                rollup = p.rollup.clone()
+            }
+        }
+        shown.push(t.clone())
+        let dirs: Vec<str> = Vec.new()
+        for p in t.parts {
+            if database_of(p) is .Some(d) { if d != ask(.Database) { fail missing_part(t, p)? } }
+            dirs.push(part_dir(p)?)
+        }
+        let oids: Vec<u32> = Vec.new()
+        for c in t.columns { oids.push(c.oid) }
+        inputs.push(lamina.engine.TableInput { table_name: t.name.clone(), part_dirs: move dirs, table_id: t.id, pg_oids: move oids, rollup })
+    }
+    if inputs.len() != 0 && std.slice.all(inputs, { t => t.part_dirs.len() != 0 }) {
+        let r = lamina.engine.Request { sql: text.clone(), tables: inputs.clone(), workers, dialect: if clickhouse { "ClickHouse" } else { "Postgres" }, generic_max_memory_mb: memory, explain_only: explain }
+        let reply = try { lamina.engine.ask_server(engine_socket()?, r)? } catch { lamina.exec.QueryError { what } => { fail say_no(what) }, Failed { what } => { fail Failed { what } } }
+        if reply is .Some(bytes) {
+            match try read_reply(bytes, explain) {
+                .Ok(.Some(x)) => { let r = x.clone(); r.projection = used; return r }
+                .Ok(.None) => {}
+                .Err(e) => { check_parts(tables)?; fail e }
+            }
+        }
+    }
+    check_parts(tables)?
+    let cat = lamina.plan.Catalog { store: [], tables: [] }
+    for i in 0..shown.len() { open_table(mut cat, shown[i].name, shown[i].columns, inputs[i].part_dirs)? }
+    let o = lamina.engine.Options { clickhouse, now_us: std.sys.Clock.wall().ns / 1000, max_memory_mb: memory, workers }
+    try {
+        let q = lamina.engine.read(text, clickhouse, inputs)?
+        let r = if explain { lamina.engine.Response.Plan { s: lamina.engine.explain(q, cat, o)? } } else { lamina.engine.Response.Rows { a: lamina.engine.execute(q, cat, o)? } }
+        let out = read_reply(r.encode(), explain)? ?? Reply { rows: "[]", stats: "{}", by_server: false }
+        out.by_server = false
+        out.projection = used
+        out
+    } catch {
+        lamina.exec.QueryError { what } => { fail say_no(what) }
+        Failed { what } => { fail Failed { what } }
+    }
+}
+
+fn check_parts(tables: [Found]) needs { Server } fails { Failed } {
+    for t in tables { for p in t.parts { if !is_there("${part_dir(p)?}/part.meta") { fail missing_part(t, p)? } } }
+}
+
+/// Answer a query; with `explain`, only say what it would read.
+fn answer_with_pins(text: str, explain: bool) -> Reply needs { Server } fails { Failed } {
+    need_read_committed()?
+    let start = std.perf.now_ns()
+    let names = try { lamina.sql.tables_of(lamina.sql.parse_dialect(text, ask(.SqlDialect) == 0)?) } catch { lamina.sql.SyntaxError { at, what } => { fail say_no("cannot parse the SQL at $at: $what") } }
+    if names.len() == 0 { return answer_query(text, [], explain)? }
+    let tables = pin_tables(names)?
+    let looked_up = millis(start)
+    let out = try answer_query(text, tables, explain)
+    if out is .Err(e) { fail e.clone() }
+    unpin(tables)?
+    take_out_trash()?
+    match move out { .Ok(r) => Reply { catalog_ms: looked_up, ..r }, .Err(e) => { fail e } }
+}
+
+/// `EXPLAIN [ANALYZE] query`: whether to run it, and the query.
+fn explained(text: str) -> Option<(bool, str)> {
+    let rest = text.trim()
+    let word = first_word(rest)
+    if word.lower() != "explain" { return .None }
+    rest = rest[word.len()..rest.len()].trim()
+    let next = first_word(rest)
+    if next.lower() == "analyze" { return .Some((true, rest[next.len()..rest.len()].clone())) }
+    .Some((false, rest.clone()))
+}
+
+fn first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() { if std.bytes.is_space(s.byte(i)) || s.byte(i) == '(' { break }; i = i + 1 }
+    s[0..i].clone()
+}
+
+fn millis(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1.0e6 }
+
+fn Reply.statistics(r: Reply) -> lamina.engine.StatsOut {
+    let out = try { std.json.decode<lamina.engine.StatsOut>(r.stats)? } catch { std.json.Bad { .. } => lamina.engine.StatsOut {} }
+    out.projection_used = r.projection.clone()
+    out
+}
+
+/// Lines as rows with one column.
+fn as_rows(lines: [str]) -> str {
+    let out: Vec<str> = Vec.new()
+    for l in lines { out.push("{\"EXPLAIN\":${std.json.encode(l)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Rows as a JSON list, with the statistics and times of the query.
+struct Answered { rows: str, stats: lamina.engine.StatsOut, mode: str, elapsed: f64, catalog: f64 = 0.0 }
+
+fn answer(text: str) -> Answered needs { Server } fails { Failed } {
+    let start = std.perf.now_ns()
+    if explained(text) is .Some(x) {
+        if x.0 {
+            let a = answer(x.1)?
+            let lines = a.stats.lines()
+            lines.push("Rows Returned: ${count_rows(a.rows)}")
+            lines.push("Execution Time: ${std.text.fmt_f64_fixed(a.elapsed, 3)} ms")
+            a.rows = as_rows(lines)
+            return a
+        }
+        return Answered { rows: as_rows(explain(x.1)?), stats: lamina.engine.StatsOut {}, mode: "explain", elapsed: millis(start) }
+    }
+    let r = answer_with_pins(text, false)?
+    Answered { rows: r.rows.clone(), stats: r.statistics(), mode: if r.by_server { "bgworker" } else { "in_process" }, elapsed: millis(start), catalog: r.catalog_ms }
+}
+
+/// The objects in a JSON list.
+fn count_rows(json: str) -> u64 { try { std.json.decode<Vec<std.json.Value>>(json)?.len() } catch { std.json.Bad { .. } => 0 } }
+
+fn explain(text: str) -> Vec<str> needs { Server } fails { Failed } { answer_with_pins(text, true)?.statistics().lines() }
+
+/// The rows with everything there is to know about how they were found.
+fn profile(text: str) -> str needs { Server } fails { Failed } {
+    let a = answer(text)?
+    let s = a.stats
+    let more = if s.projection_used is .Some(p) { ",\"projection_used\":${std.json.encode(p)}" } else { "" }
+    "{\"engine\":\"native_v2\",\"execution_mode\":\"${a.mode}\",\"execution_path\":\"${s.execution_path}\",\"exec_mode\":\"${s.mode}\",\"parts_total\":${s.parts_total},\"parts_pruned\":${s.parts_pruned},\"parts_scanned\":${s.parts_total - s.parts_pruned},\"granules_total\":${s.granules_total},\"granules_scanned\":${s.granules_scanned},\"granules_pruned\":${s.granules_pruned},\"rows_scanned\":${s.rows_scanned},\"peak_memory_bytes\":${s.peak_memory_bytes},\"elapsed_ms\":${a.elapsed},\"phases_ms\":{\"catalog\":${a.catalog},\"execute\":${a.elapsed - a.catalog}},\"row_count\":${count_rows(a.rows)},\"rows\":${a.rows}$more}"
+}
+
+test "EXPLAIN is recognised as a word" {
+    assert explained(" explain  analyze select 1") == .Some((true, " select 1")) && explained("EXPLAIN\nSELECT 1") == .Some((false, "SELECT 1"))
+    assert explained("explained") is .None && explained("select 1") is .None
+}

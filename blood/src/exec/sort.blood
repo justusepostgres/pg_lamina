@@ -1,0 +1,95 @@
+// Row order: sorting, top-k, and duplicates.
+namespace lamina.exec
+
+@derive(Copy, Eq, Show)
+pub struct SortKey { desc: bool, nulls_first: bool }
+
+/// Compare row `i` of `a` with row `j` of `b`, column by column.
+pub fn row_cmp(a: [Column], i: u64, b: [Column], j: u64, keys: [SortKey]) -> Ordering {
+    for k in 0..keys.len() {
+        let x = a[k].is_null(i)
+        let y = b[k].is_null(j)
+        if x || y {
+            if x && y { continue }
+            return if x == keys[k].nulls_first { .Less } else { .Greater }
+        }
+        let o = value_cmp(a[k], i, b[k], j)
+        if o != .Equal { return if keys[k].desc { o.reverse() } else { o } }
+    }
+    .Equal
+}
+
+fn stable_cmp(cols: [Column], keys: [SortKey], a: u32, b: u32) -> Ordering {
+    let o = row_cmp(cols, a.to_u64(), cols, b.to_u64(), keys)
+    if o == .Equal { a.cmp(b) } else { o }
+}
+
+/// The first `limit` rows in order. Rows that compare equal keep their input order.
+pub fn sort_rows(cols: [Column], keys: [SortKey], rows: u64, limit: Option<u64>) -> Vec<u32> {
+    let want = std.num.min(limit ?? rows, rows)
+    let out: Vec<u32> = Vec.new()
+    if want == 0 { return out }
+    if keys.len() == 0 {
+        for r in 0..want { out.push(r.to_u32()) }
+        return out
+    }
+    if want * 8 >= rows {
+        out.reserve(rows)
+        for r in 0..rows { out.push(r.to_u32()) }
+        out.sort_unstable_by({ (a: u32, b: u32) -> Ordering => stable_cmp(cols, keys, a, b) })
+        out.truncate(want)
+        return out
+    }
+    // Keep a small pool of candidates, and skip rows that already lose to the pool's worst survivor.
+    let cap = want * 2 + 64
+    let worst: Option<u32> = .None
+    for r in 0..rows {
+        let id = r.to_u32()
+        if worst is .Some(w) { if stable_cmp(cols, keys, id, w) == .Greater { continue } }
+        out.push(id)
+        if out.len() == cap {
+            out.sort_unstable_by({ (a: u32, b: u32) -> Ordering => stable_cmp(cols, keys, a, b) })
+            out.truncate(want)
+            worst = .Some(out[want - 1])
+        }
+    }
+    out.sort_unstable_by({ (a: u32, b: u32) -> Ordering => stable_cmp(cols, keys, a, b) })
+    out.truncate(want)
+    out
+}
+
+/// Write a value so that two rows have equal bytes exactly when SQL calls them equal.
+pub fn write_key(mut out: Vec<u8>, c: Column, r: u64) {
+    if c.is_null(r) || c.ty == .Null { out.push(0); return }
+    out.push(1)
+    if c.ty == .Text && c.dict is .None {
+        let t = c.text_at(r)
+        out.push_u64_le(t.len())
+        out.push_bytes(t)
+    } else { out.push_u64_le(words_of(c, r)) }
+}
+
+/// Numbers rows by the values in `cols`, starting from 0 in order of first appearance.
+pub fn number_rows(cols: [Column], rows: u64) -> (Vec<u32>, u64) {
+    let seen: std.Map<Vec<u8>, u64> = std.Map.new()
+    let ids: Vec<u32> = Vec.with_capacity(rows)
+    let key: Vec<u8> = Vec.new()
+    for r in 0..rows {
+        key.clear()
+        for c in cols { write_key(mut key, c, r) }
+        if seen.index_of_slice_opt(key) is .Some(i) { ids.push(seen.values_view()[i].to_u32()) } else {
+            let id = seen.len()
+            let _ = seen.put(key.clone(), id)
+            ids.push(id.to_u32())
+        }
+    }
+    (move ids, seen.len())
+}
+
+/// The first row of every distinct combination of `cols`.
+pub fn distinct_rows(cols: [Column], rows: u64) -> Vec<u32> {
+    let ids = number_rows(cols, rows)
+    let out: Vec<u32> = Vec.new()
+    for r in 0..rows { if ids.0[r].to_u64() == out.len() { out.push(r.to_u32()) } }
+    out
+}

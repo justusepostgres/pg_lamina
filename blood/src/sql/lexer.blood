@@ -1,0 +1,169 @@
+// SQL text to tokens, for the PostgreSQL and ClickHouse dialects.
+namespace lamina.sql
+
+@derive(Show)
+pub struct SyntaxError { at: u64, what: str }
+
+@derive(Eq, Show)
+pub enum Tok {
+    /// An unquoted name, folded to lower case.
+    Word { text: str },
+    /// A quoted name, kept as written.
+    Quoted { text: str },
+    Number { text: str },
+    Text { text: str },
+    Punct { text: str },
+    End,
+}
+
+pub struct Token { tok: Tok, at: u64 }
+
+fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_operator(c: u8) -> bool {
+    for o in b"()[]{},;.+-*/%=<>~?:&|^#" { if o == c { return true } }
+    false
+}
+
+fn slice_text(d: [u8], from: u64, to: u64) -> str fails { SyntaxError } {
+    try { std.text.from_utf8_slice(d[from..to])? } catch { _ => { fail SyntaxError { at: from, what: "invalid UTF-8" } } }
+}
+
+/// Text between quotes starting at `at`; a doubled quote stands for one.
+/// Returns the text and the position after the closing quote.
+fn quoted(d: [u8], at: u64, quote: u8, escapes: bool) -> (str, u64) fails { SyntaxError } {
+    let out: Vec<u8> = Vec.new()
+    let i = at + 1
+    while i < d.len() {
+        let c = d[i]
+        if c == quote {
+            if i + 1 < d.len() && d[i + 1] == quote { out.push(quote); i = i + 2; continue }
+            return (slice_text(out, 0, out.len())?, i + 1)
+        }
+        if escapes && c == '\\' && i + 1 < d.len() {
+            let e = d[i + 1]
+            if e == 'n' { out.push('\n') } else if e == 't' { out.push('\t') } else if e == 'r' { out.push('\r') } else { out.push(e) }
+            i = i + 2
+            continue
+        }
+        out.push(c)
+        i = i + 1
+    }
+    fail SyntaxError { at, what: "unterminated quoted text" }
+}
+
+/// The end of the tag `$$tag$$` that starts at `at`, or nothing if there is none.
+fn tag_end(d: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < d.len() && (is_word_start(d[i]) || (is_digit(d[i]) && i > at + 1)) { i = i + 1 }
+    if i < d.len() && d[i] == '$' { .Some(i + 1) } else { .None }
+}
+
+/// Text between two equal tags, as it stands there. Returns it and the position after the second tag.
+fn tagged(d: [u8], at: u64, start: u64) -> (str, u64) fails { SyntaxError } {
+    let len = start - at
+    let i = start
+    while i + len <= d.len() {
+        if d[i] == '$' && d[i..i + len] == d[at..start] { return (slice_text(d, start, i)?, i + len) }
+        i = i + 1
+    }
+    fail SyntaxError { at, what: "unterminated quoted text" }
+}
+
+fn skip_space(d: [u8], from: u64) -> u64 fails { SyntaxError } {
+    let i = from
+    while i < d.len() {
+        let c = d[i]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i = i + 1; continue }
+        if i + 1 < d.len() && c == '-' && d[i + 1] == '-' {
+            while i < d.len() && d[i] != '\n' { i = i + 1 }
+            continue
+        }
+        if i + 1 < d.len() && c == '/' && d[i + 1] == '*' {
+            let depth: u64 = 1
+            let start = i
+            i = i + 2
+            while depth > 0 {
+                if i + 1 >= d.len() { fail SyntaxError { at: start, what: "unterminated comment" } }
+                if d[i] == '*' && d[i + 1] == '/' { depth = depth - 1; i = i + 2 }
+                else if d[i] == '/' && d[i + 1] == '*' { depth = depth + 1; i = i + 2 }
+                else { i = i + 1 }
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+fn number_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_digit(d[i]) { i = i + 1 }
+    if i < d.len() && d[i] == '.' {
+        i = i + 1
+        while i < d.len() && is_digit(d[i]) { i = i + 1 }
+    }
+    if i < d.len() && (d[i] == 'e' || d[i] == 'E') {
+        let j = i + 1
+        if j < d.len() && (d[j] == '+' || d[j] == '-') { j = j + 1 }
+        if j < d.len() && is_digit(d[j]) {
+            i = j
+            while i < d.len() && is_digit(d[i]) { i = i + 1 }
+        }
+    }
+    i
+}
+
+/// Split a query into tokens. `backslashes` makes every text literal use backslash escapes, as ClickHouse does.
+pub fn tokenize(sql: str, backslashes: bool) -> Vec<Token> fails { SyntaxError } {
+    let d = std.bytes.of_str(sql)
+    let out: Vec<Token> = Vec.new()
+    let i = skip_space(d, 0)?
+    while i < d.len() {
+        let at = i
+        let c = d[i]
+        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+        if (c == 'E' || c == 'e') && next == '\'' {
+            let q = quoted(d, i + 1, '\'', true)?
+            i = q.1
+            out.push(Token { tok: .Text { text: q.0 }, at })
+        } else if c == '\'' {
+            let q = quoted(d, i, '\'', backslashes)?
+            i = q.1
+            out.push(Token { tok: .Text { text: q.0 }, at })
+        } else if tag_end(d, i) is .Some(start) && c == '$' {
+            let q = tagged(d, i, start)?
+            i = q.1
+            out.push(Token { tok: .Text { text: q.0 }, at })
+        } else if c == '"' || c == '`' {
+            let q = quoted(d, i, c, false)?
+            i = q.1
+            out.push(Token { tok: .Quoted { text: q.0 }, at })
+        } else if is_word_start(c) {
+            while i < d.len() && (is_word_start(d[i]) || is_digit(d[i]) || d[i] == '$') { i = i + 1 }
+            out.push(Token { tok: .Word { text: std.text.ascii_lower_str(slice_text(d, at, i)?) }, at })
+        } else if is_digit(c) || (c == '.' && is_digit(next)) {
+            i = number_end(d, i)
+            if i < d.len() && is_word_start(d[i]) { fail SyntaxError { at: i, what: "trailing junk after number" } }
+            out.push(Token { tok: .Number { text: slice_text(d, at, i)? }, at })
+        } else {
+            let n: u64 = 1
+            for op in ["!~*", "->>", "::", "<=", ">=", "<>", "!=", "||", "->", "!~", "~*", "=="] {
+                let w = std.bytes.of_str(op)
+                if n == 1 && d.len() - i >= w.len() && d[i..i + w.len()] == w { n = w.len() }
+            }
+            if n == 1 && !is_operator(c) { fail SyntaxError { at, what: "unexpected character" } }
+            i = i + n
+            out.push(Token { tok: .Punct { text: slice_text(d, at, i)? }, at })
+        }
+        i = skip_space(d, i)?
+    }
+    out.push(Token { tok: .End, at: d.len() })
+    out
+}
+
+test "text between dollar tags is taken as it is" {
+    let t = tokenize("$$$$it's$$$$ $$q$$a $$$$ b$$q$$", false)?
+    assert t.len() == 3 && t[0].tok == .Text { text: "it's" } && t[1].tok == .Text { text: "a $$$$ b" }
+}

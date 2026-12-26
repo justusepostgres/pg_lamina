@@ -1,0 +1,91 @@
+// Statements as the outside sees them: SQL in, rows and statistics out.
+namespace lamina.engine
+
+/// More rows than this are not returned.
+const MOST_ROWS: u64 = 10_000
+
+/// `max_memory_mb` of 0 means no limit, `workers` of 0 as many as the machine has.
+@derive(Copy)
+pub struct Options { clickhouse: bool, now_us: i64, max_memory_mb: u64 = 2048, workers: u64 = 0 }
+
+pub struct Answer { names: Vec<str>, batch: lamina.exec.Batch, stats: Usage }
+
+/// What a statement did, and what kind it is.
+@derive(Copy, Eq, Show)
+pub struct Usage { scan: lamina.exec.Stats, kind: lamina.plan.Kind = .Other }
+
+/// Parse a query. If the only table is there as a rollup, this is the query over the rollup's rows.
+pub fn read(sql: str, clickhouse: bool, inputs: [TableInput]) -> lamina.sql.Query fails { lamina.exec.QueryError } {
+    let q = try { lamina.sql.parse_dialect(sql, clickhouse)? } catch { lamina.sql.SyntaxError { at, what } => { fail lamina.exec.QueryError { what: "cannot parse the SQL at $at: $what" } } }
+    if inputs.len() != 1 { return q }
+    let .Some(r) = inputs[0].rollup else { return q }
+    let d = try { lamina.projection.define(r.sql, [], r.base, r.clickhouse)? } catch { lamina.projection.Invalid { what } => { fail lamina.exec.QueryError { what } } }
+    let .Some(over) = d.answer(q, r.base, clickhouse) else { fail lamina.exec.QueryError { what: "the rollup does not answer the query" } }
+    over
+}
+
+fn run(q: lamina.sql.Query, cat: lamina.plan.Catalog, o: Options, explain: bool) -> Answer needs { lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience } fails { lamina.exec.QueryError } {
+    provide { lamina.exec.Meter = lamina.exec.Metered(o.max_memory_mb << 20, explain, o.workers) } {
+        let r = lamina.plan.run_query(q, cat, lamina.plan.Env { clickhouse: o.clickhouse, now_us: o.now_us, ctes: [] })?
+        Answer { names: r.names.clone(), batch: r.batch.clone(), stats: Usage { scan: lamina.exec.Meter.stats(), kind: lamina.plan.kind_of(q) } }
+    }
+}
+
+/// Run a query.
+pub fn execute(q: lamina.sql.Query, cat: lamina.plan.Catalog, o: Options) -> Answer needs { lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience } fails { lamina.exec.QueryError } {
+    let a = run(q, cat, o, false)?
+    if a.batch.rows > MOST_ROWS { fail lamina.exec.QueryError { what: "query returned ${a.batch.rows} rows, exceeding the $MOST_ROWS row limit (add LIMIT or aggregate)" } }
+    a
+}
+
+/// The rows of a query, however many.
+pub fn evaluate(q: lamina.sql.Query, cat: lamina.plan.Catalog, o: Options) -> lamina.exec.Batch needs { lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience } fails { lamina.exec.QueryError } { run(q, cat, o, false)?.batch }
+
+/// What a query would read, without reading any rows.
+pub fn explain(q: lamina.sql.Query, cat: lamina.plan.Catalog, o: Options) -> Usage needs { lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience } fails { lamina.exec.QueryError } { run(q, cat, o, true)?.stats }
+
+/// A query's statistics as the outside sees them.
+@derive(std.Json)
+pub struct StatsOut {
+    execution_path: str = "generic", mode: str = "generic", parts_total: u64 = 0, parts_pruned: u64 = 0, granules_total: u64 = 0, granules_scanned: u64 = 0,
+    granules_pruned: u64 = 0, rows_scanned: u64 = 0, peak_memory_bytes: u64 = 0,
+    projection_used: Option<str> = .None,
+}
+
+pub fn StatsOut.of(u: Usage) -> StatsOut {
+    let s = u.scan
+    // Aggregates may come from metadata alone, without reading a row.
+    let known = s.granules_read == 0 && s.granules != 0 && u.kind != .Rows
+    let mode = if known { "metadata_only" } else { match u.kind { .Whole => "ungrouped_agg", .Groups => "group_by", .Rows => "scan_select", .Other => "generic" } }
+    StatsOut {
+        execution_path: if known || u.kind == .Other { mode.clone() } else { "fast_path" }, mode, parts_total: s.parts, parts_pruned: s.parts - s.parts_read, granules_total: s.granules, granules_scanned: s.granules_read,
+        granules_pruned: s.granules - s.granules_read, rows_scanned: s.rows, peak_memory_bytes: s.peak,
+    }
+}
+
+/// EXPLAIN's output.
+pub fn StatsOut.lines(s: StatsOut) -> Vec<str> {
+    let out: Vec<str> = [
+        "Execution Path: ${s.execution_path}", "Execution Mode: ${s.mode}",
+        "Parts Total: ${s.parts_total}", "Parts Scanned: ${s.parts_total - s.parts_pruned}", "Parts Pruned: ${s.parts_pruned}",
+        "Granules Total: ${s.granules_total}", "Granules Scanned: ${s.granules_scanned}", "Granules Pruned: ${s.granules_pruned}",
+        "Rows Scanned: ${s.rows_scanned}",
+    ]
+    if s.projection_used is .Some(p) { out.push("Projection Used: $p") }
+    out
+}
+
+/// The machine's memory in bytes, 0 if unknown.
+pub fn machine_memory() -> u64 needs { std.sys.Fs } {
+    for line in std.text.split((std.sys.Fs.read_text("/proc/meminfo") ?? ""), "\n") {
+        if !line.starts_with("MemTotal:") { continue }
+        for word in std.text.split(line, " ") { let kb: u64 = std.num.parse_u64(word) ?? 0; if kb != 0 { return kb * 1024 } }
+    }
+    0
+}
+
+/// Bytes for the block cache: `LAMINA_CACHE_MB`, or a share of the machine's memory.
+pub fn cache_budget() -> u64 needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("LAMINA_CACHE_MB") is .Some(v) { return (std.num.parse_u64(v) ?? 0) << 20 }
+    lamina.cache.automatic_budget(machine_memory())
+}

@@ -1,0 +1,198 @@
+CREATE SCHEMA lamina;
+REVOKE ALL ON SCHEMA lamina FROM PUBLIC;
+
+CREATE TABLE lamina.tables (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL UNIQUE,
+    source_name text NOT NULL,
+    row_count bigint NOT NULL DEFAULT 0,
+    format_version integer NOT NULL DEFAULT 1 CHECK (format_version IN (1, 2)),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sort_keys text[],
+    source_schema jsonb,
+    config jsonb,
+    source_relid oid,
+    delta_table text,
+    parquet_schema bytea,
+    schema_hash bigint
+);
+CREATE TABLE lamina.segments (
+    table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    ordinal integer NOT NULL,
+    data bytea NOT NULL,
+    byte_size bigint,
+    row_count bigint,
+    footer_len integer,
+    schema_hash bigint,
+    zone_map bytea,
+    footer bytea,
+    PRIMARY KEY (table_id, ordinal)
+);
+-- Parquet already compresses its payload. Avoid a second TOAST compression pass.
+ALTER TABLE lamina.segments ALTER COLUMN data SET STORAGE EXTERNAL;
+SELECT pg_catalog.pg_extension_config_dump('lamina.tables', '');
+SELECT pg_catalog.pg_extension_config_dump('lamina.tables_id_seq', '');
+SELECT pg_catalog.pg_extension_config_dump('lamina.segments', '');
+
+CREATE TABLE lamina.parts (
+    table_id bigint NOT NULL REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    part_id bigint NOT NULL,
+    rel_path text NOT NULL,
+    row_count bigint NOT NULL,
+    byte_size bigint NOT NULL,
+    granule_count integer NOT NULL,
+    min_key bytea,
+    max_key bytea,
+    PRIMARY KEY (table_id, part_id)
+);
+SELECT pg_catalog.pg_extension_config_dump('lamina.parts', '');
+
+CREATE TABLE lamina.sync_state (
+    table_id bigint PRIMARY KEY REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    pending_inserts bigint NOT NULL DEFAULT 0,
+    needs_rebuild boolean NOT NULL DEFAULT false,
+    next_part_id bigint NOT NULL DEFAULT 0,
+    dirty_since timestamptz,
+    last_reconciled_at timestamptz,
+    last_error text
+);
+SELECT pg_catalog.pg_extension_config_dump('lamina.sync_state', '');
+
+CREATE FUNCTION lamina.convert_table(source regclass, destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'convert_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+CREATE FUNCTION lamina.query(sql text)
+RETURNS SETOF jsonb AS 'MODULE_PATHNAME', 'query_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+CREATE FUNCTION lamina.profile_query(sql text)
+RETURNS jsonb AS 'MODULE_PATHNAME', 'profile_query_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA lamina FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA lamina FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA lamina FROM PUBLIC;
+
+CREATE FUNCTION lamina.convert_table_sorted(source regclass, destination text, sort_keys text[])
+RETURNS bigint AS 'MODULE_PATHNAME', 'convert_table_sorted_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.convert_table_sorted(regclass, text, text[]) FROM PUBLIC;
+
+CREATE FUNCTION lamina.append_table(source regclass, destination text, cleanup text DEFAULT 'drop')
+RETURNS bigint AS 'MODULE_PATHNAME', 'append_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.append_table(regclass, text, text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.compact_table(destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'compact_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.compact_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.flush_table(destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'flush_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.flush_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.reconcile_table(destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'reconcile_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.reconcile_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.reconcile_all()
+RETURNS bigint AS 'MODULE_PATHNAME', 'reconcile_all_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.reconcile_all() FROM PUBLIC;
+
+CREATE FUNCTION lamina._ingest_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_ingest_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._ingest_trigger() FROM PUBLIC;
+
+CREATE FUNCTION lamina._before_delete_table_trigger()
+RETURNS trigger AS $$
+DECLARE
+    qsrc text;
+BEGIN
+    IF OLD.source_relid IS NOT NULL THEN
+        SELECT format('%I.%I', n.nspname, c.relname) INTO qsrc
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = OLD.source_relid;
+        IF qsrc IS NOT NULL THEN
+            BEGIN
+                EXECUTE format('DROP TRIGGER IF EXISTS _lamina_insert_%s ON %s', OLD.id, qsrc);
+                EXECUTE format('DROP TRIGGER IF EXISTS _lamina_mutate_%s ON %s', OLD.id, qsrc);
+            EXCEPTION
+                WHEN undefined_table THEN NULL;
+            END;
+        END IF;
+    END IF;
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._before_delete_table_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_before_cleanup
+BEFORE DELETE ON lamina.tables
+FOR EACH ROW EXECUTE FUNCTION lamina._before_delete_table_trigger();
+
+CREATE FUNCTION lamina._cleanup_table_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_table_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._cleanup_table_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_cleanup
+AFTER DELETE ON lamina.tables
+FOR EACH ROW EXECUTE FUNCTION lamina._cleanup_table_trigger();
+
+CREATE FUNCTION lamina._cleanup_tables_truncate_trigger()
+RETURNS trigger AS 'MODULE_PATHNAME', '_cleanup_tables_truncate_trigger_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE SECURITY DEFINER
+SET search_path = pg_catalog, lamina;
+REVOKE ALL ON FUNCTION lamina._cleanup_tables_truncate_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_tables_truncate_cleanup
+BEFORE TRUNCATE ON lamina.tables
+FOR EACH STATEMENT EXECUTE FUNCTION lamina._cleanup_tables_truncate_trigger();
+
+CREATE FUNCTION lamina._ensure_loaded()
+RETURNS event_trigger AS 'MODULE_PATHNAME', '_ensure_loaded_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina._ensure_loaded() FROM PUBLIC;
+
+CREATE EVENT TRIGGER _lamina_ensure_loaded
+ON ddl_command_start
+WHEN TAG IN ('DROP EXTENSION', 'DROP SCHEMA', 'DROP TABLE', 'DROP OWNED')
+EXECUTE FUNCTION lamina._ensure_loaded();
+
+CREATE FUNCTION lamina._invalidate_segment_meta_trigger()
+RETURNS trigger AS $$
+BEGIN
+    IF NEW.schema_hash IS NOT DISTINCT FROM OLD.schema_hash
+       AND NEW.zone_map IS NOT DISTINCT FROM OLD.zone_map
+       AND NEW.footer IS NOT DISTINCT FROM OLD.footer THEN
+        NEW.byte_size := NULL;
+        NEW.row_count := NULL;
+        NEW.footer_len := NULL;
+        NEW.schema_hash := NULL;
+        NEW.zone_map := NULL;
+        NEW.footer := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+REVOKE ALL ON FUNCTION lamina._invalidate_segment_meta_trigger() FROM PUBLIC;
+
+CREATE TRIGGER _lamina_segments_invalidate_meta
+BEFORE UPDATE OF data ON lamina.segments
+FOR EACH ROW EXECUTE FUNCTION lamina._invalidate_segment_meta_trigger();
+
+CREATE FUNCTION lamina.ingest_parquet(
+    path text,
+    destination text,
+    sort_keys text[] DEFAULT NULL,
+    schema_table regclass DEFAULT NULL
+)
+RETURNS bigint AS 'MODULE_PATHNAME', 'ingest_parquet_wrapper'
+LANGUAGE c VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.ingest_parquet(text, text, text[], regclass) FROM PUBLIC;

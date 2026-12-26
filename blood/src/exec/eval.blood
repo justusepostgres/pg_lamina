@@ -1,0 +1,508 @@
+// Vectorized evaluation of bound expressions.
+namespace lamina.exec
+
+
+/// Mark a column computed for `n` rows as a constant when its inputs were.
+fn settle(move c: Column, constant: bool, rows: u64) -> Column {
+    c.constant = constant
+    c.len = rows
+    c
+}
+
+fn both_constant(a: Column, b: Column) -> bool { a.constant && b.constant }
+
+/// NULL wherever either input is.
+fn merge_nulls(a: Column, b: Column, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if a.nulls.len() == 0 && b.nulls.len() == 0 { return out }
+    out.reserve(n)
+    for r in 0..n { out.push(if a.is_null(r) || b.is_null(r) { 1 } else { 0 }) }
+    out
+}
+
+fn as_bool(c: Column) -> Column fails { QueryError } {
+    if c.ty == .Bool { return c.clone() }
+    if c.ty.is_temporal() { fail QueryError { what: "argument must be boolean, not ${c.ty.sql()}" } }
+    cast_to(c, .Bool, false)?
+}
+
+/// Total order on floats as PostgreSQL has it: NaN equals NaN and sorts last.
+pub fn float_cmp(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    if a == b { return .Equal }
+    let x = std.f64.is_nan(a)
+    let y = std.f64.is_nan(b)
+    if x == y { .Equal } else if x { .Greater } else { .Less }
+}
+
+/// Compare stored values of two columns of the same type.
+pub fn value_cmp(a: Column, i: u64, b: Column, j: u64) -> Ordering {
+    match a.ty {
+        .Float => float_cmp(a.float_at(i), b.float_at(j)),
+        .Text => if a.dict is .Some(_) { a.int_at(i).cmp(b.int_at(j)) } else { std.bytes.cmp(a.text_at(i), b.text_at(j)) },
+        .Null => .Equal,
+        _ => a.int_at(i).cmp(b.int_at(j)),
+    }
+}
+
+fn holds(op: lamina.sql.BinOp, o: Ordering) -> bool {
+    match op {
+        .Eq => o == .Equal, .Ne => o != .Equal, .Lt => o == .Less, .Le => o != .Greater,
+        .Gt => o == .Greater, _ => o != .Less,
+    }
+}
+
+/// Bring two operands to one type.
+fn coerce(l: Column, r: Column, cx: Context) -> (Column, Column) fails { QueryError } {
+    let .Some(t) = common(l.ty, r.ty) else { fail QueryError { what: "incompatible types ${l.ty.sql()} and ${r.ty.sql()}" } }
+    if !cx.clickhouse && ((l.ty == .Text && !l.constant && t != .Text) || (r.ty == .Text && !r.constant && t != .Text)) {
+        fail QueryError { what: "incompatible types ${l.ty.sql()} and ${r.ty.sql()}" }
+    }
+    (cast_to(l, t, cx.clickhouse)?, cast_to(r, t, cx.clickhouse)?)
+}
+
+pub fn compare(op: lamina.sql.BinOp, l: Column, r: Column, rows: u64, cx: Context) -> Column fails { QueryError } {
+    if l.ty == .Null || r.ty == .Null { return cast_to(Column.null(rows), .Bool, true)? }
+    if l.ty != r.ty {
+        let p = coerce(l, r, cx)?
+        return compare(op, p.0, p.1, rows, cx)?
+    }
+    let constant = both_constant(l, r)
+    let n = if constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    if l.ty != .Float && l.ty != .Text && !l.constant && r.constant {
+        // The common shape: a column against a literal.
+        let k = r.ints[0]
+        let v = l.ints.view_of()
+        match op {
+            .Eq => { for x in v { out.push(if x == k { 1 } else { 0 }) } }
+            .Ne => { for x in v { out.push(if x != k { 1 } else { 0 }) } }
+            .Lt => { for x in v { out.push(if x < k { 1 } else { 0 }) } }
+            .Le => { for x in v { out.push(if x <= k { 1 } else { 0 }) } }
+            .Gt => { for x in v { out.push(if x > k { 1 } else { 0 }) } }
+            _ => { for x in v { out.push(if x >= k { 1 } else { 0 }) } }
+        }
+    } else {
+        for i in 0..n { out.push(if holds(op, value_cmp(l, i, r, i)) { 1 } else { 0 }) }
+    }
+    settle(Column.of_ints(.Bool, move out, merge_nulls(l, r, n)), constant, rows)
+}
+
+fn logic(and: bool, l: Column, r: Column, rows: u64) -> Column fails { QueryError } {
+    let a = as_bool(l)?
+    let b = as_bool(r)?
+    let constant = both_constant(a, b)
+    let n = if constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let nulls: Vec<u8> = Vec.new()
+    let has_nulls = a.nulls.len() != 0 || b.nulls.len() != 0
+    // The value that decides the result alone: false for AND, true for OR.
+    let decisive: i64 = if and { 0 } else { 1 }
+    for i in 0..n {
+        let x = a.int_at(i)
+        let y = b.int_at(i)
+        if !has_nulls { out.push(if and { x & y } else { x | y }); continue }
+        let p = a.is_null(i)
+        let q = b.is_null(i)
+        let decided = (!p && x == decisive) || (!q && y == decisive)
+        out.push(if decided { decisive } else { 1 - decisive })
+        nulls.push(if !decided && (p || q) { 1 } else { 0 })
+    }
+    settle(Column.of_ints(.Bool, move out, move nulls), constant, rows)
+}
+
+fn negate_bool(c: Column) -> Column fails { QueryError } {
+    let b = as_bool(c)?
+    for x in mut b.ints { x = 1 - x }
+    b
+}
+
+@overflow(wrap)
+fn wrapping(op: lamina.sql.BinOp, x: i64, y: i64) -> i64 {
+    match op { .Add => x + y, .Sub => x - y, _ => x * y }
+}
+
+fn int_op(op: lamina.sql.BinOp, x: i64, y: i64, wrap: bool) -> i64 fails { QueryError } {
+    match op {
+        .Add | .Sub | .Mul => {
+            if wrap { return wrapping(op, x, y) }
+            try {
+                match op { .Add => std.i64.checked_add(x, y)?, .Sub => std.i64.checked_sub(x, y)?, _ => std.i64.checked_mul(x, y)? }
+            } catch { _ => { fail err("bigint out of range") } }
+        }
+        _ => {
+            if y == 0 { fail err("division by zero") }
+            if y == -1 && op == .Mod { return 0 }
+            if y == -1 && x == std.i64.MIN { fail err("bigint out of range") }
+            if op == .Div { x / y } else { x % y }
+        }
+    }
+}
+
+pub fn arithmetic(op: lamina.sql.BinOp, l: Column, r: Column, rows: u64, cx: Context) -> Column fails { QueryError } {
+    if l.ty == .Null || r.ty == .Null { return Column.null(rows) }
+    if l.ty.is_temporal() || r.ty.is_temporal() { return temporal(op, l, r, rows)? }
+    if !cx.clickhouse && ((l.ty == .Text && l.constant && r.ty.is_numeric()) || (r.ty == .Text && r.constant && l.ty.is_numeric())) {
+        let p = coerce(l, r, cx)?
+        return arithmetic(op, p.0, p.1, rows, cx)?
+    }
+    if !l.ty.is_numeric() || !r.ty.is_numeric() {
+        fail QueryError { what: "cannot apply an arithmetic operator to ${l.ty.sql()} and ${r.ty.sql()}" }
+    }
+    let float = l.ty == .Float || r.ty == .Float || (op == .Div && cx.clickhouse)
+    let constant = both_constant(l, r)
+    let n = if constant { 1 } else { rows }
+    let nulls = merge_nulls(l, r, n)
+    if float {
+        let a = cast_to(l, .Float, false)?
+        let b = cast_to(r, .Float, false)?
+        let out: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let x = a.float_at(i)
+            let y = b.float_at(i)
+            out.push(match op {
+                .Add => x + y, .Sub => x - y, .Mul => x * y,
+                .Div => {
+                    if y == 0.0 && !cx.clickhouse && (nulls.len() == 0 || nulls[i] == 0) { fail err("division by zero") }
+                    x / y
+                }
+                _ => x - std.f64.trunc(x / y) * y,
+            })
+        }
+        return settle(Column.of_floats(move out, move nulls), constant, rows)
+    }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if nulls.len() != 0 && nulls[i] != 0 { out.push(0) } else { out.push(int_op(op, l.int_at(i), r.int_at(i), cx.clickhouse)?) }
+    }
+    settle(Column.of_ints(.Int, move out, move nulls), constant, rows)
+}
+
+/// `date - date` counts days, other differences count seconds; numbers add days or seconds.
+fn temporal(op: lamina.sql.BinOp, l: Column, r: Column, rows: u64) -> Column fails { QueryError } {
+    let constant = both_constant(l, r)
+    let n = if constant { 1 } else { rows }
+    let nulls = merge_nulls(l, r, n)
+    let out: Vec<i64> = Vec.with_capacity(n)
+    if l.ty.is_temporal() && r.ty.is_temporal() && op == .Sub {
+        if l.ty == .Date && r.ty == .Date {
+            for i in 0..n { out.push(l.int_at(i) - r.int_at(i)) }
+        } else {
+            let a = cast_to(l, .Timestamp, false)?
+            let b = cast_to(r, .Timestamp, false)?
+            try { for i in 0..n { out.push(lamina.calendar.floor_div(std.i64.checked_sub(a.int_at(i), b.int_at(i))?, lamina.calendar.SECOND)) } } catch { std.Overflow => { fail err("interval out of range") } }
+        }
+        return settle(Column.of_ints(.Int, move out, move nulls), constant, rows)
+    }
+    let left = l.ty.is_temporal()
+    let t: view Column = if left { l } else { r }
+    let k: view Column = if left { r } else { l }
+    if k.ty.is_temporal() || !(op == .Add || (op == .Sub && left)) {
+        fail QueryError { what: "cannot apply this operator to ${l.ty.sql()} and ${r.ty.sql()}" }
+    }
+    let by = cast_to(k, .Int, true)?
+    let unit: i64 = if t.ty == .Date { 1 } else { lamina.calendar.SECOND }
+    let sign: i64 = if op == .Sub { -1 } else { 1 }
+    nulls = merge_nulls(t, by, n)
+    for i in 0..n { out.push(if is_set(nulls, i) { 0 } else { moved(t.ty, try lamina.calendar.add_steps(t.int_at(i), by.int_at(i), sign * unit))? }) }
+    settle(Column.of_ints(t.ty, move out, move nulls), constant, rows)
+}
+
+fn is_set(nulls: [u8], i: u64) -> bool { nulls.len() != 0 && nulls[i] != 0 }
+
+/// Another date or timestamp, unless there is none that far away.
+fn moved(ty: Ty, to: Result<i64, std.Overflow>) -> i64 fails { QueryError } {
+    if to is .Ok(x) { if ty != .Date || lamina.calendar.is_date(x) { return x } }
+    fail QueryError { what: "${ty.sql()} out of range" }
+}
+
+/// Pick, per row, the result of the first condition that holds.
+pub fn choose(conds: [Column], results: [Column], otherwise: Column, rows: u64) -> Column fails { QueryError } {
+    let t = otherwise.ty
+    let constant = otherwise.constant
+    let sub: Option<SubType> = if t == .Null { .None } else { .Some(otherwise.sub) }
+    for r in results { if r.ty != .Null { sub = .Some(if sub is .Some(s) { s.with(r.sub) } else { r.sub }) } }
+    for r in results {
+        let .Some(c) = common(t, r.ty) else { fail QueryError { what: "CASE/if branches have incompatible types ${t.sql()} and ${r.ty.sql()}" } }
+        t = c
+        constant = constant && r.constant
+    }
+    for c in conds { constant = constant && c.constant }
+    if t == .Null { return Column.null(rows) }
+    let tests: Vec<Column> = Vec.new()
+    for c in conds { tests.push(as_bool(c)?) }
+    let vals: Vec<Column> = Vec.new()
+    for r in results { vals.push(cast_to(r, t, true)?) }
+    vals.push(cast_to(otherwise, t, true)?)
+    let n = if constant { 1 } else { rows }
+    let out = Column { ty: t, len: n, sub: sub ?? .Plain }
+    if t == .Text { out.text = lamina.dict.StrValues { offsets: [0], data: [] } }
+    let any_null = false
+    for v in vals { if v.nulls.len() != 0 { any_null = true } }
+    for i in 0..n {
+        let k: u64 = 0
+        while k < tests.len() && (tests[k].is_null(i) || tests[k].int_at(i) == 0) { k = k + 1 }
+        let v = vals[k]
+        match t {
+            .Float => out.floats.push(v.float_at(i)),
+            .Text => out.text.push(v.text_at(i)),
+            _ => out.ints.push(v.int_at(i)),
+        }
+        if any_null { out.nulls.push(if v.is_null(i) { 1 } else { 0 }) }
+    }
+    settle(move out, constant, rows)
+}
+
+pub fn ValueSet.contains(s: ValueSet, c: Column, r: u64) -> bool {
+    match s.ty {
+        .Float => {
+            let v = c.float_at(r)
+            std.slice.any(s.floats, { x => float_cmp(x, v) == .Equal })
+        }
+        .Text => s.text.index_of_slice_opt(c.text_at(r)) is .Some(_),
+        .Null => false,
+        _ => s.has_int(c.int_at(r)),
+    }
+}
+
+/// Collect the distinct values of a decoded column.
+pub fn ValueSet.of(c: Column) -> ValueSet {
+    let s = ValueSet { ty: c.ty, has_null: false, ints: [], floats: [], text: std.Map.new() }
+    for r in 0..c.len {
+        if c.is_null(r) { s.has_null = true; continue }
+        match c.ty {
+            .Float => s.floats.push(c.float_at(r)),
+            .Text => { let _ = s.text.put(c.text_at(r).to_vec(), true) }
+            .Null => {}
+            _ => s.ints.push(c.int_at(r)),
+        }
+    }
+    s.ints.sort_unstable()
+    s.ints.dedup()
+    s
+}
+
+fn in_set(c: Column, s: ValueSet, rows: u64) -> Column fails { QueryError } {
+    if c.ty == .Null || s.ty == .Null { return cast_to(Column.null(rows), .Bool, true)? }
+    let v = cast_to(c, s.ty, true)?
+    let n = if v.constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let nulls: Vec<u8> = Vec.new()
+    let nullable = v.nulls.len() != 0 || s.has_null
+    for i in 0..n {
+        let null = v.is_null(i)
+        let hit = !null && s.contains(v, i)
+        out.push(if hit { 1 } else { 0 })
+        if nullable { nulls.push(if null || (!hit && s.has_null) { 1 } else { 0 }) }
+    }
+    settle(Column.of_ints(.Bool, move out, move nulls), v.constant, rows)
+}
+
+/// Evaluate `x` and replace dictionary codes with values.
+pub fn values(x: Ex, b: Batch, cx: Context) -> Column needs { Access } fails { QueryError } {
+    let c = eval(x, b, cx)?
+    if c.dict is .None { return c }
+    cx.plain(c)?
+}
+
+/// Evaluate `x` over a batch. A bare column keeps its dictionary codes.
+pub fn eval(x: Ex, b: Batch, cx: Context) -> Column needs { Access } fails { QueryError } {
+    let rows = b.rows
+    match x {
+        .Col { i } => b.cols[i].clone(),
+        .Const { c } => { let k = c.clone(); k.len = rows; k }
+        .Lookup { col, table } => {
+            let codes = b.cols[col]
+            let t = cx.tables[table]
+            let out = Column { ty: t.ty, len: rows, dict: t.dict, nulls: codes.nulls.clone() }
+            if t.nulls.len() != 0 {
+                if out.nulls.len() == 0 { out.nulls = Vec.filled(rows, 0) }
+                for r in 0..rows { if out.nulls[r] == 0 { out.nulls[r] = t.nulls[codes.ints[r].to_u64()] } }
+            }
+            if t.ty == .Float {
+                out.floats.reserve(rows)
+                for r in 0..rows { out.floats.push(if codes.is_null(r) { 0.0 } else { t.floats[codes.ints[r].to_u64()] }) }
+            } else {
+                out.ints.reserve(rows)
+                if codes.nulls.len() == 0 { for c in codes.ints { out.ints.push(t.ints[c.to_u64()]) } }
+                else { for r in 0..rows { out.ints.push(if codes.is_null(r) { 0 } else { t.ints[codes.ints[r].to_u64()] }) } }
+            }
+            out
+        }
+        .InMask { col, mask, negated } => {
+            let codes = b.cols[col]
+            let m = cx.masks[mask].view_of()
+            let flip: i64 = if negated { 1 } else { 0 }
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for c in codes.ints { let k = c.to_u64(); out.push(((m[k >> 6] >> (k & 63)) & 1).to_i64() ^ flip) }
+            Column.of_ints(.Bool, move out, codes.nulls.clone())
+        }
+        .CodeRange { col, lo, hi, negated } => {
+            let codes = b.cols[col]
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            let a = lo.to_i64()
+            let z = hi.to_i64()
+            for c in codes.ints { out.push(if (c >= a && c < z) != negated { 1 } else { 0 }) }
+            Column.of_ints(.Bool, move out, codes.nulls.clone())
+        }
+        .Code { col } => {
+            let c = b.cols[col].clone()
+            c.ty = .Int
+            c.dict = .None
+            c
+        }
+        .Coded { x, dict } => {
+            let c = eval(x.view(), b, cx)?
+            c.ty = cx.dicts[dict].ty
+            c.dict = .Some(dict)
+            c
+        }
+        .Binary { op, l, r } => {
+            let a = values(l.view(), b, cx)?
+            let c = values(r.view(), b, cx)?
+            match op {
+                .And => logic(true, a, c, rows)?,
+                .Or => logic(false, a, c, rows)?,
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge => compare(op, a, c, rows, cx)?,
+                .Add | .Sub | .Mul | .Div | .Mod => arithmetic(op, a, c, rows, cx)?,
+                .Concat => concat([move a, move c], rows, true)?,
+                .Pow => float_pair("pow", a, c, rows)?,
+                .BitAnd | .BitOr => {
+                    let p = cast_to(a, .Int, true)?
+                    let q = cast_to(c, .Int, true)?
+                    let constant = both_constant(p, q)
+                    let n = if constant { 1 } else { rows }
+                    let out: Vec<i64> = Vec.with_capacity(n)
+                    for i in 0..n { out.push(if op == .BitAnd { p.int_at(i) & q.int_at(i) } else { p.int_at(i) | q.int_at(i) }) }
+                    settle(Column.of_ints(.Int, move out, merge_nulls(p, q, n)), constant, rows)
+                }
+                _ => { fail QueryError { what: "unsupported operator $op" } }
+            }
+        }
+        .Not { x } => negate_bool(values(x.view(), b, cx)?)?,
+        .Neg { x } => {
+            let v = values(x.view(), b, cx)?
+            if v.ty != .Null && !v.ty.is_numeric() { fail QueryError { what: "cannot negate ${v.ty.sql()}" } }
+            let zero = if v.ty == .Float { Column.float(-0.0, rows) } else { Column.int(.Int, 0, rows) }
+            let out = arithmetic(.Sub, zero, v, rows, cx)?
+            if v.sub == .Real { out.sub = .Real }
+            out
+        }
+        .IsNull { x, negated } => {
+            let v = eval(x.view(), b, cx)?
+            let n = if v.constant { 1 } else { rows }
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n { out.push(if v.is_null(i) != negated { 1 } else { 0 }) }
+            settle(Column.of_ints(.Bool, move out, []), v.constant, rows)
+        }
+        .IsBool { x, value, negated } => {
+            let v = as_bool(values(x.view(), b, cx)?)?
+            let n = if v.constant { 1 } else { rows }
+            let want: i64 = if value { 1 } else { 0 }
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n { out.push(if (!v.is_null(i) && v.int_at(i) == want) != negated { 1 } else { 0 }) }
+            settle(Column.of_ints(.Bool, move out, []), v.constant, rows)
+        }
+        .Distinct { l, r, negated } => {
+            let a = values(l.view(), b, cx)?
+            let c = values(r.view(), b, cx)?
+            let e = compare(.Eq, a, c, rows, cx)?
+            let constant = both_constant(a, c)
+            let n = if constant { 1 } else { rows }
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let p = a.is_null(i)
+                let q = c.is_null(i)
+                let same = if p || q { p && q } else { e.int_at(i) != 0 }
+                out.push(if same == negated { 1 } else { 0 })
+            }
+            settle(Column.of_ints(.Bool, move out, []), constant, rows)
+        }
+        .InSet { x, set, negated } => {
+            let hit = in_set(values(x.view(), b, cx)?, cx.sets[set], rows)?
+            if negated { negate_bool(hit)? } else { hit }
+        }
+        .Like { x, pattern, negated } => {
+            with_text(x.view(), b, cx, { v => like_rows(v, pattern, negated, rows) })?
+        }
+        .LikeRow { x, pattern, insensitive, negated } => {
+            let v = cast_to(values(x.view(), b, cx)?, .Text, false)?
+            let p = cast_to(values(pattern.view(), b, cx)?, .Text, false)?
+            let constant = both_constant(v, p)
+            let n = if constant { 1 } else { rows }
+            let nulls = merge_nulls(v, p, n)
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let hit = LikePattern.parse(p.text_at(i), insensitive).matches(v.text_at(i))
+                out.push(if hit != negated { 1 } else { 0 })
+            }
+            settle(Column.of_ints(.Bool, move out, move nulls), constant, rows)
+        }
+        .Matches { x, pattern, negated } => {
+            with_text(x.view(), b, cx, { v => regex_test(v, cx.patterns[pattern], negated, rows) })?
+        }
+        .Replace { x, pattern, template, all } => {
+            with_text(x.view(), b, cx, { v => regex_replace(v, cx.patterns[pattern], template, all, rows) })?
+        }
+        .Capture { x, pattern, group } => {
+            with_text(x.view(), b, cx, { v => regex_capture(v, cx.patterns[pattern], group, rows) })?
+        }
+        .Case { conds, results, otherwise } => {
+            let c: Vec<Column> = Vec.new()
+            for e in conds { c.push(values(e, b, cx)?) }
+            let r: Vec<Column> = Vec.new()
+            for e in results { r.push(values(e, b, cx)?) }
+            let last = values(otherwise.view(), b, cx)?
+            choose(c, r, last, rows)?
+        }
+        .Cast { x, to, lenient } => cast(values(x.view(), b, cx)?, to, lenient)?,
+        .Interval { x, months, us } => {
+            let v = values(x.view(), b, cx)?
+            if v.ty == .Text { v = cast_to(v, .Timestamp, false)? }
+            if v.ty != .Null && !v.ty.is_temporal() { fail QueryError { what: "cannot add INTERVAL to ${v.ty.sql()}" } }
+            if v.ty == .Date && us % lamina.calendar.DAY != 0 { v = cast_to(v, .Timestamp, false)? }
+            let date = v.ty == .Date
+            for i in 0..v.ints.len() {
+                if is_set(v.nulls, i) { continue }
+                let t = v.ints[i]
+                v.ints[i] = moved(v.ty, try { if date { std.i64.checked_add(lamina.calendar.add_months(t, months)?, us / lamina.calendar.DAY)? } else { std.i64.checked_add(lamina.calendar.add_months_us(t, months)?, us)? } })?
+            }
+            v
+        }
+        .Call { name, args } => {
+            let vals: Vec<Column> = Vec.with_capacity(args.len())
+            for a in args { vals.push(values(a, b, cx)?) }
+            let out = call(name, vals, rows, cx)?
+            if name != "nullif" && !name.starts_with("tofloat32") && !is_value_of(name, 1, 3) { out.sub = .Plain }
+            out
+        }
+    }
+}
+
+/// `f` of the text `x` yields. A column that already has its text is not copied.
+fn with_text(x: Ex, b: Batch, cx: Context, f: |Column| -> Column) -> Column needs { Access } fails { QueryError } {
+    if x is .Col { i } { if b.cols[i].ty == .Text && b.cols[i].text.len() != 0 { return f(b.cols[i]) } }
+    f(cast_to(values(x, b, cx)?, .Text, false)?)
+}
+
+/// A predicate over text; NULL stays NULL.
+fn test_text(v: Column, rows: u64, f: |[u8]| -> bool) -> Column {
+    let n = if v.constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(if !v.is_null(i) && f(v.text_at(i)) { 1 } else { 0 }) }
+    settle(Column.of_ints(.Bool, move out, v.nulls.clone()), v.constant, rows)
+}
+
+/// The rows where a condition is true.
+pub fn selected(c: Column, rows: u64) -> Vec<u32> fails { QueryError } {
+    let b = as_bool(c)?
+    let out: Vec<u32> = Vec.new()
+    if b.constant {
+        if !b.is_null(0) && b.ints[0] != 0 { for r in 0..rows { out.push(r.to_u32()) } }
+        return out
+    }
+    out.reserve(rows)
+    for r in 0..rows { if b.ints[r] != 0 && (b.nulls.len() == 0 || b.nulls[r] == 0) { out.push(r.to_u32()) } }
+    out
+}

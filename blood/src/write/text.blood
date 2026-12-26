@@ -1,0 +1,194 @@
+// Text columns: codes into a dictionary or plain text, with the lengths of long ones kept beside them.
+namespace lamina.write
+
+/// Text this long on average gets length and, without a dictionary, bloom files.
+const WIDE: u64 = 16
+const FLAG_VARINT_LENGTHS: u8 = 2
+const BLOOM_BYTES: u64 = 8192
+
+fn is_wide(t: Texts, nulls: [u8], rows: u64) -> bool {
+    if rows == 0 { return false }
+    let step = std.num.max(rows / 16_384, 1)
+    let seen: u64 = 0
+    let bytes: u64 = 0
+    let r: u64 = 0
+    while r < rows {
+        seen = seen + 1
+        if nulls.len() == 0 || nulls[r] == 0 { bytes = bytes + text_at(t, r).len() }
+        r = r + step
+    }
+    bytes >= seen * WIDE
+}
+
+/// Whether text with these codes takes less room as a dictionary, and a reader can load all its blocks.
+fn text_wants_dictionary(t: Texts, c: Coded, rows: u64) -> bool {
+    let own: u64 = 0
+    let all: u64 = 0
+    let block: u64 = 0
+    for i in 0..c.len() {
+        let n = text_at(t, c.rows[i]).len()
+        own = own + n + 4
+        all = all + n * c.counts[i].to_u64()
+        if i % ENTRIES == 0 { block = 0 }
+        block = block + n + 10
+        if block > MAX_BLOCK { return false }
+    }
+    if c.len() <= 0xFFFF { return own + rows * 2 < all + rows * 4 }
+    (own + rows * 4 < all + rows || c.len() * REPEATS <= rows) && own + 8 <= 0xFFFF_FFFF
+}
+
+fn write_text(path: str, t: Texts, nulls: [u8], rows: u64, padded: bool, o: Options) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let wide = is_wide(t, nulls, rows)
+    if codes_of_text(t, nulls, rows, o.max_entries(rows))? is .Some(c) {
+        if text_wants_dictionary(t, c, rows) { return write_text_codes(path, t, nulls, rows, c, wide, padded, o)? }
+    }
+    write_plain_text(path, t, nulls, rows, wide, padded, o.codec)?
+}
+
+fn write_text_codes(path: str, t: Texts, nulls: [u8], rows: u64, c: Coded, wide: bool, padded: bool, o: Options) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let big = c.len() > 0xFFFF
+    // Two-byte codes are read often and shrink little; the empty high bytes of longer ones are worth Zstd.
+    let codec: lamina.format.Codec = if big { .Zstd } else { .Lz4 }
+    let n = granules_for(rows)
+    let b = write_blocks("$path.bin", codec, n, { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, rows)
+        let missing = nulls_in(nulls, r.0, r.1)
+        let codes = c.codes_in(r.0, r.1)
+        Granule { payload: code_payload(codes, missing, big), zone: if padded { padded_zone(t.granule(g, r), missing) } else { coded_zone(t, c, codes, missing) } }
+    }) })?
+    let more = write_file("$path.dict", text_dictionary(t, c, n, o.counts)?)?
+    if c.len() > ENTRIES { if word_index(t, c)? is .Some(x) { more = more + write_file("$path.tidx", x)? } }
+    let out = finished(if big { .DictU32 } else { .DictU16 }, codec, has_nulls(nulls), more, move b)
+    if wide { add_lengths(mut out, path, t, nulls, rows)? }
+    out
+}
+
+/// Codes are in the order of their text, so the least and greatest codes tell.
+fn coded_zone(t: Texts, c: Coded, codes: [u32], nulls: [u8]) -> Vec<u8> {
+    let blank = c.len() != 0 && text_at(t, c.rows[0]).len() == 0
+    let empty = false
+    let missing: u64 = 0
+    let min: u32 = NO_CODE
+    let max: u32 = 0
+    for i in 0..codes.len() {
+        if nulls.len() != 0 { if nulls[i] != 0 { missing = missing + 1; continue } }
+        max = std.num.max(max, codes[i])
+        if blank && codes[i] == 0 { empty = true } else { min = std.num.min(min, codes[i]) }
+    }
+    if missing == codes.len() { return text_zone(missing, false, .None, .None) }
+    let least: Option<[u8]> = if min == NO_CODE { .None } else { .Some(text_at(t, c.rows[min.to_u64()])) }
+    text_zone(missing, empty, least, .Some(text_at(t, c.rows[max.to_u64()])))
+}
+
+/// `character(n)` compares without the spaces at the end, so its zones leave them out.
+fn padded_zone(v: lamina.dict.StrValues, nulls: [u8]) -> Vec<u8> { zone_of_text(v, nulls, true) }
+
+fn zone_of_text(v: lamina.dict.StrValues, nulls: [u8], padded: bool) -> Vec<u8> {
+    let r = TextRange {}
+    for i in 0..v.len() {
+        if nulls.len() != 0 { if nulls[i] != 0 { r.nulls = r.nulls + 1; continue } }
+        let s = if padded { trim_end(v.entry(i)) } else { v.entry(i) }
+        if s.len() == 0 { r.empty = true } else {
+            if r.min is .Some(m) { if std.bytes.cmp(s, text_key(v, m, padded)) == .Less { r.min = .Some(i) } } else { r.min = .Some(i) }
+        }
+        if r.max is .Some(m) { if std.bytes.cmp(s, text_key(v, m, padded)) == .Greater { r.max = .Some(i) } } else { r.max = .Some(i) }
+    }
+    let least: Option<[u8]> = if r.min is .Some(m) { .Some(text_key(v, m, padded)) } else { .None }
+    let most: Option<[u8]> = if r.max is .Some(m) { .Some(text_key(v, m, padded)) } else { .None }
+    text_zone(r.nulls, r.empty, least, most)
+}
+
+fn text_key(v: lamina.dict.StrValues, i: u64, padded: bool) -> [u8] { if padded { trim_end(v.entry(i)) } else { v.entry(i) } }
+
+fn write_plain_text(path: str, t: Texts, nulls: [u8], rows: u64, wide: bool, padded: bool, asked: lamina.format.Codec) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let codec: lamina.format.Codec = if wide { asked } else { .Lz4 }
+    let n = granules_for(rows)
+    let b = write_blocks("$path.bin", codec, n, { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, rows)
+        let missing = nulls_in(nulls, r.0, r.1)
+        let v = t.granule(g, r)
+        Granule { payload: plain_text(v, missing), zone: zone_of_text(v, missing, padded) }
+    }) })?
+    let more: u64 = 0
+    if wide && n != 0 {
+        let ids: Vec<u64> = Vec.from_fn(n, { g: u64 => g })
+        let blooms = std.tasks.par_map_dynamic(ids, 4, { g => trigrams(t.granule(g, rows_of(g, rows))) })
+        let raw: Vec<u8> = Vec.with_capacity(n * BLOOM_BYTES)
+        for x in blooms { raw.push_bytes(x) }
+        let head: Vec<u8> = Vec.new()
+        head.push_u32_le(raw.len().to_u32())
+        more = write_file("$path.bf", [move head, compress(.Zstd, raw)])?
+    }
+    let out = finished(.Plain, codec, has_nulls(nulls), more, move b)
+    if wide { add_lengths(mut out, path, t, nulls, rows)? }
+    out
+}
+
+fn plain_text(v: lamina.dict.StrValues, nulls: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.data.len() + v.len() * 2 + GRANULE / 8 + 1)
+    push_flags(mut out, FLAG_VARINT_LENGTHS, nulls)
+    // NULL has no text.
+    for i in 0..v.len() { push_varint(mut out, v.entry(i).len()) }
+    out.push_bytes(v.data)
+    out
+}
+
+/// Which three-byte sequences a granule may contain: two bits of 65,536 for each.
+@overflow(wrap)
+fn trigrams(v: lamina.dict.StrValues) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(BLOOM_BYTES, 0)
+    for i in 0..v.len() {
+        let s = v.entry(i)
+        for k in 2..std.num.max(s.len(), 2) {
+            let bits = lamina.format.trigram_bits(s[k - 2], s[k - 1], s[k])
+            out[bits.0 >> 3] = out[bits.0 >> 3] | (1u8 << (bits.0 & 7).to_u8())
+            out[bits.1 >> 3] = out[bits.1 >> 3] | (1u8 << (bits.1 & 7).to_u8())
+        }
+    }
+    out
+}
+
+/// Write the lengths of every value to a file of their own and sum them up per granule.
+fn add_lengths(mut w: Written, path: str, t: Texts, nulls: [u8], rows: u64) needs { Writing } fails { std.sys.IoError, WriteError } {
+    let b = write_blocks("$path.lbin", .Zstd, granules_for(rows), { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, rows)
+        lengths_of(t.granule(g, r), nulls_in(nulls, r.0, r.1))
+    }) })?
+    w.bytes = w.bytes + b.bytes + b.marks.len() + b.zones.len()
+    w.length_marks = move b.marks
+    w.length_zones = move b.zones
+}
+
+fn lengths_of(v: lamina.dict.StrValues, nulls: [u8]) -> Granule {
+    let ascii = std.bytes.is_ascii(v.data)
+    let chars: Vec<u64> = Vec.new()
+    let long = false
+    let total: u64 = 0
+    let total_chars: u64 = 0
+    let some: u64 = 0
+    let missing: u64 = 0
+    for i in 0..v.len() {
+        if nulls.len() != 0 { if nulls[i] != 0 { missing = missing + 1 } }
+        let s = v.entry(i)
+        let n = s.len()
+        if n > 0xFFFF { long = true }
+        if n != 0 { some = some + 1 }
+        total = total + n
+        if !ascii {
+            let c: u64 = 0
+            for x in s { if x & 0xC0 != 0x80 { c = c + 1 } }
+            chars.push(c)
+            total_chars = total_chars + c
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(1 + GRANULE / 8 + v.len() * 4)
+    push_flags(mut out, 8 | (if ascii { 2u8 } else { 0u8 }) | (if long { 4u8 } else { 0u8 }), nulls)
+    for c in chars { if long { out.push_u32_le(c.to_u32()) } else { out.push_u16_le(c.to_u16()) } }
+    for i in 0..v.len() { let n = v.entry(i).len(); if long { out.push_u32_le(n.to_u32()) } else { out.push_u16_le(n.to_u16()) } }
+    let z: Vec<u8> = Vec.new()
+    z.push_u64_le(total)
+    z.push_u64_le(if ascii { total } else { total_chars })
+    z.push_u32_le(some.to_u32())
+    z.push_u32_le(missing.to_u32())
+    Granule { payload: move out, zone: move z }
+}

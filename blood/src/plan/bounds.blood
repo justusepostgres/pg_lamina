@@ -1,0 +1,189 @@
+// Ruling out groups before reading their rows: a group has at most as many rows as the rarest of its keys.
+namespace lamina.plan
+
+/// Rows of a coded key's value, from its dictionary. Filters can only lower them, so they bound every group.
+struct KeyCounts { col: u64, dict: u64 }
+
+/// The keys whose dictionaries keep counts and that are never NULL, most distinct values first.
+fn counted_keys(src: lamina.exec.Source, keys: [lamina.exec.Ex], cx: lamina.exec.Context) -> Vec<KeyCounts> {
+    let out: Vec<KeyCounts> = Vec.new()
+    let .Table { parts, cols, .. } = src else { return out }
+    if parts.len() != 1 { return out }
+    for k in keys {
+        let .Col { i } = k else { continue }
+        let .Some(d) = cols[i].dict else { continue }
+        if cols[i].nullable || parts[0].remap[i].len() != 0 || !cx.dicts[d].has_counts() || cx.dicts[d].top_codes().len() == 0 { continue }
+        out.push(KeyCounts { col: i, dict: d })
+    }
+    out.sort_by({ (a: KeyCounts, b: KeyCounts) -> Ordering => cx.dicts[b.dict].count.cmp(cx.dicts[a.dict].count) })
+    out
+}
+
+/// Output `i` of the finished batch counts rows, or distinct values among them. It may leave out some, so it is at most
+/// the number of rows.
+fn counts_rows(p: lamina.exec.Aggregation, i: u64) -> bool {
+    if i < p.keys.len() || i - p.keys.len() >= p.outputs.len() { return false }
+    let o = p.outputs[i - p.keys.len()]
+    o.finish == .Count && std.slice.any(p.layout.states, { s => s.at == o.at && (s.op == .Count || s.op == .Fed) })
+}
+
+/// Whether that output is 1 for every group of one row: nothing is left out for being NULL or for a condition.
+fn counts_any_row(p: lamina.exec.Aggregation, i: u64, src: lamina.exec.Source) -> bool {
+    let at = p.outputs[i - p.keys.len()].at
+    if std.slice.any(p.layout.states, { s => s.at == at && s.op == .Count && s.arg is .None && s.cond is .None }) { return true }
+    std.slice.any(p.sets, { s => s.into == at && s.cond is .None && std.slice.all(s.inputs, { x => match p.inputs[x] { .Col { i: c } => !src.nullable(c), _ => false } }) })
+}
+
+/// The fewest rows a group needs to pass HAVING.
+fn needed_rows(p: lamina.exec.Aggregation) -> u64 {
+    let out: u64 = 1
+    for h in p.keep.having {
+        let .Some(c) = comparison(h) else { continue }
+        if !counts_rows(p, c.1) || c.2.ty != .Int || c.2.is_null_constant() || c.2.ints[0] < 0 { continue }
+        let n = c.2.ints[0].to_u64()
+        match c.0 { .Gt => { out = std.num.max(out, n + 1) }, .Ge | .Eq => { out = std.num.max(out, n) }, _ => {} }
+    }
+    out
+}
+
+/// Whether none of the filters rejects code `c` of column `col`.
+fn is_allowed(filters: [lamina.exec.Ex], col: u64, c: u64, cx: lamina.exec.Context) -> bool {
+    std.slice.all(filters, { f => lets_through(f, col, c, cx) ?? true })
+}
+
+/// The codes of a key that pass `filters` and have at least `least` rows, or `.None` if those are more than half of
+/// `rows`.
+fn frequent_codes(k: KeyCounts, filters: [lamina.exec.Ex], least: u64, rows: u64, cx: lamina.exec.Context) -> Option<Vec<u32>> needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let d = cx.dicts[k.dict]
+    let blocks: Vec<u64> = Vec.new()
+    for b in 0..d.blocks() { if d.most_rows(b) >= least { blocks.push(b) } }
+    let found = lamina.exec.collect(std.tasks.par_map_dynamic(blocks, 4, { b => try frequent_in_block(k, filters, b, least, cx) }))?
+    let out: Vec<u32> = Vec.new()
+    let sum: u64 = 0
+    for f in found { out.append_copy(f.0); sum = sum + f.1 }
+    if sum > rows / 2 { .None } else { .Some(move out) }
+}
+
+fn frequent_in_block(k: KeyCounts, filters: [lamina.exec.Ex], b: u64, least: u64, cx: lamina.exec.Context) -> (Vec<u32>, u64) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let out: Vec<u32> = Vec.new()
+    let sum: u64 = 0
+    let d = cx.dicts[k.dict]
+    let rows = d.block_rows(b)?
+    for i in 0..rows.len() {
+        let code = b * d.block_size() + i
+        if rows[i].to_u64() < least || !is_allowed(filters, k.col, code, cx) { continue }
+        out.push(code.to_u32())
+        sum = sum + rows[i].to_u64()
+    }
+    (move out, sum)
+}
+
+/// Filters that keep only rows of keys with at least `least` rows, where that leaves out most of them.
+fn frequent_only(keys: [KeyCounts], filters: [lamina.exec.Ex], least: u64, rows: u64, mut cx: lamina.exec.Context) -> Vec<lamina.exec.Ex> needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out: Vec<lamina.exec.Ex> = Vec.new()
+    if least < 2 { return out }
+    for k in keys {
+        let .Some(f) = frequent_codes(k, filters, least, rows, cx)? else { continue }
+        cx.masks.push(mask_of(f, cx.dicts[k.dict].count))
+        out.push(.InMask { col: k.col, mask: cx.masks.len() - 1, negated: false })
+    }
+    out
+}
+
+/// A key that hardly ever repeats: the writer codes columns whose values do.
+fn rare_key(cat: Catalog, src: lamina.exec.Source, keys: [lamina.exec.Ex]) -> Option<u64> {
+    let .Table { parts, cols, .. } = src else { return .None }
+    for k in keys {
+        let .Col { i } = k else { continue }
+        let c = cols[i]
+        if c.nullable || !lamina.exec.keeps_values(c) || c.reads != .Values { continue }
+        let plain = std.slice.all(parts, { p => cat.store[p.part].meta.columns[c.at].encoding == .Plain })
+        // The distance may be more than an integer holds.
+        if plain && c.bounds.1.to_f64() - c.bounds.0.to_f64() > src.rows().to_f64() * 16.0 { return .Some(i) }
+    }
+    .None
+}
+
+/// The largest groups by row count when most groups have one row: those with a repeated key first, and any others
+/// only to fill up.
+fn repeats_first(cat: Catalog, p: lamina.exec.Aggregation, src: lamina.exec.Source, mut cx: lamina.exec.Context) -> Option<lamina.exec.Batch>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let .Some(n) = p.keep.limit else { return .None }
+    if n == 0 || p.keep.order.len() == 0 || !p.keep.dirs[0].desc { return .None }
+    let .Col { i: by } = p.keep.order[0] else { return .None }
+    if !counts_rows(p, by) { return .None }
+    let .Some(key) = rare_key(cat, src, p.keys) else { return .None }
+    let .Table { cols, .. } = src else { return .None }
+    let twice = lamina.exec.repeated_values(p.filters, key, cat.store, src, cx)?
+    if twice.len() > src.rows() / 8 { return .None }
+    let ty = cols[key].ty
+    cx.sets.push(lamina.exec.ValueSet.of_ints(ty, move twice))
+    let set = cx.sets.len() - 1
+    let first = p.clone()
+    first.filters.push(.InSet { x: box(.Col { i: key }), set, negated: false })
+    let got = lamina.exec.aggregate(first, cat.store, src, cx)?
+    let enough = 0u64
+    for r in 0..got.rows { if got.cols[by].ints[r] > 1 { enough = enough + 1 } }
+    if enough >= n { return .Some(move got) }
+    // Groups of one row are all alike, unless their count can be 0 or more than that matters.
+    if p.keep.order.len() != 1 || p.keep.having.len() != 0 || !counts_any_row(p, by, src) { return .None }
+    let rest = p.clone()
+    rest.filters.push(.InSet { x: box(.Col { i: key }), set, negated: true })
+    let few = src.clone()
+    if some_groups(cat, src, rest.filters, p.keys, n, mut cx)? is .Some(x) {
+        rest.filters.push(x)
+        prune(cat, mut few, rest.filters, cx)?
+        prune_codes(cat, mut few, rest.filters, cx)?
+    }
+    let more = lamina.exec.aggregate(rest, cat.store, few, cx)?
+    if got.rows == 0 { return .Some(move more) }
+    if more.rows != 0 { got.append(more)? }
+    .Some(move got)
+}
+
+/// Whether a filter lets only a small share of a column's codes through, so that few rows are left to group.
+fn is_selective(f: lamina.exec.Ex, src: lamina.exec.Source, cx: lamina.exec.Context) -> bool {
+    let .Some(c) = codes_of(f, cx) else { return false }
+    let .Table { cols, .. } = src else { return false }
+    let .Some(d) = cols[c.0].dict else { return false }
+    c.1.len() < cx.dicts[d].count / 64
+}
+
+/// Run an aggregation over a table, first finding out which keys can belong to groups that the query returns.
+pub fn aggregate_bounded(cat: Catalog, move p: lamina.exec.Aggregation, move src: lamina.exec.Source, mut cx: lamina.exec.Context) -> lamina.exec.Batch
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if lamina.exec.Meter.explains() { return lamina.exec.aggregate(p, cat.store, src, cx)? }
+    let keys = counted_keys(src, p.keys, cx)
+    if repeats_first(cat, p, src, mut cx)? is .Some(b) { return b }
+    if keys.len() == 0 { return lamina.exec.aggregate(p, cat.store, src, cx)? }
+    if std.slice.any(p.filters, { f => is_selective(f, src, cx) }) { return lamina.exec.aggregate(p, cat.store, src, cx)? }
+    let rows = src.rows()
+    let least = needed_rows(p)
+    if p.keep.limit is .Some(n) {
+        let by: u64 = if p.keep.order.len() == 0 { std.u64.MAX } else if p.keep.order[0] is .Col { i } { i } else { std.u64.MAX }
+        if n != 0 && by != std.u64.MAX && p.keep.dirs[0].desc && counts_rows(p, by) {
+            // The most frequent keys likely hold the largest groups. The n-th of those sets the bar for all others.
+            let top = cx.dicts[keys[0].dict].top_codes()
+            top.retain({ t => is_allowed(p.filters, keys[0].col, t.0, cx) })
+            let sum: u64 = 0
+            for t in top { sum = sum + t.1 }
+            if sum < rows / 8 && top.len() < cx.dicts[keys[0].dict].count {
+                let codes: Vec<u32> = Vec.from_fn(top.len(), { i: u64 => top[i].0.to_u32() })
+                cx.masks.push(mask_of(codes, cx.dicts[keys[0].dict].count))
+                let first = p.clone()
+                first.filters.push(.InMask { col: keys[0].col, mask: cx.masks.len() - 1, negated: false })
+                let got = lamina.exec.aggregate(first, cat.store, src, cx)?
+                if got.rows >= n {
+                    let counts = got.cols[by].ints.clone()
+                    counts.sort_unstable()
+                    least = std.num.max(least, counts[counts.len() - n].to_u64())
+                }
+            }
+        }
+    }
+    let some = frequent_only(keys, p.filters, least, rows, mut cx)?
+    for f in some { p.filters.push(f.clone()) }
+    prune_codes(cat, mut src, p.filters, cx)?
+    mark_sure(cat, mut src, p.filters, cx)?
+    lamina.exec.aggregate(p, cat.store, src, cx)?
+}

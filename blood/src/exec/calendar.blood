@@ -1,0 +1,310 @@
+// Proleptic Gregorian calendar arithmetic in UTC.
+namespace lamina.calendar
+
+pub const SECOND: i64 = 1_000_000
+pub const MINUTE: i64 = 60_000_000
+pub const HOUR: i64 = 3_600_000_000
+pub const DAY: i64 = 86_400_000_000
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+pub fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Civil { year: i64, month: i64, day: i64 }
+
+/// Days since 1970-01-01 to a calendar date.
+pub fn civil(days: i64) -> Civil {
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+pub fn days_from(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+pub fn is_leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if is_leap(y) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Monday is 1, Sunday is 7.
+pub fn iso_weekday(days: i64) -> i64 { floor_mod(days + 3, 7) + 1 }
+
+pub fn day_of_year(days: i64) -> i64 { days - days_from(civil(days).year, 1, 1) + 1 }
+
+/// The ISO year and week of a day.
+pub fn iso_week(days: i64) -> (i64, i64) {
+    let thursday = days + 4 - iso_weekday(days)
+    let y = civil(thursday).year
+    (y, (thursday - days_from(y, 1, 1)) / 7 + 1)
+}
+
+/// Whether a date can hold the day: parts keep it in four bytes.
+pub fn is_date(days: i64) -> bool { days >= std.i32.MIN.to_i64() && days <= std.i32.MAX.to_i64() }
+
+/// The first moment of a day.
+pub fn midnight(days: i64) -> i64 fails { std.Overflow } { std.i64.checked_mul(days, DAY)? }
+
+/// `x + n * unit`.
+pub fn add_steps(x: i64, n: i64, unit: i64) -> i64 fails { std.Overflow } { std.i64.checked_add(x, std.i64.checked_mul(n, unit)?)? }
+
+pub fn add_months(days: i64, months: i64) -> i64 fails { std.Overflow } {
+    let c = civil(days)
+    let total = std.i64.checked_add(c.year * 12 + c.month - 1, months)?
+    let y = floor_div(total, 12)
+    // Beyond any date, where the days would overflow.
+    if y < -10_000_000 || y > 10_000_000 { fail std.Overflow {} }
+    let m = floor_mod(total, 12) + 1
+    days_from(y, m, std.num.min(c.day, days_in_month(y, m)))
+}
+
+pub fn add_months_us(us: i64, months: i64) -> i64 fails { std.Overflow } {
+    let days = floor_div(us, DAY)
+    add_steps(us - days * DAY, add_months(days, months)?, DAY)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Microsecond, Millisecond, Second, Minute, Hour, Day, Week, Month, Quarter, Year }
+
+pub fn Unit.parse(text: str) -> Option<Unit> {
+    let s = std.text.ascii_lower_str(text.trim())
+    while s.len() > 1 && s.ends_with("s") { s = s[0..s.len() - 1].clone() }
+    if s == "microsecond" || s == "us" || s == "u" { return .Some(.Microsecond) }
+    if s == "millisecond" || s == "ms" { return .Some(.Millisecond) }
+    if s == "second" || s == "sec" || s == "s" { return .Some(.Second) }
+    if s == "minute" || s == "min" || s == "mi" || s == "n" { return .Some(.Minute) }
+    if s == "hour" || s == "hh" || s == "h" { return .Some(.Hour) }
+    if s == "day" || s == "dd" || s == "d" { return .Some(.Day) }
+    if s == "week" || s == "wk" || s == "ww" { return .Some(.Week) }
+    if s == "month" || s == "mm" || s == "m" || s == "mon" { return .Some(.Month) }
+    if s == "quarter" || s == "qq" || s == "q" { return .Some(.Quarter) }
+    if s == "year" || s == "yyyy" || s == "yy" || s == "y" { return .Some(.Year) }
+    .None
+}
+
+/// Microseconds in one unit, `0` for units of varying length.
+pub fn Unit.fixed_us(u: Unit) -> i64 {
+    match u {
+        .Microsecond => 1, .Millisecond => 1000, .Second => SECOND, .Minute => MINUTE, .Hour => HOUR,
+        .Day => DAY, .Week => 7 * DAY, _ => 0,
+    }
+}
+
+pub fn Unit.months(u: Unit) -> i64 { match u { .Month => 1, .Quarter => 3, .Year => 12, _ => 0 } }
+
+/// The start of the `n`-unit bucket that holds `us`. Weeks start on Monday.
+pub fn truncate(us: i64, u: Unit, step: i64) -> i64 fails { std.Overflow } {
+    let n = std.num.max(step, 1)
+    if u == .Week {
+        let days = floor_div(us, DAY)
+        let monday = days - (iso_weekday(days) - 1)
+        let size = std.i64.checked_mul(7, n)?
+        return midnight(floor_div(monday + 3, size) * size - 3)?
+    }
+    if u.months() > 0 {
+        let c = civil(floor_div(us, DAY))
+        let size = std.i64.checked_mul(u.months(), n)?
+        let t = std.i64.checked_mul(floor_div(c.year * 12 + c.month - 1, size), size)?
+        return midnight(add_months(0, std.i64.checked_sub(t, 1970 * 12)?)?)?
+    }
+    let size = std.i64.checked_mul(u.fixed_us(), n)?
+    std.i64.checked_mul(floor_div(us, size), size)?
+}
+
+/// How many `u` boundaries lie between the epoch and `us`; differences count crossed boundaries.
+pub fn ordinal(us: i64, u: Unit) -> i64 {
+    if u.months() > 0 {
+        let c = civil(floor_div(us, DAY))
+        return floor_div(c.year * 12 + c.month - 1, u.months())
+    }
+    // The epoch is a Thursday; weeks start on Monday.
+    if u == .Week { let days = floor_div(us, DAY); return floor_div(days - (iso_weekday(days) - 1), 7) }
+    floor_div(us, u.fixed_us())
+}
+
+/// Digits `d[at..to]` as a number, `.None` unless all are digits and there is at least one.
+fn digits(d: [u8], at: u64, to: u64) -> Option<i64> {
+    if at >= to || to - at > 9 { return .None }
+    let v: i64 = 0
+    for i in at..to {
+        if d[i] < 48 || d[i] > 57 { return .None }
+        v = v * 10 + (d[i] - 48).to_i64()
+    }
+    .Some(v)
+}
+
+pub fn trimmed(d: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = d.len()
+    while a < b && d[a] <= 32 { a = a + 1 }
+    while b > a && d[b - 1] <= 32 { b = b - 1 }
+    d[a..b]
+}
+
+pub fn parse_date(text: [u8]) -> Option<i64> {
+    let d = trimmed(text)
+    let a = std.bytes.find_byte(d, 0, d.len(), 45)
+    if a >= d.len() { return .None }
+    let b = std.bytes.find_byte(d, a + 1, d.len(), 45)
+    if b >= d.len() { return .None }
+    let .Some(y) = digits(d, 0, a) else { return .None }
+    let .Some(m) = digits(d, a + 1, b) else { return .None }
+    let .Some(day) = digits(d, b + 1, d.len()) else { return .None }
+    if y < 1 || m < 1 || m > 12 || day < 1 || day > days_in_month(y, m) { return .None }
+    let days = days_from(y, m, day)
+    if is_date(days) { .Some(days) } else { .None }
+}
+
+/// `YYYY-MM-DD[ T]HH:MM[:SS[.ffffff]]` or a bare date, in microseconds. Extra digits round half to even.
+pub fn parse_timestamp(text: [u8]) -> Option<i64> {
+    let d = trimmed(text)
+    let cut: u64 = 0
+    while cut < d.len() && d[cut] != 32 && d[cut] != 84 && d[cut] != 116 { cut = cut + 1 }
+    let .Some(days) = parse_date(d[0..cut]) else { return .None }
+    if cut == d.len() { return moment(days, 0) }
+    let t = trimmed(d[cut + 1..])
+    if t.len() > 0 && t[t.len() - 1] == 90 { t = t[0..t.len() - 1] }
+    let dot = std.bytes.find_byte(t, 0, t.len(), 46)
+    let whole = t[0..std.num.min(dot, t.len())]
+    let c1 = std.bytes.find_byte(whole, 0, whole.len(), 58)
+    if c1 >= whole.len() { return .None }
+    let c2 = std.num.min(std.bytes.find_byte(whole, c1 + 1, whole.len(), 58), whole.len())
+    let .Some(h) = digits(whole, 0, c1) else { return .None }
+    let .Some(m) = digits(whole, c1 + 1, c2) else { return .None }
+    let s: i64 = 0
+    if c2 < whole.len() {
+        let .Some(v) = digits(whole, c2 + 1, whole.len()) else { return .None }
+        s = v
+    }
+    if !((h <= 23 && m <= 59 && s <= 60) || (h == 24 && m == 0 && s == 0)) { return .None }
+    let us: i64 = 0
+    if dot < t.len() {
+        let f = t[dot + 1..]
+        if f.len() == 0 { return .None }
+        let tail = false
+        for i in 0..f.len() {
+            if f[i] < 48 || f[i] > 57 { return .None }
+            if i > 6 && f[i] != 48 { tail = true }
+        }
+        for i in 0..6 { us = us * 10 + (if i < f.len() { (f[i] - 48).to_i64() } else { 0 }) }
+        if f.len() > 6 && (f[6] > 53 || (f[6] == 53 && (tail || us % 2 != 0))) { us = us + 1 }
+    }
+    let day_us = h * HOUR + m * MINUTE + s * SECOND + us
+    if day_us > DAY { return .None }
+    moment(days, day_us)
+}
+
+fn moment(days: i64, us: i64) -> Option<i64> { try { .Some(add_steps(us, days, DAY)?) } catch { std.Overflow => .None } }
+
+fn pad(mut out: Vec<u8>, v: i64, width: u64) {
+    let text = "${v}"
+    for _ in text.len()..std.num.max(width, text.len()) { out.push(48) }
+    out.push_str(text)
+}
+
+pub fn write_date(mut out: Vec<u8>, days: i64) {
+    let c = civil(days)
+    pad(mut out, c.year, 4)
+    out.push(45)
+    pad(mut out, c.month, 2)
+    out.push(45)
+    pad(mut out, c.day, 2)
+}
+
+/// `YYYY-MM-DD<sep>HH:MM:SS[.ffffff]` without trailing zeros in the fraction.
+pub fn write_timestamp(mut out: Vec<u8>, us: i64, sep: u8) {
+    write_seconds(mut out, us, sep)
+    let f = floor_mod(us, SECOND)
+    if f == 0 { return }
+    out.push(46)
+    pad(mut out, f, 6)
+    while out[out.len() - 1] == 48 { out.truncate(out.len() - 1) }
+}
+
+fn write_seconds(mut out: Vec<u8>, us: i64, sep: u8) {
+    let t = floor_mod(us, DAY)
+    write_date(mut out, floor_div(us, DAY))
+    out.push(sep)
+    pad(mut out, t / HOUR, 2)
+    out.push(58)
+    pad(mut out, t / MINUTE % 60, 2)
+    out.push(58)
+    pad(mut out, t / SECOND % 60, 2)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS`, with 3 or 6 digits for a fraction.
+pub fn write_iso_timestamp(mut out: Vec<u8>, us: i64) {
+    write_seconds(mut out, us, 'T')
+    let f = floor_mod(us, SECOND)
+    if f == 0 { return }
+    out.push('.')
+    if f % 1000 == 0 { pad(mut out, f / 1000, 3) } else { pad(mut out, f, 6) }
+}
+
+test "dates round-trip and match known days" {
+    for d in [-800_000i64, -1, 0, 1, 15_887, 19_000, 2_000_000] {
+        let c = civil(d)
+        assert days_from(c.year, c.month, c.day) == d
+    }
+    assert iso_weekday(0) == 4
+    assert parse_date(b"2013-07-01") == Option.Some(15_887i64)
+    assert parse_date(b"2013-02-29") == Option<i64>.None
+    assert iso_week(days_from(2021, 1, 3)) == (2020i64, 53i64)
+    assert add_months(days_from(2013, 1, 31), 1)? == days_from(2013, 2, 28)
+}
+
+test "the first and the last timestamp print" {
+    let out: Vec<u8> = Vec.new()
+    write_iso_timestamp(mut out, std.i64.MIN)
+    out.push(' ')
+    write_timestamp(mut out, std.i64.MAX, ' ')
+    assert out == b"-290308-12-21T19:59:05.224192 294247-01-10 04:00:54.775807"
+}
+
+test "timestamps parse, round and print" {
+    assert parse_timestamp(b"2013-07-01 10:20:30.5") == Option.Some(15_887 * DAY + 10 * HOUR + 20 * MINUTE + 30 * SECOND + 500_000)
+    assert parse_timestamp(b"2013-07-01T24:00:00") == Option.Some(15_888 * DAY)
+    assert parse_timestamp(b"2013-07-01 25:00") == Option<i64>.None
+    assert parse_timestamp(b"1970-01-01 00:00:00.0000025") == Option.Some(2i64)
+    assert parse_timestamp(b"1970-01-01 00:00:00.0000035") == Option.Some(4i64)
+    let out: Vec<u8> = Vec.new()
+    write_timestamp(mut out, -1, 84)
+    assert out.view_of() == b"1969-12-31T23:59:59.999999"
+}
+
+test "weeks and months truncate to their first day" {
+    assert truncate(15_889 * DAY + 5, .Week, 1)? == 15_887 * DAY
+    assert truncate(15_889 * DAY, .Quarter, 1)? == 15_887 * DAY
+    assert ordinal(15_887 * DAY, .Month) - ordinal(15_886 * DAY, .Month) == 1
+}
+
+test "moments and dates out of range are refused" {
+    assert parse_date(b"5881580-07-11") == .Some(std.i32.MAX.to_i64()) && parse_date(b"5881580-07-12") is .None && parse_date(b"999999999-01-01") is .None
+    assert parse_timestamp(b"294247-01-10 04:00:54.775807") == .Some(std.i64.MAX) && parse_timestamp(b"294247-01-10 04:00:54.775808") is .None
+    assert parse_timestamp(b"5874897-12-31") is .None
+    for r in [try midnight(106_751_992), try add_months(0, std.i64.MAX), try add_months_us(std.i64.MAX, 1), try truncate(std.i64.MIN, .Week, 1), try truncate(0, .Year, std.i64.MAX), try add_steps(1, std.i64.MAX, 1)] { assert r is .Err(_) }
+    assert truncate(std.i64.MAX, .Year, 1)? == midnight(days_from(294247, 1, 1))?
+    for u in [Unit.Week, .Month] { assert ordinal(std.i64.MIN, u) < ordinal(std.i64.MAX, u) }
+}

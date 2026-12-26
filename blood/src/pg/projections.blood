@@ -1,0 +1,348 @@
+// Projections of a table in the catalog, and what happens to them when the table changes. What their queries mean is in
+// `lamina.projection`.
+namespace lamina.pg
+
+/// A sorted projection with this many parts gets fewer, larger ones.
+const MANY_PROJECTION_PARTS: u64 = 16
+
+struct Projection {
+    id: i64, name: str, query: str, sort: Vec<str>, status: str, next: i64, rows: i64, clickhouse: bool, columns: Vec<TableColumn>,
+    /// The names of its parts.
+    parts: Vec<str>,
+}
+
+fn projections_of(table: i64, condition: str) -> Vec<Projection> needs { Backend } fails { Failed } {
+    let r = sql("SELECT id, name, query_sql, to_json(sort_keys)::text, status, next_part_id, row_count, dialect = 'clickhouse', proj_schema::text FROM lamina.projections WHERE table_id = $$1::bigint AND $condition ORDER BY id", [number(table)])?
+    let out: Vec<Projection> = Vec.new()
+    if r.len() == 0 { return out }
+    for i in 0..r.len() {
+        out.push(Projection {
+            id: r.int(i, 0), name: r.text(i, 1), query: r.text(i, 2), sort: r.list(i, 3), status: r.text(i, 4), next: r.int(i, 5), rows: r.int(i, 6), clickhouse: r.flag(i, 7),
+            columns: decode_columns(r.text(i, 8))?, parts: [],
+        })
+    }
+    let p = sql("SELECT s.projection_id, s.rel_path FROM lamina.projection_parts s JOIN lamina.projections p ON p.id = s.projection_id WHERE p.table_id = $$1::bigint ORDER BY s.projection_id, s.part_id", [number(table)])?
+    for i in 0..p.len() { if std.slice.find_index(out, { x => x.id == p.int(i, 0) }) is .Some(at) { out[at].parts.push(p.text(i, 1)) } }
+    out
+}
+
+fn projection_home(table: i64, id: i64) -> str { "$table/_projections/$id" }
+
+fn projection_base(name: str, cols: [TableColumn]) -> lamina.projection.Base {
+    let out = lamina.projection.Base { name: name.clone(), columns: [] }
+    for c in cols { out.columns.push(lamina.projection.BaseColumn { name: c.name.clone(), is_float: c.oid == 701, is_text: c.oid == TEXT || c.oid == PADDED || c.oid == VARYING }) }
+    out
+}
+
+/// The table behind a projection as it is now.
+struct Behind { id: i64, name: str, columns: Vec<TableColumn> }
+
+/// Run one of a projection's own queries over parts.
+fn evaluate(b: Behind, columns: [TableColumn], dirs: [str], q: lamina.sql.Query, clickhouse: bool) -> lamina.exec.Batch needs { Server } fails { Failed } {
+    let cat = lamina.plan.Catalog { store: [], tables: [] }
+    open_table(mut cat, b.name, columns, dirs)?
+    let o = lamina.engine.Options { clickhouse, now_us: std.sys.Clock.wall().ns / 1000, max_memory_mb: ask(.MaxMemoryMb).to_u64(), workers: ask(.QueryWorkers).to_u64() }
+    try { lamina.engine.evaluate(q, cat, o)? } catch { lamina.exec.QueryError { what } => { fail say_no(what) } }
+}
+
+fn defined(query: str, sort: [str], b: Behind, clickhouse: bool) -> lamina.projection.Definition fails { Failed } {
+    try { lamina.projection.define(query, sort, projection_base(b.name, b.columns), clickhouse)? } catch { lamina.projection.Invalid { what } => { fail Failed { what, is_query: true } } }
+}
+
+fn oid_of(t: lamina.exec.Ty) -> u32 fails { Failed } {
+    match t { .Bool => 16, .Int => 20, .Float => 701, .Date => 1082, .Timestamp => 1114, .Text => TEXT, .Null => { fail Failed { what: "unsupported projection output type Null", is_query: true } } }
+}
+
+/// The columns that a projection has, found by running its query over no rows.
+fn projected_columns(d: lamina.projection.Definition, b: Behind) -> Vec<TableColumn> needs { Server } fails { Failed } {
+    let base = projection_base(b.name, b.columns)
+    let what = if d.is_rollup() { "invalid rollup projection query" } else { "invalid sorted projection WHERE clause" }
+    let shape = try { evaluate(b, b.columns, [], if d.is_rollup() { d.groups(base) } else { d.keeps(base) }, d.clickhouse)? } catch { e => { fail Failed { is_query: true, ..during(what, e) } } }
+    let names = d.names(base)
+    let origins = d.origins(base)
+    let out: Vec<TableColumn> = Vec.new()
+    for i in 0..names.len() {
+        let c = TableColumn { name: names[i].clone(), oid: 0, attnum: .Some(i.to_i64() + 1), typmod: .None }
+        if origins[i] is .Some(o) { c.oid = b.columns[o].oid; c.typmod = b.columns[o].typmod } else { c.oid = oid_of(shape.cols[i].ty)? }
+        out.push(move c)
+    }
+    out
+}
+
+/// A column of a result as the writer wants it.
+fn written(c: lamina.exec.Column, spec: lamina.write.ColumnSpec) -> lamina.write.ColumnData fails { Failed } {
+    let x = try { lamina.exec.cast_to(c, lamina.exec.ty_of(spec.col_type), false)?.expand() } catch { lamina.exec.QueryError { what } => { fail say_no(what) } }
+    let none: Vec<u8> = if std.slice.any(x.nulls, { n => n != 0 }) { x.nulls.clone() } else { [] }
+    let values: lamina.write.Values = match x.ty {
+        .Text => .Text { rows: x.len, t: lamina.write.Texts { pieces: [x.text.clone()], at: Vec.from_fn(x.len, { r: u64 => if none.len() != 0 && none[r] != 0 { lamina.write.NO_TEXT } else { lamina.write.place(0, r) } }) } },
+        .Float => .Floats { v: x.floats.clone() },
+        _ => .Ints { v: x.ints.clone() },
+    }
+    lamina.write.ColumnData { values: move values, nulls: move none }
+}
+
+/// Write the rows of a result, sorted by the keys of the layout.
+fn Layout.store(l: Layout, b: lamina.exec.Batch) -> Vec<Piece> needs { Server } fails { Failed } {
+    let sorts: Vec<lamina.write.SortKey> = Vec.new()
+    for k in l.keys { sorts.push(lamina.write.SortKey { data: written(b.cols[k], l.specs[k])?, padded: l.specs[k].pg_oid == PADDED }) }
+    let p = lamina.rewrite.arrange(b.rows, lamina.rewrite.types_of(l.specs, l.keys), move sorts, false, [], PART_ROWS)
+    let all = l.start(p.targets, everything())?
+    for i in 0..all.len() {
+        let t = all[i].target
+        for c in 0..l.specs.len() {
+            let pick: Vec<u32> = if p.order.len() != 0 { p.order[t.from..t.to].to_vec() } else { Vec.from_fn(t.to - t.from, { r: u64 => (t.from + r).to_u32() }) }
+            all[i].add(l.specs[c], written(b.cols[c].gather(pick), l.specs[c])?)?
+        }
+    }
+    l.finish(p, move all)?
+}
+
+/// A projection with the way its parts are written.
+struct Filling { p: Projection, behind: Behind, base: lamina.projection.Base, def: lamina.projection.Definition, l: Layout }
+
+fn Projection.fill_with(p: Projection, d: lamina.projection.Definition, b: Behind) -> Filling fails { Failed } {
+    let l = Layout.of(b.id, p.columns, p.sort, .None)?
+    l.home = projection_home(b.id, p.id)
+    Filling { p: p.clone(), behind: b.clone(), base: projection_base(b.name, b.columns), def: d.clone(), l: move l }
+}
+
+/// What the projection keeps of the rows in parts of the table.
+fn Filling.make(f: Filling, dirs: [str]) -> Vec<Piece> needs { Server } fails { Failed } {
+    if dirs.len() == 0 { return [] }
+    if f.def.is_rollup() { return f.l.store(evaluate(f.behind, f.behind.columns, dirs, f.def.groups(f.base), f.def.clickhouse)?)? }
+    if f.def.filter.len() == 0 { return f.l.merge(dirs, .Some(lamina.partition.Key.of("")))? }
+    let dropped: Vec<u32> = Vec.new()
+    for d in dirs {
+        let r = evaluate(f.behind, f.behind.columns, [d.clone()], f.def.keeps(f.base), f.def.clickhouse)?
+        for i in 0..r.rows { dropped.push(if !r.cols[0].is_null(i) && r.cols[0].int_at(i) != 0 { 0 } else { 1 }) }
+    }
+    f.l.merge_kept(dirs, dropped)?
+}
+
+/// Replace all parts of the projection by `pieces`. Returns their rows.
+fn Filling.replace(f: Filling, pieces: [Piece]) -> i64 needs { Server } fails { Failed } {
+    let old = f.p.parts.clone()
+    let _ = sql("DELETE FROM lamina.projection_parts WHERE projection_id = $$1::bigint", [number(f.p.id)])?
+    let rows = rows_in(pieces)
+    f.record(pieces, rows)?
+    for name in old { let dir = part_dir(name)?; if is_there(dir) { retire(f.behind.id, dir)? } }
+    rows
+}
+
+/// Add pieces to the projection, which has `rows` then.
+fn Filling.record(f: Filling, pieces: [Piece], rows: i64) needs { Server } fails { Failed } {
+    for p in f.l.publish(pieces, f.p.next)? {
+        let _ = sql("INSERT INTO lamina.projection_parts (projection_id, part_id, rel_path, row_count, byte_size, granule_count) VALUES ($$1::bigint, $$2::bigint, $$3, $$4::bigint, $$5::bigint, $$6::integer)",
+            [number(f.p.id), number(p.id), text(p.name), number(p.rows.to_i64()), number(p.bytes.to_i64()), number(p.granules.to_i64())])?
+    }
+    let _ = sql("UPDATE lamina.projections SET row_count = $$1::bigint, next_part_id = $$2::bigint, status = 'ready' WHERE id = $$3::bigint", [number(rows), number(f.p.next + pieces.len().to_i64()), number(f.p.id)])?
+}
+
+/// Add what the projection keeps of new parts of the table.
+fn Filling.extend(f: Filling, added: [str]) needs { Server } fails { Failed } {
+    let new = f.make(added)?
+    if new.len() == 0 { return }
+    let dirs: Vec<str> = Vec.new()
+    for name in f.p.parts { dirs.push(part_dir(name)?) }
+    for p in new { dirs.push(p.dir.clone()) }
+    if f.def.is_rollup() {
+        let all = try evaluate(f.behind, f.p.columns, dirs, f.def.regroup(f.base), false)
+        for p in new { discard(p.dir) }
+        let _ = f.replace(f.l.store(all?)?)?
+    } else if dirs.len() >= MANY_PROJECTION_PARTS {
+        let all = f.l.merge(dirs, .Some(lamina.partition.Key.of("")))?
+        for p in new { discard(p.dir) }
+        let _ = f.replace(all)?
+    } else { f.record(new, f.p.rows + rows_in(new))? }
+}
+
+fn behind(table: i64) -> Behind needs { Backend } fails { Failed } {
+    let k = known_in(sql("$KNOWN WHERE id = $$1::bigint", [number(table)])?)?
+    Behind { id: table, name: k.name.clone(), columns: k.columns.clone() }
+}
+
+fn part_dirs_of(table: i64) -> Vec<str> needs { Backend } fails { Failed } {
+    let out: Vec<str> = Vec.new()
+    for p in catalog_parts(table)? { out.push(part_dir(p.name)?) }
+    out
+}
+
+/// Understand the projection's query anew and make all its parts. Returns its rows.
+fn Projection.refresh(mut p: Projection, b: Behind) -> i64 needs { Server } fails { Failed } {
+    let d = defined(p.query, p.sort, b, p.clickhouse)?
+    p.columns = projected_columns(d, b)?
+    p.sort = d.sort.clone()
+    let f = p.fill_with(d, b)?
+    let made = f.make(part_dirs_of(b.id)?)?
+    let _ = sql("UPDATE lamina.projections SET proj_schema = $$1::jsonb, sort_keys = $$2::text[], rollup_spec = NULL WHERE id = $$3::bigint", [text(encode_columns(p.columns)?), sort_list(p.sort), number(p.id)])?
+    f.replace(made)?
+}
+
+fn sort_list(names: [str]) -> Option<str> { if names.len() == 0 { .None } else { array(names) } }
+
+/// What went wrong with a projection must not keep the table from being brought up to date. If the query does not suit the
+/// table's columns any more, the projection is invalid for good. Anything else may go away, like a memory limit, or rows
+/// whose sum is too large; then it is stale, so unused until the table is rebuilt or somebody refreshes it.
+fn Projection.settle(p: Projection, b: Behind, done: Result<(), Failed>) needs { Server } fails { Failed } {
+    let .Err(e) = done else { return }
+    // PostgreSQL's own errors and the end of the statement concern the table too.
+    if e.what.len() == 0 { fail e.clone() }
+    check(Backend.check_interrupts().to_i64())?
+    if !e.is_query {
+        warn("projection \"${p.name}\" of lamina table \"${b.name}\" is stale now: ${e.what}")?
+        let _ = sql("UPDATE lamina.projections SET status = 'stale' WHERE id = $$1::bigint", [number(p.id)])?
+        return
+    }
+    warn("projection \"${p.name}\" of lamina table \"${b.name}\" is invalid now: ${e.what}")?
+    let _ = sql("DELETE FROM lamina.projection_parts WHERE projection_id = $$1::bigint", [number(p.id)])?
+    let _ = sql("UPDATE lamina.projections SET status = 'invalid', row_count = 0 WHERE id = $$1::bigint", [number(p.id)])?
+    for name in p.parts { let dir = part_dir(name)?; if is_there(dir) { retire(b.id, dir)? } }
+}
+
+/// The table was made anew, perhaps with other columns, or lost rows.
+fn base_rebuilt(table: i64) needs { Server } fails { Failed } {
+    let all = projections_of(table, "status <> 'invalid'")?
+    if all.len() == 0 { return }
+    let b = behind(table)?
+    for x in all { let p = x.clone(); p.settle(b, try { let _ = p.refresh(b)? })? }
+}
+
+/// The table gets more rows, which are in `added`.
+fn base_extended(table: i64, added: [Piece]) needs { Server } fails { Failed } {
+    if added.len() == 0 { return }
+    let all = projections_of(table, "status = 'ready'")?
+    if all.len() == 0 { return }
+    let b = behind(table)?
+    let dirs: Vec<str> = Vec.new()
+    for p in added { dirs.push(p.dir.clone()) }
+    for p in all { p.settle(b, try { p.fill_with(defined(p.query, p.sort, b, p.clickhouse)?, b)?.extend(dirs)? })? }
+}
+
+// ---- What SQL calls ----
+
+/// Lock a table for a change of its projections. Returns it with the columns that it has or will have.
+fn take_projections(name: str) -> (Work, Behind) needs { Server } fails { Failed } {
+    let w = take_partitions(name)?
+    let cols = if w.source is .Some(s) { s.columns.clone() } else { w.table.columns.clone() }
+    let b = Behind { id: w.table.id, name: w.table.name.clone(), columns: move cols }
+    (move w, move b)
+}
+
+fn create_projection(table: str, name: str, query: str, sort: [str]) -> i64 needs { Server } fails { Failed } {
+    if !lamina.sql.is_simple_name(name) { fail say_no("invalid projection name '$name'; must match ^[a-z_][a-z0-9_]{0,62}$$") }
+    let taken = take_projections(table)?
+    let b = taken.1.clone()
+    if holds("SELECT EXISTS (SELECT FROM lamina.projections WHERE table_id = $$1::bigint AND name = $$2)", [number(b.id), text(name)])? { fail say_no("projection '$name' already exists on table '$table'") }
+    let clickhouse = ask(.SqlDialect) == 0
+    let d = defined(query, sort, b, clickhouse)?
+    let cols = projected_columns(d, b)?
+    let must_wait = taken.0.needs_rebuild || taken.0.has_new_columns()
+    let r = sql("INSERT INTO lamina.projections (table_id, name, kind, query_sql, sort_keys, status, proj_schema, dialect) VALUES ($$1::bigint, $$2, $$3, $$4, $$5::text[], $$6, $$7::jsonb, $$8) RETURNING id",
+        [number(b.id), text(name), text(if d.is_rollup() { "rollup" } else { "sorted" }), text(query), sort_list(d.sort), text(if must_wait { "stale" } else { "ready" }), text(encode_columns(cols)?), text(if clickhouse { "clickhouse" } else { "postgres" })])?
+    if must_wait { return 0 }
+    let p = Projection { id: r.int(0, 0), name: name.clone(), query: query.clone(), sort: d.sort.clone(), status: "ready", next: 0, rows: 0, clickhouse, columns: move cols, parts: [] }
+    let f = p.fill_with(d, b)?
+    f.replace(f.make(part_dirs_of(b.id)?)?)?
+}
+
+fn no_projection(table: str, name: str) -> Failed { say_no("projection '$name' not found on table '$table'") }
+
+/// Remove a projection. Returns the rows it had.
+fn drop_projection(table: str, name: str) -> i64 needs { Server } fails { Failed } {
+    let b = take_projections(table)?.1
+    let r = sql("DELETE FROM lamina.projections WHERE table_id = $$1::bigint AND name = $$2 RETURNING id, row_count", [number(b.id), text(name)])?
+    if r.len() == 0 { fail no_projection(table, name) }
+    let dir = "${database_dir()?}/${projection_home(b.id, r.int(0, 0))}"
+    if is_there(dir) { retire(b.id, dir)? }
+    note_down([Entry { act: .Prune, path: std.path.parent(dir) ?? dir }])?
+    r.int(0, 1)
+}
+
+/// Make a projection anew. Returns its rows.
+fn refresh_projection(table: str, name: str) -> i64 needs { Server } fails { Failed } {
+    let taken = take_projections(table)?
+    let all = projections_of(taken.1.id, "true")?
+    let .Some(i) = std.slice.find_index(all, { p => p.name == name }) else { fail no_projection(table, name) }
+    if taken.0.needs_rebuild || taken.0.has_new_columns() { fail say_no("base table '$table' has uncommitted DML changes; call lamina.reconcile_table('$table') first") }
+    let p = all[i].clone()
+    p.refresh(taken.1)?
+}
+
+fn list_projections(table: str) -> Vec<Option<str>> needs { Backend } fails { Failed } {
+    let id = table_id(table)?
+    sql("SELECT name, kind, query_sql, sort_keys, row_count, status FROM lamina.projections WHERE table_id = $$1::bigint ORDER BY id", [number(id)])?.cells
+}
+
+// ---- After a crash ----
+
+/// Remove files of projections that no transaction finished. The table must be locked.
+fn drop_projection_strays(table: i64) needs { Server } fails { Failed } {
+    let root = "${table_dir(table)?}/_projections"
+    let dirs = names_in(root)
+    if dirs.len() == 0 { return }
+    let r = sql("SELECT p.id, p.next_part_id FROM lamina.projections p WHERE p.table_id = $$1::bigint", [number(table)])?
+    for n in dirs {
+        if !is_number(n) { continue }
+        let at: Option<u64> = .None
+        for i in 0..r.len() { if r.text(i, 0) == n { at = .Some(i) } }
+        let .Some(i) = at else {
+            // One that this transaction dropped is still needed if it fails.
+            if !std.slice.any(ledger()?.entries, { e => is_within(e.path, "$root/$n") || is_within("$root/$n", e.path) }) { discard("$root/$n") }
+            continue
+        }
+        for x in names_in("$root/$n") { if part_number(x) is .Some(p) { if p >= r.int(i, 1) { discard("$root/$n/$x") } } }
+    }
+}
+
+// ---- Queries ----
+
+/// A projection that answers a query in place of its table.
+struct Chosen { name: str, columns: Vec<TableColumn>, parts: Vec<str>, rollup: Option<lamina.engine.Rollup> }
+
+fn Projection.chosen(p: Projection, rollup: Option<lamina.engine.Rollup>) -> Chosen { Chosen { name: p.name.clone(), columns: p.columns.clone(), parts: p.parts.clone(), rollup: rollup.clone() } }
+
+/// Whether all files are there. A restored dump has projections without them.
+fn Projection.is_whole(p: Projection) -> bool needs { Backend, std.sys.Fs } {
+    for name in p.parts {
+        let dir: Option<str> = try part_dir(name)
+        let there = if dir is .Some(d) { is_there("$d/part.meta") } else { false }
+        if !there { return false }
+    }
+    true
+}
+
+/// The projection of `t` that answers the query `sql` best, if one does it better than the table.
+fn choose_projection(query: str, t: Found, clickhouse: bool) -> Option<Chosen> needs { Backend, std.sys.Fs } fails { Failed } {
+    let all: Vec<Projection> = Vec.new()
+    for p in projections_of(t.id, "status = 'ready'")? { if p.is_whole() { all.push(p.clone()) } }
+    if all.len() == 0 { return .None }
+    let parsed: Option<lamina.sql.Query> = try lamina.sql.parse_dialect(query, clickhouse)
+    let .Some(q) = parsed else { return .None }
+    let base = projection_base(t.name, t.columns)
+    // Those with the fewest rows first.
+    all.sort_by_key({ p => (p.rows, p.parts.len(), p.id) })
+    let defs: Vec<lamina.projection.Definition> = Vec.new()
+    let of: Vec<u64> = Vec.new()
+    for i in 0..all.len() {
+        let d: Option<lamina.projection.Definition> = try lamina.projection.define(all[i].query, all[i].sort, base, all[i].clickhouse)
+        let .Some(x) = d else { continue }
+        if x.answer(q, base, clickhouse) is .Some(_) { return .Some(all[i].chosen(.Some(lamina.engine.Rollup { sql: all[i].query.clone(), clickhouse: all[i].clickhouse, base: base.clone() }))) }
+        defs.push(x.clone())
+        of.push(i)
+    }
+    if lamina.projection.choose(defs, q, base, t.sort_by, clickhouse) is .Some(i) { return .Some(all[of[i]].chosen(.None)) }
+    .None
+}
+
+/// The projection of `t` whose order serves the scan `q` best.
+fn choose_sorted(q: lamina.sql.Query, t: Found) -> Option<Chosen> needs { Backend, std.sys.Fs } fails { Failed } {
+    let base = projection_base(t.name, t.columns)
+    let all: Vec<Projection> = Vec.new()
+    let defs: Vec<lamina.projection.Definition> = Vec.new()
+    for p in projections_of(t.id, "status = 'ready' AND kind = 'sorted'")? {
+        if !p.is_whole() { continue }
+        let d: Option<lamina.projection.Definition> = try lamina.projection.define(p.query, p.sort, base, p.clickhouse)
+        if d is .Some(x) { defs.push(x.clone()); all.push(p.clone()) }
+    }
+    if lamina.projection.choose(defs, q, base, t.sort_by, false) is .Some(i) { .Some(all[i].chosen(.None)) } else { .None }
+}

@@ -1,0 +1,377 @@
+// Sources of rows, read one morsel at a time by parallel workers.
+namespace lamina.exec
+
+pub const MORSEL: u64 = 8192
+
+/// One part of a table, and how its codes relate to the query's dictionaries.
+pub struct PartScan {
+    /// Position in the store.
+    part: u64,
+    /// Per column: this part's codes as codes of the query's dictionary. Empty when they are the same.
+    remap: Vec<Vec<i64>>,
+    /// Per column: the dictionary to decode with right away, when the query has none for the column.
+    local: Vec<Option<u64>>,
+}
+
+/// What of a stored column a scan yields.
+@derive(Copy, Eq)
+pub enum Reads { Values, Characters, Bytes }
+
+/// A column of a table scan: where it is in the parts, and what is known about its values.
+@derive(Copy)
+pub struct ScanColumn { at: u64, ty: Ty, dict: Option<u64>, sub: SubType, nullable: bool, bounds: (i64, i64), reads: Reads = .Values }
+
+/// Granule `granule` of the scan's part `part`. Bit `i` of `sure` is set when all rows are known to pass filter `i`.
+@derive(Copy)
+pub struct Morsel { part: u64, granule: u64, rows: u64, sure: u64 = 0 }
+
+/// One row per code of a coded column, then one for NULL if `nulls` rows are NULL. Column 1 says how many of the
+/// `rows` table rows each one stands for: `weights[i]` for code `codes[i]`, or for code `i` when `codes` is empty.
+/// Codes that are missing have at most `floor` rows each. A morsel is `step` codes; with `decode` that is a block of
+/// the dictionary, and column 0 carries the values beside the codes.
+pub struct CodeCounts { col: ScanColumn, step: u64, decode: bool, distinct: u64, rows: u64, nulls: u64, codes: Vec<u32>, weights: Vec<u32>, floor: u64 }
+
+/// Rows to read. Column `i` of every batch is `cols[i]` of the parts, or column `i` of the batch in memory.
+pub enum Source {
+    Table { parts: Vec<PartScan>, cols: Vec<ScanColumn>, morsels: Vec<Morsel> },
+    Memory { batch: Batch },
+    Counted { of: CodeCounts },
+    /// Rows of `base` that pass `filters`, joined with one build side after the other. `reads` are the columns of
+    /// `base` anything later needs; `shape` and `nullable` describe the joined row.
+    Join { base: Box<Source>, filters: Vec<Ex>, reads: Vec<u64>, steps: Vec<JoinStep>, shape: Batch, nullable: Vec<bool> },
+}
+
+pub fn ty_of(t: lamina.format.ColType) -> Ty {
+    match t {
+        .Bool => .Bool, .I16 | .I32 | .I64 => .Int, .F64 => .Float, .Date32 => .Date, .TsMicro => .Timestamp, .Utf8 => .Text,
+    }
+}
+
+pub fn Source.morsels(s: Source) -> u64 {
+    match s {
+        .Table { morsels, .. } => morsels.len(),
+        .Memory { batch } => (batch.rows + MORSEL - 1) / MORSEL,
+        .Counted { of } => (of.weights.len() + of.step - 1) / of.step + (if of.nulls != 0 { 1 } else { 0 }),
+        .Join { base, .. } => base.view().morsels(),
+    }
+}
+
+/// An upper bound on the table rows this source stands for.
+pub fn Source.rows(s: Source) -> u64 {
+    match s {
+        .Table { morsels, .. } => morsels.len() * MORSEL,
+        .Memory { batch } => batch.rows,
+        .Counted { of } => of.rows,
+        .Join { base, steps, .. } => {
+            let n = base.view().rows().to_i64()
+            for j in steps { n = std.i64.saturating_mul(n, std.num.max(j.most, 1).to_i64()) }
+            n.to_u64()
+        }
+    }
+}
+
+/// How many rows an expression is evaluated for, to weigh that against evaluating it once per dictionary value.
+/// A counted scan sees every value just once itself.
+pub fn Source.evaluations(s: Source) -> u64 { if s is .Counted { .. } { 0 } else { s.rows() } }
+
+pub fn Source.width(s: Source) -> u64 {
+    match s { .Table { cols, .. } => cols.len(), .Memory { batch } => batch.cols.len(), .Counted { .. } => 2, .Join { shape, .. } => shape.cols.len() }
+}
+
+/// A batch without rows that still has every column's type and dictionary.
+pub fn Source.shape(s: Source) -> Batch {
+    let out: Vec<Column> = Vec.new()
+    match s {
+        .Table { cols, .. } => { for c in cols { out.push(Column { ty: c.ty, len: 0, dict: c.dict, sub: c.sub }) } }
+        .Memory { batch } => { for c in batch.cols { out.push(Column { ty: c.ty, len: 0, dict: c.dict, sub: c.sub }) } }
+        .Counted { of } => {
+            out.push(Column { ty: of.col.ty, len: 0, dict: of.col.dict, sub: of.col.sub })
+            out.push(Column.empty(.Int))
+        }
+        .Join { shape, .. } => { return shape.clone() }
+    }
+    for c in mut out { if c.ty == .Text && c.dict is .None { c.text = lamina.dict.StrValues { offsets: [0], data: [] } } }
+    Batch { rows: 0, cols: move out }
+}
+
+/// Whether column `i` is a table's column of floats.
+pub fn Source.is_float(s: Source, i: u64) -> bool { if s is .Table { cols, .. } { cols[i].ty == .Float } else { false } }
+
+/// Whether column `i` can hold NULL.
+pub fn Source.nullable(s: Source, i: u64) -> bool {
+    match s {
+        .Table { cols, .. } => cols[i].nullable,
+        .Memory { batch } => batch.cols[i].ty == .Null || batch.cols[i].nulls.len() != 0,
+        .Counted { of } => i == 0 && of.nulls != 0,
+        .Join { nullable, .. } => nullable[i],
+    }
+}
+
+/// Bounds that no value of integer column `i` exceeds.
+pub fn Source.bounds(s: Source, i: u64) -> (i64, i64) {
+    match s {
+        .Table { cols, .. } => cols[i].bounds,
+        .Counted { of } => if i == 0 { of.col.bounds } else { (0, of.rows.to_i64()) },
+        .Memory { .. } => (std.i64.MIN, std.i64.MAX),
+        .Join { base, .. } => if i < base.view().width() { base.view().bounds(i) } else { (std.i64.MIN, std.i64.MAX) },
+    }
+}
+
+/// One worker's open files. Columns open on first use. `waiting` are rows that some joins are still to be done for,
+/// from the join with that number on; the last ones come first.
+pub linear struct Reader { priv files: Vec<lamina.part.Cursor>, priv slots: Vec<u64>, priv waiting: Vec<(u64, Batch)> }
+
+const CLOSED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub fn Source.reader(s: Source) -> Reader {
+    let files = match s {
+        .Table { parts, .. } => parts.len(),
+        .Memory { .. } | .Counted { .. } => 0,
+        .Join { base, .. } => { return base.view().reader() }
+    }
+    Reader { files: Vec.new_linear(), slots: Vec.filled(files * s.width(), CLOSED), waiting: [] }
+}
+
+pub fn Reader.close(move r: Reader) needs { Access } {
+    let Reader { files, .. } = move r
+    files.drain_with({ move c => lamina.part.Cursor.close(move c) })
+}
+
+fn in_column(p: lamina.part.Part, col: u64, what: str) -> QueryError { from_corrupt("${p.meta.columns[col].name}: $what") }
+
+/// The open file of column `i` in the scan's part `part`.
+fn Reader.file(mut r: Reader, store: [lamina.part.Part], parts: [PartScan], cols: [ScanColumn], part: u64, i: u64) -> u64 needs { Access } fails { QueryError } {
+    let slot = part * cols.len() + i
+    if r.slots[slot] == CLOSED {
+        let p = store[parts[part].part]
+        try { r.files.push_linear(if cols[i].reads == .Values { p.cursor(cols[i].at)? } else { p.length_cursor(cols[i].at)? }) } catch {
+            lamina.format.Corrupt { what } => { fail in_column(p, cols[i].at, what) }
+            std.sys.IoError { path, kind } => { fail err("read $path: $kind") }
+        }
+        r.slots[slot] = r.files.len_linear() - 1
+    }
+    r.slots[slot]
+}
+
+/// The rows of morsel `m` that pass `f`, straight from the stored codes. False if that takes evaluating `f`.
+fn Reader.pick(mut r: Reader, store: [lamina.part.Part], s: Source, m: u64, f: Ex, cx: Context, mut picked: Vec<u32>) -> bool needs { Access } fails { QueryError } {
+    let .Table { parts, cols, morsels } = s else { return false }
+    let at = morsels[m]
+    let want: (u64, u64, u64, bool) = match f {
+        .CodeRange { col, lo, hi, negated } => (col, lo, hi, negated),
+        .InSet { x, set, negated } => {
+            let .Col { i } = x.view() else { return false }
+            if cx.sets[set].has_null || !keeps_values(cols[i]) || cx.sets[set].ty != cols[i].ty { return false }
+            let c = r.column(store, s, m, i, cx, true, [])?
+            picked.clear()
+            for k in 0..c.len { if cx.sets[set].has_int(c.ints[k]) != negated && !c.is_null(k) { picked.push(k.to_u32()) } }
+            return true
+        }
+        .Binary { .. } => { return r.pick_integers(store, s, m, f, mut picked)? }
+        .InMask { col, negated, .. } => (col, 0, 0, negated),
+        _ => { return false }
+    }
+    if cols[want.0].dict is .None || parts[at.part].remap[want.0].len() != 0 { return false }
+    let none: Vec<u64> = Vec.new()
+    let mask = if f is .InMask { mask, .. } { cx.masks[mask].view_of() } else { none.view_of() }
+    let k = r.file(store, parts, cols, at.part, want.0)?
+    try { r.files[k].pick_codes(at.granule, at.rows, want.1, want.2, mask, want.3, mut picked)? } catch {
+        lamina.format.Corrupt { what } => { fail in_column(store[parts[at.part].part], cols[want.0].at, what) }
+        std.sys.IoError { path, kind } => { fail err("read $path: $kind") }
+    }
+    true
+}
+
+/// As `pick`, for a comparison of a column of integers.
+fn Reader.pick_integers(mut r: Reader, store: [lamina.part.Part], s: Source, m: u64, f: Ex, mut picked: Vec<u32>) -> bool needs { Access } fails { QueryError } {
+    let .Table { parts, cols, morsels } = s else { return false }
+    let .Some(t) = zone_test(f, cols) else { return false }
+    let c = cols[t.1]
+    if !keeps_values(c) || c.reads != .Values || parts[morsels[m].part].local[t.1] is .Some(_) { return false }
+    let v = t.2
+    // Every comparison is a range or the rest beside one.
+    let want: (i64, i64, bool) = match t.0 {
+        .Eq => (v, v, false), .Ne => (v, v, true), .Ge => (v, std.i64.MAX, false), .Lt => (v, std.i64.MAX, true),
+        .Le => (std.i64.MIN, v, false), .Gt => (std.i64.MIN, v, true), _ => { return false }
+    }
+    let at = morsels[m]
+    let k = r.file(store, parts, cols, at.part, t.1)?
+    try { r.files[k].pick_ints(at.granule, at.rows, want.0, want.1, want.2, mut picked)? } catch {
+        lamina.format.Corrupt { what } => { fail in_column(store[parts[at.part].part], c.at, what) }
+        std.sys.IoError { path, kind } => { fail err("read $path: $kind") }
+    }
+    true
+}
+
+/// Column `i` of the rows `picks` in morsel `m`, or of all its rows if `all`.
+pub fn Reader.column(mut r: Reader, store: [lamina.part.Part], s: Source, m: u64, i: u64, cx: Context, all: bool, picks: [u32]) -> Column needs { Access } fails { QueryError } {
+    match s {
+        .Table { parts, cols, morsels } => {
+            let at = morsels[m]
+            let p = parts[at.part]
+            let c = cols[i]
+            let ints: Vec<i64> = Vec.new()
+            let nulls: Vec<u8> = Vec.new()
+            let floats: Vec<f64> = Vec.new()
+            let text = lamina.dict.StrValues { offsets: [0], data: [] }
+            let coded = c.dict is .Some(_) || p.local[i] is .Some(_)
+            let whole = all || c.reads != .Values || (!coded && (c.ty == .Text || c.ty == .Float || c.ty == .Bool))
+            let k = r.file(store, parts, cols, at.part, i)?
+            try {
+                if c.reads != .Values { r.files[k].load_lengths(at.granule, at.rows, c.reads == .Characters, mut ints, mut nulls)? }
+                else if c.ty == .Text && !coded { r.files[k].load_strings(at.granule, at.rows, mut text, mut nulls)? }
+                else if c.ty == .Float { r.files[k].load_floats(at.granule, at.rows, mut floats, mut nulls)? }
+                else if c.ty == .Bool { r.files[k].load_bools(at.granule, at.rows, mut ints, mut nulls)? }
+                else if all { r.files[k].load_ints(at.granule, at.rows, mut ints, mut nulls)? }
+                else { r.files[k].load_ints_at(at.granule, at.rows, picks, mut ints, mut nulls)? }
+            } catch {
+                lamina.format.Corrupt { what } => { fail in_column(store[p.part], c.at, what) }
+                std.sys.IoError { path, kind } => { fail err("read $path: $kind") }
+            }
+            let map = p.remap[i]
+            if map.len() != 0 {
+                for v in mut ints {
+                    if v.to_u64() >= map.len() { fail from_corrupt("dictionary code out of range") }
+                    v = map[v.to_u64()]
+                }
+            } else if (if p.local[i] is .Some(d) { Option.Some(d) } else { c.dict }) is .Some(d) {
+                let count = cx.dicts[d].count
+                let most: u64 = 0
+                for v in ints { most = std.num.max(most, v.to_u64()) }
+                // NULLs have the code 0, even if there are no values.
+                if most >= count { for r in 0..ints.len() { if ints[r].to_u64() >= count && (nulls.len() == 0 || nulls[r] == 0) { fail in_column(store[p.part], c.at, "dictionary code out of range") } } }
+            }
+            let out = Column { ty: c.ty, len: if whole { at.rows } else { picks.len() }, dict: c.dict, sub: c.sub, ints: move ints, floats: move floats, text: move text, nulls: move nulls }
+            if p.local[i] is .Some(d) { out.dict = .Some(d); out = cx.plain(out)? }
+            if whole && !all { out.gather(picks) } else { out }
+        }
+        _ => { let out = s.column_in_memory(m, i, cx)?; if all { out } else { out.gather(picks) } }
+    }
+}
+
+/// All rows of column `i` in morsel `m` of a source without files.
+fn Source.column_in_memory(s: Source, m: u64, i: u64, cx: Context) -> Column needs { Access } fails { QueryError } {
+    match s {
+        .Memory { batch } => {
+            let from = m * MORSEL
+            let to = std.num.min(from + MORSEL, batch.rows)
+            let pick: Vec<u32> = Vec.with_capacity(to - from)
+            for k in from..to { pick.push(k.to_u32()) }
+            batch.cols[i].gather(pick)
+        }
+        .Counted { of } => {
+            let CodeCounts { col: c, codes, weights, .. } = of
+            let from = m * of.step
+            if from >= weights.len() {
+                if i == 1 { return Column.of_ints(.Int, [of.nulls.to_i64()], []) }
+                return Column { ty: c.ty, len: 1, dict: c.dict, sub: c.sub, ints: [0], nulls: [1] }
+            }
+            let n = std.num.min(weights.len() - from, of.step)
+            if i == 1 { return Column.of_ints(.Int, Vec.from_fn(n, { k: u64 => weights[from + k].to_i64() }), []) }
+            let text = if of.decode { cx.dicts[c.dict ?? 0].block(m)?.text } else { lamina.dict.StrValues.new() }
+            Column { ty: c.ty, len: n, dict: c.dict, sub: c.sub, text: move text, ints: Vec.from_fn(n, { k: u64 => if codes.len() == 0 { (from + k).to_i64() } else { codes[from + k].to_i64() } }) }
+        }
+        .Table { .. } | .Join { .. } => { fail err("rows are not in memory") }
+    }
+}
+
+fn Source.rows_in(s: Source, m: u64) -> u64 {
+    match s {
+        .Table { morsels, .. } => morsels[m].rows,
+        .Memory { batch } => std.num.min(batch.rows - m * MORSEL, MORSEL),
+        .Counted { of } => if m * of.step >= of.weights.len() { 1 } else { std.num.min(of.weights.len() - m * of.step, of.step) },
+        .Join { base, .. } => base.view().rows_in(m),
+    }
+}
+
+/// Whether all rows of the last morsel are read.
+pub fn Reader.is_done(r: Reader) -> bool { r.waiting.len() == 0 }
+
+/// More rows of the join's last morsel. A few rows can match very many, so the joins are done for as many at a time as
+/// fit in memory.
+pub fn Reader.more(mut r: Reader, s: Source, filters: [Ex], cx: Context) -> Batch needs { Access } fails { QueryError } {
+    let .Join { steps, .. } = s else { return Batch { rows: 0, cols: [] } }
+    while r.waiting.len() != 0 {
+        let (at, b) = try { r.waiting.pop()? } catch { std.NotFound { .. } => { break } }
+        if b.rows == 0 { continue }
+        if at == steps.len() {
+            for f in filters { if b.rows != 0 { b = b.gather(selected(eval(f, b, cx)?, b.rows)?) } }
+            return b
+        }
+        go_on()?
+        let some = steps[at].join(b, cx)?
+        if some.1 < b.rows { r.waiting.push((at, b.gather(Vec.from_fn(b.rows - some.1, { i: u64 => (some.1 + i).to_u32() })))) }
+        r.waiting.push((at + 1, some.0.clone()))
+    }
+    Batch { rows: 0, cols: [] }
+}
+
+/// The rows of morsel `m` that pass every filter, with the columns in `need` filled in.
+/// `picked` receives their positions in the morsel; it stays empty when every row passes, and for joins.
+/// A morsel of a join can come in several batches: `more` has the others until `is_done`.
+pub fn Reader.load(mut r: Reader, store: [lamina.part.Part], s: Source, m: u64, filters: [Ex], need: [u64], cx: Context, mut picked: Vec<u32>) -> Batch
+    needs { Access } fails { QueryError } {
+    go_on()?
+    if s is .Join { base, filters: own, reads, shape, .. } {
+        let b = r.load(store, base.view(), m, own, reads, cx, mut picked)?
+        picked.clear()
+        while b.cols.len() < shape.cols.len() { b.cols.push(Column.empty(.Null)) }
+        r.waiting.push((0, move b))
+        return r.more(s, filters, cx)?
+    }
+    let b = Batch { rows: s.rows_in(m), cols: Vec.from_fn(s.width(), { i: u64 => Column.empty(.Null) }) }
+    let have: Vec<bool> = Vec.filled(b.cols.len(), false)
+    let all = true
+    picked.clear()
+    if s is .Counted { of } {
+        // Values that no row holds any more must not turn into groups.
+        let from = m * of.step
+        if from < of.weights.len() && std.slice.any(of.weights[from..from + b.rows], { w => w == 0 }) {
+            for i in 0..b.rows { if of.weights[from + i] != 0 { picked.push(i.to_u32()) } }
+            all = false
+            b.rows = picked.len()
+        }
+    }
+    let sure = if s is .Table { morsels, .. } { morsels[m].sure } else { 0 }
+    for i in 0..filters.len() {
+        let f = filters[i]
+        if i < 64 && sure >> i & 1 != 0 { continue }
+        if all {
+            // The codes decide without being turned into a column first.
+            if r.pick(store, s, m, f, cx, mut picked)? {
+                if picked.len() == b.rows { picked.clear(); continue }
+                for c in 0..have.len() { if have[c] { b.cols[c] = b.cols[c].gather(picked) } }
+                b.rows = picked.len()
+                all = false
+                if b.rows == 0 { break }
+                continue
+            }
+            picked.clear()
+        }
+        let cols: Vec<u64> = Vec.new()
+        f.columns(mut cols)
+        for c in cols {
+            if have[c] { continue }
+            b.cols[c] = r.column(store, s, m, c, cx, all, picked)?
+            have[c] = true
+        }
+        let keep = selected(eval(f, b, cx)?, b.rows)?
+        if keep.len() == b.rows { continue }
+        for c in 0..have.len() { if have[c] { b.cols[c] = b.cols[c].gather(keep) } }
+        b.rows = keep.len()
+        if all { picked = move keep } else {
+            let next: Vec<u32> = Vec.with_capacity(keep.len())
+            for k in keep { next.push(picked[k.to_u64()]) }
+            picked = move next
+        }
+        all = false
+        if b.rows == 0 { break }
+    }
+    for c in need {
+        if have[c] { continue }
+        if b.rows == 0 { continue }
+        b.cols[c] = r.column(store, s, m, c, cx, all, picked)?
+        have[c] = true
+    }
+    b
+}

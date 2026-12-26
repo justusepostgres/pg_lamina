@@ -1,0 +1,107 @@
+// Following the changes of a heap: new rows are copied into a delta table, anything else asks for a rebuild.
+namespace lamina.pg
+
+fn delta_name(table: i64) -> str { "_delta_$table" }
+
+fn make_delta(table: i64, cols: [TableColumn]) -> str needs { Backend } fails { Failed } {
+    let name = delta_name(table)
+    run("CREATE TABLE lamina.${quoted(name)} (${definitions(cols)?})")?
+    run("REVOKE ALL ON TABLE lamina.${quoted(name)} FROM PUBLIC")?
+    name
+}
+
+/// Attach the triggers that notice changes of the heap.
+fn follow(heap: str, table: i64) needs { Backend } fails { Failed } {
+    run("DROP TRIGGER IF EXISTS _lamina_insert_$table ON $heap")?
+    run("DROP TRIGGER IF EXISTS _lamina_mutate_$table ON $heap")?
+    run("CREATE TRIGGER _lamina_insert_$table AFTER INSERT ON $heap REFERENCING NEW TABLE AS _lamina_new FOR EACH STATEMENT EXECUTE FUNCTION lamina._ingest_trigger('$table')")?
+    run("CREATE TRIGGER _lamina_mutate_$table AFTER UPDATE OR DELETE OR TRUNCATE ON $heap FOR EACH STATEMENT EXECUTE FUNCTION lamina._ingest_trigger('$table')")?
+}
+
+fn unfollow(heap: str, table: i64) needs { Backend } fails { Failed } { for t in ["insert", "mutate", "ingest"] { run("DROP TRIGGER IF EXISTS _lamina_${t}_$table ON $heap")? } }
+
+fn ask_for_rebuild(table: i64) needs { Backend } fails { Failed } {
+    let _ = sql("UPDATE lamina.sync_state SET needs_rebuild = true, dirty_since = COALESCE(dirty_since, now()) WHERE table_id = $$1::bigint", [number(table)])?
+}
+
+fn spoil_projections(table: i64) needs { Backend } fails { Failed } {
+    let _ = sql("UPDATE lamina.projections SET status = 'stale' WHERE table_id = $$1::bigint AND status = 'ready'", [number(table)])?
+}
+
+/// The heap behind `table` changed. `relation` and `node` identify what the trigger is on.
+fn heap_changed(table: i64, inserted: bool, relation: i64, node: i64, rows: str) needs { Server } fails { Failed } {
+    let r = sql("$KNOWN WHERE id = $$1::bigint FOR UPDATE", [number(table)])?
+    if r.len() == 0 { return }
+    if r.int(0, 10) != 2 { if r.int(0, 10) == 1 { warn("pg_lamina: ${old_format(r.text(0, 1)).what}")? }; return }
+    if r.maybe(0, 5) is .Some(source) {
+        if source != relation { warn("pg_lamina: table '${r.text(0, 1)}' has stale source_relid=$source (trigger fired on OID $relation); delete it from lamina.tables and re-convert")?; return }
+    }
+    let s = sql("SELECT needs_rebuild FROM lamina.sync_state WHERE table_id = $$1::bigint FOR UPDATE", [number(table)])?
+    if s.len() == 0 { return }
+    if !inserted {
+        ask_for_rebuild(table)?
+        spoil_projections(table)?
+    } else if s.flag(0, 0) {
+        let _ = sql("UPDATE lamina.sync_state SET dirty_since = COALESCE(dirty_since, now()) WHERE table_id = $$1::bigint", [number(table)])?
+    } else {
+        let .Some(schema) = r.at(0, 2) else { fail say_no("missing source_schema for heap-backed lamina table") }
+        let cols = decode_columns(schema)?
+        let same = r.maybe(0, 5) is .None
+        if !same {
+            let live: Option<Vec<TableColumn>> = try live_columns(relation)
+            let moved = if r.maybe(0, 6) is .Some(n) { node != 0 && n != node } else { false }
+            same = !moved && (if live is .Some(l) { is_unchanged(cols, l) } else { false })
+        }
+        if !same {
+            ask_for_rebuild(table)?
+            spoil_projections(table)?
+        } else {
+            let .Some(delta) = r.at(0, 7) else { fail say_no("missing delta_table for heap-backed lamina table") }
+            let names: Vec<str> = Vec.new()
+            for c in cols { names.push(quoted(c.name)) }
+            let list = std.text.join(names, ", ")
+            check(Backend.show_transition_tables().to_i64())?
+            let added = sql("INSERT INTO lamina.${quoted(delta)} ($list) SELECT $list FROM ${quoted(rows)}", [])?.touched
+            if added == 0 { return }
+            let _ = sql("UPDATE lamina.sync_state SET pending_inserts = pending_inserts + $$1::bigint, dirty_since = COALESCE(dirty_since, now()) WHERE table_id = $$2::bigint", [number(added.to_i64()), number(table)])?
+        }
+    }
+    mark_changed()?
+}
+
+/// The heap whose triggers a deleted table leaves behind, if it is still there.
+fn heap_left(source: Option<i64>, name: str) -> Option<(i64, str)> needs { Backend } fails { Failed } {
+    if name.starts_with("parquet:") { return .None }
+    if source is .Some(oid) { if plain_name(oid)? is .Some(live) { if live == name || name.len() == 0 { return .Some((oid, live)) } } }
+    if name.len() == 0 { return .None }
+    let r = sql("SELECT pg_catalog.to_regclass($$1)::oid::bigint", [text(name)])?
+    if r.maybe(0, 0) is .Some(oid) { if plain_name(oid)? is .Some(live) { return .Some((oid, live)) } }
+    .None
+}
+
+/// The end of something that may fail without harm to the rest; `Backend.begin` was its start.
+fn attempted(r: Result<(), Failed>) needs { Backend } fails { Failed } { check(Backend.end(if r is .Ok(_) { 1 } else { 0 }).to_i64())? }
+
+/// A row of `lamina.tables` is gone; remove everything else that belongs to it.
+fn table_deleted(table: i64, source: Option<i64>, name: str, delta: Option<str>) needs { Server } fails { Failed } {
+    if heap_left(source, name)? is .Some(h) {
+        // Waiting for somebody who waits for us would be a deadlock.
+        let free = Backend.lock_relation(h.0.to_u32())
+        check(free.to_i64())?
+        if free == 1 { check(Backend.begin().to_i64())?; attempted(try unfollow(h.1, table))? } else { note_down([Entry { act: .Detach, relation: h.0, table }])? }
+    }
+    if delta is .Some(d) { check(Backend.begin().to_i64())?; attempted(try run("DROP TABLE IF EXISTS lamina.${quoted(d)}"))? }
+    let dir = table_dir(table)?
+    if is_there(dir) { retire(table, dir)? }
+}
+
+fn after_table_deleted(table: i64, source: Option<i64>, name: str, delta: Option<str>) needs { Server } fails { Failed } {
+    table_deleted(table, source, name, delta)?
+    prune_later(holds("SELECT NOT EXISTS (SELECT FROM lamina.tables)", [])?)?
+}
+
+fn before_tables_truncated() needs { Server } fails { Failed } {
+    let r = sql("SELECT id, source_relid::bigint, source_name, delta_table FROM lamina.tables", [])?
+    for i in 0..r.len() { table_deleted(r.int(i, 0), r.maybe(i, 1), r.text(i, 2), r.at(i, 3))? }
+    prune_later(true)?
+}

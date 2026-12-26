@@ -1,0 +1,219 @@
+// Columns of booleans, floats and whole numbers.
+namespace lamina.write
+
+const DICTIONARY_MIN_ROWS: u64 = 1024
+/// A dictionary pays when its values repeat this often on average, whatever its size.
+const REPEATS: u64 = 4
+const FRAME_HEADER: u64 = 22
+const FLAG_STEPS: u8 = 2
+
+/// A finished column: its entry in `part.meta` and its members of the bundle.
+pub struct Written {
+    encoding: lamina.format.Encoding,
+    codec: lamina.format.Codec,
+    has_nulls: bool,
+    bytes: u64,
+    marks: Vec<u8>,
+    zones: Vec<u8>,
+    length_marks: Vec<u8> = [],
+    length_zones: Vec<u8> = [],
+}
+
+fn finished(encoding: lamina.format.Encoding, codec: lamina.format.Codec, has_nulls: bool, more: u64, move b: Blocks) -> Written {
+    let bytes = b.bytes + b.marks.len() + b.zones.len() + more
+    Written { encoding, codec, has_nulls, bytes, marks: move b.marks, zones: move b.zones }
+}
+
+fn has_nulls(nulls: [u8]) -> bool { std.slice.any(nulls, { x => x != 0 }) }
+
+fn write_bools(path: str, v: [i64], nulls: [u8], codec: lamina.format.Codec) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let b = write_blocks("$path.bin", codec, granules_for(v.len()), { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, v.len())
+        let missing = nulls_in(nulls, r.0, r.1)
+        let out: Vec<u8> = Vec.with_capacity(2 * GRANULE / 8 + 1)
+        push_flags(mut out, 0, missing)
+        let at = r.0
+        while at < r.1 {
+            let byte: u8 = 0
+            for k in 0..std.num.min(8, r.1 - at) { if v[at + k] != 0 { byte = byte | (1u8 << k.to_u8()) } }
+            out.push(byte)
+            at = at + 8
+        }
+        Granule { payload: move out, zone: int_zone(v[r.0..r.1], missing).0 }
+    }) })?
+    finished(.Plain, codec, has_nulls(nulls), 0, move b)
+}
+
+fn write_floats(path: str, v: [f64], nulls: [u8], codec: lamina.format.Codec) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let b = write_blocks("$path.bin", codec, granules_for(v.len()), { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, v.len())
+        let missing = nulls_in(nulls, r.0, r.1)
+        let out: Vec<u8> = Vec.with_capacity(GRANULE * 8 + GRANULE / 8 + 1)
+        push_flags(mut out, 0, missing)
+        for x in v[r.0..r.1] { out.push_u64_le(std.f64.to_bits(x)) }
+        Granule { payload: move out, zone: float_zone(v[r.0..r.1], missing) }
+    }) })?
+    finished(.Plain, codec, has_nulls(nulls), 0, move b)
+}
+
+/// How a granule's numbers become small ones: `value = base + offset * scale`. With `steps`, varints of the
+/// differences between neighbours are stored instead of `width` bytes for each offset.
+@derive(Copy)
+struct Frame { base: i64, scale: u64, width: u64, steps: bool }
+
+/// A granule before anything is written: its zone map and frame, and what the frame costs.
+struct Survey { zone: Vec<u8>, frame: Frame, fixed: u64, chosen: u64 }
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 { let r = x % y; x = y; y = r }
+    x
+}
+
+fn width_for(most: u64) -> u64 { if most == 0 { 0 } else if most <= 0xFF { 1 } else if most <= 0xFFFF { 2 } else if most <= 0xFFFF_FFFF { 4 } else { 8 } }
+
+@overflow(wrap)
+fn survey(v: [i64], nulls: [u8]) -> Survey {
+    let z = int_zone(v, nulls)
+    let f = Frame { base: z.1, scale: 1, width: 0, steps: false }
+    let span = z.2.to_u64() - z.1.to_u64()
+    let chosen: u64 = 0
+    if span != 0 {
+        let scale: u64 = 0
+        for i in 0..v.len() {
+            if nulls.len() != 0 { if nulls[i] != 0 { continue } }
+            let d = v[i].to_u64() - z.1.to_u64()
+            if scale == 0 { scale = d } else if d % scale != 0 { scale = gcd(scale, d); if scale == 1 { break } }
+        }
+        f.scale = scale
+        f.width = width_for(span / scale)
+        chosen = v.len() * f.width
+        // Fixed widths compress better, so steps must be much smaller to be worth it.
+        let steps = steps_size(f, v, nulls)
+        if steps * 100 <= chosen * 65 { f.steps = true; chosen = steps }
+    }
+    let bitmap = if nulls.len() == 0 { 0 } else { (v.len() + 7) / 8 }
+    Survey { zone: move z.0, frame: f, fixed: FRAME_HEADER + bitmap + v.len() * f.width, chosen }
+}
+
+@overflow(wrap)
+@inline
+fn zigzag(d: u64) -> u64 { (d << 1) ^ (0 - (d >> 63)) }
+
+/// A NULL repeats the offset before it.
+@overflow(wrap)
+fn steps_size(f: Frame, v: [i64], nulls: [u8]) -> u64 {
+    let prev: u64 = 0
+    let n: u64 = 0
+    for i in 0..v.len() {
+        if nulls.len() != 0 { if nulls[i] != 0 { n = n + 1; continue } }
+        let at = (v[i].to_u64() - f.base.to_u64()) / f.scale
+        n = n + varint_len(zigzag(at - prev))
+        prev = at
+    }
+    n
+}
+
+@overflow(wrap)
+fn frame_payload(f: Frame, v: [i64], nulls: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(FRAME_HEADER + GRANULE / 8 + v.len() * f.width)
+    out.push((if nulls.len() == 0 { 0u8 } else { 1u8 }) | (if f.steps { FLAG_STEPS } else { 0u8 }))
+    out.push_u32_le(v.len().to_u32())
+    out.push(f.width.to_u8())
+    out.push_u64_le(f.scale)
+    out.push_u64_le(f.base.to_u64())
+    push_valid(mut out, nulls)
+    if f.width == 0 { return out }
+    let base = f.base.to_u64()
+    let prev: u64 = 0
+    for i in 0..v.len() {
+        let missing = nulls.len() != 0 && nulls[i] != 0
+        if f.steps {
+            let at = if missing { prev } else { (v[i].to_u64() - base) / f.scale }
+            push_varint(mut out, zigzag(at - prev))
+            prev = at
+            continue
+        }
+        let at = if missing { 0 } else { (v[i].to_u64() - base) / f.scale }
+        if f.width == 1 { out.push((at & 0xFF).to_u8()) } else if f.width == 2 { out.push_u16_le((at & 0xFFFF).to_u16()) }
+        else if f.width == 4 { out.push_u32_le((at & 0xFFFF_FFFF).to_u32()) } else { out.push_u64_le(at) }
+    }
+    out
+}
+
+fn push_native(mut out: Vec<u8>, v: [i64], width: u64) {
+    if width == 2 { for x in v { out.push_u16_le((x.to_u64() & 0xFFFF).to_u16()) } }
+    else if width == 4 { for x in v { out.push_u32_le((x.to_u64() & 0xFFFF_FFFF).to_u32()) } }
+    else { for x in v { out.push_u64_le(x.to_u64()) } }
+}
+
+/// Whether numbers with `distinct` values are better kept as codes. `steps` tells whether most granules store
+/// steps, and `framed` what all frames cost.
+fn wants_dictionary(distinct: u64, rows: u64, width: u64, is_time: bool, steps: bool, framed: u64) -> bool {
+    if distinct == 0 || width < 4 { return false }
+    let size = rows * code_width(distinct) + distinct * 8
+    let repeats = distinct * REPEATS <= rows
+    if !repeats && size >= rows * width { return false }
+    !(steps && (is_time || !repeats) && framed < size)
+}
+
+fn write_ints(path: str, t: lamina.format.ColType, v: [i64], nulls: [u8], o: Options) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let width = t.int_width()
+    let n = granules_for(v.len())
+    let ids: Vec<u64> = Vec.from_fn(n, { g: u64 => g })
+    let found = std.tasks.par_map_dynamic(ids, 4, { g => let r = rows_of(g, v.len()); survey(v[r.0..r.1], nulls_in(nulls, r.0, r.1)) })
+    let fixed: u64 = 0
+    let chosen: u64 = 0
+    let steps: u64 = 0
+    for s in found { fixed = fixed + s.fixed; chosen = chosen + s.chosen; if s.frame.steps { steps = steps + 1 } }
+
+    if v.len() >= DICTIONARY_MIN_ROWS && width >= 4 {
+        if codes_of_ints(v, nulls, o.max_entries(v.len()))? is .Some(c) {
+            if wants_dictionary(c.len(), v.len(), width, t == .TsMicro, steps * 2 > n, chosen) { return write_int_codes(path, v, nulls, c, found, o)? }
+        }
+    }
+
+    // A frame must save a tenth. Random numbers stay as they are and cost nothing to decode.
+    let framed = v.len() != 0 && fixed * 10 <= (v.len() * width + n) * 9
+    let codec: lamina.format.Codec = if framed || (o.codec == .Zstd && compresses(v, width)) { .Zstd } else { .Lz4 }
+    let b = write_blocks("$path.bin", codec, n, { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, v.len())
+        let missing = nulls_in(nulls, r.0, r.1)
+        let out: Vec<u8> = if framed { frame_payload(found[g].frame, v[r.0..r.1], missing) } else {
+            let raw: Vec<u8> = Vec.with_capacity(GRANULE * width + GRANULE / 8 + 1)
+            push_flags(mut raw, 0, missing)
+            push_native(mut raw, v[r.0..r.1], width)
+            raw
+        }
+        Granule { payload: move out, zone: found[g].zone.clone() }
+    }) })?
+    finished(if framed { .FrameOfRef } else { .Plain }, codec, has_nulls(nulls), 0, move b)
+}
+
+/// Whether Zstd shrinks the first granule clearly more than LZ4, which decodes faster.
+fn compresses(v: [i64], width: u64) -> bool {
+    if v.len() < 1024 { return true }
+    let raw: Vec<u8> = Vec.new()
+    push_native(mut raw, v[0..std.num.min(v.len(), GRANULE)], width)
+    compress(.Lz4, raw).len() * 100 > compress(.Zstd, raw).len() * 105
+}
+
+fn write_int_codes(path: str, v: [i64], nulls: [u8], c: Coded, found: [Survey], o: Options) -> Written needs { Writing } fails { std.sys.IoError, WriteError } {
+    let wide = code_width(c.len()) == 4
+    let b = write_blocks("$path.bin", .Zstd, found.len(), { ids => std.tasks.par_map_dynamic(ids, 2, { g =>
+        let r = rows_of(g, v.len())
+        Granule { payload: code_payload(c.codes_in(r.0, r.1), nulls_in(nulls, r.0, r.1), wide), zone: found[g].zone.clone() }
+    }) })?
+    let more = write_file("$path.idict", int_dictionary(v, c, found.len(), o.counts)?)?
+    finished(if wide { .IntDictU32 } else { .IntDictU16 }, .Zstd, has_nulls(nulls), more, move b)
+}
+
+fn code_width(distinct: u64) -> u64 { if distinct <= 0xFFFF { 2 } else { 4 } }
+
+fn code_payload(codes: [u32], nulls: [u8], wide: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(codes.len() * 4 + GRANULE / 8 + 1)
+    push_flags(mut out, 0, nulls)
+    if wide { for c in codes { out.push_u32_le(c) } } else { for c in codes { out.push_u16_le(c.to_u16()) } }
+    out
+}

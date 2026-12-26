@@ -1,0 +1,183 @@
+// Type conversion and the common type of two operands.
+namespace lamina.exec
+
+/// The type two operands are compared or merged in.
+pub fn common(a: Ty, b: Ty) -> Option<Ty> {
+    if a == b { return .Some(a) }
+    if a == .Null { return .Some(b) }
+    if b == .Null { return .Some(a) }
+    if a.is_numeric() && b.is_numeric() { return .Some(if a == .Float || b == .Float { .Float } else { .Int }) }
+    if a.is_temporal() && b.is_temporal() { return .Some(.Timestamp) }
+    // Text takes the other side's type.
+    if a == .Text { return .Some(b) }
+    if b == .Text { return .Some(a) }
+    .None
+}
+
+pub fn write_float(mut out: Vec<u8>, v: f64) {
+    if std.f64.is_nan(v) { out.push_str("NaN"); return }
+    if std.f64.is_infinite(v) { out.push_str(if v > 0.0 { "Infinity" } else { "-Infinity" }); return }
+    out.push_str("$v")
+}
+
+/// The text form of row `r` of a decoded column.
+pub fn write_value(mut out: Vec<u8>, c: Column, r: u64) {
+    match c.ty {
+        .Null => {}
+        .Bool => out.push_str(if c.int_at(r) != 0 { "true" } else { "false" }),
+        .Int => out.push_str("${c.int_at(r)}"),
+        .Float => if c.sub == .Real && std.f64.is_finite(c.float_at(r)) { out.push_str("${c.float_at(r).to_f32()}") } else { write_float(mut out, c.float_at(r)) },
+        .Text => out.push_bytes(c.text_at(r)),
+        .Date => lamina.calendar.write_date(mut out, c.int_at(r)),
+        .Timestamp => lamina.calendar.write_timestamp(mut out, c.int_at(r), ' '),
+    }
+}
+
+fn type_label(to: Target) -> str {
+    match to.name { .Small => "smallint", .Integer => "integer", .Real => "real", .Wide => to.ty.sql() }
+}
+
+fn parse_bool(d: [u8]) -> Option<bool> {
+    let s = fold(d)
+    for t in ["t", "true", "yes", "y", "on", "1"] { if s == std.bytes.of_str(t) { return .Some(true) } }
+    for t in ["f", "false", "no", "n", "off", "0"] { if s == std.bytes.of_str(t) { return .Some(false) } }
+    .None
+}
+
+fn cut_chars(d: [u8], width: u64) -> (u64, u64) {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < d.len() && n < width { at = std.num.min(at + char_len(d[at]), d.len()); n = n + 1 }
+    (at, n)
+}
+
+/// Convert a decoded column. `lenient` turns values that do not convert into NULL; otherwise they fail.
+pub fn cast(c: Column, to: Target, lenient: bool) -> Column fails { QueryError } {
+    let n = if c.constant { 1 } else { c.len }
+    let narrow = to.lo != std.i64.MIN || to.hi != std.i64.MAX || to.name == .Real
+    if c.ty == to.ty && !narrow && to.width is .None { let same = c.clone(); same.sub = to.sub; return same }
+    if c.ty == .Null { let k = Column.null(c.len); k.ty = to.ty; k.sub = to.sub; if to.ty == .Float { k.floats = [0.0] }; if to.ty == .Text { k.text = lamina.dict.StrValues { offsets: [0, 0], data: [] } }; return k }
+    let out = Column { ty: to.ty, len: c.len, constant: c.constant, sub: to.sub, nulls: c.nulls.clone() }
+    if to.ty == .Text { out.text = lamina.dict.StrValues { offsets: [0], data: [] } }
+    let buf: Vec<u8> = Vec.new()
+    for r in 0..n {
+        let null = c.is_null(r)
+        let ok = true
+        let i: i64 = 0
+        let f: f64 = 0.0
+        buf.clear()
+        if !null {
+            if to.ty == .Text {
+                write_value(mut buf, c, r)
+                if to.width is .Some(w) {
+                    let cut = cut_chars(buf, w)
+                    buf.truncate(cut.0)
+                    if to.sub == .Padded { for _ in cut.1..w { buf.push(' ') } }
+                }
+            } else if c.ty == .Text {
+                let d = lamina.calendar.trimmed(c.text_at(r))
+                match to.ty {
+                    .Date => {
+                        if lamina.calendar.parse_date(d) is .Some(v) { i = v }
+                        else if lamina.calendar.parse_timestamp(d) is .Some(v) { i = lamina.calendar.floor_div(v, lamina.calendar.DAY) }
+                        else { ok = false }
+                    }
+                    .Timestamp => { if lamina.calendar.parse_timestamp(d) is .Some(v) { i = v } else { ok = false } }
+                    .Bool => { if parse_bool(d) is .Some(v) { i = if v { 1 } else { 0 } } else { ok = false } }
+                    .Float => {
+                        try { f = std.num.parse_f64_bytes(d)? } catch { std.Malformed { .. } => { ok = false } }
+                        if to.name == .Real { f = f.to_f32().to_f64() }
+                        // Text that is a number, not the word for infinity.
+                        if !lenient && std.f64.is_infinite(f) && std.slice.any(d, { c => c >= '0' && c <= '9' }) {
+                            fail QueryError { what: "\"${std.text.from_utf8_lossy(d)}\" is out of range for type ${type_label(to)}" }
+                        }
+                    }
+                    _ => { try { i = std.num.parse_i64_bytes(d)? } catch { std.Malformed { .. } | std.Overflow => { ok = false } } }
+                }
+                if !ok && !lenient {
+                    fail QueryError { what: "invalid input syntax for type ${type_label(to)}: \"${std.text.from_utf8_lossy(d)}\"" }
+                }
+            } else if to.ty == .Float {
+                if c.ty == .Float { f = c.float_at(r) } else { f = seconds(c, r).to_f64() }
+                if to.name == .Real && std.f64.is_finite(f) {
+                    f = f.to_f32().to_f64()
+                    if !std.f64.is_finite(f) && !lenient { fail err("value out of range: overflow") }
+                }
+            } else if to.ty == .Bool {
+                if c.ty == .Float { i = if c.float_at(r) != 0.0 { 1 } else { 0 } } else { i = if c.int_at(r) != 0 { 1 } else { 0 } }
+            } else if to.ty == .Date && c.ty == .Timestamp {
+                i = lamina.calendar.floor_div(c.int_at(r), lamina.calendar.DAY)
+            } else if to.ty == .Timestamp && c.ty == .Date {
+                try { i = lamina.calendar.midnight(c.int_at(r))? } catch { std.Overflow => { ok = false } }
+            } else {
+                // Numbers, days and epoch seconds.
+                if c.ty == .Float {
+                    let v = if lenient { std.f64.trunc(c.float_at(r)) } else { std.f64.round_ties_even(c.float_at(r)) }
+                    if std.f64.is_finite(v) && v >= -9223372036854775808.0 && v < 9223372036854775808.0 { i = v.to_i64() } else { ok = false }
+                } else { i = seconds(c, r) }
+                if to.ty == .Timestamp && ok {
+                    if i > std.i64.MAX / lamina.calendar.SECOND || i < std.i64.MIN / lamina.calendar.SECOND { ok = false } else { i = i * lamina.calendar.SECOND }
+                }
+            }
+            if ok && to.ty == .Int && (i < to.lo || i > to.hi) { ok = false }
+            if to.ty == .Date && !lamina.calendar.is_date(i) { ok = false }
+            if !ok && !lenient { fail QueryError { what: "${type_label(to)} out of range" } }
+        }
+        if !ok {
+            if out.nulls.len() == 0 { out.nulls = Vec.filled(n, 0) }
+            out.nulls[r] = 1
+        }
+        match to.ty {
+            .Text => { if ok { out.text.push(buf) } else { out.text.push(b"") } }
+            .Float => out.floats.push(f),
+            _ => out.ints.push(i),
+        }
+    }
+    out
+}
+
+/// Integers as they are, dates as days, timestamps as whole seconds.
+fn seconds(c: Column, r: u64) -> i64 {
+    if c.ty == .Timestamp { lamina.calendar.floor_div(c.int_at(r), lamina.calendar.SECOND) } else { c.int_at(r) }
+}
+
+pub fn cast_to(c: Column, ty: Ty, lenient: bool) -> Column fails { QueryError } { if c.ty == ty { c.clone() } else { cast(c, Target { ty }, lenient)? } }
+
+/// A SQL or ClickHouse type name as a cast target.
+pub fn target_of(ty: lamina.sql.TypeName, clickhouse: bool) -> Target fails { QueryError } {
+    let name = ty.name
+    if (name == "nullable" || name == "lowcardinality") && ty.args.len() == 1 {
+        return target_of(lamina.sql.TypeName { name: std.text.ascii_lower_str(ty.args[0]), args: [] }, clickhouse)?
+    }
+    let width: Option<u64> = if ty.args.len() > 0 { try { Option.Some(std.num.parse_u64(ty.args[0].trim())?) } catch { std.Malformed { .. } | std.Overflow => .None } } else { .None }
+    for n in ["bool", "boolean"] { if name == n { return Target { ty: .Bool } } }
+    if name == "int8" && clickhouse || name == "tinyint" { return Target { ty: .Int, lo: -128, hi: 127, name: .Small } }
+    for n in ["int16", "smallint", "int2"] { if name == n { return Target { ty: .Int, lo: -32768, hi: 32767, name: .Small } } }
+    for n in ["int32", "int", "integer", "int4", "mediumint"] { if name == n { return Target { ty: .Int, lo: -2147483648, hi: 2147483647, name: .Integer } } }
+    for n in ["int64", "bigint", "int8", "long"] { if name == n { return Target { ty: .Int } } }
+    if name == "uint8" { return Target { ty: .Int, lo: 0, hi: 255 } }
+    if name == "uint16" { return Target { ty: .Int, lo: 0, hi: 65535 } }
+    if name == "uint32" { return Target { ty: .Int, lo: 0, hi: 4294967295 } }
+    if name == "uint64" { return Target { ty: .Int, lo: 0 } }
+    for n in ["float32", "real", "float4"] { if name == n { return Target { ty: .Float, sub: .Real, name: .Real } } }
+    if name == "float" {
+        if width is .Some(w) {
+            if w == 0 || w > 53 { fail QueryError { what: "unsupported type $name" } }
+            if w <= 24 { return Target { ty: .Float, sub: .Real, name: .Real } }
+        }
+        return Target { ty: .Float }
+    }
+    for n in ["float64", "double", "double precision", "float8", "numeric", "decimal", "dec", "decimal32", "decimal64", "decimal128"] {
+        if name == n { return Target { ty: .Float } }
+    }
+    for n in ["text", "string", "uuid"] { if name == n { return Target { ty: .Text } } }
+    for n in ["varchar", "character varying", "char varying", "nvarchar"] { if name == n { return Target { ty: .Text, width, sub: .Varchar } } }
+    for n in ["char", "character", "bpchar", "fixedstring"] {
+        if name == n { return Target { ty: .Text, width: if width is .None && name != "bpchar" { Option.Some(1u64) } else { width }, sub: .Padded } }
+    }
+    for n in ["date", "date32"] { if name == n { return Target { ty: .Date } } }
+    for n in ["datetime", "datetime64", "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone"] {
+        if name == n { return Target { ty: .Timestamp } }
+    }
+    fail QueryError { what: "unsupported type $name" }
+}

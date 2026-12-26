@@ -1,0 +1,66 @@
+// Numbers for text that has no dictionary, so that groups compare words instead of strings.
+namespace lamina.exec
+
+/// Strings by number, spread over one or more interners: number `n` is entry `(n - 1) / shards` of its shard.
+pub struct Names { priv shards: Vec<lamina.names.Interner> }
+
+pub fn Names.new() -> Names { Names { shards: [lamina.names.Interner.new()] } }
+
+pub fn Names.get(t: Names, id: u64) -> [u8] {
+    let n = t.shards.len()
+    t.shards[(id - 1) % n].text.entry((id - 1) / n)
+}
+
+/// One worker's names: only it adds to them, and only while they are few.
+pub fn Names.id(mut t: Names, s: [u8]) -> u64 { t.shards[0].id(s) }
+pub fn Names.clear(mut t: Names) { t.shards[0].clear() }
+pub fn Names.bytes(t: Names) -> u64 { t.shards[0].text.data.len() }
+
+const SHARDS: u64 = 64
+
+/// The names all workers agree on.
+pub linear struct SharedNames { priv shards: Vec<std.sync.Mutex<lamina.names.Interner>>, priv added: std.sync.Atomic<u64> }
+
+pub fn SharedNames.new() -> SharedNames {
+    let shards: Vec<std.sync.Mutex<lamina.names.Interner>> = Vec.new_linear()
+    for _ in 0..SHARDS { shards.push_linear(std.sync.Mutex.new(lamina.names.Interner.new())) }
+    SharedNames { shards: move shards, added: std.sync.Atomic.new(0u64) }
+}
+
+/// Bytes of text that came in since the last call.
+pub fn SharedNames.growth(t: SharedNames) -> u64 { t.added.swap(0, .Relaxed) }
+
+pub fn SharedNames.finish(move t: SharedNames) -> Names {
+    let SharedNames { shards, .. } = move t
+    let out: Vec<lamina.names.Interner> = Vec.new()
+    shards.drain_with({ move m => out.push(m.into_inner()) })
+    Names { shards: move out }
+}
+
+/// Replace the worker's numbers in words `at` of every row with shared ones.
+pub fn SharedNames.publish(t: SharedNames, own: Names, mut words: Vec<u64>, stride: u64, at: [u64]) {
+    if at.len() == 0 { return }
+    let known: Vec<u64> = Vec.filled(own.shards[0].hashes.len(), 0)
+    let row: u64 = 0
+    let more: u64 = 0
+    while row < words.len() {
+        for a in at {
+            let id = words[row + a]
+            if id == 0 { continue }
+            if known[id - 1] == 0 {
+                let h = own.shards[0].hashes[id - 1]
+                let shard = h >> 58
+                let there: u64 = 0
+                t.shards[shard].with({ mut s =>
+                    let before = s.text.data.len()
+                    there = s.id_of(own.get(id), h)
+                    more = more + s.text.data.len() - before
+                })
+                known[id - 1] = (there - 1) * SHARDS + shard + 1
+            }
+            words[row + a] = known[id - 1]
+        }
+        row = row + stride
+    }
+    let _ = t.added.fetch_add(more, .Relaxed)
+}

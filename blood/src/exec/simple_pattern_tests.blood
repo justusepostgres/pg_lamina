@@ -1,0 +1,32 @@
+// The fast matcher must find exactly what the general engine finds.
+namespace lamina.exec
+
+fn same_matches(pattern: str, texts: [str]) -> bool fails { QueryError } {
+    let .Some(fast) = SimplePattern.parse(pattern) else { return false }
+    let p = compile_pattern(pattern, false, false)?
+    let w = p.general.work()
+    let s = Search.new()
+    for t in texts {
+        let d = std.bytes.of_str(t)
+        let hit = fast.find(d, 0, mut s)
+        if s.unsure { continue }
+        let want: Vec<(u64, u64)> = Vec.new()
+        if regex.captures_bytes(p.general, mut w, d, 0) is .Some(c) { for g in 0..c.len() { want.push(c.group(g) ?? NO_SPAN) } }
+        if hit != (want.len() != 0) { return false }
+        if hit && s.spans.view_of() != want.view_of() { return false }
+    }
+    true
+}
+
+test "the fast matcher agrees with the general one" {
+    let texts = [
+        "", "a", "ab", "aab", "abc", "http://www.a.ru/x", "https://a.ru/", "http://www.x", "ftp://b/", "xhttp://a/b/c", "a\nb", "q=12&p=abc",
+        "привет мир", "п", "é/é", "www.www.", "a.b.c-d_e", "[x]", "  12 34", "aaaa", "1٣", "https://www./", "http:///", "a/b\n/c",
+    ]
+    let patterns = [
+        "(?s)^https?://(?:www\\.)?([^/]+)/.*$", "^https?://(?:www\\.)?([^/]+)/.*$", "a", "a+", "a*b", "a+?b", "(a+)(a*)", "(a+?)(a*?)$", "(ab)?c", "(?:a)?a",
+        "[^/]*/", "([^/]*)/(.*)", ".", ".+", ".*?b", "(.)(.)", "^$", "$", "", "[a-c]+", "[.x-]", "[^a-z]+", "\\d+", "(\\w+)=(\\d+)", "\\s*(\\d+)\\s+", "п", "привет.*",
+        "(?:www\\.)?w", "(?:ww)?w", "((a)?b)?c", "(a)?(b)?(c)?$", "\\[x\\]", "a.b", "(?s)a.b", "[a-]b", "(?:ab)??a", "(a|b)",
+    ]
+    for p in patterns { assert same_matches(p, texts)? != (p == "(a|b)") }
+}

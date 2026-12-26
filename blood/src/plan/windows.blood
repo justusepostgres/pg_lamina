@@ -1,0 +1,279 @@
+// Window functions: named windows, frames and argument types.
+namespace lamina.plan
+
+fn is_window(e: lamina.sql.Expr) -> bool { match e { .Call { call } => call.view().over.len() != 0, _ => false } }
+
+fn has_window(e: lamina.sql.Expr) -> bool { e.any({ x => is_window(x) }) }
+
+fn window_named(name: str, named: [lamina.sql.NamedWindow], depth: u64) -> lamina.sql.Window fails { lamina.exec.QueryError } {
+    if depth > named.len() { fail fail_with("window reference cycle involving \"$name\"") }
+    for w in named { if w.name == name { return merged(w.window, named, depth)? } }
+    fail fail_with("window \"$name\" does not exist")
+}
+
+/// `w` with the window it builds on filled in.
+fn merged(w: lamina.sql.Window, named: [lamina.sql.NamedWindow], depth: u64) -> lamina.sql.Window fails { lamina.exec.QueryError } {
+    let .Some(name) = w.base else { return w.clone() }
+    let base = window_named(name, named, depth + 1)?
+    let bare = w.partition.len() == 0 && w.order.len() == 0 && w.unit is .None
+    if bare { return base }
+    if w.partition.len() != 0 { fail fail_with("cannot override PARTITION BY clause of window \"$name\"") }
+    if w.order.len() != 0 && base.order.len() != 0 { fail fail_with("cannot override ORDER BY clause of window \"$name\"") }
+    if base.unit is .Some(_) { fail fail_with("cannot copy window \"$name\" because it has a frame clause") }
+    let out = w.clone()
+    out.base = .None
+    out.partition = base.partition.clone()
+    if out.order.len() == 0 { out.order = base.order.clone() }
+    out
+}
+
+/// `e` with every OVER clause written out in full.
+fn expand_windows(e: lamina.sql.Expr, named: [lamina.sql.NamedWindow]) -> lamina.sql.Expr fails { lamina.exec.QueryError } {
+    let problem: Option<lamina.exec.QueryError> = .None
+    let out = e.rewrite({ x =>
+        let .Call { call } = x else { return .None }
+        let c = call.view()
+        if c.over.len() == 0 { return .None }
+        let nested = std.slice.any(c.args, { a => has_window(a) }) || std.slice.any(c.filter, { a => has_window(a) })
+        match try merged(c.over[0], named, 0) {
+            .Err(why) => { problem = .Some(why.clone()); .Some(x.clone()) }
+            .Ok(w) => {
+                if nested || std.slice.any(w.partition, { a => has_window(a) }) || std.slice.any(w.order, { o => has_window(o.expr) }) {
+                    problem = .Some(fail_with("window function calls cannot be nested"))
+                }
+                let full: lamina.sql.Call = call.get()
+                full.over = [w.clone()]
+                .Some(.Call { call: Box.new(move full) })
+            }
+        }
+    })
+    if problem is .Some(why) { fail why }
+    out
+}
+
+/// A window call with its inputs bound.
+struct WindowPlan {
+    partition: Vec<lamina.exec.Ex>,
+    order: Vec<lamina.exec.Ex>,
+    dirs: Vec<lamina.exec.SortKey>,
+    /// Windows with the same text sort the same way.
+    sorting: str,
+    name: str,
+    args: Vec<lamina.exec.Ex>,
+    filter: Option<lamina.exec.Ex>,
+    frame: lamina.exec.Frame,
+    before: (bool, bool),
+    /// The sort key in the type its frame distances are measured in.
+    key: Option<lamina.exec.Ex>,
+}
+
+fn Binder.count_rows(mut b: Binder, e: lamina.sql.Expr, cat: Catalog, env: Env) -> i64 needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let x = b.bind(e, cat, env)?
+    let .Some(c) = b.constant_of(x)? else { fail fail_with("argument of ROWS must not contain variables") }
+    if c.is_null_constant() { fail fail_with("argument of ROWS must not be null") }
+    if c.ty != .Int { fail fail_with("argument of ROWS must be an integer") }
+    if c.ints[0] < 0 { fail fail_with("argument of ROWS must not be negative") }
+    std.num.min(c.ints[0], 4611686018427387904)
+}
+
+/// The type frame distances are measured in: Int, Float or Timestamp.
+fn Binder.distance_type(mut b: Binder, key: lamina.exec.Ty, bounds: [Option<lamina.sql.Bound>], cat: Catalog, env: Env) -> lamina.exec.Ty
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if key.is_temporal() { return .Timestamp }
+    if key != .Int && key != .Float { fail fail_with("RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${key.sql()}") }
+    for e in bounds {
+        if e is .Some(.Preceding { n }) { let x = b.bind(n.view(), cat, env)?; if b.type_of(x)?.ty == .Float { return .Float } }
+        if e is .Some(.Following { n }) { let x = b.bind(n.view(), cat, env)?; if b.type_of(x)?.ty == .Float { return .Float } }
+    }
+    key
+}
+
+fn Binder.edge(mut b: Binder, e: lamina.sql.Bound, unit: lamina.sql.FrameUnit, ty: lamina.exec.Ty, cat: Catalog, env: Env) -> lamina.exec.Edge
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    match e {
+        .UnboundedPreceding => .First,
+        .UnboundedFollowing => .Last,
+        .CurrentRow => .Current,
+        .Preceding { n } => if unit == .Rows { .Rows { by: -b.count_rows(n.view(), cat, env)? } } else { b.distance(n.view(), ty, cat, env)? },
+        .Following { n } => if unit == .Rows { .Rows { by: b.count_rows(n.view(), cat, env)? } } else { b.distance(n.view(), ty, cat, env)? },
+    }
+}
+
+fn Binder.distance(mut b: Binder, e: lamina.sql.Expr, ty: lamina.exec.Ty, cat: Catalog, env: Env) -> lamina.exec.Edge
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let negative = "invalid preceding or following size in window function: cannot be negative"
+    if ty == .Timestamp {
+        let .Interval { text, unit } = e else { fail fail_with("RANGE with offset on date/timestamp requires an INTERVAL") }
+        let .Some(s) = lamina.calendar.parse_interval(text, unit) else { fail fail_with("invalid INTERVAL '$text' $unit") }
+        if s.months < 0 || s.us < 0 { fail fail_with(negative) }
+        return .Time { months: s.months, us: s.us }
+    }
+    let x = b.bind(e, cat, env)?
+    let .Some(c) = b.constant_of(x)? else { fail fail_with("argument of RANGE must not contain variables") }
+    if c.is_null_constant() { fail fail_with("argument of RANGE must not be null") }
+    if c.ty != .Int && c.ty != .Float { fail fail_with("RANGE offset type ${c.ty.sql()} is incompatible with ${ty.sql()}") }
+    let v = lamina.exec.cast_to(c, ty, false)?
+    if ty == .Int {
+        if v.ints[0] < 0 { fail fail_with(negative) }
+        return .Int { by: v.ints[0] }
+    }
+    if !(v.floats[0] >= 0.0) { fail fail_with(negative) }
+    .Float { by: v.floats[0] }
+}
+
+fn check_frame(start: lamina.sql.Bound, end: lamina.sql.Bound) fails { lamina.exec.QueryError } {
+    if start is .UnboundedFollowing { fail fail_with("frame start cannot be UNBOUNDED FOLLOWING") }
+    if end is .UnboundedPreceding { fail fail_with("frame end cannot be UNBOUNDED PRECEDING") }
+    if start is .CurrentRow && end is .Preceding { .. } { fail fail_with("frame starting from current row cannot have preceding rows") }
+    if start is .Following { .. } && (end is .CurrentRow || end is .Preceding { .. }) { fail fail_with("frame starting from following row cannot have preceding rows") }
+}
+
+fn Binder.window(mut b: Binder, call: lamina.sql.Call, cat: Catalog, env: Env) -> WindowPlan needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let w = call.over[0]
+    let name = call.name.clone()
+    if call.distinct { fail fail_with("DISTINCT is not implemented for window functions") }
+    if call.within.len() != 0 || call.order.len() != 0 || call.params.len() != 0 { fail fail_with("unsupported clause inside $name() OVER") }
+    let ranking = name == "row_number" || name == "rank" || name == "dense_rank"
+    let offset = name == "lag" || name == "lead" || name == "laginframe" || name == "leadinframe"
+    let edge = name == "first_value" || name == "last_value"
+    let base = name.clone()
+    let conds = call.filter.clone()
+    let args = call.args.clone()
+    if !ranking && !offset && !edge {
+        let .Some(kind) = aggregate_name(name) else { fail fail_with("function $name() is not a window function") }
+        base = kind.0.clone()
+        if kind.1 {
+            if args.len() == 0 { fail fail_with("$name() requires a condition argument") }
+            conds.push(args[args.len() - 1].clone())
+            args.truncate(args.len() - 1)
+        }
+        if !(" count sum avg mean min max bool_and bool_or every ".contains(" $base ")) { fail fail_with("$name() is not supported as a window function") }
+    } else if conds.len() != 0 { fail fail_with("FILTER is not supported for $name()") }
+    let want: (u64, u64) = if ranking { (0, 0) } else if offset { (1, 3) } else if base == "count" { (0, 1) } else { (1, 1) }
+    if args.len() < want.0 || args.len() > want.1 { fail fail_with("$name() got ${args.len()} argument(s)") }
+
+    let out = WindowPlan {
+        partition: b.bind_all(w.partition, cat, env)?, order: [], dirs: [], sorting: "", name: move base, args: [], filter: .None,
+        frame: lamina.exec.Frame { by_rows: false, start: .First, end: if w.order.len() == 0 { .Last } else { .Current } }, before: (false, false), key: .None,
+    }
+    for o in w.order { out.order.push(b.bind(o.expr, cat, env)?); out.dirs.push(direction(o, env)) }
+    out.sorting = "${w.partition} / ${w.order}"
+    if w.unit is .Some(unit) {
+        if unit == .Groups { fail fail_with("GROUPS window frame is not supported") }
+        let start = w.start ?? .CurrentRow
+        let end = w.end ?? .CurrentRow
+        check_frame(start, end)?
+        let far = start is .Preceding { .. } || start is .Following { .. } || end is .Preceding { .. } || end is .Following { .. }
+        let ty: lamina.exec.Ty = .Int
+        if unit == .Range && far {
+            if out.order.len() != 1 { fail fail_with("RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column") }
+            ty = b.distance_type(b.type_of(out.order[0])?.ty, [.Some(start.clone()), .Some(end.clone())], cat, env)?
+            out.key = .Some(.Cast { x: box(out.order[0].clone()), to: lamina.exec.Target { ty }, lenient: false })
+        }
+        out.frame = lamina.exec.Frame { by_rows: unit == .Rows, start: b.edge(start, unit, ty, cat, env)?, end: b.edge(end, unit, ty, cat, env)? }
+        out.before = (start is .Preceding { .. }, end is .Preceding { .. })
+    }
+    if conds.len() != 0 {
+        let all = conds[0].clone()
+        for i in 1..conds.len() { all = .Binary { op: .And, l: Box.new(move all), r: Box.new(conds[i].clone()) } }
+        out.filter = .Some(.Cast { x: box(b.bind(all, cat, env)?), to: lamina.exec.Target { ty: .Bool }, lenient: false })
+    }
+    out.args = b.bind_all(args, cat, env)?
+    if out.name == "count" && (call.star || args.len() == 0) { out.args = [constant(lamina.exec.Column.int(.Int, 1, 1))] }
+    let types: Vec<lamina.exec.Ty> = Vec.new()
+    for a in out.args { types.push(b.type_of(a)?.ty) }
+    match out.name {
+        "sum" | "avg" | "mean" => {
+            let t = types[0]
+            if t.is_temporal() || t == .Text { fail fail_with("$name() is not defined for ${t.sql()}") }
+            let to: lamina.exec.Ty = if out.name != "sum" || t == .Float { .Float } else { .Int }
+            out.args = [as_type_of(out.args[0], to)]
+        }
+        "bool_and" | "bool_or" | "every" => { out.args = [as_type_of(out.args[0], .Bool)] }
+        "min" | "max" => { if types[0] == .Bool && !env.clickhouse { fail fail_with("function $name(boolean) does not exist") } }
+        _ => {}
+    }
+    if offset {
+        if types.len() > 1 { if types[1] != .Int && types[1] != .Null { fail fail_with("$name() offset must be an integer, got ${types[1].sql()}") } }
+        else { out.args.push(constant(lamina.exec.Column.int(.Int, 1, 1))) }
+        if types.len() > 2 {
+            let .Some(t) = lamina.exec.common(types[0], types[2]) else { fail fail_with("incompatible types ${types[0].sql()} and ${types[2].sql()}") }
+            for i in [0u64, 2u64] { out.args[i] = .Cast { x: box(out.args[i].clone()), to: lamina.exec.Target { ty: t }, lenient: false } }
+        } else { out.args.push(constant(lamina.exec.Column.null(1))) }
+    }
+    out
+}
+
+fn as_type_of(x: lamina.exec.Ex, ty: lamina.exec.Ty) -> lamina.exec.Ex { .Cast { x: box(x.clone()), to: lamina.exec.Target { ty }, lenient: false } }
+
+fn WindowPlan.function(p: WindowPlan, args: [lamina.exec.Column], filter: Option<lamina.exec.Column>, clickhouse: bool) -> lamina.exec.WindowFn fails { lamina.exec.QueryError } {
+    let how: lamina.exec.Accumulate = match p.name {
+        "row_number" => { return .RowNumber }
+        "rank" => { return .Rank }
+        "dense_rank" => { return .DenseRank }
+        "first_value" => { return .FirstValue { value: args[0].clone() } }
+        "last_value" => { return .LastValue { value: args[0].clone() } }
+        "lag" | "laginframe" | "lead" | "leadinframe" => {
+            if clickhouse { for i in 0..args[1].ints.len() { if !args[1].is_null(i) && args[1].ints[i] < 0 { fail fail_with("${p.name}() offset must be non-negative") } } }
+            return .Shift { forward: p.name.starts_with("lead"), value: args[0].clone(), offset: args[1].clone(), otherwise: args[2].clone() }
+        }
+        "count" => .Count,
+        "sum" => if args[0].ty == .Float { .SumFloat } else { .Sum },
+        "avg" | "mean" => .Avg,
+        "min" | "bool_and" | "every" => .Min,
+        _ => .Max,
+    }
+    .Aggregate { how, value: args[0].clone(), filter: filter.clone(), zero_if_empty: clickhouse }
+}
+
+/// Append one column per window to `rows`.
+fn run_windows(plans: [WindowPlan], mut rows: lamina.exec.Batch, cx: lamina.exec.Context) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let sorted: Vec<(str, lamina.exec.Arranged)> = Vec.new()
+    let made: Vec<lamina.exec.Column> = Vec.new()
+    for p in plans {
+        let at = std.slice.find_index(sorted, { s => s.0 == p.sorting })
+        if at is .None {
+            let part: Vec<lamina.exec.Column> = Vec.new()
+            for x in p.partition { part.push(lamina.exec.eval(x, rows, cx)?) }
+            let order: Vec<lamina.exec.Column> = Vec.new()
+            for x in p.order { order.push(lamina.exec.eval(x, rows, cx)?) }
+            sorted.push((p.sorting.clone(), lamina.exec.arrange(part, order, p.dirs, rows.rows)))
+        }
+        let args: Vec<lamina.exec.Column> = Vec.new()
+        for x in p.args { args.push(lamina.exec.eval(x, rows, cx)?) }
+        let filter: Option<lamina.exec.Column> = if p.filter is .Some(f) { Option.Some(lamina.exec.eval(f, rows, cx)?) } else { .None }
+        let key: Option<lamina.exec.Column> = if p.key is .Some(k) { Option.Some(lamina.exec.eval(k, rows, cx)?) } else { .None }
+        let dir: Option<lamina.exec.SortKey> = if p.dirs.len() == 0 { .None } else { Option.Some(p.dirs[0]) }
+        made.push(lamina.exec.window(sorted[at ?? sorted.len() - 1].1, p.function(args, filter, cx.clickhouse)?, p.frame, p.before, key, dir)?)
+    }
+    for m in made { lamina.exec.take(m.bytes())?; rows.cols.push(m.clone()) }
+}
+
+/// The distinct window calls of a query.
+fn window_calls(items: [lamina.sql.Expr], order: [lamina.sql.Expr]) -> Vec<lamina.sql.Expr> {
+    let out: Vec<lamina.sql.Expr> = Vec.new()
+    for list in [items, order] {
+        for x in list {
+            let _ = x.any({ e =>
+                if is_window(e) { if !out.contains(e) { out.push(e.clone()) } }
+                false
+            })
+        }
+    }
+    out
+}
+
+fn WindowPlan.columns(p: WindowPlan, mut out: Vec<u64>) {
+    for list in [p.partition.view_of(), p.order.view_of(), p.args.view_of()] { for x in list { x.columns(mut out) } }
+    if p.filter is .Some(f) { f.columns(mut out) }
+}
+
+/// Bind window calls over the current input and make their results the input's next columns.
+fn Binder.add_windows(mut b: Binder, calls: [lamina.sql.Expr], cat: Catalog, env: Env) -> Vec<WindowPlan>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out: Vec<WindowPlan> = Vec.new()
+    for c in calls { if c is .Call { call } { out.push(b.window(call.view(), cat, env)?) } }
+    for c in calls { b.ready.push((c.clone(), b.shape.cols.len() + (std.slice.find_index(calls, { x => x == c }) ?? 0))) }
+    run_windows(out, mut b.shape, b.cx)?
+    out
+}

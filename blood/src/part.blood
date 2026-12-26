@@ -1,0 +1,280 @@
+// An immutable part directory: metadata plus cursors that load granules.
+namespace lamina.part
+
+/// `id` tells this part's files from all others the process ever opens.
+pub struct Part { id: u64, dir: str, meta: lamina.format.PartMeta, priv bundle: lamina.bundle.Bundle }
+
+const META_MAX: u64 = 1 << 28
+const BUNDLE_MAX: u64 = 1 << 32
+
+pub fn open(dir: str) -> Part needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let meta_bytes = std.sys.Fs.read_regular_bounded("$dir/part.meta", META_MAX)?
+    let meta = lamina.format.decode_meta(meta_bytes.view_of())?
+    let bundle_bytes = std.sys.Fs.read_regular_bounded("$dir/part.bundle", BUNDLE_MAX)?
+    Part { id: std.sync.next_unique_id(), dir: dir.clone(), meta: move meta, bundle: lamina.bundle.decode(bundle_bytes.into_vec())? }
+}
+
+pub fn Part.column_index(p: Part, name: str) -> Option<u64> {
+    for i in 0..p.meta.columns.len() { if p.meta.columns[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// One member of the part's bundle.
+pub fn Part.member(p: Part, kind: u8, col: u64) -> Option<[u8]> from { p } { p.bundle.member(kind, col) }
+
+pub fn Part.marks(p: Part, col: u64) -> Vec<lamina.format.Mark> fails { lamina.format.Corrupt } {
+    let .Some(bytes) = p.bundle.member(lamina.bundle.MARKS, col) else {
+        fail lamina.format.Corrupt { what: "column $col has no marks" }
+    }
+    let marks = lamina.format.decode_marks(bytes)?
+    if marks.len() != p.meta.granule_count.to_u64() {
+        fail lamina.format.Corrupt { what: "column $col has the wrong number of marks" }
+    }
+    marks
+}
+
+pub fn Part.zone_bytes(p: Part, col: u64) -> [u8] fails { lamina.format.Corrupt } {
+    let .Some(bytes) = p.bundle.member(lamina.bundle.ZONE_MAPS, col) else {
+        fail lamina.format.Corrupt { what: "column $col has no zone maps" }
+    }
+    if bytes.len() != p.meta.granule_count.to_u64() * p.meta.columns[col].col_type.zone_width() {
+        fail lamina.format.Corrupt { what: "column $col has the wrong number of zone maps" }
+    }
+    bytes
+}
+
+/// The files a column can have.
+@derive(Copy, Eq)
+pub enum File { Values, Dictionary, Tokens, Lengths }
+
+/// The cache's name for a file of column `col`.
+pub fn Part.file_id(p: Part, col: u64, f: File) -> u64 { p.id << 20 | col << 3 | (match f { .Values => 0, .Dictionary => 1, .Tokens => 2, .Lengths => 3 }) }
+
+/// Whether the lengths of a text column's values are stored on their own too.
+pub fn Part.has_lengths(p: Part, col: u64) -> bool {
+    p.bundle.member(lamina.bundle.LENGTH_MARKS, col) is .Some(_) && p.length_zones(col) is .Some(_)
+}
+
+/// Per granule: total bytes, total characters, non-empty values, and NULLs.
+pub fn Part.length_zones(p: Part, col: u64) -> Option<[u8]> {
+    let .Some(z) = p.bundle.member(lamina.bundle.LENGTH_ZONE_MAPS, col) else { return .None }
+    if z.len() == p.meta.granule_count.to_u64() * lamina.format.LENGTH_ZONE_BYTES { Option.Some(z) } else { .None }
+}
+
+/// Reads one column's granules in any order, reusing its buffers. The current block is `held` by the cache too, or
+/// only in `block`.
+pub linear struct Cursor {
+    priv fd: std.os.Fd,
+    priv file: u64,
+    priv held: Option<std.sync.Shared<lamina.cache.Block>>,
+    priv marks: Vec<lamina.format.Mark>,
+    priv codec: lamina.format.Codec,
+    priv for_width: u64,
+    /// Bytes per stored value or code, `0` when the column holds neither.
+    priv width: u64,
+    priv signed: bool,
+    /// Whether a granule may have NULLs. Plans rely on what the metadata says.
+    priv has_nulls: bool,
+    priv block: Vec<u8>,
+    priv plain: Vec<u8>,
+    priv loaded: u64,
+}
+
+pub fn Part.cursor(p: Part, col: u64) -> Cursor needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let marks = p.marks(col)?
+    let c = p.meta.columns[col]
+    let for_width = if c.encoding == .FrameOfRef { c.col_type.int_width() } else { 0 }
+    let codec = c.codec
+    let width: u64 = match c.encoding { .DictU16 | .IntDictU16 => 2, .DictU32 | .IntDictU32 => 4, _ => c.col_type.int_width() }
+    let signed = c.encoding == .Plain
+    let has_nulls = c.has_nulls
+    let fd = std.sys.Fs.open("${p.dir}/col_$col.bin", std.sys.OpenHow.Read)?
+    Cursor { fd: move fd, file: p.file_id(col, .Values), held: .None, marks: move marks, codec, for_width, width, signed, has_nulls, block: Vec.new(), plain: Vec.new(), loaded: std.u64.MAX }
+}
+
+/// A cursor over the lengths of a text column.
+pub fn Part.length_cursor(p: Part, col: u64) -> Cursor needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let .Some(bytes) = p.bundle.member(lamina.bundle.LENGTH_MARKS, col) else { fail lamina.format.Corrupt { what: "column $col has no lengths" } }
+    let marks = lamina.format.decode_marks(bytes)?
+    if marks.len() != p.meta.granule_count.to_u64() { fail lamina.format.Corrupt { what: "column $col has the wrong number of length marks" } }
+    let fd = std.sys.Fs.open("${p.dir}/col_$col.lbin", std.sys.OpenHow.Read)?
+    Cursor { fd: move fd, file: p.file_id(col, .Lengths), held: .None, marks: move marks, codec: .Zstd, for_width: 0, width: 0, signed: false, has_nulls: p.meta.columns[col].has_nulls, block: Vec.new(), plain: Vec.new(), loaded: std.u64.MAX }
+}
+
+fn drop_held(move held: Option<std.sync.Shared<lamina.cache.Block>>) {
+    match move held { .Some(b) => std.sync.Shared.release(move b), .None => {} }
+}
+
+fn Cursor.hold(mut c: Cursor, move b: std.sync.Shared<lamina.cache.Block>) { drop_held(std.mem.replace(mut c.held, .Some(move b))) }
+
+fn Cursor.let_go(mut c: Cursor) { drop_held(std.mem.replace(mut c.held, .None)) }
+
+fn check_flags(d: [u8], has_nulls: bool) fails { lamina.format.Corrupt } {
+    if !has_nulls && d.len() != 0 && d[0] & lamina.granule.FLAG_NULLS != 0 { fail lamina.format.Corrupt { what: "NULLs in a column without any" } }
+}
+
+/// Run `f` on the stored bytes of granule `g`, whose first byte says whether it has NULLs.
+fn Cursor.with(mut c: Cursor, g: u64, f: |[u8]| -> Result<(), lamina.format.Corrupt>) needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let at = c.seek(g)?
+    let may = c.has_nulls
+    let r: Result<(), lamina.format.Corrupt> = if c.held is .Some(b) {
+        b.with({ x: lamina.cache.Block => match x { .Bytes { data } => if (try check_flags(data[at.0..at.1], may)) is .Err(e) { Result.Err(e) } else { f(data[at.0..at.1]) }, _ => Result.Err(lamina.format.Corrupt { what: "not a column block" }) } })
+    } else { check_flags(c.block[at.0..at.1], may)?; f(c.block[at.0..at.1]) }
+    if r is .Err(e) { fail e }
+}
+
+/// Make the block that holds granule `g` current and return the granule's place in it.
+fn Cursor.seek(mut c: Cursor, g: u64) -> (u64, u64) needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let m = c.marks[g]
+    if m.block_offset != c.loaded {
+        c.loaded = std.u64.MAX
+        c.let_go()
+        let key = lamina.cache.Key { file: c.file, offset: m.block_offset }
+        if lamina.cache.Blocks.find(key) is .Some(b) { c.hold(move b) } else {
+            let comp = std.sys.Fs.read_exact_at(c.fd, m.block_offset, m.compressed_len)?
+            if lamina.cache.Blocks.is_wanted(key) {
+                let own: Vec<u8> = Vec.new()
+                lamina.granule.decompress(c.codec, comp, m.uncompressed_len, mut own)?
+                let kept = std.sync.Shared.new(lamina.cache.Block.Bytes { data: move own })
+                lamina.cache.Blocks.keep(key, kept)
+                c.hold(move kept)
+            } else { lamina.granule.decompress(c.codec, comp, m.uncompressed_len, mut c.block)? }
+        }
+        c.loaded = m.block_offset
+    }
+    if m.offset_in_block + m.granule_len > m.uncompressed_len {
+        fail lamina.format.Corrupt { what: "granule $g is outside its block" }
+    }
+    (m.offset_in_block, m.offset_in_block + m.granule_len)
+}
+
+/// The granule as `[flags, null bitmap?, values or dictionary codes]`.
+pub fn Cursor.load(mut c: Cursor, g: u64) -> [u8] from { c } needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let plain: Vec<u8> = Vec.new()
+    let width = c.for_width
+    c.with(g, { d => if width == 0 { plain.push_bytes(d); .Ok(()) } else { try lamina.granule.expand_for(width, d, mut plain) } })?
+    c.plain = move plain
+    c.plain[0..c.plain.len()]
+}
+
+/// Append the granule's integers or dictionary codes to `out`. `nulls` gets one byte per row if any is NULL.
+pub fn Cursor.load_ints(mut c: Cursor, g: u64, rows: u64, mut out: Vec<i64>, mut nulls: Vec<u8>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    if c.width == 0 { fail lamina.format.Corrupt { what: "column does not hold integers" } }
+    let encoded = c.for_width != 0
+    let width = c.width
+    let signed = c.signed
+    c.with(g, { raw => if encoded { try lamina.granule.for_ints(raw, rows, mut out, mut nulls) } else { try lamina.granule.native_ints(raw, rows, width, signed, mut out, mut nulls) } })?
+}
+
+/// As `load_ints`, for the given rows only.
+pub fn Cursor.load_ints_at(mut c: Cursor, g: u64, rows: u64, picks: [u32], mut out: Vec<i64>, mut nulls: Vec<u8>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    if c.width == 0 { fail lamina.format.Corrupt { what: "column does not hold integers" } }
+    let encoded = c.for_width != 0
+    let width = c.width
+    let signed = c.signed
+    c.with(g, { raw => if encoded { try lamina.granule.for_ints_at(raw, rows, picks, mut out, mut nulls) } else { try lamina.granule.native_ints_at(raw, rows, width, signed, picks, mut out, mut nulls) } })?
+}
+
+/// The rows of a coded granule that `lamina.granule.pick_codes` finds.
+pub fn Cursor.pick_codes(mut c: Cursor, g: u64, rows: u64, lo: u64, hi: u64, mask: [u64], negated: bool, mut picks: Vec<u32>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    if c.width != 2 && c.width != 4 { fail lamina.format.Corrupt { what: "column does not hold codes" } }
+    let width = c.width
+    c.with(g, { raw => try lamina.granule.pick_codes(raw, rows, width, lo, hi, mask, negated, mut picks) })?
+}
+
+/// The rows of a granule of integers whose value lies in `[lo, hi]`, or the others if `negated`; never NULLs.
+pub fn Cursor.pick_ints(mut c: Cursor, g: u64, rows: u64, lo: i64, hi: i64, negated: bool, mut picks: Vec<u32>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    if c.width == 0 { fail lamina.format.Corrupt { what: "column does not hold integers" } }
+    let encoded = c.for_width != 0
+    let width = c.width
+    c.with(g, { raw => if encoded { try lamina.granule.pick_for_ints(raw, rows, lo, hi, negated, mut picks) } else { try lamina.granule.pick_ints(raw, rows, width, lo, hi, negated, mut picks) } })?
+}
+
+/// Append the values of a Bool granule.
+pub fn Cursor.load_bools(mut c: Cursor, g: u64, rows: u64, mut out: Vec<i64>, mut nulls: Vec<u8>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    c.with(g, { d => try lamina.granule.bools(d, rows, mut out, mut nulls) })?
+}
+
+/// Append the lengths of a granule's values, from a length cursor.
+pub fn Cursor.load_lengths(mut c: Cursor, g: u64, rows: u64, chars: bool, mut out: Vec<i64>, mut nulls: Vec<u8>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    c.with(g, { d => try lamina.granule.lengths(d, rows, chars, mut out, mut nulls) })?
+}
+
+/// Append the values of an F64 granule.
+pub fn Cursor.load_floats(mut c: Cursor, g: u64, rows: u64, mut out: Vec<f64>, mut nulls: Vec<u8>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    c.with(g, { d => try lamina.granule.floats(d, rows, mut out, mut nulls) })?
+}
+
+/// Append the values of a string granule without a dictionary.
+pub fn Cursor.load_strings(mut c: Cursor, g: u64, rows: u64, mut out: lamina.dict.StrValues, mut nulls: Vec<u8>)
+    needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    c.with(g, { d => try lamina.granule.strings(d, rows, mut out, mut nulls) })?
+}
+
+pub fn Cursor.close(move c: Cursor) needs { lamina.cache.Disk } {
+    let Cursor { fd, held, .. } = move c
+    drop_held(move held)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn Part.int_dict(p: Part, col: u64) -> lamina.dict.IntDict needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let path = "${p.dir}/col_$col.idict"
+    let size = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.sys.Fs.read_exact_at(fd, 0, 25)?
+    let len = lamina.dict.int_header_len(head)?
+    if len > size { fail lamina.format.Corrupt { what: "integer dictionary index runs past the file" } }
+    lamina.dict.decode_int(std.sys.Fs.read_exact_at(fd, 0, len)?, size)?
+}
+
+/// Every value of an integer dictionary, in code order.
+pub fn Part.int_dict_values(p: Part, col: u64) -> Vec<i64> needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let d = p.int_dict(col)?
+    let fd = std.sys.Fs.open("${p.dir}/col_$col.idict", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<i64> = Vec.with_capacity(d.count)
+    let raw: Vec<u8> = Vec.new()
+    for b in 0..d.blocks.len() {
+        let at = d.blocks[b].values
+        let comp = std.sys.Fs.read_exact_at(fd, at.off, at.len)?
+        d.decode_block(b, comp, mut raw, mut out)?
+    }
+    out
+}
+
+pub fn Part.str_dict(p: Part, col: u64) -> lamina.dict.StrDict needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let path = "${p.dir}/col_$col.dict"
+    let size = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, 33))?
+    let len = lamina.dict.str_header_len(head, size)?
+    lamina.dict.decode_str(std.sys.Fs.read_exact_at(fd, 0, len)?, size)?
+}
+
+const BLOOM_BYTES: u64 = 8192
+
+/// The trigram bloom filters of all granules of a text column, if it has any.
+pub fn Part.blooms(p: Part, col: u64) -> Option<Vec<u8>> needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let path = "${p.dir}/col_$col.bf"
+    if (try std.sys.Fs.stat(path)) is .Err(_) { return .None }
+    let want = p.meta.granule_count.to_u64() * BLOOM_BYTES
+    let file = std.sys.Fs.read_regular_bounded(path, want * 2 + 1024)?
+    let bytes = file.view_of()
+    if bytes.len() < 4 { fail lamina.format.Corrupt { what: "bloom filters of column $col are cut off" } }
+    if lamina.format.read_u32(bytes, 0) != want { fail lamina.format.Corrupt { what: "wrong number of bloom filters for column $col" } }
+    let out: Vec<u8> = Vec.new()
+    try { let _ = std.compress.zstd.decompress_into(bytes[4..], want, mut out)? } catch {
+        _ => { fail lamina.format.Corrupt { what: "bloom filters of column $col: zstd failed" } }
+    }
+    if out.len() != want { fail lamina.format.Corrupt { what: "bloom filters of column $col are short" } }
+    .Some(move out)
+}

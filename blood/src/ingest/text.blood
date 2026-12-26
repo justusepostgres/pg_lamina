@@ -1,0 +1,315 @@
+// Text to numbers and back, for a table whose columns have other types than the file. The accepted forms and the
+// text written are those of Arrow, which the Rust version uses.
+namespace lamina.ingest
+
+const DAY_S: i64 = 86_400
+
+/// The number that text means as type `t`, in the form the type is stored in.
+pub fn parse_as(t: lamina.format.ColType, d: [u8]) -> Option<i64> {
+    match t {
+        .Bool => parse_flag(d),
+        .I16 | .I32 | .I64 => {
+            let .Some(v) = parse_whole(d) else { return .None }
+            let l = limits(t)
+            if v < l.0 || v > l.1 { .None } else { .Some(v) }
+        }
+        .F64 => parse_float(d),
+        .Date32 => parse_day(d),
+        .TsMicro => {
+            let .Some(at) = parse_moment(d) else { return .None }
+            let most = std.i64.MAX / 1_000_000
+            if at.0 >= most || at.0 <= -most { .None } else { .Some(at.0 * 1_000_000 + at.1 / 1000) }
+        }
+        .Utf8 => .None,
+    }
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Spaces, tabs and line ends; not the vertical tab.
+fn is_blank(b: u8) -> bool { b == ' ' || b == 9 || b == 10 || b == 12 || b == 13 }
+
+fn without_blanks(d: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && is_blank(d[from]) { from = from + 1 }
+    while to > from && is_blank(d[to - 1]) { to = to - 1 }
+    d[from..to]
+}
+
+fn parse_flag(d: [u8]) -> Option<i64> {
+    let s = lower(std.text.from_utf8_lossy(d)).trim().clone()
+    for t in ["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"] { if s == t { return .Some(1) } }
+    for t in ["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"] { if s == t { return .Some(0) } }
+    .None
+}
+
+fn parse_whole(text: [u8]) -> Option<i64> {
+    let d = without_blanks(text)
+    let signed = d.len() != 0 && (d[0] == '-' || d[0] == '+')
+    let from: u64 = if signed { 1 } else { 0 }
+    if from == d.len() { return .None }
+    // Count down from zero: the smallest number has no positive counterpart.
+    let v: i64 = 0
+    for b in d[from..] {
+        if !is_digit(b) { return .None }
+        let x = (b - '0').to_i64()
+        if v < (std.i64.MIN + x) / 10 { return .None }
+        v = v * 10 - x
+    }
+    if signed && d[0] == '-' { return .Some(v) }
+    if v == std.i64.MIN { .None } else { .Some(-v) }
+}
+
+fn parse_float(text: [u8]) -> Option<i64> {
+    let d = without_blanks(text)
+    let x = 0.0
+    try { x = std.num.parse_f64_bytes(d)? } catch { _ => { return .None } }
+    if std.f64.is_nan(x) { x = std.f64.copysign(x, if d[0] == '-' { -1.0 } else { 1.0 }) }
+    .Some(std.f64.to_bits(x).to_i64())
+}
+
+/// The digits `d[from..from + n]` as a number, if they are digits.
+fn digits_at(d: [u8], from: u64, n: u64) -> Option<i64> {
+    if from + n > d.len() { return .None }
+    let v: i64 = 0
+    for b in d[from..from + n] { if !is_digit(b) { return .None }; v = v * 10 + (b - '0').to_i64() }
+    .Some(v)
+}
+
+fn day_number(y: i64, m: i64, d: i64) -> Option<i64> {
+    if m < 1 || m > 12 || d < 1 || d > lamina.calendar.days_in_month(y, m) { return .None }
+    .Some(lamina.calendar.days_from(y, m, d))
+}
+
+/// `2020-1-2`, `20200102`, a year with a sign and any number of digits, or the day of a timestamp.
+fn parse_day(d: [u8]) -> Option<i64> {
+    if d.len() != 0 && (d[0] == '+' || d[0] == '-') { return parse_far_day(d) }
+    if d.len() > 10 { let .Some(at) = parse_moment(d) else { return .None }; return .Some(std.i64.div_floor(at.0, DAY_S)) }
+    let .Some(y) = digits_at(d, 0, 4) else { return .None }
+    if d.len() == 8 && d[4] != '-' {
+        let (m, day) = (digits_at(d, 4, 2) ?? 0, digits_at(d, 6, 2) ?? 0)
+        return day_number(y, m, day)
+    }
+    if d.len() < 8 || d[4] != '-' { return .None }
+    let dash: u64 = if d[6] == '-' { 6 } else { 7 }
+    if d[dash] != '-' { return .None }
+    // Arrow does not look at what follows a short date, up to ten bytes.
+    let end = d.len()
+    while end > dash && !is_digit(d[end - 1]) { end = end - 1 }
+    let last = end - std.num.min(dash + 1, end)
+    if last == 0 || last > 2 { return .None }
+    day_number(y, digits_at(d, 5, dash - 5) ?? 0, digits_at(d, dash + 1, last) ?? 0)
+}
+
+fn parse_far_day(d: [u8]) -> Option<i64> {
+    let a = std.bytes.find_byte(d, 1, d.len(), '-')
+    if a < 5 || a >= d.len() { return .None }
+    let b = std.bytes.find_byte(d, a + 1, d.len(), '-')
+    if b >= d.len() { return .None }
+    let .Some(y) = parse_part(d[..a]) else { return .None }
+    let .Some(m) = parse_part(d[a + 1..b]) else { return .None }
+    let .Some(day) = parse_part(d[b + 1..]) else { return .None }
+    let .Some(n) = day_number(y, m, day) else { return .None }
+    let l = limits(.Date32)
+    if n < l.0 || n > l.1 { .None } else { .Some(n) }
+}
+
+/// A year, month or day of any length that fits 32 bits.
+fn parse_part(d: [u8]) -> Option<i64> {
+    if std.slice.any(d, { b => is_blank(b) }) { return .None }
+    let .Some(v) = parse_whole(d) else { return .None }
+    let l = limits(.I32)
+    if v < l.0 || v > l.1 { .None } else { .Some(v) }
+}
+
+/// `2020-01-02`, maybe with `T` or a space and `03:04:05[.6]` or `030405`, maybe with `Z` or an offset from UTC:
+/// seconds since 1970 and nanoseconds. A leap second has more than a second's worth of them.
+fn parse_moment(d: [u8]) -> Option<(i64, i64)> {
+    if d.len() < 10 || d[4] != '-' || d[7] != '-' { return .None }
+    let .Some(y) = digits_at(d, 0, 4) else { return .None }
+    let .Some(m) = digits_at(d, 5, 2) else { return .None }
+    let .Some(day) = digits_at(d, 8, 2) else { return .None }
+    let .Some(days) = day_number(y, m, day) else { return .None }
+    if d.len() == 10 { return .Some((days * DAY_S, 0)) }
+    if d[10] != 'T' && d[10] != 't' && d[10] != ' ' { return .None }
+    let .Some(h) = digits_at(d, 11, 2) else { return .None }
+    let apart = d.len() > 13 && d[13] == ':'
+    let step: u64 = if apart { 3 } else { 2 }
+    let .Some(minute) = digits_at(d, 11 + step, 2) else { return .None }
+    if apart && (d.len() < 19 || d[16] != ':') { return .None }
+    let .Some(s) = digits_at(d, 11 + step * 2, 2) else { return .None }
+    let at = 13 + step * 2
+    // Without colons the next two bytes must not be digits.
+    if !apart && ((d.len() > 17 && is_digit(d[17])) || (d.len() > 18 && is_digit(d[18]))) { return .None }
+    if h > 23 || minute > 59 || s > 60 { return .None }
+    let nanos: i64 = 0
+    if apart && d.len() > 19 && d[19] == '.' {
+        at = 20
+        let scale: i64 = 100_000_000
+        while at < d.len() && is_digit(d[at]) { nanos = nanos + (d[at] - '0').to_i64() * scale; scale = scale / 10; at = at + 1 }
+        if at == 20 { return .None }
+    }
+    if s == 60 { s = 59; nanos = nanos + 1_000_000_000 }
+    let local = days * DAY_S + h * 3600 + minute * 60 + s
+    if at == d.len() || (at + 1 == d.len() && (d[at] == 'Z' || d[at] == 'z')) { return .Some((local, nanos)) }
+    while at < d.len() && (d[at] == ' ' || (d[at] >= 9 && d[at] <= 13)) { at = at + 1 }
+    let .Some(offset) = parse_offset(d[at..]) else { return .None }
+    .Some((local - offset, nanos))
+}
+
+/// `+07`, `+0730` or `+07:30`, in seconds.
+fn parse_offset(d: [u8]) -> Option<i64> {
+    if d.len() != 3 && d.len() != 5 && !(d.len() == 6 && d[3] == ':') { return .None }
+    if d[0] != '+' && d[0] != '-' { return .None }
+    let .Some(h) = digits_at(d, 1, 2) else { return .None }
+    let m: i64 = 0
+    if d.len() > 3 { let .Some(v) = digits_at(d, d.len() - 2, 2) else { return .None }; m = v }
+    let s = h * 3600 + m * 60
+    if s >= DAY_S { return .None }
+    .Some(if d[0] == '-' { -s } else { s })
+}
+
+/// Append the text of a number of kind `k` as the file stores it, or say that it has none. `utc` marks times that
+/// are moments and not what a clock shows.
+pub fn write_as(mut out: Vec<u8>, k: Kind, utc: bool, v: i64) -> bool {
+    match k {
+        .Bool => out.push_str(if v != 0 { "true" } else { "false" }),
+        .U64 => out.push_str("${v.to_u64()}"),
+        .Double => { let s = ""; std.text.push_f64_shortest(mut s, std.f64.from_bits(v.to_u64())); out.push_str(s) }
+        .Float => write_single(mut out, std.f64.from_bits(v.to_u64()).to_f32(), true),
+        .Half => write_single(mut out, std.f64.from_bits(v.to_u64()).to_f32(), false),
+        .Date => { return write_day(mut out, v) }
+        .DayMillis | .Millis => { return write_moment(mut out, v, 1000, utc && k == .Millis) }
+        .Seconds => { return write_moment(mut out, v, 1, utc) }
+        .Micros => { return write_moment(mut out, v, 1_000_000, utc) }
+        .Nanos => { return write_moment(mut out, v, 1_000_000_000, utc) }
+        _ => out.push_str("$v"),
+    }
+    true
+}
+
+/// The shortest digits that mean `x`. With `exponents`, large and small numbers get one, and whole ones end in `.0`.
+fn write_single(mut out: Vec<u8>, x: f32, exponents: bool) {
+    let s = ""
+    std.text.push_f32_shortest(mut s, x)
+    let d = std.bytes.of_str(s)
+    if !std.f32.is_finite(x) || x == 0.0 {
+        out.push_bytes(d[..d.len() - (if exponents || !std.f32.is_finite(x) { 0 } else { 2 })])
+        return
+    }
+    let digits: Vec<u8> = Vec.new()
+    let point = split_digits(d, mut digits)
+    if !exponents {
+        // Between two equally near texts Rust takes the larger one here, the standard library the even one.
+        let whole = ""
+        std.text.push_f64_shortest(mut whole, x.to_f64())
+        let all: Vec<u8> = Vec.new()
+        let _ = split_digits(std.bytes.of_str(whole), mut all)
+        let k = digits.len()
+        if all.len() == k + 1 && all[k] == '5' && all[..k] == digits[..] { digits[k - 1] = digits[k - 1] + 1 }
+    }
+    let n = digits.len().to_i64()
+    if d[0] == '-' { out.push('-') }
+    if exponents && (point > 13 || point <= -6) {
+        out.push(digits[0])
+        if n > 1 { out.push('.'); out.push_bytes(digits[1..]) }
+        out.push_str("e${point - 1}")
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..-point { out.push('0') }
+        out.push_bytes(digits)
+    } else if point >= n {
+        out.push_bytes(digits)
+        for _ in n..point { out.push('0') }
+        if exponents { out.push_str(".0") }
+    } else {
+        out.push_bytes(digits[..point.to_u64()])
+        out.push('.')
+        out.push_bytes(digits[point.to_u64()..])
+    }
+}
+
+/// Take the digits of a number other than zero apart from its text; how many of them stand left of the point.
+fn split_digits(d: [u8], mut digits: Vec<u8>) -> i64 {
+    let point: i64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < d.len() && d[i] != 'e' {
+        if d[i] == '.' { seen = true }
+        else if is_digit(d[i]) {
+            if digits.len() != 0 || d[i] != '0' { digits.push(d[i]); if !seen { point = point + 1 } }
+            else if seen { point = point - 1 }
+        }
+        i = i + 1
+    }
+    if i < d.len() { point = point + (parse_whole(d[i + 1..]) ?? 0) }
+    while digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    point
+}
+
+fn write_padded(mut out: Vec<u8>, v: i64, width: u64) {
+    let s = "$v"
+    for _ in std.num.min(s.len(), width)..width { out.push('0') }
+    out.push_str(s)
+}
+
+/// The years Arrow can write.
+const MOST_YEARS: i64 = 262_142
+
+fn write_day(mut out: Vec<u8>, days: i64) -> bool {
+    let c = lamina.calendar.civil(days)
+    if c.year > MOST_YEARS || c.year < -MOST_YEARS - 1 { return false }
+    if c.year < 0 || c.year > 9999 { out.push(if c.year < 0 { '-' } else { '+' }) }
+    write_padded(mut out, if c.year < 0 { -c.year } else { c.year }, 4)
+    out.push('-')
+    write_padded(mut out, c.month, 2)
+    out.push('-')
+    write_padded(mut out, c.day, 2)
+    true
+}
+
+/// `2020-01-02T03:04:05`, with 3, 6 or 9 digits for a fraction. `v` counts parts of a second, `per` in each.
+fn write_moment(mut out: Vec<u8>, v: i64, per: i64, utc: bool) -> bool {
+    let s = std.i64.div_floor(v, per)
+    let day = std.i64.div_floor(s, DAY_S)
+    if day > 100_000_000 || day < -100_000_000 || !write_day(mut out, day) { return false }
+    let t = s - day * DAY_S
+    out.push('T')
+    write_padded(mut out, t / 3600, 2)
+    out.push(':')
+    write_padded(mut out, t / 60 % 60, 2)
+    out.push(':')
+    write_padded(mut out, t % 60, 2)
+    let f = (v - s * per) * (1_000_000_000 / per)
+    if f != 0 {
+        out.push('.')
+        if f % 1_000_000 == 0 { write_padded(mut out, f / 1_000_000, 3) }
+        else if f % 1000 == 0 { write_padded(mut out, f / 1000, 6) }
+        else { write_padded(mut out, f, 9) }
+    }
+    if utc { out.push('Z') }
+    true
+}
+
+/// The numbers that a column of text means as `t`.
+fn numbers_of(t: lamina.format.ColType, v: lamina.dict.StrValues, mut out: Vec<i64>) fails { IngestError } {
+    for i in 0..v.len() {
+        let .Some(x) = parse_as(t, v.entry(i)) else {
+            fail wrong("cannot turn '${std.text.from_utf8_lossy(v.entry(i))}' into $t")
+        }
+        out.push(x)
+    }
+}
+
+/// The text of a column of numbers.
+fn text_of(c: Column, v: [i64]) -> lamina.dict.StrValues fails { IngestError } {
+    let out = lamina.dict.StrValues { offsets: Vec.with_capacity(v.len() + 1), data: [] }
+    out.offsets.push(0)
+    for x in v {
+        if !write_as(mut out.data, c.kind, c.utc, x) { fail wrong("a date is out of range") }
+        if out.data.len() > 0xFFFF_FFFF { fail wrong("a page has too much text") }
+        out.offsets.push(out.data.len().to_u32())
+    }
+    out
+}

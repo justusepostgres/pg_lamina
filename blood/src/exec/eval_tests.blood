@@ -1,0 +1,105 @@
+namespace lamina.exec
+
+fn one(name: str, args: [Column], clickhouse: bool) -> str fails { QueryError } {
+    let c = call(name, args, 1, Context.new(clickhouse, 0))?
+    if c.is_null(0) { return "NULL" }
+    let out: Vec<u8> = Vec.new()
+    write_value(mut out, c, 0)
+    std.text.from_utf8_lossy(out)
+}
+
+fn t(s: str) -> Column { Column.str(s, 1) }
+fn n(v: i64) -> Column { Column.int(.Int, v, 1) }
+
+test "text functions count characters, not bytes" {
+    assert one("length", [t("жук")], false)? == "3"
+    assert one("length", [t("жук")], true)? == "6"
+    assert one("substring", [t("привет"), n(2), n(3)], false)? == "рив"
+    assert one("substring", [t("hello"), n(-3)], true)? == "llo"
+    assert one("substring", [t("hello"), n(0), n(3)], false)? == "he"
+    assert one("right", [t("привет"), n(2)], false)? == "ет"
+    assert one("reverse", [t("жук")], false)? == "куж"
+    assert one("lpad", [t("7"), n(3), t("0")], false)? == "007"
+    assert one("btrim", [t("  a b ")], false)? == "a b"
+    assert one("replace", [t("aXbXc"), t("X"), t("--")], false)? == "a--b--c"
+    assert one("replaceone", [t("aXbXc"), t("X"), t("-")], true)? == "a-bXc"
+    assert one("strpos", [t("жук"), t("к")], false)? == "3"
+    assert one("position", [t("ab"), t("abc")], false)? == "0"
+    assert one("upper", [t("жук")], false)? == "ЖУК"
+}
+
+test "URL functions" {
+    let u = t("https://user@www.example.com:80/a/b?x=1#frag")
+    assert one("domain", [u.clone()], true)? == "www.example.com"
+    assert one("domainwithoutwww", [u.clone()], true)? == "example.com"
+    assert one("path", [u.clone()], true)? == "/a/b"
+    assert one("querystring", [u.clone()], true)? == "x=1"
+    assert one("protocol", [u.clone()], true)? == "https"
+    assert one("topleveldomain", [u.clone()], true)? == "com"
+    assert one("cutwww", [t("http://www.a.com/")], true)? == "http://a.com/"
+}
+
+test "time functions" {
+    let ts = t("2013-07-15 12:41:09")
+    assert one("date_trunc", [t("minute"), cast_to(ts, .Timestamp, false)?], false)? == "2013-07-15 12:41:00"
+    assert one("toyyyymm", [ts.clone()], true)? == "201307"
+    assert one("toyyyymmddhhmmss", [ts.clone()], true)? == "20130715124109"
+    assert one("tostartofweek", [ts.clone()], true)? == "2013-07-14"
+    assert one("datediff", [t("day"), t("2013-07-01"), ts.clone()], true)? == "14"
+    assert one("addmonths", [cast_to(t("2013-01-31"), .Date, false)?, n(1)], true)? == "2013-02-28"
+    assert one("todateornull", [t("nope")], false)? == "NULL"
+    assert one("todateorzero", [t("nope")], true)? == "1970-01-01"
+    assert one("intdivorzero", [Column.int(.Int, 5, 1), Column.int(.Int, 0, 1)], true)? == "0"
+}
+
+test "numbers and NULL handling" {
+    assert one("round", [Column.float(2.5, 1)], false)? == "2.0"
+    assert one("toint64", [t("12.9")], true)? == "12"
+    assert one("coalesce", [Column.null(1), n(4)], false)? == "4"
+    assert one("greatest", [Column.null(1), n(4), n(9)], false)? == "9"
+    assert one("greatest", [Column.null(1), n(4)], true)? == "NULL"
+    assert one("nullif", [n(4), n(4)], false)? == "NULL"
+    assert one("concat", [t("a"), Column.null(1)], false)? == "a"
+    assert one("concat", [t("a"), Column.null(1)], true)? == "NULL"
+    assert one("if", [Column.bool(false, 1), t("a"), t("b")], true)? == "b"
+}
+
+test "integer overflow and division by zero fail in PostgreSQL, wrap in ClickHouse" {
+    let pg = Context.new(false, 0)
+    let ch = Context.new(true, 0)
+    assert (try arithmetic(.Add, n(std.i64.MAX), n(1), 1, pg)) is .Err(_)
+    assert arithmetic(.Add, n(std.i64.MAX), n(1), 1, ch)?.ints[0] == std.i64.MIN
+    assert (try arithmetic(.Div, n(1), n(0), 1, pg)) is .Err(_)
+    assert arithmetic(.Div, n(7), n(2), 1, pg)?.ints[0] == 3
+    assert arithmetic(.Div, n(7), n(2), 1, ch)?.floats[0] == 3.5
+}
+
+test "three-valued logic" {
+    let u = Column.of_ints(.Bool, [0, 1, 0], [0, 0, 1])
+    let f = Column.bool(false, 3)
+    let a = logic(true, u, f, 3)?
+    assert !a.is_null(2) && a.ints[2] == 0
+    let o = logic(false, u, f, 3)?
+    assert o.is_null(2) && o.ints[1] == 1
+}
+
+test "regular expressions replace with groups" {
+    let p = compile_pattern("(?s)^https?://(?:www\\.)?([^/]+)/.*$", false, false)?
+    let r = regex_replace(Column.of_text(texts_of(["http://www.a.ru/x", "ftp://b/"]), []), p, "\\1", false, 2)
+    assert r.text_at(0) == b"a.ru" && r.text_at(1) == b"ftp://b/"
+}
+
+fn texts_of(xs: [str]) -> lamina.dict.StrValues {
+    let v = lamina.dict.StrValues { offsets: [0], data: [] }
+    for x in xs { v.push(x) }
+    v
+}
+
+test "LIKE over many rows agrees with one row at a time" {
+    let texts = ["", "abab", "xaby", "", "b", "ab", "a", "bab", "", "http://google.com/ab"]
+    for q in ["%ab%", "ab%", "%ab", "ab", "%ab%b%", "a_%ab", "%b%", "%", "%google%ab"] {
+        let p = LikePattern.parse(q, false)
+        let c = like_rows(Column.of_text(texts_of(texts), []), p, false, texts.len())
+        for i in 0..texts.len() { assert (c.ints[i] == 1) == p.matches(texts[i]) }
+    }
+}

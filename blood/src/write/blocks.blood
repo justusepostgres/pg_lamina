@@ -1,0 +1,146 @@
+// Granules packed into compressed blocks, and the marks that find them again.
+namespace lamina.write
+
+const TARGET_BLOCK: u64 = 256 << 10
+/// Granules encoded before their blocks are written, which bounds the memory in flight.
+const BATCH: u64 = 128
+const GRANULE: u64 = lamina.format.GRANULE_ROWS
+
+@derive(Show)
+pub struct WriteError { what: str }
+
+/// What writing a column takes.
+pub bundle Writing = { std.sys.Fs, std.tasks.Tasks, lamina.patience.Patience }
+
+fn wrong(what: str) -> WriteError { WriteError { what: what.clone() } }
+
+/// One encoded granule and its zone map.
+struct Granule { payload: Vec<u8>, zone: Vec<u8> }
+
+/// What `write_blocks` leaves for the bundle, and the size of the file it wrote.
+struct Blocks { marks: Vec<u8>, zones: Vec<u8>, bytes: u64 }
+
+/// Write `count` granules, in order, to a new file at `path`. `encode` makes those with the given numbers; it should
+/// spread them over the workers.
+fn write_blocks(path: str, codec: lamina.format.Codec, count: u64, encode: |[u64]| -> Vec<Granule> from {}) -> Blocks needs { Writing } fails { std.sys.IoError, WriteError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = Blocks { marks: Vec.with_capacity(count * lamina.format.MARK_BYTES), zones: [], bytes: 0 }
+    let waiting: Vec<Vec<u8>> = Vec.new()
+    let next: u64 = 0
+    while next < count {
+        go_on()?
+        let to = std.num.min(next + BATCH, count)
+        let ids: Vec<u64> = Vec.from_fn(to - next, { i: u64 => next + i })
+        for g in move encode(ids) {
+            out.zones.push_bytes(g.zone)
+            waiting.push(move g.payload)
+        }
+        next = to
+        let blocks = cut(waiting, next == count)
+        let packed = std.tasks.par_map_dynamic(blocks, 1, { b => squeeze(codec, waiting, b.0, b.1) })
+        for i in 0..blocks.len() {
+            std.sys.Fs.write_all(fd, packed[i])?
+            push_marks(mut out.marks, waiting, blocks[i].0, blocks[i].1, out.bytes, packed[i].len())
+            out.bytes = out.bytes + packed[i].len()
+        }
+        let done = if blocks.len() == 0 { 0 } else { blocks[blocks.len() - 1].1 }
+        let rest: Vec<Vec<u8>> = Vec.new()
+        for i in done..waiting.len() { rest.push(std.mem.replace(mut waiting[i], [])) }
+        waiting = move rest
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    out
+}
+
+/// Which granules `[from, to)` share a block. Unless `all`, the last ones wait for more to join them.
+fn cut(waiting: [Vec<u8>], all: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let from: u64 = 0
+    let size: u64 = 0
+    for i in 0..waiting.len() {
+        let n = waiting[i].len()
+        if size != 0 && size + n > TARGET_BLOCK * 2 { out.push((from, i)); from = i; size = 0 }
+        size = size + n
+        if size >= TARGET_BLOCK { out.push((from, i + 1)); from = i + 1; size = 0 }
+    }
+    if all && from < waiting.len() { out.push((from, waiting.len())) }
+    out
+}
+
+fn squeeze(codec: lamina.format.Codec, granules: [Vec<u8>], from: u64, to: u64) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.new()
+    for i in from..to { raw.push_bytes(granules[i]) }
+    compress(codec, raw)
+}
+
+fn push_marks(mut marks: Vec<u8>, granules: [Vec<u8>], from: u64, to: u64, at: u64, packed: u64) {
+    let whole: u64 = 0
+    for i in from..to { whole = whole + granules[i].len() }
+    let off: u64 = 0
+    for i in from..to {
+        marks.push_u64_le(at)
+        marks.push_u32_le(packed.to_u32())
+        marks.push_u32_le(whole.to_u32())
+        marks.push_u32_le(off.to_u32())
+        marks.push_u32_le(granules[i].len().to_u32())
+        off = off + granules[i].len()
+    }
+}
+
+fn compress(codec: lamina.format.Codec, raw: [u8]) -> Vec<u8> {
+    match codec {
+        .Zstd => std.compress.zstd.compress(raw),
+        // Refuses only inputs of 2 GiB and more; one granule of text can be that long.
+        .Lz4 => lz4.compress_block(raw) ?? [],
+    }
+}
+
+/// Write `pieces` one after the other to a new file at `path`; the bytes written.
+fn write_file(path: str, pieces: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n: u64 = 0
+    for p in pieces { std.sys.Fs.write_all(fd, p)?; n = n + p.len() }
+    std.sys.Fs.sync(fd, .Stable)?
+    n
+}
+
+fn push_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80 { out.push((v & 0x7F).to_u8() | 0x80); v = v >> 7 }
+    out.push(v.to_u8())
+}
+
+fn varint_len(v: u64) -> u64 { (70 - std.u64.leading_zeros(v | 1)) / 7 }
+
+/// Fail if nobody waits for the part any more.
+fn go_on() needs { lamina.patience.Patience } fails { WriteError } { if lamina.patience.Patience.is_over() { fail wrong(lamina.patience.CANCELLED) } }
+
+/// The null flags of rows `[from, to)`: one byte per row, or nothing when none is NULL.
+fn nulls_in(nulls: [u8], from: u64, to: u64) -> [u8] {
+    if nulls.len() == 0 { return nulls }
+    let n = nulls[from..to]
+    if std.slice.any(n, { x => x != 0 }) { n } else { n[0..0] }
+}
+
+/// A granule's first bytes: its flags and, if any row is NULL, a bitmap of the others.
+fn push_flags(mut out: Vec<u8>, flags: u8, nulls: [u8]) {
+    out.push(if nulls.len() == 0 { flags } else { flags | 1 })
+    push_valid(mut out, nulls)
+}
+
+fn push_valid(mut out: Vec<u8>, nulls: [u8]) {
+    let i: u64 = 0
+    while i < nulls.len() {
+        let b: u8 = 0
+        for k in 0..std.num.min(8, nulls.len() - i) { if nulls[i + k] == 0 { b = b | (1u8 << k.to_u8()) } }
+        out.push(b)
+        i = i + 8
+    }
+}
+
+/// Rows of granule `g`, as `(from, to)`.
+fn rows_of(g: u64, rows: u64) -> (u64, u64) { (g * GRANULE, std.num.min((g + 1) * GRANULE, rows)) }
+
+fn granules_for(rows: u64) -> u64 { (rows + GRANULE - 1) / GRANULE }

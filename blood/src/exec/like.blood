@@ -1,0 +1,184 @@
+// LIKE and ILIKE patterns.
+namespace lamina.exec
+
+/// The pattern split at `%`. Each piece is literal bytes, or has wildcards where `any` is set.
+pub struct LikePattern { pieces: Vec<LikePiece>, open_start: bool, open_end: bool, insensitive: bool }
+
+pub struct LikePiece { bytes: Vec<u8>, any: Vec<bool>, wild: bool }
+
+fn new_piece() -> LikePiece { LikePiece { bytes: Vec.new(), any: Vec.new(), wild: false } }
+
+/// `\` escapes the next character. A trailing `\` matches itself.
+pub fn LikePattern.parse(pattern: [u8], insensitive: bool) -> LikePattern {
+    let folded: Vec<u8> = if insensitive { fold(pattern) } else { pattern.to_vec() }
+    let pieces: Vec<LikePiece> = Vec.new()
+    let cur = new_piece()
+    let n = folded.len()
+    let open_start = n > 0 && folded[0] == '%'
+    let open_end = false
+    let i: u64 = 0
+    while i < n {
+        let c = folded[i]
+        open_end = false
+        if c == '%' {
+            open_end = true
+            if cur.bytes.len() > 0 { pieces.push(std.mem.replace(mut cur, new_piece())) }
+        } else if c == '_' {
+            cur.bytes.push(0)
+            cur.any.push(true)
+            cur.wild = true
+        } else {
+            if c == '\\' && i + 1 < n { i = i + 1 }
+            cur.bytes.push(folded[i])
+            cur.any.push(false)
+        }
+        i = i + 1
+    }
+    if cur.bytes.len() > 0 { pieces.push(move cur) }
+    LikePattern { pieces: move pieces, open_start, open_end, insensitive }
+}
+
+pub fn fold(d: [u8]) -> Vec<u8> {
+    let ascii = true
+    for b in d { if b >= 0x80 { ascii = false } }
+    if ascii {
+        let out: Vec<u8> = Vec.with_capacity(d.len())
+        for b in d { out.push(std.text.ascii_lower(b)) }
+        return out
+    }
+    std.bytes.of_str(std.text.from_utf8_lossy(d).lower())
+}
+
+fn char_len(b: u8) -> u64 { if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 } }
+
+/// The end of `p` matched at `at`, `.None` if it does not match there.
+fn match_here(p: LikePiece, d: [u8], at: u64) -> Option<u64> {
+    let pos = at
+    for i in 0..p.bytes.len() {
+        if pos >= d.len() { return .None }
+        if p.any[i] { pos = std.num.min(pos + char_len(d[pos]), d.len()) } else {
+            if d[pos] != p.bytes[i] { return .None }
+            pos = pos + 1
+        }
+    }
+    .Some(pos)
+}
+
+/// The end of the first match of `p` at or after `from`.
+fn search(p: LikePiece, d: [u8], from: u64) -> Option<u64> {
+    if !p.wild {
+        if d.len() - from < p.bytes.len() { return .None }
+        let at = std.bytes.find(d, from, d.len(), p.bytes)
+        return if at >= d.len() { .None } else { .Some(at + p.bytes.len()) }
+    }
+    let at = from
+    while at < d.len() {
+        if match_here(p, d, at) is .Some(end) { return .Some(end) }
+        at = at + char_len(d[at])
+    }
+    .None
+}
+
+pub fn LikePattern.matches(p: LikePattern, text: [u8]) -> bool {
+    if p.insensitive { return p.matches_folded(fold(text)) }
+    p.matches_folded(text)
+}
+
+fn LikePattern.matches_folded(p: LikePattern, d: [u8]) -> bool {
+    let n = p.pieces.len()
+    if n == 0 { return p.open_start || d.len() == 0 }
+    let pos: u64 = 0
+    let first: u64 = 0
+    if !p.open_start {
+        let .Some(end) = match_here(p.pieces[0], d, 0) else { return false }
+        pos = end
+        first = 1
+        if n == 1 { return p.open_end || pos == d.len() }
+    }
+    let last = if p.open_end { n } else { n - 1 }
+    for i in first..last {
+        let .Some(end) = search(p.pieces[i], d, pos) else { return false }
+        pos = end
+    }
+    if p.open_end { return true }
+    // The last piece must end the text; try each start that can.
+    let tail = p.pieces[n - 1]
+    if !tail.wild {
+        return d.len() - pos >= tail.bytes.len() && d[d.len() - tail.bytes.len()..] == tail.bytes
+    }
+    while pos <= d.len() {
+        if match_here(tail, d, pos) == Option.Some(d.len()) { return true }
+        if pos == d.len() { break }
+        pos = pos + char_len(d[pos])
+    }
+    false
+}
+
+/// The piece that every match must contain, when it is worth looking for: the longest one without wildcards.
+pub fn LikePattern.needle(p: LikePattern) -> Option<u64> {
+    if p.insensitive { return .None }
+    let best: Option<u64> = .None
+    let len: u64 = 1
+    for i in 0..p.pieces.len() { if !p.pieces[i].wild && p.pieces[i].bytes.len() > len { best = .Some(i); len = p.pieces[i].bytes.len() } }
+    best
+}
+
+/// Whether containing the needle is all it takes to match.
+pub fn LikePattern.is_only_needle(p: LikePattern) -> bool { p.pieces.len() == 1 && p.open_start && p.open_end }
+
+/// Whether each row's text matches; NULL stays NULL.
+pub fn like_rows(v: Column, p: LikePattern, negated: bool, rows: u64) -> Column {
+    let n = if v.constant { 1 } else { rows }
+    let yes: i64 = if negated { 0 } else { 1 }
+    if p.needle() is .Some(k) {
+        // Search the text of all rows at once and look closer only where the needle is.
+        let bytes = p.pieces[k].bytes
+        let enough = p.is_only_needle()
+        let out: Vec<i64> = Vec.filled(n, 1 - yes)
+        let d = v.text.data.view_of()
+        let ends = v.text.offsets.view_of()
+        let row: u64 = 0
+        let from = ends[0].to_u64()
+        let end = ends[n].to_u64()
+        while from < end {
+            let at = std.bytes.find(d, from, end, bytes)
+            if at >= end { break }
+            row = row_of(ends, row, at)
+            let next = ends[row + 1].to_u64()
+            if at + bytes.len() > next { from = at + 1; continue }
+            if enough || p.matches(d[ends[row].to_u64()..next]) { out[row] = yes }
+            from = next
+        }
+        return settle(Column.of_ints(.Bool, move out, v.nulls.clone()), v.constant, rows)
+    }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(if !v.is_null(i) && p.matches(v.text_at(i)) != negated { 1 } else { 0 }) }
+    settle(Column.of_ints(.Bool, move out, v.nulls.clone()), v.constant, rows)
+}
+
+/// The row whose text holds byte `at`, at or after `from`: the last one that starts at or before it.
+pub fn row_of(starts: [u32], from: u64, at: u64) -> u64 {
+    let step: u64 = 1
+    let lo = from
+    while lo + step < starts.len() && starts[lo + step].to_u64() <= at { lo = lo + step; step = step * 2 }
+    let hi = std.num.min(lo + step, starts.len())
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if starts[mid].to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn likes(text: [u8], pattern: [u8]) -> bool { LikePattern.parse(pattern, false).matches(text) }
+
+test "LIKE pieces, wildcards and escapes" {
+    assert likes(b"http://google.com", b"%google%")
+    assert !likes(b"http://goggle.com", b"%google%")
+    assert likes(b"abc", b"a_c") && !likes(b"abbc", b"a_c")
+    assert likes(b"", b"") && likes(b"", b"%") && !likes(b"a", b"")
+    assert likes(b"aXbXb", b"a%b") && !likes(b"aXbXc", b"a%b")
+    assert likes(b"100%", b"100\\%") && !likes(b"1000", b"100\\%")
+    assert likes(b"abab", b"%ab") && likes(b"ab", b"ab%") && !likes(b"ab", b"ab%ab")
+    assert likes("жук", "ж_к") && likes("жук", "%_к") && !likes("жук", "%__к_")
+    assert LikePattern.parse("%ЖУК%", true).matches("мой жук")
+}

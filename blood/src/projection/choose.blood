@@ -1,0 +1,101 @@
+// Which sorted projection helps a query most.
+namespace lamina.projection
+
+fn column_in(e: lamina.sql.Expr) -> Option<str> { if e is .Column { name, .. } { .Some(name.lower()) } else { .None } }
+
+/// The column of a comparison with a constant.
+fn compared(l: lamina.sql.Expr, r: lamina.sql.Expr) -> Option<str> {
+    if is_constant(r) { column_in(l) } else if is_constant(l) { column_in(r) } else { .None }
+}
+
+/// How well data sorted by `keys` serves the conditions and the first column that the query sorts by.
+fn score(keys: [str], conditions: [lamina.sql.Expr], order: Option<str>) -> u64 {
+    let equal: Vec<str> = Vec.new()
+    let ranges: Vec<str> = Vec.new()
+    for c in conditions {
+        match c {
+            .Binary { op, l, r } => { if compared(l.view(), r.view()) is .Some(n) { if op == .Eq { equal.push(n) } else if op != .Ne && mirrored(op) is .Some(_) { ranges.push(n) } } }
+            .InList { x, items, negated } => { if !negated && std.slice.all(items, { i => is_constant(i) }) { if column_in(x.view()) is .Some(n) { equal.push(n) } } }
+            .Between { x, lo, hi, negated } => { if !negated && is_constant(lo.view()) && is_constant(hi.view()) { if column_in(x.view()) is .Some(n) { ranges.push(n) } } }
+            .Like { x, pattern, insensitive, negated, .. } => {
+                let has_prefix = if pattern.view() is .Text { text } { text.len() != 0 && !text.starts_with("%") && !text.starts_with("_") } else { false }
+                if has_prefix && !insensitive && !negated { if column_in(x.view()) is .Some(n) { ranges.push(n) } }
+            }
+            _ => {}
+        }
+    }
+    let out: u64 = 0
+    for k in keys {
+        if equal.contains(k.lower()) { out = out + 100; continue }
+        if ranges.contains(k.lower()) { out = out + 50 }
+        break
+    }
+    if order is .Some(o) { if keys.len() != 0 { if keys[0].lower() == o { out = out + 10 } } }
+    out
+}
+
+/// What a query reads of the table. `strange` is set if that can't be told.
+struct Used { columns: Vec<u64>, star: bool, strange: bool }
+
+fn Used.add(mut u: Used, e: lamina.sql.Expr, alias: str, base: Base) {
+    if has_query(e) { u.strange = true }
+    let _ = e.any({ x =>
+        if x is .Star { .. } { u.star = true }
+        if x is .Column { qualifier, name } {
+            if qualifier.len() != 0 && qualifier.lower() != alias.lower() && qualifier.lower() != base.name.lower() { u.strange = true }
+            if base.find(name) is .Some(i) { if !u.columns.contains(i) { u.columns.push(i) } }
+        }
+        false
+    })
+}
+
+/// The position of the sorted projection to read instead of the table, which is sorted by `keys`.
+pub fn choose(all: [Definition], q: lamina.sql.Query, base: Base, keys: [str], clickhouse: bool) -> Option<u64> {
+    if q.ctes.len() != 0 { return .None }
+    let .Some(s) = select_of(q) else { return .None }
+    let .Some(from) = only_source(s) else { return .None }
+    if from.0.lower() != base.name.lower() { return .None }
+    let u = Used { columns: [], star: false, strange: false }
+    for i in s.items { u.add(i.expr, from.1, base) }
+    for list in [s.prewhere.view_of(), s.filter.view_of(), s.having.view_of(), s.distinct_on.view_of(), s.qualify.view_of()] { for x in list { u.add(x, from.1, base) } }
+    for g in s.sets { for x in g { u.add(x, from.1, base) } }
+    for w in s.windows { for x in w.window.partition { u.add(x, from.1, base) }; for o in w.window.order { u.add(o.expr, from.1, base) } }
+    for o in q.order_by { u.add(o.expr, from.1, base) }
+    for l in q.limit_by { for x in l.by { u.add(x, from.1, base) } }
+    if u.strange { return .None }
+    let conditions: Vec<lamina.sql.Expr> = Vec.new()
+    for list in [s.prewhere.view_of(), s.filter.view_of()] { for c in conjuncts(list) { conditions.push(base.plain(c, from.1) ?? c.clone()) } }
+    let order: Option<str> = if q.order_by.len() != 0 { column_in(q.order_by[0].expr) } else { .None }
+    let least = score(keys, conditions, order)
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.len() {
+        let d = all[i]
+        let .Sorted { columns } = d.shape else { continue }
+        let has_all = if u.star { columns.len() == base.columns.len() && is_counting(columns) } else { std.slice.all(u.columns, { c => columns.contains(c) }) }
+        if !has_all || !d.speaks(clickhouse, base) { continue }
+        if !std.slice.all(d.filter, { f => std.slice.any(conditions, { c => is_same(c, f) }) }) { continue }
+        let mine = score(d.sort, conditions, order)
+        // Fewer rows are better than any order.
+        if d.filter.len() == 0 { if mine <= least { continue } } else { mine = mine + 1000 }
+        let is_better = if best is .Some(b) { mine > b.1 } else { true }
+        if is_better { best = .Some((i, mine)) }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+/// Whether these are the numbers from 0 on.
+fn is_counting(v: [u64]) -> bool { for i in 0..v.len() { if v[i] != i { return false } }; true }
+
+fn picked(all: [Definition], sql: str) -> Option<u64> { match try lamina.sql.parse(sql) { .Ok(q) => choose(all, q, test_base(), ["id"], false), .Err(_) => .None } }
+
+test "the order that serves the conditions best is chosen" {
+    let base = test_base()
+    let all: Vec<Definition> = Vec.new()
+    for d in [("SELECT id, service, at FROM t", "at"), ("SELECT id, service, at FROM t ORDER BY service, at", ""), ("SELECT id, ms FROM t WHERE ms > 100", "id")] {
+        let keys: Vec<str> = if d.1.len() == 0 { [] } else { [d.1.clone()] }
+        all.push(define(d.0, keys, base, false)?)
+    }
+    assert picked(all, "SELECT id FROM t WHERE service = 'a' AND at > DATE '2024-01-01'") == .Some(1)
+    assert picked(all, "SELECT id FROM t WHERE at > DATE '2024-01-01'") == .Some(0) && picked(all, "SELECT count(*) FROM t WHERE 100 < ms") == .Some(2)
+    assert picked(all, "SELECT id FROM t WHERE id = 1") is .None && picked(all, "SELECT ms FROM t WHERE service = 'a'") is .None && picked(all, "SELECT * FROM t WHERE service = 'a'") is .None
+}

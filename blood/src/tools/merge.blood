@@ -1,0 +1,44 @@
+// Merge parts from the command line: `merge OUT ROWS KEY,KEY PART...`.
+namespace lamina.tools.merge
+
+fn run(args: [str]) -> u64 needs { lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience, std.sys.Clock } fails { lamina.rewrite.RewriteError, lamina.write.WriteError, std.sys.IoError, lamina.format.Corrupt } {
+    let first = lamina.part.open(args[3])?
+    let specs: Vec<lamina.write.ColumnSpec> = Vec.new()
+    for c in first.meta.columns { specs.push(lamina.write.ColumnSpec { name: c.name.clone(), col_type: c.col_type, pg_oid: c.pg_oid, nullable: c.nullable }) }
+    let inputs: Vec<lamina.rewrite.Input> = Vec.new()
+    for d in args[3..] { inputs.push(lamina.rewrite.open(d, specs)?) }
+    let keys: Vec<u64> = Vec.new()
+    for k in std.text.split(args[2], ",") { if first.column_index(k) is .Some(i) { keys.push(i) } }
+    let p = lamina.rewrite.plan(inputs, specs, keys, [], std.num.parse_u64(args[1]) ?? 8 << 20)?
+    for t in 0..p.targets.len() {
+        let staged = "${args[0]}/_tmp$t"
+        std.sys.Fs.make_dir_all(staged)?
+        let rows = p.select(inputs, [p.targets[t]])
+        let count = p.targets[t].to - p.targets[t].from
+        let w = lamina.write.PartWriter.new(staged, count, lamina.write.Options { ram: 16 << 30 })
+        for c in 0..specs.len() {
+            let column = rows.column(inputs, c)?
+            let data = column.frame()
+            column.fill(rows.order, 0, count, mut data)
+            w.add(specs[c], data)?
+        }
+        let _ = w.finish(keys, p.index(p.targets[t]))?
+        lamina.write.publish(staged, "${args[0]}/$t")?
+    }
+    p.targets.len()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.NoBlocks, lamina.patience.Endless } {
+        let args = std.os.args()
+        if args.len() < 4 { std.sys.Stdio.eprintln("usage: merge OUT ROWS KEY,KEY PART..."); return 2 }
+        let what = try { let _ = run(args)?; return 0 } catch {
+            lamina.rewrite.RewriteError { what } => what
+            lamina.write.WriteError { what } => what
+            lamina.format.Corrupt { what } => what
+            std.sys.IoError { path, kind } => "$path: $kind"
+        }
+        std.sys.Stdio.eprintln(what)
+        1
+    }
+}

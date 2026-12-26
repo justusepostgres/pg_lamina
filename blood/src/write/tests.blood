@@ -1,0 +1,93 @@
+namespace lamina.write
+
+fn words(xs: [str]) -> lamina.dict.StrValues {
+    let v = lamina.dict.StrValues { offsets: [0], data: [] }
+    for x in xs { v.push(std.bytes.of_str(x)) }
+    v
+}
+
+/// Encode a granule of numbers and read it back.
+fn frame_and_back(v: [i64], nulls: [u8]) -> (Frame, Vec<i64>) fails { lamina.format.Corrupt } {
+    let f = survey(v, nulls).frame
+    let out: Vec<i64> = Vec.new()
+    let missing: Vec<u8> = Vec.new()
+    lamina.granule.for_ints(frame_payload(f, v, nulls), v.len(), mut out, mut missing)?
+    (f, move out)
+}
+
+test "frames keep every number, even the most extreme" {
+    let v: Vec<i64> = [std.i64.MIN, std.i64.MAX, 0, -1, 1]
+    let r = frame_and_back(v, [])?
+    assert r.1 == v
+    let seconds: Vec<i64> = Vec.from_fn(1000, { i: u64 => (i * 1_000_000).to_i64() - 5_000_000 })
+    let s = frame_and_back(seconds, [])?
+    assert s.0.scale == 1_000_000
+    assert s.0.steps
+    assert s.1 == seconds
+}
+
+test "NULL does not widen a frame" {
+    let r = frame_and_back([5, 900_000, 7], [0, 1, 0])?
+    assert r.0.width == 1
+    assert r.1 == [5, 0, 7]
+}
+
+test "blocks close when full and before they grow too long" {
+    let big = TARGET_BLOCK - 1
+    let g: Vec<Vec<u8>> = [Vec.filled(big, 0), Vec.filled(big, 0), Vec.filled(10, 0), Vec.filled(TARGET_BLOCK * 2, 0)]
+    assert cut(g, false) == [(0, 2), (2, 3), (3, 4)]
+    let rest: Vec<Vec<u8>> = [Vec.filled(10, 0)]
+    assert cut(rest, false).len() == 0
+    assert cut(rest, true) == [(0, 1)]
+}
+
+test "a cut-off greatest text is rounded up" {
+    let long = std.bytes.of_str("abcdefghijklmnopqrst")
+    let z = text_zone(0, true, .Some(long), .Some(long))
+    assert z[4] == 16
+    assert z[5] == 0x80
+    assert z[6] == 16
+    assert z[24..40] == std.bytes.of_str("abcdefghijklmnoq")
+    let top: Vec<u8> = Vec.filled(20, 0xFF)
+    let y = text_zone(0, false, .None, .Some(top))
+    assert y[6] == 0xFF
+    assert y[7] == 0xFF
+}
+
+test "codes follow the order of the values and count them" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, lamina.patience.Endless } {
+        let t = Texts { pieces: [words(["pear", "", "apple", "pear", "a", "applesauce-long", "apple"])] }
+        let .Some(c) = codes_of_text(t, [0, 0, 0, 0, 1, 0, 0], 7, 100)? else { assert false; return }
+        assert c.len() == 4
+        assert c.codes_in(0, 7) == [3, 0, 1, 3, 0, 2, 1]
+        assert c.counts == [1, 2, 1, 2]
+    }
+}
+
+test "many workers agree on one dictionary" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, lamina.patience.Endless } {
+        let n: u64 = 600_000
+        let v: Vec<i64> = Vec.from_fn(n, { i: u64 => ((i * 7919) % 50_021).to_i64() - 25_000 })
+        let .Some(c) = codes_of_ints(v, [], n)? else { assert false; return }
+        assert c.len() == 50_021
+        let row: u64 = 0
+        while row < n {
+            let code = c.codes_in(row, row + 1)[0].to_u64()
+            assert code.to_i64() == v[row] + 25_000
+            assert c.first[code].to_u64() <= row / GRANULE && c.last[code].to_u64() >= row / GRANULE
+            row = row + 997
+        }
+        let sum: u64 = 0
+        for k in c.counts { sum = sum + k.to_u64() }
+        assert sum == n
+    }
+}
+
+test "the most frequent codes come first, equal ones in order" {
+    assert top_codes([3, 0, 9, 3, 1]) == [(2, 9), (0, 3), (3, 3), (4, 1)]
+    let many: Vec<u32> = Vec.from_fn(100, { i: u64 => (i + 1).to_u32() })
+    let top = top_codes(many)
+    assert top.len() == TOP_CODES
+    assert top[0] == (99, 100)
+    assert top[TOP_CODES - 1] == (35, 36)
+}

@@ -1,0 +1,62 @@
+// Asking the query server, from a PostgreSQL backend.
+namespace lamina.engine
+
+/// How often to look whether the answer is still wanted.
+const LOOK_MS: i32 = 20
+
+/// How long the server may take to forget files, which it also finds out by itself.
+const FORGET_NS: u64 = 1_000_000_000
+
+/// Lasts until a point in time, unless the work around it ends before.
+layer Until(end: u64): lamina.patience.Patience needs { lamina.patience.Patience } {
+    fn is_over() -> bool { std.perf.now_ns() >= end || lamina.patience.Patience.is_over() }
+}
+
+bundle Asking = { std.sys.Unix, std.sys.Net, std.os.Libc, lamina.patience.Patience }
+
+/// Send a request and wait for its answer. `None` if no server is there or it turned us away.
+pub fn ask_server(socket: str, r: Request) -> Option<Vec<u8>> needs { Asking } fails { lamina.exec.QueryError } {
+    match move try std.sys.Unix.connect(socket) {
+        .Ok(fd) => {
+            let out: Option<Vec<u8>> = match move try converse_once(fd, std.bytes.of_str(std.json.encode(r))) { .Ok(x) => move x, .Err(_) => .None }
+            std.sys.Net.close_quiet(move fd)
+            lamina.exec.go_on()?
+            out
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Wait until `fd` is ready for `events`. `false` if nobody wants the answer any more.
+fn is_ready(fd: std.os.Fd, events: i16) -> bool needs { Asking } {
+    while std.os.term_poll(fd.borrow().raw_fd(), events, LOOK_MS) == 0 { if lamina.patience.Patience.is_over() { return false } }
+    true
+}
+
+/// The next `want` bytes, `.None` if they will not come.
+fn await_bytes(fd: std.os.Fd, want: u64) -> Option<std.bytes.Bytes> needs { Asking } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < want { if !is_ready(fd, std.os.POLLIN) || std.sys.Net.recv_upto(fd, mut out, want - out.len())? == 0 { return .None } }
+    .Some(move out)
+}
+
+fn converse_once(fd: std.os.Fd, body: [u8]) -> Option<Vec<u8>> needs { Asking } fails { std.sys.IoError } {
+    let message: std.bytes.Bytes = std.bytes.Bytes.new()
+    message.push_u32_le(body.len().to_u32())
+    message.push_bytes(body)
+    // No call waits longer than we look, whatever happens to the server.
+    std.sys.Net.set_nonblocking(fd, true)?
+    let sent: u64 = 0
+    while sent < message.len() {
+        if !is_ready(fd, std.os.POLLOUT) { return .None }
+        sent = sent + std.sys.Net.send_from(fd, message, sent)?
+    }
+    let .Some(head) = await_bytes(fd, 4)? else { return .None }
+    let .Some(out) = await_bytes(fd, lamina.format.read_u32(head.view_of(), 0))? else { return .None }
+    .Some(out.view_of().to_vec())
+}
+
+/// Tell the server that the files below `paths` are gone.
+pub fn forget(socket: str, paths: [str]) needs { Asking } {
+    provide { lamina.patience.Patience = Until(std.perf.now_ns() + FORGET_NS) } { let _ = try ask_server(socket, Request { evict_prefixes: .Some(paths.to_vec()) }) }
+}

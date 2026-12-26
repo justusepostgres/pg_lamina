@@ -1,0 +1,36 @@
+namespace lamina.partition
+
+fn spec(name: str, t: lamina.format.ColType, oid: u32) -> lamina.write.ColumnSpec { lamina.write.ColumnSpec { name: name.clone(), col_type: t, pg_oid: oid, nullable: true } }
+
+fn columns() -> Vec<lamina.write.ColumnSpec> { [spec("id", .I32, 23), spec("d", .Date32, 1082), spec("ts", .TsMicro, 1114), spec("c", .Utf8, 1042)] }
+
+fn refusal(s: str) -> str { match try parse(s, columns()) { .Ok(_) => "", .Err(e) => e.what.clone() } }
+
+test "expressions name a column and what to take from it" {
+    let c = columns()
+    assert parse(" (ID) ", c)? == By { column: 0, rule: .Value }
+    assert parse("toYYYYMM(d)", c)? == By { column: 1, rule: .YearMonth }
+    assert parse("extract(year from ts)", c)? == By { column: 2, rule: .Year } && parse("date_part('year', d)", c)?.rule == .Year
+    assert parse("date_trunc('Months', d)", c)?.rule == .Start { unit: .Month } && parse("toStartOfDay(ts)", c)?.rule == .Start { unit: .Day }
+    assert refusal("") == "partition expression cannot be empty" && refusal("x") == "partition column 'x' does not exist"
+    assert refusal("toYear(id)") == "toYear() requires a DATE or TIMESTAMP column, got 'id' (I32)"
+    assert refusal("date_trunc('week', d)").starts_with("unsupported date_trunc unit 'week'") && refusal("d, id").len() != 0 && refusal("d + 1").len() != 0
+}
+
+test "rows go to their partitions in order" {
+    let c = columns()
+    let month = parse("toYYYYMM(d)", c)?
+    // 2020-03-01, 2020-02-29, NULL, 2020-03-31
+    let g = month.groups(c[1], lamina.write.ColumnData { values: .Ints { v: [18_322, 18_321, 0, 18_352] }, nulls: [0, 0, 1, 0] })
+    assert g.keys == [Key.of("202002"), Key.of("202003"), Key.null()] && g.of == [1u32, 0, 2, 1]
+    let p = lamina.dict.StrValues { offsets: [0, 2, 3], data: [97, 32, 97] }
+    let t = By { column: 3, rule: .Value }.groups(c[3], lamina.write.ColumnData { values: .Text { t: lamina.write.Texts { pieces: [move p], at: [0, 1] }, rows: 2 }, nulls: [] })
+    assert t.keys == [Key.of("a")] && t.of == [0u32, 0]
+}
+
+test "values are shown as PostgreSQL would" {
+    assert Rule.Value.shown(1_500_000, .TsMicro) == "1970-01-01 00:00:01.5" && Rule.Value.shown(-1, .Date32) == "1969-12-31"
+    assert Rule.Year.shown(18_322, .Date32) == "2020" && Rule.YearMonthDay.shown(18_322, .Date32) == "20200301"
+    assert plain_float(1.5) == "1.5" && plain_float(-2.0) == "-2" && plain_float(1.0e21) == "1000000000000000000000" && plain_float(1.5e-7) == "0.00000015"
+    assert Key.of("a/b").file_name() == "a_b" && Key.null().file_name() == "NULL"
+}

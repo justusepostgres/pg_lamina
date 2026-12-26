@@ -1,0 +1,70 @@
+// The Arrow schema that Arrow's writers add to a Parquet file. It tells types apart that Parquet cannot, such as
+// timestamps in seconds.
+namespace lamina.ingest
+
+/// The key it is stored under, as Base64 of a FlatBuffers message.
+const ARROW_KEY: str = "ARROW:schema"
+
+// Numbers of the types in Arrow's schema.
+const ARROW_TEXT: u8 = 5
+const ARROW_DATE: u8 = 8
+const ARROW_TIME: u8 = 9
+const ARROW_TIMESTAMP: u8 = 10
+const ARROW_DURATION: u8 = 18
+const ARROW_LARGE_TEXT: u8 = 20
+const ARROW_TEXT_VIEW: u8 = 24
+
+fn flat(d: [u8], at: u64, bytes: u64) -> u64 fails { IngestError } {
+    if at > d.len() || bytes > d.len() - at { fail wrong("damaged Arrow schema") }
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (d[at + i].to_u64() << (i * 8)) }
+    v
+}
+
+/// Follow the relative offset stored at `at`.
+fn follow(d: [u8], at: u64) -> u64 fails { IngestError } { at + flat(d, at, 4)? }
+
+/// Where the field in `slot` of the table at `table` lies, if it is there.
+fn slot(d: [u8], table: u64, n: u64) -> Option<u64> fails { IngestError } {
+    // The distance back to the table's layout is signed.
+    let back = low_bits(flat(d, table, 4)?.to_i64(), 32)
+    let at = table.to_i64() - back
+    if at < 0 { fail wrong("damaged Arrow schema") }
+    let layout = at.to_u64()
+    if n + 2 > flat(d, layout, 2)? { return .None }
+    let off = flat(d, layout + n, 2)?
+    if off == 0 { .None } else { .Some(table + off) }
+}
+
+/// Correct the kinds of `columns` as the schema `text` says.
+fn apply_hints(text: [u8], mut columns: Vec<Column>) fails { IngestError } {
+    let d = try { std.enc.base64_decode_vec(text, .Standard)? } catch { _ => { fail wrong("damaged Arrow schema") } }
+    let start: u64 = if d.len() > 8 && flat(d, 0, 4)? == 0xFFFF_FFFF { 8 } else { 0 }
+    let message = d[start..]
+    let .Some(header) = slot(message, follow(message, 0)?, 8)? else { return }
+    let .Some(list) = slot(message, follow(message, header)?, 6)? else { return }
+    let fields = follow(message, list)?
+    let n = flat(message, fields, 4)?
+    if n != columns.len() { fail wrong("the Arrow schema has $n columns instead of ${columns.len()}") }
+    for i in 0..n {
+        let f = follow(message, fields + 4 + i * 4)?
+        let .Some(kind_at) = slot(message, f, 8)? else { continue }
+        let kind = flat(message, kind_at, 1)?.to_u8()
+        let unit: Option<u64> = .None
+        if slot(message, f, 10)? is .Some(t) { if slot(message, follow(message, t)?, 4)? is .Some(u) { unit = .Some(flat(message, u, 2)?) } }
+        if kind == ARROW_TIMESTAMP { if slot(message, f, 10)? is .Some(t) { columns[i].utc = slot(message, follow(message, t)?, 6)? is .Some(_) } }
+        columns[i].kind = hinted(columns[i].kind, kind, unit)
+    }
+}
+
+/// What `k` really is if Arrow calls it `kind`. `unit` is missing when it has its usual value.
+fn hinted(k: Kind, kind: u8, unit: Option<u64>) -> Kind {
+    let whole = k == .I32 || k == .I64
+    match kind {
+        ARROW_TIMESTAMP => if whole { match unit ?? 0 { 0 => .Seconds, 1 => .Millis, 2 => .Micros, _ => .Nanos } } else { k },
+        ARROW_TIME | ARROW_DURATION => if whole { .Other } else { k },
+        ARROW_DATE => if k == .I64 && (unit ?? 1) == 1 { .DayMillis } else { k },
+        ARROW_TEXT | ARROW_LARGE_TEXT | ARROW_TEXT_VIEW => if k == .Binary { .Utf8 } else { k },
+        _ => k,
+    }
+}

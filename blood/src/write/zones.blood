@@ -1,0 +1,118 @@
+// Zone maps: what a query can know about a granule without reading it.
+namespace lamina.write
+
+const PREFIX: u64 = 16
+const NO_LIMIT: u16 = 0xFFFF
+const HAS_EMPTY: u16 = 0x8000
+const NAN_BITS: u64 = 0x7FF8_0000_0000_0000
+
+fn fixed_zone(nulls: u64, min: u64, max: u64, sum: (u64, u64)) -> Vec<u8> {
+    let z: Vec<u8> = Vec.with_capacity(lamina.format.FIXED_ZONE_BYTES)
+    z.push_u32_le(nulls.to_u32())
+    z.push_u64_le(min)
+    z.push_u64_le(max)
+    z.push_u64_le(sum.0)
+    z.push_u64_le(sum.1)
+    z
+}
+
+/// The zone map of whole numbers with their least and greatest.
+fn int_zone(v: [i64], nulls: [u8]) -> (Vec<u8>, i64, i64) {
+    let sum = lamina.granule.Sum {}
+    let min = std.i64.MAX
+    let max = std.i64.MIN
+    let missing: u64 = 0
+    if nulls.len() == 0 {
+        for x in v {
+            sum.hi = sum.hi + (x >> 32)
+            sum.lo = sum.lo + (x.to_u64() & 0xFFFF_FFFF)
+            min = std.num.min(min, x)
+            max = std.num.max(max, x)
+        }
+    } else {
+        for i in 0..v.len() {
+            if nulls[i] != 0 { missing = missing + 1; continue }
+            sum.hi = sum.hi + (v[i] >> 32)
+            sum.lo = sum.lo + (v[i].to_u64() & 0xFFFF_FFFF)
+            min = std.num.min(min, v[i])
+            max = std.num.max(max, v[i])
+        }
+    }
+    if missing == v.len() { min = 0; max = 0 }
+    let wide = sum.to_i128()
+    (fixed_zone(missing, min.to_u64(), max.to_u64(), (wide.0, wide.1.to_u64())), min, max)
+}
+
+/// Bits that compare as unsigned numbers in the order of the floats, `-0.0` before `0.0`.
+fn float_rank(bits: u64) -> u64 { if bits >> 63 != 0 { bits ^ 0xFFFF_FFFF_FFFF_FFFF } else { bits | (1u64 << 63) } }
+
+fn float_zone(v: [f64], nulls: [u8]) -> Vec<u8> {
+    let missing: u64 = 0
+    let nan = false
+    let some = false
+    let overflow = false
+    let min: u64 = 0
+    let max: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..v.len() {
+        if nulls.len() != 0 { if nulls[i] != 0 { missing = missing + 1; continue } }
+        let x = v[i]
+        let next = sum + x
+        if std.f64.is_infinite(next) && std.f64.is_finite(sum) && std.f64.is_finite(x) { overflow = true }
+        sum = next
+        if std.f64.is_nan(x) { nan = true; continue }
+        let bits = std.f64.to_bits(x)
+        if !some || float_rank(bits) < float_rank(min) { min = bits }
+        if !some || float_rank(bits) > float_rank(max) { max = bits }
+        some = true
+    }
+    let total = std.f64.to_bits(sum)
+    if nan { total = NAN_BITS; if !some { min = NAN_BITS; max = NAN_BITS } } else if !some { total = 0 }
+    fixed_zone(missing, min, max, (total, (if nan { 1 } else { 0 }) | (if overflow { 0x100 } else { 0 })))
+}
+
+/// The least and greatest text seen, by row. The empty string is not a least but noted on its own.
+@derive(Copy)
+struct TextRange { nulls: u64 = 0, empty: bool = false, min: Option<u64> = .None, max: Option<u64> = .None }
+
+/// The zone map of a text granule from its least text that is not empty and its greatest text.
+fn text_zone(nulls: u64, empty: bool, min: Option<[u8]>, max: Option<[u8]>) -> Vec<u8> {
+    let least: Vec<u8> = Vec.filled(PREFIX, 0)
+    let least_len: u16 = 0
+    if min is .Some(m) {
+        let n = std.num.min(m.len(), PREFIX)
+        for i in 0..n { least[i] = m[i] }
+        least_len = n.to_u16()
+    }
+    let most: Vec<u8> = Vec.filled(PREFIX, 0)
+    let most_len: u16 = 0
+    if max is .Some(m) {
+        for i in 0..std.num.min(m.len(), PREFIX) { most[i] = m[i] }
+        most_len = if m.len() <= PREFIX { m.len().to_u16() } else { round_up(mut most) }
+    }
+    let z: Vec<u8> = Vec.with_capacity(40)
+    z.push_u32_le(nulls.to_u32())
+    z.push_u16_le(if empty { least_len | HAS_EMPTY } else { least_len })
+    z.push_u16_le(most_len)
+    z.push_bytes(least)
+    z.push_bytes(most)
+    z
+}
+
+/// Raise a cut-off prefix so that it is above everything that starts with it.
+fn round_up(mut p: Vec<u8>) -> u16 {
+    let i = PREFIX
+    while i > 0 {
+        i = i - 1
+        if p[i] < 0xFF { p[i] = p[i] + 1; return PREFIX.to_u16() }
+        p[i] = 0
+    }
+    NO_LIMIT
+}
+
+/// `character(n)` ignores spaces at the end.
+fn trim_end(s: [u8]) -> [u8] {
+    let n = s.len()
+    while n > 0 && s[n - 1] == ' ' { n = n - 1 }
+    s[0..n]
+}

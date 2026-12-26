@@ -1,0 +1,81 @@
+// When two expressions are the same, and when they mean the same in both dialects.
+namespace lamina.projection
+
+fn mirrored(op: lamina.sql.BinOp) -> Option<lamina.sql.BinOp> {
+    match op { .Eq => .Some(.Eq), .Ne => .Some(.Ne), .Lt => .Some(.Gt), .Le => .Some(.Ge), .Gt => .Some(.Lt), .Ge => .Some(.Le), _ => .None }
+}
+
+/// One way to write what can be written in several.
+fn normal(e: lamina.sql.Expr) -> lamina.sql.Expr { e.rewrite({ x => usual(x) }) }
+
+fn usual(e: lamina.sql.Expr) -> Option<lamina.sql.Expr> {
+    match e {
+        // Constants go to the right of a comparison.
+        .Binary { op, l, r } => {
+            let .Some(o) = mirrored(op) else { return .None }
+            if !is_constant(l.view()) || is_constant(r.view()) { return .None }
+            .Some(.Binary { op: o, l: Box.new(normal(r.view())), r: Box.new(normal(l.view())) })
+        }
+        .Cast { x, ty, lenient } => {
+            let .Text { text } = x.view() else { return .None }
+            if lenient || ty.args.len() != 0 || (ty.name != "date" && ty.name != "timestamp") { return .None }
+            .Some(.Typed { ty: ty.clone(), text: text.clone() })
+        }
+        .Column { qualifier, name } => .Some(.Column { qualifier: qualifier.lower(), name: name.lower() }),
+        _ => .None,
+    }
+}
+
+fn is_constant(e: lamina.sql.Expr) -> bool { !e.any({ x => x is .Column { .. } || x is .Star { .. } || x is .Call { .. } || has_query(x) }) }
+
+fn is_same(a: lamina.sql.Expr, b: lamina.sql.Expr) -> bool { normal(a) == normal(b) }
+
+/// Whether `t` is a text and `c` a column that is not. The text is converted then, which the dialects do differently.
+fn Base.converts(b: Base, t: lamina.sql.Expr, c: lamina.sql.Expr) -> bool {
+    if !(t is .Text { .. }) { return false }
+    let .Column { name, .. } = c else { return false }
+    match b.find(name) { .Some(i) => !b.columns[i].is_text, .None => true }
+}
+
+fn Base.pairs(b: Base, x: lamina.sql.Expr, y: lamina.sql.Expr) -> bool { !b.converts(x, y) && !b.converts(y, x) && b.is_common(x) && b.is_common(y) }
+
+/// Whether the expression means the same in both dialects.
+fn Base.is_common(b: Base, e: lamina.sql.Expr) -> bool {
+    match e {
+        .Column { .. } | .Number { .. } | .Text { .. } | .Bool { .. } | .Null | .Typed { .. } => true,
+        .IsNull { x, .. } => b.is_common(x.view()),
+        .IsBool { x, .. } => b.is_common(x.view()),
+        .Unary { op, x } => (op == .Not && b.is_common(x.view())) || (op == .Neg && x.view() is .Number { .. }),
+        .Binary { op, l, r } => (op == .And || op == .Or || mirrored(op) is .Some(_)) && b.pairs(l.view(), r.view()),
+        .IsDistinct { l, r, .. } => b.pairs(l.view(), r.view()),
+        .Between { x, lo, hi, .. } => b.pairs(x.view(), lo.view()) && b.pairs(x.view(), hi.view()),
+        .InList { x, items, .. } => b.is_common(x.view()) && std.slice.all(items, { i => b.pairs(x.view(), i) }),
+        .Like { x, pattern, escape, .. } => {
+            let simple = if pattern.view() is .Text { text } { !text.contains("\\") } else { false }
+            simple && escape is .None && b.is_common(x.view())
+        }
+        _ => false,
+    }
+}
+
+/// Whether a query in the given dialect can use what the projection has.
+fn Definition.speaks(d: Definition, clickhouse: bool, base: Base) -> bool {
+    if d.clickhouse == clickhouse { return true }
+    if !std.slice.all(d.filter, { e => base.is_common(e) }) { return false }
+    match d.shape {
+        .Rollup { keys, kept } => std.slice.all(keys, { k => base.is_common(k.x) }) && std.slice.all(kept, { a => if a.arg is .Some(x) { base.is_common(x) } else { true } }),
+        .Sorted { .. } => true,
+    }
+}
+
+fn expression(text: str) -> lamina.sql.Expr {
+    match try lamina.sql.parse("SELECT $text") { .Ok(q) => match q.body { .Select { select } => select.view().items[0].expr.clone(), _ => .Null }, .Err(_) => .Null }
+}
+
+test "expressions are the same however they are written" {
+    assert is_same(expression("5 < Id"), expression("id > 5")) && is_same(expression("'2024-01-01'::date"), expression("DATE '2024-01-01'"))
+    assert !is_same(expression("id > 5"), expression("id >= 5"))
+    let base = test_base()
+    assert base.is_common(expression("service = 'x' AND id IN (1, 2)")) && base.is_common(expression("at >= DATE '2024-01-01'"))
+    assert !base.is_common(expression("at >= '2024-01-01'")) && !base.is_common(expression("id / 2")) && !base.is_common(expression("service LIKE 'a\\_%'"))
+}

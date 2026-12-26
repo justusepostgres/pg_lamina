@@ -1,0 +1,34 @@
+// The text of a column as it lies in memory: in pieces, which rows may share.
+namespace lamina.write
+
+/// Marks a row without text in `Texts.at`.
+pub const NO_TEXT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Row `r` has the entry that `at[r]` names (see `place`). Without `at`, the pieces hold one granule each, in order.
+/// `shared` tells which pieces are dictionaries whose entries many rows use; it is empty if none is.
+pub struct Texts { pieces: Vec<lamina.dict.StrValues>, at: Vec<u64> = [], shared: Vec<bool> = [] }
+
+/// Entry `i` of piece `piece` as one number.
+@inline
+pub fn place(piece: u64, i: u64) -> u64 { piece << 32 | i }
+
+@inline
+fn place_of(at: u64) -> (u64, u64) { (at >> 32, at & 0xFFFF_FFFF) }
+
+pub fn text_at(t: Texts, row: u64) -> [u8] { entry_at(t.pieces, t.at, row) }
+
+fn entry_at(pieces: [lamina.dict.StrValues], at: [u64], row: u64) -> [u8] from { pieces } {
+    if at.len() == 0 { return pieces[row / GRANULE].entry(row % GRANULE) }
+    if at[row] == NO_TEXT { return b"" }
+    let p = place_of(at[row])
+    pieces[p.0].entry(p.1)
+}
+
+/// The text of rows `[r.0, r.1)`, which are granule `g`.
+fn Texts.granule(t: Texts, g: u64, r: (u64, u64)) -> lamina.dict.StrValues {
+    if t.at.len() == 0 { return t.pieces[g].clone() }
+    let out = lamina.dict.StrValues { offsets: Vec.with_capacity(r.1 - r.0 + 1), data: [] }
+    out.offsets.push(0)
+    for row in r.0..r.1 { out.push(text_at(t, row)) }
+    out
+}

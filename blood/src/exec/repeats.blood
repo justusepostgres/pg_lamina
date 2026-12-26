@@ -1,0 +1,154 @@
+// Words split by their hash, to find out which are the same.
+namespace lamina.exec
+
+const SPLIT_BITS: u64 = 11
+pub const SPLITS: u64 = 1 << SPLIT_BITS
+/// Words a worker collects before it sorts them into splits: about 64 per split, within the L2 cache.
+const BATCH_WORDS: u64 = 1 << 17
+
+/// Words in the order of their splits; split `i` ends at `ends[i]`.
+struct Bucketed { words: Vec<u64>, ends: Vec<u32> }
+
+@inline
+@overflow(wrap)
+fn mix(v: u64) -> u64 {
+    let h = v * 0x9E37_79B9_7F4A_7C15
+    (h ^ (h >> 32)) * 0xD6E8_FEB8_6659_FD93
+}
+
+fn Bucketed.of(words: [u64]) -> Bucketed {
+    let ends: Vec<u32> = Vec.filled(SPLITS, 0)
+    for w in words { let s = mix(w) >> (64 - SPLIT_BITS); ends[s] = ends[s] + 1 }
+    let sum: u32 = 0
+    for e in mut ends { let n = e; e = sum; sum = sum + n }
+    let out: Vec<u64> = Vec.filled(words.len(), 0)
+    for w in words {
+        let s = mix(w) >> (64 - SPLIT_BITS)
+        out[ends[s].to_u64()] = w
+        ends[s] = ends[s] + 1
+    }
+    Bucketed { words: move out, ends: move ends }
+}
+
+fn Bucketed.split(b: Bucketed, i: u64) -> [u64] from { b } { b.words[(if i == 0 { 0 } else { b.ends[i - 1].to_u64() })..b.ends[i].to_u64()] }
+
+const RECENT: u64 = 8192
+
+/// One worker's words on their way to their splits. Words seen a moment ago are left out if `once` is set.
+struct Collector { once: bool, recent: Vec<u64>, held: Vec<u64>, out: Vec<Bucketed> }
+
+fn Collector.new(once: bool) -> Collector {
+    let c = Collector { once, recent: Vec.filled(if once { RECENT } else { 0 }, 0), held: [], out: [] }
+    // No slot may claim to have seen its own word yet.
+    if once { c.recent[mix(0) & (RECENT - 1)] = 1 }
+    c
+}
+
+fn Collector.add(mut c: Collector, words: Vec<u64>) {
+    if c.once {
+        for w in words {
+            let s = mix(w) & (RECENT - 1)
+            if c.recent[s] != w { c.recent[s] = w; c.held.push(w) }
+        }
+    } else { c.held.append_copy(words) }
+    if c.held.len() >= BATCH_WORDS { c.out.push(Bucketed.of(c.held)); c.held.clear() }
+}
+
+fn Collector.finish(mut c: Collector) -> Vec<Bucketed> {
+    if c.held.len() != 0 { c.out.push(Bucketed.of(c.held)); c.held.clear() }
+    std.mem.take(mut c.out)
+}
+
+/// Add the words of split `i` to `out`: each distinct one once, or with `again` one more for every repetition only.
+fn sift(found: [Vec<Bucketed>], i: u64, again: bool, mut out: Vec<u64>) {
+    let size: u64 = 0
+    for f in found { for b in f { size = size + b.split(i).len() } }
+    if size == 0 { return }
+    let bits: u64 = 4
+    while (1u64 << bits) < size * 2 { bits = bits + 1 }
+    let mask = (1u64 << bits) - 1
+    // 0 marks a free slot, so it is looked after on its own.
+    let slots: Vec<u64> = Vec.filled(1u64 << bits, 0)
+    let zero = false
+    for f in found {
+        for b in f {
+            for w in b.split(i) {
+                if w == 0 { if zero == again { out.push(0) }; zero = true; continue }
+                let s = mix(w) & mask
+                while slots[s] != 0 && slots[s] != w { s = (s + 1) & mask }
+                if slots[s] == w { if again { out.push(w) } } else { slots[s] = w; if !again { out.push(w) } }
+            }
+        }
+    }
+}
+
+fn collect_values(filters: [Ex], col: u64, store: [lamina.part.Part], src: Source, cx: Context, shared: Shared) -> Vec<Bucketed> needs { Access } fails { QueryError } {
+    let out = Collector.new(false)
+    let words: Vec<u64> = Vec.new()
+    let picked: Vec<u32> = Vec.new()
+    let reader = src.reader()
+    defer Reader.close(move reader)
+    let total = src.morsels()
+    while shared.failed.load(.Relaxed) == 0 {
+        let m = if reader.is_done() { shared.next.fetch_add(1, .Relaxed) } else { 0 }
+        if m >= total { break }
+        let b = if reader.is_done() { reader.load(store, src, m, filters, [col], cx, mut picked)? } else { reader.more(src, filters, cx)? }
+        if b.rows == 0 { continue }
+        words.clear()
+        for v in b.cols[col].ints { words.push(v.to_u64()) }
+        out.add(words)
+        take(words.len() * 8)?
+    }
+    out.finish()
+}
+
+fn repeated_in(found: [Vec<Bucketed>], i: u64) -> Vec<i64> {
+    let words: Vec<u64> = Vec.new()
+    sift(found, i, true, mut words)
+    let out: Vec<i64> = Vec.from_fn(words.len(), { k: u64 => words[k].to_i64() })
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// The values of integer column `col` that more than one row passing `filters` has, in ascending order.
+pub fn repeated_values(filters: [Ex], col: u64, store: [lamina.part.Part], src: Source, cx: Context) -> Vec<i64>
+    needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let shared = Shared { next: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), bound: std.sync.Atomic.new(std.i64.MAX) }
+    let workers = workers_for(src.morsels())
+    let found = collect(std.tasks.run_workers(workers) { w =>
+        let r = try collect_values(filters, col, store, src, cx, shared)
+        if r is .Err(_) { shared.failed.store(1, .Relaxed) }
+        r
+    })?
+    let splits: Vec<u64> = Vec.from_fn(SPLITS, { i: u64 => i })
+    let parts = std.tasks.par_map_dynamic(splits, 4, { i => repeated_in(found, i) })
+    let out: Vec<i64> = Vec.new()
+    for p in parts { out.append_copy(p) }
+    out.sort_unstable()
+    out
+}
+
+test "values that occur more than once" {
+    let vals: Vec<u64> = Vec.new()
+    for i in 0u64..5000 { vals.push((i.to_i64() * 7 - 9000).to_u64()) }
+    for v in [0i64, 0, 5, 5, 5, -9000, std.i64.MIN, std.i64.MIN, std.i64.MAX] { vals.push(v.to_u64()) }
+    let half = vals.len() / 2
+    let found: Vec<Vec<Bucketed>> = [[Bucketed.of(vals[0..half])], [Bucketed.of(vals[half..])]]
+    let got: Vec<i64> = Vec.new()
+    for i in 0..SPLITS { got.append_copy(repeated_in(found, i)) }
+    got.sort_unstable()
+    // 5 = 7 * 1286 - 8997 is no multiple, so only the added copies count.
+    let want: Vec<i64> = [std.i64.MIN, -9000, 0, 5]
+    assert got == want
+    let once = Collector.new(true)
+    once.add(vals)
+    once.add(vals)
+    let all: Vec<Vec<Bucketed>> = [once.finish()]
+    let distinct: Vec<u64> = Vec.new()
+    for i in 0..SPLITS { sift(all, i, false, mut distinct) }
+    distinct.sort_unstable()
+    vals.sort_unstable()
+    vals.dedup()
+    assert distinct == vals
+}

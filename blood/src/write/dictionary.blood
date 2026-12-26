@@ -1,0 +1,180 @@
+// Dictionary files: `IDK1` for numbers, `LDK4` or one plain block for text.
+namespace lamina.write
+
+const ENTRIES: u64 = 4096
+const MAX_BLOCK: u64 = 256 << 20
+const TOP_CODES: u64 = 65
+
+/// How often the codes of one block occur, and between which granules.
+struct Tally { most: u32, rows: u64, counts: Vec<u8>, spans: Vec<u8> }
+
+fn tally(c: Coded, from: u64, to: u64, with_counts: bool) -> Tally {
+    let counts: Vec<u8> = Vec.new()
+    let spans: Vec<u8> = Vec.with_capacity((to - from) * 3)
+    let out = Tally { most: 0, rows: 0, counts: [], spans: [] }
+    for i in from..to {
+        if with_counts {
+            push_varint(mut counts, c.counts[i].to_u64())
+            out.most = std.num.max(out.most, c.counts[i])
+            out.rows = out.rows + c.counts[i].to_u64()
+        }
+        push_varint(mut spans, c.first[i].to_u64() + 1)
+        push_varint(mut spans, (c.last[i] - c.first[i]).to_u64())
+    }
+    if with_counts { out.counts = compress(.Zstd, counts) }
+    out.spans = compress(.Zstd, spans)
+    out
+}
+
+/// The most frequent codes with their counts, most first, equal ones by code.
+fn top_codes(counts: [u32]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    let least: u32 = 0
+    for code in 0..counts.len() {
+        let n = counts[code]
+        if n <= least { continue }
+        if out.len() == TOP_CODES { out.truncate(TOP_CODES - 1) }
+        let at = out.len()
+        out.push((code.to_u32(), n))
+        while at > 0 && out[at - 1].1 < n { out.swap(at - 1, at); at = at - 1 }
+        if out.len() == TOP_CODES { least = out[TOP_CODES - 1].1 }
+    }
+    out
+}
+
+fn push_top_codes(mut out: Vec<u8>, top: [(u32, u32)]) { for t in top { out.push_u32_le(t.0); out.push_u32_le(t.1) } }
+
+/// Ranges of codes, one per block.
+fn blocks_of(codes: u64) -> Vec<(u64, u64)> {
+    Vec.from_fn((codes + ENTRIES - 1) / ENTRIES, { b: u64 => (b * ENTRIES, std.num.min((b + 1) * ENTRIES, codes)) })
+}
+
+fn total_len(xs: [Vec<u8>]) -> u64 { let n: u64 = 0; for x in xs { n = n + x.len() }; n }
+
+/// The pieces of an `.idict` file, in order.
+@overflow(wrap)
+fn int_dictionary(v: [i64], c: Coded, granules: u64, with_counts: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { WriteError } {
+    let ranges = blocks_of(c.len())
+    let values = std.tasks.par_map_dynamic(ranges, 4, { r =>
+        let raw: Vec<u8> = Vec.with_capacity(ENTRIES * 2)
+        for i in r.0 + 1..r.1 { push_varint(mut raw, step_up(v[c.rows[i - 1]], v[c.rows[i]])) }
+        compress(.Zstd, raw)
+    })
+    let tallies = std.tasks.par_map_dynamic(ranges, 4, { r => tally(c, r.0, r.1, with_counts) })
+    let top = if with_counts { top_codes(c.counts) } else { [] }
+    let h: Vec<u8> = Vec.new()
+    h.push_bytes(b"IDK1")
+    h.push(if with_counts { 0 } else { 1 })
+    for x in [c.len(), ENTRIES, ranges.len(), granules, top.len()] { h.push_u32_le(x.to_u32()) }
+    push_top_codes(mut h, top)
+    let value_at = h.len() + ranges.len() * 56
+    let count_at = value_at + total_len(values)
+    let span_at = count_at
+    for t in tallies { span_at = span_at + t.counts.len() }
+    for b in 0..ranges.len() {
+        let t = tallies[b]
+        h.push_u64_le(value_at)
+        h.push_u32_le(values[b].len().to_u32())
+        h.push_u64_le(v[c.rows[ranges[b].0]].to_u64())
+        h.push_u32_le(t.most)
+        h.push_u64_le(t.rows)
+        h.push_u64_le(if with_counts { count_at } else { 0 })
+        h.push_u32_le(t.counts.len().to_u32())
+        h.push_u64_le(span_at)
+        h.push_u32_le(t.spans.len().to_u32())
+        value_at = value_at + values[b].len()
+        count_at = count_at + t.counts.len()
+        span_at = span_at + t.spans.len()
+    }
+    in_order(move h, move values, move tallies)
+}
+
+@overflow(wrap)
+fn step_up(a: i64, b: i64) -> u64 { b.to_u64() - a.to_u64() }
+
+/// Header, values, counts, spans.
+fn in_order(move head: Vec<u8>, move values: Vec<Vec<u8>>, move tallies: Vec<Tally>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [move head]
+    out.append_move(move values)
+    let spans: Vec<Vec<u8>> = Vec.new()
+    for t in move tallies { out.push(move t.counts); spans.push(move t.spans) }
+    out.append_move(move spans)
+    out
+}
+
+/// One block of text, each entry without the bytes it shares with the one before.
+struct TextBlock { packed: Vec<u8>, encoded: u64, plain: u64, bytes: u64 }
+
+fn text_block(t: Texts, c: Coded, from: u64, to: u64) -> TextBlock {
+    let raw: Vec<u8> = Vec.new()
+    let text: u64 = 0
+    let bytes: u64 = 0
+    for i in from..to {
+        let s = text_at(t, c.rows[i])
+        let shared: u64 = if i == from { 0 } else { std.bytes.common_prefix_len(text_at(t, c.rows[i - 1]), s) }
+        push_varint(mut raw, shared)
+        push_varint(mut raw, s.len() - shared)
+        raw.push_bytes(s[shared..])
+        text = text + s.len()
+        bytes = bytes + c.counts[i].to_u64() * s.len()
+    }
+    TextBlock { packed: compress(.Zstd, raw), encoded: raw.len(), plain: (to - from + 1) * 4 + text, bytes }
+}
+
+/// The pieces of a `.dict` file, in order.
+fn text_dictionary(t: Texts, c: Coded, granules: u64, with_counts: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks, lamina.patience.Patience } fails { WriteError } {
+    if c.len() <= ENTRIES { return one_block(t, c) }
+    let ranges = blocks_of(c.len())
+    let blocks = std.tasks.par_map_dynamic(ranges, 2, { r => text_block(t, c, r.0, r.1) })
+    go_on()?
+    let tallies = std.tasks.par_map_dynamic(ranges, 4, { r => tally(c, r.0, r.1, with_counts) })
+    let top = if with_counts { top_codes(c.counts) } else { [] }
+    let index = ranges.len() * 72
+    for r in ranges { index = index + text_at(t, c.rows[r.0]).len() }
+    if index > 0xFFFF_FFFF { fail wrong("dictionary index exceeds 4 GiB") }
+    let h: Vec<u8> = Vec.new()
+    h.push_bytes(b"LDK4")
+    h.push(if with_counts { 3 } else { 1 })
+    h.push_u32_le(if text_at(t, c.rows[0]).len() == 0 { 0 } else { NO_CODE })
+    for x in [c.len(), ENTRIES, ranges.len(), index, granules, top.len()] { h.push_u32_le(x.to_u32()) }
+    push_top_codes(mut h, top)
+    let text_at_ = h.len() + index
+    let count_at = text_at_
+    for b in blocks { count_at = count_at + b.packed.len() }
+    let span_at = count_at
+    for y in tallies { span_at = span_at + y.counts.len() }
+    for b in 0..ranges.len() {
+        let x = blocks[b]
+        let y = tallies[b]
+        let key = text_at(t, c.rows[ranges[b].0])
+        h.push_u64_le(text_at_)
+        for n in [x.packed.len(), x.plain, ranges[b].1 - ranges[b].0, key.len(), x.encoded] { h.push_u32_le(n.to_u32()) }
+        h.push_u64_le(y.rows)
+        h.push_u64_le(if with_counts { x.bytes } else { 0 })
+        h.push_u64_le(if with_counts { count_at } else { 0 })
+        h.push_u32_le(y.counts.len().to_u32())
+        h.push_u32_le(y.most)
+        h.push_u64_le(span_at)
+        h.push_u32_le(y.spans.len().to_u32())
+        h.push_bytes(key)
+        text_at_ = text_at_ + x.packed.len()
+        count_at = count_at + y.counts.len()
+        span_at = span_at + y.spans.len()
+    }
+    let packed: Vec<Vec<u8>> = Vec.new()
+    for b in move blocks { packed.push(move b.packed) }
+    in_order(move h, move packed, move tallies)
+}
+
+/// A small dictionary: its length, then all offsets and text compressed together.
+fn one_block(t: Texts, c: Coded) -> Vec<Vec<u8>> {
+    let raw: Vec<u8> = Vec.new()
+    raw.push_u32_le(c.len().to_u32())
+    let end: u64 = 0
+    raw.push_u32_le(0)
+    for r in c.rows { end = end + text_at(t, r).len(); raw.push_u32_le(end.to_u32()) }
+    for r in c.rows { raw.push_bytes(text_at(t, r)) }
+    let head: Vec<u8> = Vec.new()
+    head.push_u32_le(raw.len().to_u32())
+    [move head, compress(.Zstd, raw)]
+}
