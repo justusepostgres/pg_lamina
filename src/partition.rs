@@ -16,7 +16,7 @@ use arrow::{
 use pgrx::prelude::*;
 use sqlparser::{
     ast::{BinaryOperator, DateTimeField, Expr as SqlExpr, UnaryOperator, Value as SqlValue},
-    dialect::{ClickHouseDialect, PostgreSqlDialect},
+    dialect::PostgreSqlDialect,
     parser::Parser,
     tokenizer::Token,
 };
@@ -185,24 +185,28 @@ fn parse_single_expr(sql: &str) -> std::result::Result<SqlExpr, String> {
     if trimmed.is_empty() {
         return Err("partition expression cannot be empty".into());
     }
-    let try_dialect =
-        |dialect: &dyn sqlparser::dialect::Dialect| -> std::result::Result<SqlExpr, String> {
-            let mut parser = Parser::new(dialect)
-                .try_with_sql(trimmed)
-                .map_err(|e| format!("invalid partition expression '{trimmed}': {e}"))?;
-            let expr = parser
-                .parse_expr()
-                .map_err(|e| format!("invalid partition expression '{trimmed}': {e}"))?;
-            if parser.peek_token().token != Token::EOF {
-                return Err(format!(
-                    "invalid partition expression '{trimmed}': unexpected trailing tokens"
-                ));
-            }
-            Ok(expr)
-        };
+    let parse_with = |mut parser: Parser<'_>| -> std::result::Result<SqlExpr, String> {
+        let expr = parser
+            .parse_expr()
+            .map_err(|e| format!("invalid partition expression '{trimmed}': {e}"))?;
+        if parser.peek_token().token != Token::EOF {
+            return Err(format!(
+                "invalid partition expression '{trimmed}': unexpected trailing tokens"
+            ));
+        }
+        Ok(expr)
+    };
 
-    try_dialect(&ClickHouseDialect {})
-        .or_else(|ch_err| try_dialect(&PostgreSqlDialect {}).map_err(|_| ch_err))
+    let ch_res = crate::dialect::new_clickhouse_parser(trimmed)
+        .map_err(|e| format!("invalid partition expression '{trimmed}': {e}"))
+        .and_then(&parse_with);
+    ch_res.or_else(|ch_err| {
+        Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(trimmed)
+            .map_err(|e| format!("invalid partition expression '{trimmed}': {e}"))
+            .and_then(&parse_with)
+            .map_err(|_| ch_err)
+    })
 }
 
 fn resolve_source_col<'a>(

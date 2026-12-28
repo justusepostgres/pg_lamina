@@ -74,6 +74,17 @@ DO $$ BEGIN
         'ClickHouse LIMIT BY mismatch';
     ASSERT (SELECT q->>'v' FROM lamina.query('SELECT 5 / 2 AS v') q) = '2.5',
         'ClickHouse float division mismatch';
+    ASSERT (SELECT q->>'s' FROM lamina.query(E'SELECT ''\\1'' AS s') q) = '\1',
+        'ClickHouse unknown escape \\1 should preserve backslash';
+    ASSERT (SELECT q->>'k' FROM lamina.query(E'SELECT REGEXP_REPLACE(''https://www.example.com/path'', ''^https?://(?:www\\.)?([^/]+)/.*$'', ''\\1'') AS k') q) = 'example.com',
+        'ClickHouse REGEXP_REPLACE Q29 pattern/replacement mismatch';
+    ASSERT (SELECT q->>'k' FROM lamina.query(E'SELECT REGEXP_REPLACE(''https://wwwxexample.com/path'', ''^https?://(?:www\\.)?([^/]+)/.*$'', ''\\1'') AS k') q) = 'wwwxexample.com',
+        'ClickHouse REGEXP_REPLACE www\\. must match literal dot';
+    ASSERT NOT EXISTS (
+        SELECT 1 FROM lamina.query(
+            E'SELECT REGEXP_REPLACE(url, ''^https?://(?:www\\.)?([^/]+)/.*$'', ''\\1'') AS k, AVG(length(url)) AS l, COUNT(*) AS c, MIN(url) FROM events WHERE url <> '''' GROUP BY k ORDER BY l DESC'
+        ) q WHERE q->>'k' = '1'
+    ), 'ClickHouse Q29 GROUP BY must not collapse URLs into key ''1''';
 END $$;
 
 SET lamina.sql_dialect = 'postgres';

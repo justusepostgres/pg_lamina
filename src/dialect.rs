@@ -34,7 +34,10 @@ use sqlparser::{
     },
     dialect::{ClickHouseDialect, PostgreSqlDialect},
     parser::Parser,
+    tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
+
+static CLICKHOUSE_DIALECT: ClickHouseDialect = ClickHouseDialect {};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub(crate) enum SqlDialect {
@@ -64,11 +67,140 @@ impl SqlDialect {
     }
 }
 
+/// Unescape doubled delimiter quotes (e.g. `""`, ``` `` ```, `''`) left intact by
+/// `Tokenizer::with_unescape(false)`.
+fn unescape_doubled_quote(raw: &str, quote: char) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == quote && chars.peek() == Some(&quote) {
+            chars.next();
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Unescape a ClickHouse quoted string literal (`readAnyQuotedStringInto` +
+/// `parseComplexEscapeSequence` semantics).
+///
+/// Unlike `sqlparser`'s built-in unescaper (which strips the backslash from every
+/// unknown escape, turning `'\1'` into `'1'` and `'\.'` into `'.'`), ClickHouse
+/// translates only its recognized escape sequences and preserves the backslash for
+/// everything else (so regexes like `'\.'`, `'\1'`, `'\d'` and `LIKE '100\%'` keep
+/// their backslashes verbatim).
+fn unescape_clickhouse_quoted(raw: &str, quote: char) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut utf8_buf = [0u8; 4];
+    while let Some(ch) = chars.next() {
+        if ch == quote && chars.peek() == Some(&quote) {
+            chars.next();
+            out.extend_from_slice(quote.encode_utf8(&mut utf8_buf).as_bytes());
+        } else if ch == '\\' {
+            let Some(next) = chars.next() else {
+                out.push(b'\\');
+                break;
+            };
+            match next {
+                'a' => out.push(0x07),
+                'b' => out.push(0x08),
+                'e' => out.push(0x1B),
+                'f' => out.push(0x0C),
+                'n' => out.push(b'\n'),
+                'r' => out.push(b'\r'),
+                't' => out.push(b'\t'),
+                'v' => out.push(0x0B),
+                '0' => out.push(0x00),
+                '\\' | '\'' | '"' | '`' | '/' | '=' => out.push(next as u8),
+                'N' => {
+                    // ClickHouse `parseComplexEscapeSequence`: `\N` decodes as empty.
+                }
+                'x' => {
+                    let mut look = chars.clone();
+                    if let (Some(h1), Some(h2)) = (look.next(), look.next()) {
+                        if let (Some(d1), Some(d2)) = (h1.to_digit(16), h2.to_digit(16)) {
+                            chars.next();
+                            chars.next();
+                            out.push(((d1 << 4) | d2) as u8);
+                        } else {
+                            out.push(b'\\');
+                            out.push(b'x');
+                        }
+                    } else {
+                        out.push(b'\\');
+                        out.push(b'x');
+                    }
+                }
+                c if (c as u32) <= 0x1F => {
+                    // ClickHouse `isControlASCII(decoded_char)`: backslash dropped.
+                    out.push(c as u8);
+                }
+                c => {
+                    // Unknown escape: keep the backslash verbatim, matching ClickHouse.
+                    out.push(b'\\');
+                    out.extend_from_slice(c.encode_utf8(&mut utf8_buf).as_bytes());
+                }
+            }
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| "string literal escape sequence produced invalid UTF-8".into())
+}
+
+fn unescape_clickhouse_tokens(tokens: &mut [TokenWithSpan]) -> Result<(), String> {
+    for tok in tokens {
+        match &mut tok.token {
+            Token::SingleQuotedString(s)
+            | Token::NationalStringLiteral(s)
+            | Token::HexStringLiteral(s) => {
+                *s = unescape_clickhouse_quoted(s, '\'')?;
+            }
+            Token::DoubleQuotedString(s) => {
+                *s = unescape_clickhouse_quoted(s, '"')?;
+            }
+            Token::SingleQuotedByteStringLiteral(s) => {
+                *s = unescape_doubled_quote(s, '\'');
+            }
+            Token::DoubleQuotedByteStringLiteral(s) => {
+                *s = unescape_doubled_quote(s, '"');
+            }
+            Token::Word(w) => {
+                if let Some(q) = w.quote_style {
+                    let q_end = if q == '[' { ']' } else { q };
+                    w.value = unescape_doubled_quote(&w.value, q_end);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Build a ClickHouse-dialect `sqlparser::parser::Parser` whose string-literal
+/// tokenization preserves backslashes on unknown escapes (matching ClickHouse).
+pub(crate) fn new_clickhouse_parser(sql: &str) -> Result<Parser<'static>, String> {
+    let mut tokens = Tokenizer::new(&CLICKHOUSE_DIALECT, sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+        .map_err(|e| e.to_string())?;
+    unescape_clickhouse_tokens(&mut tokens)?;
+    Ok(Parser::new(&CLICKHOUSE_DIALECT).with_tokens_with_locations(tokens))
+}
+
+fn parse_clickhouse_sql(sql: &str) -> Result<Vec<Statement>, String> {
+    new_clickhouse_parser(sql)?
+        .parse_statements()
+        .map_err(|e| e.to_string())
+}
+
 /// Parse a single SQL statement with `dialect`. In ClickHouse mode, PostgreSQL-only syntax
 /// (e.g. `x::date`) is accepted as a fallback so existing queries keep working.
 pub(crate) fn parse_statement(sql: &str, dialect: SqlDialect) -> Result<Statement, String> {
     let mut stmts = match dialect {
-        SqlDialect::ClickHouse => match Parser::parse_sql(&ClickHouseDialect {}, sql) {
+        SqlDialect::ClickHouse => match parse_clickhouse_sql(sql) {
             Ok(s) => s,
             Err(ch_err) => Parser::parse_sql(&PostgreSqlDialect {}, sql)
                 .map_err(|_| format!("parse SQL (clickhouse dialect): {ch_err}"))?,
@@ -1542,5 +1674,116 @@ mod tests {
             ),
             "PREWHERE OR must be wrapped in Nested before combining with WHERE: {w10:?}"
         );
+    }
+
+    #[test]
+    fn clickhouse_string_literal_backslash_escapes() {
+        let first_str = |sql: &str, d: SqlDialect| -> String {
+            let q = parse_query(sql, d).unwrap_or_else(|e| panic!("parse failed `{sql}`: {e}"));
+            let SetExpr::Select(sel) = q.body.as_ref() else {
+                panic!("expected SELECT");
+            };
+            let SelectItem::UnnamedExpr(expr) = &sel.projection[0] else {
+                panic!("expected unnamed expr");
+            };
+            single_quoted(expr)
+                .unwrap_or_else(|| panic!("expected string literal, got {expr:?}"))
+                .to_string()
+        };
+
+        // Unknown escapes preserve their backslash in ClickHouse mode (matching ClickHouse).
+        assert_eq!(first_str(r"SELECT '\1'", SqlDialect::ClickHouse), r"\1");
+        assert_eq!(first_str(r"SELECT '\\1'", SqlDialect::ClickHouse), r"\1");
+        assert_eq!(
+            first_str(
+                r"SELECT '^https?://(?:www\.)?([^/]+)/.*$'",
+                SqlDialect::ClickHouse
+            ),
+            r"^https?://(?:www\.)?([^/]+)/.*$"
+        );
+        assert_eq!(
+            first_str(
+                r"SELECT '^https?://(?:www\\.)?([^/]+)/.*$'",
+                SqlDialect::ClickHouse
+            ),
+            r"^https?://(?:www\.)?([^/]+)/.*$"
+        );
+        assert_eq!(
+            first_str(r"SELECT '\d+\w*\s?100\%\_'", SqlDialect::ClickHouse),
+            r"\d+\w*\s?100\%\_"
+        );
+        assert_eq!(
+            first_str(r"SELECT 'café\1'", SqlDialect::ClickHouse),
+            r"café\1"
+        );
+
+        // Recognized ClickHouse escapes are decoded.
+        assert_eq!(
+            first_str(r"SELECT '\a\b\e\f\n\r\t\v\0'", SqlDialect::ClickHouse),
+            "\x07\x08\x1B\x0C\n\r\t\x0B\0"
+        );
+        assert_eq!(
+            first_str(r#"SELECT '\\\'\"\`\/\='"#, SqlDialect::ClickHouse),
+            "\\'\"`/="
+        );
+        assert_eq!(first_str("SELECT 'it''s'", SqlDialect::ClickHouse), "it's");
+        assert_eq!(first_str(r"SELECT 'a\Nb'", SqlDialect::ClickHouse), "ab");
+        assert_eq!(
+            first_str(r"SELECT '\x41\x42\xC3\xA9'", SqlDialect::ClickHouse),
+            "ABé"
+        );
+        assert_eq!(
+            first_str(r"SELECT '\x{1F600}'", SqlDialect::ClickHouse),
+            r"\x{1F600}"
+        );
+
+        // ClickBench Q29 AST preserves both pattern `\.` and replacement `\1`.
+        let q29 = parse_query(
+            r"SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25",
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        let SetExpr::Select(sel) = q29.body.as_ref() else {
+            panic!("expected SELECT");
+        };
+        let SelectItem::ExprWithAlias {
+            expr: Expr::Function(func),
+            ..
+        } = &sel.projection[0]
+        else {
+            panic!("expected REGEXP_REPLACE function");
+        };
+        let args = plain_args(func).unwrap();
+        assert_eq!(
+            single_quoted(args[1]),
+            Some(r"^https?://(?:www\.)?([^/]+)/.*$")
+        );
+        assert_eq!(single_quoted(args[2]), Some(r"\1"));
+
+        // Quoted identifiers with doubled quotes still unescape cleanly under with_unescape(false).
+        let qid = parse_query(
+            r#"SELECT "a "" b", `c `` d` FROM t"#,
+            SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        let SetExpr::Select(sel_id) = qid.body.as_ref() else {
+            panic!("expected SELECT");
+        };
+        assert!(matches!(
+            &sel_id.projection[0],
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) if id.value == r#"a " b"#
+        ));
+        assert!(matches!(
+            &sel_id.projection[1],
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) if id.value == "c ` d"
+        ));
+
+        // ClickHouse tokenizer itself rejects trailing-backslash unterminated strings
+        // (`parse_statement` falls back to PostgreSQL syntax where `'\'` is a valid literal).
+        assert!(new_clickhouse_parser(r"SELECT '\'").is_err());
+        assert!(parse_query(r"SELECT 'unterminated", SqlDialect::ClickHouse).is_err());
+
+        // Postgres dialect remains standard-conforming (`\n` stays literal `\n`).
+        assert_eq!(first_str(r"SELECT '\n\1'", SqlDialect::Postgres), r"\n\1");
     }
 }

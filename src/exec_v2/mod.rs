@@ -3948,6 +3948,8 @@ mod tests {
         let urls: Vec<Option<&str>> = vec![
             Some("http://www./foo"),
             Some("https://www./"),
+            Some("https://www.example.com/path"),
+            Some("https://wwwxexample.com/path"),
             Some("https://example.com/foo\nbar"),
             Some("foo_mid_bar"),
             Some(""),
@@ -3985,71 +3987,87 @@ mod tests {
             pruned_granules: 0,
         };
 
+        for dialect in [SqlDialect::ClickHouse, SqlDialect::Postgres] {
+            for workers in [1, 4] {
+                // Count-only (run_arena_count_only)
+                // Note: `https://wwwxexample.com/path` MUST extract `wwwxexample.com`,
+                // NOT `example.com` (proves `www\.` preserved its backslash in ClickHouse mode),
+                // and `\1` MUST extract hostnames, NOT literal `"1"`.
+                let cnt_res = try_execute_native(
+                    "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
+                    &desc,
+                    workers,
+                    dialect,
+                )
+                .unwrap()
+                .unwrap();
+                let hosts: Vec<(Option<&str>, i64)> = cnt_res
+                    .iter()
+                    .map(|r| (r["host"].as_str(), r["c"].as_i64().unwrap()))
+                    .collect();
+                assert_eq!(
+                    hosts,
+                    vec![
+                        (Some(""), 1),
+                        (Some("example.com"), 2),
+                        (Some("foo_mid_bar"), 1),
+                        (Some("www."), 2),
+                        (Some("wwwxexample.com"), 1),
+                        (None, 1),
+                    ],
+                    "dialect={dialect:?}, workers={workers}"
+                );
+
+                // Fast path run_regexp_host_agg WITH fused filter (WHERE url <> '')
+                let len_fn = if dialect.is_clickhouse() {
+                    "length(url)"
+                } else {
+                    "octet_length(url)"
+                };
+                let fast_sql = format!(
+                    "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg({len_fn}) AS av, count(*) AS c, min(url) AS mn FROM m4_rx WHERE url <> '' GROUP BY host ORDER BY host"
+                );
+                let fast_res = try_execute_native(&fast_sql, &desc, workers, dialect)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(fast_res.len(), 4);
+                assert_eq!(fast_res[0]["host"], "example.com");
+                assert_eq!(fast_res[0]["c"], 2);
+                assert_eq!(fast_res[2]["host"], "www.");
+                assert_eq!(fast_res[2]["c"], 2);
+                assert_eq!(fast_res[2]["mn"], "http://www./foo");
+                assert_eq!(fast_res[3]["host"], "wwwxexample.com");
+                assert_eq!(fast_res[3]["c"], 1);
+
+                // Nullable column WITHOUT fused filter must preserve NULL group via fallback
+                let null_safe_res = try_execute_native(
+                    "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
+                    &desc,
+                    workers,
+                    dialect,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(null_safe_res.len(), 6);
+                assert!(null_safe_res[5]["host"].is_null());
+                assert_eq!(null_safe_res[5]["c"], 1);
+
+                // Literal $1 must NOT trigger UrlHost
+                let dollar_res = try_execute_native(
+                    "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '$1') AS host, count(*) AS c FROM m4_rx WHERE url = 'https://example.com/foo\nbar' GROUP BY host",
+                    &desc,
+                    workers,
+                    dialect,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(dollar_res[0]["host"], "$1");
+                assert_eq!(dollar_res[0]["c"], 1);
+            }
+        }
+
+        // Postgres standard-conforming string: `'\\&'` -> literal `\&`
         for workers in [1, 4] {
-            // Count-only (run_arena_count_only)
-            let cnt_res = try_execute_native(
-                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
-                &desc,
-                workers,
-                SqlDialect::Postgres,
-            )
-            .unwrap()
-            .unwrap();
-            let hosts: Vec<(Option<&str>, i64)> = cnt_res
-                .iter()
-                .map(|r| (r["host"].as_str(), r["c"].as_i64().unwrap()))
-                .collect();
-            assert_eq!(
-                hosts,
-                vec![
-                    (Some(""), 1),
-                    (Some("example.com"), 1),
-                    (Some("foo_mid_bar"), 1),
-                    (Some("www."), 2),
-                    (None, 1),
-                ]
-            );
-
-            // Fast path run_regexp_host_agg WITH fused filter (WHERE url <> '')
-            let fast_res = try_execute_native(
-                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c, min(url) AS mn FROM m4_rx WHERE url <> '' GROUP BY host ORDER BY host",
-                &desc,
-                workers,
-                SqlDialect::Postgres,
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(fast_res.len(), 3);
-            assert_eq!(fast_res[2]["host"], "www.");
-            assert_eq!(fast_res[2]["c"], 2);
-            assert_eq!(fast_res[2]["mn"], "http://www./foo");
-
-            // Nullable column WITHOUT fused filter must preserve NULL group via fallback
-            let null_safe_res = try_execute_native(
-                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
-                &desc,
-                workers,
-                SqlDialect::Postgres,
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(null_safe_res.len(), 5);
-            assert!(null_safe_res[4]["host"].is_null());
-            assert_eq!(null_safe_res[4]["c"], 1);
-
-            // Literal $1 must NOT trigger UrlHost
-            let dollar_res = try_execute_native(
-                "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '$1') AS host, count(*) AS c FROM m4_rx WHERE url = 'https://example.com/foo\nbar' GROUP BY host",
-                &desc,
-                workers,
-                SqlDialect::Postgres,
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(dollar_res[0]["host"], "$1");
-            assert_eq!(dollar_res[0]["c"], 1);
-
-            // '\\&' -> literal '\&'
             let amp_res = try_execute_native(
                 "SELECT REGEXP_REPLACE(url, 'foo', '\\\\&') AS host, count(*) AS c FROM m4_rx WHERE url = 'foo_mid_bar' GROUP BY host",
                 &desc,
@@ -6288,6 +6306,15 @@ mod tests {
                 assert!(pg_rows[2]["so"].is_null());
                 assert!(pg_rows[2]["sc"].is_null());
                 assert!(pg_rows[2]["af"].is_null());
+            }
+            if sql.contains("REGEXP_REPLACE") {
+                let ch_hosts: Vec<_> = ch_rows.iter().map(|r| &r["host"]).collect();
+                let pg_hosts: Vec<_> = pg_rows.iter().map(|r| &r["host"]).collect();
+                assert_eq!(ch_hosts, pg_hosts, "host keys diverged for `{sql}`");
+                assert!(
+                    !ch_hosts.iter().any(|h| h.as_str() == Some("1")),
+                    "backslash in '\\1' was stripped for `{sql}`: {ch_hosts:?}"
+                );
             }
         }
     }
