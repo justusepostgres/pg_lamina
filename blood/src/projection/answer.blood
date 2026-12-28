@@ -1,0 +1,193 @@
+// Queries over a table, answered from a rollup of it.
+namespace lamina.projection
+
+/// Rewrites the expressions of one query. `lost` is set when the rollup doesn't have something.
+struct Answering { base: Base, alias: str, keys: Vec<Key>, kept: Vec<Kept>, lost: bool }
+
+fn Answering.key(a: Answering, x: lamina.sql.Expr) -> Option<str> {
+    if std.slice.find_index(a.keys, { k => is_same(k.x, x) }) is .Some(i) { .Some(a.keys[i].name.clone()) } else { .None }
+}
+
+fn Answering.find(a: Answering, what: What, x: lamina.sql.Expr) -> Option<Kept> {
+    for k in a.kept { if k.what == what { if k.arg is .Some(y) { if is_same(x, y) { return .Some(k.clone()) } } } }
+    .None
+}
+
+/// Without any group a sum is NULL where a count is 0.
+fn total(name: str) -> lamina.sql.Expr { call("coalesce", [call("sum", [column(name)]), zero()]) }
+
+/// An aggregate over the table's rows as one over the rollup's.
+fn Answering.aggregate(a: Answering, c: lamina.sql.Call) -> Option<lamina.sql.Expr> {
+    if !is_simple(c) || c.args.len() > 1 { return .None }
+    if c.name == "count" && (c.args.len() == 0 || is_literal(c.args[0])) {
+        for k in a.kept { if k.what == .CountRows { return .Some(total(k.names[0])) } }
+        return .None
+    }
+    if c.args.len() == 0 { return .None }
+    let x = a.base.plain(c.args[0], a.alias) ?? .Null
+    if x is .Null { return .None }
+    match c.name {
+        "count" => {
+            if a.find(.Count, x) is .Some(k) { return .Some(total(k.names[0])) }
+            if a.find(.Avg, x) is .Some(k) { return .Some(total(k.names[1])) }
+        }
+        "sum" => {
+            if a.find(.Sum, x) is .Some(k) { return .Some(call("sum", [column(k.names[0])])) }
+            // The sum of an average is a float, which is not exact for integers.
+            if a.find(.Avg, x) is .Some(k) { if k.is_float { return .Some(call("sum", [column(k.names[0])])) } }
+        }
+        "min" => { if a.find(.Min, x) is .Some(k) { return .Some(call("min", [column(k.names[0])])) }; if a.key(x) is .Some(n) { return .Some(call("min", [column(n)])) } }
+        "max" => { if a.find(.Max, x) is .Some(k) { return .Some(call("max", [column(k.names[0])])) }; if a.key(x) is .Some(n) { return .Some(call("max", [column(n)])) } }
+        "avg" => {
+            let from: Option<(str, str)> = .None
+            if a.find(.Avg, x) is .Some(k) { from = .Some((k.names[0].clone(), k.names[1].clone())) } else {
+                if a.find(.Sum, x) is .Some(s) { if a.find(.Count, x) is .Some(n) { from = .Some((s.names[0].clone(), n.names[0].clone())) } }
+            }
+            if from is .Some(f) { return .Some(.Binary { op: .Div, l: Box.new(to_float(call("sum", [column(f.0)]))), r: Box.new(call("nullif", [call("sum", [column(f.1)]), zero()])) }) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// An expression over the table's columns as one over the rollup's.
+fn Answering.over(mut a: Answering, e: lamina.sql.Expr) -> lamina.sql.Expr {
+    let lost = false
+    let out = e.rewrite({ x =>
+        if lost { return .Some(x.clone()) }
+        if lamina.plan.is_aggregate(x) {
+            if x is .Call { call: c } { if a.aggregate(c.view()) is .Some(y) { return .Some(y.clone()) } }
+            lost = true
+            return .Some(x.clone())
+        }
+        if x is .Star { .. } { lost = true; return .Some(x.clone()) }
+        match try a.base.plain(x, a.alias) {
+            .Ok(p) => { if a.key(p) is .Some(n) { return .Some(column(n)) } }
+            // Something inside it names an unknown column.
+            .Err(_) => {}
+        }
+        if x is .Column { .. } { lost = true; return .Some(x.clone()) }
+        .None
+    })
+    if lost { a.lost = true }
+    out
+}
+
+/// `e` with the names of select list items replaced by what they stand for, which ClickHouse allows everywhere.
+fn Answering.expand(a: Answering, e: lamina.sql.Expr, items: [lamina.sql.SelectItem], depth: u64) -> lamina.sql.Expr {
+    e.rewrite({ x =>
+        let .Column { qualifier, name } = x else { return .None }
+        if qualifier.len() != 0 || a.base.find(name) is .Some(_) || depth >= 16 { return .None }
+        let .Some(i) = std.slice.find_index(items, { i => i.alias == .Some(name.clone()) }) else { return .None }
+        .Some(a.expand(items[i].expr, items, depth + 1))
+    })
+}
+
+fn output_name(i: lamina.sql.SelectItem) -> str {
+    if i.alias is .Some(a) { return a.clone() }
+    if i.expr is .Column { name, .. } { name.clone() } else { i.shown.clone() }
+}
+
+/// The query over the rows of this rollup that has the same answer as `q` over the table's, if there is one.
+pub fn Definition.answer(d: Definition, q: lamina.sql.Query, base: Base, clickhouse: bool) -> Option<lamina.sql.Query> {
+    let .Rollup { keys, kept } = d.shape else { return .None }
+    if q.ctes.len() != 0 || q.order_all || !d.speaks(clickhouse, base) { return .None }
+    let .Some(s) = select_of(q) else { return .None }
+    let .Some(from) = only_source(s) else { return .None }
+    if from.0.lower() != base.name.lower() || s.distinct || s.windows.len() != 0 || s.qualify.len() != 0 || s.grouping == .All { return .None }
+    let visible: Vec<lamina.sql.Expr> = Vec.new()
+    for i in s.items { visible.push(i.expr.clone()) }
+    for list in [s.prewhere.view_of(), s.filter.view_of(), s.having.view_of()] { for x in list { visible.push(x.clone()) } }
+    for o in q.order_by { visible.push(o.expr.clone()) }
+    for l in q.limit_by { for x in l.by { visible.push(x.clone()) } }
+    if std.slice.any(visible, { x => has_window(x) || has_query(x) }) { return .None }
+    // Only where rows are grouped anyway can groups take their place. Counting all rows is faster without them.
+    let aggregates = std.slice.any(s.items, { i => lamina.plan.has_aggregate(i.expr) })
+    let filtered = s.filter.len() != 0 || s.prewhere.len() != 0
+    if s.sets.len() == 0 && s.having.len() == 0 && !(aggregates && filtered) { return .None }
+
+    let a = Answering { base: base.clone(), alias: from.1.clone(), keys: keys.clone(), kept: kept.clone(), lost: false }
+    let aliases: Vec<lamina.sql.SelectItem> = if clickhouse { s.items.clone() } else { [] }
+    let filter: Vec<lamina.sql.Expr> = Vec.new()
+    for list in [s.prewhere.view_of(), s.filter.view_of()] { for x in list {
+        let p: Option<lamina.sql.Expr> = try base.plain(a.expand(x, aliases, 0), from.1)
+        let .Some(y) = p else { return .None }
+        y.conjuncts(mut filter)
+    } }
+    // The query must ask for the conditions that the rollup has fulfilled.
+    for c in d.filter {
+        let .Some(i) = std.slice.find_index(filter, { f => is_same(f, c) }) else { return .None }
+        let _ = try filter.remove(i)
+    }
+    if std.slice.any(filter, { x => lamina.plan.has_aggregate(x) }) { return .None }
+    let out = s.clone()
+    out.prewhere = []
+    let left: Vec<lamina.sql.Expr> = Vec.new()
+    for x in filter { left.push(a.over(x)) }
+    out.filter = all_of(left)
+    for i in 0..s.items.len() { out.items[i] = lamina.sql.SelectItem { expr: a.over(a.expand(s.items[i].expr, aliases, 0)), alias: .Some(output_name(s.items[i])), shown: s.items[i].shown.clone() } }
+    for g in 0..s.sets.len() {
+        for k in 0..s.sets[g].len() {
+            let e = s.sets[g][k].clone()
+            if numbered(e) is .Some(n) { if n == 0 || n > s.items.len() { return .None }; e = s.items[n - 1].expr.clone() } else if e is .Column { qualifier, name } {
+                if qualifier.len() == 0 && base.find(name) is .None {
+                    let .Some(i) = std.slice.find_index(s.items, { i => i.alias == .Some(name.clone()) }) else { return .None }
+                    e = s.items[i].expr.clone()
+                }
+            }
+            if lamina.plan.has_aggregate(e) { return .None }
+            out.sets[g][k] = a.over(a.expand(e, aliases, 0))
+        }
+    }
+    for i in 0..s.having.len() { out.having[i] = a.over(a.expand(s.having[i], aliases, 0)) }
+    let r = q.clone()
+    for i in 0..q.order_by.len() { r.order_by[i].expr = a.output(q.order_by[i].expr, s.items, clickhouse)? }
+    for l in 0..q.limit_by.len() { for i in 0..q.limit_by[l].by.len() { r.limit_by[l].by[i] = a.output(q.limit_by[l].by[i], s.items, clickhouse)? } }
+    if a.lost { return .None }
+    r.body = .Select { select: Box.new(move out) }
+    .Some(move r)
+}
+
+/// An expression behind the select list, which can name its items.
+fn Answering.output(mut a: Answering, e: lamina.sql.Expr, items: [lamina.sql.SelectItem], clickhouse: bool) -> Option<lamina.sql.Expr> {
+    if numbered(e) is .Some(_) { return .Some(e.clone()) }
+    if e is .Column { qualifier, name } {
+        if qualifier.len() == 0 {
+            let hits: Vec<u64> = Vec.new()
+            for i in 0..items.len() { if output_name(items[i]) == name { hits.push(i) } }
+            if hits.len() > 1 { return .None }
+            if hits.len() == 1 { return .Some(.Number { text: "${hits[0] + 1}" }) }
+        }
+    }
+    .Some(a.over(if clickhouse { a.expand(e, items, 0) } else { e.clone() }))
+}
+
+fn answered(definition: str, query: str) -> Option<lamina.sql.Query> {
+    match try define(definition, [], test_base(), false) {
+        .Ok(d) => match try lamina.sql.parse(query) { .Ok(q) => d.answer(q, test_base(), false), .Err(_) => .None },
+        .Err(_) => .None,
+    }
+}
+
+/// Whether both are the same query, apart from how its columns are called.
+fn becomes(definition: str, query: str, wanted: str) -> bool {
+    let .Some(got) = answered(definition, query) else { return false }
+    let want = match try lamina.sql.parse(wanted) { .Ok(q) => q.clone(), .Err(_) => { return false } }
+    let .Some(x) = select_of(got) else { return false }
+    let .Some(y) = select_of(want) else { return false }
+    for i in 0..y.items.len() { if y.items[i].expr != x.items[i].expr || y.items[i].alias != x.items[i].alias { return false } }
+    x.filter == y.filter && x.sets == y.sets && x.having == y.having && got.order_by == want.order_by
+}
+
+test "queries read the rollup instead" {
+    let by_day = "SELECT service, date_trunc('day', at) AS day, count(*) AS n, sum(ms) AS s, count(ms) AS c, avg(id) FROM t WHERE id > 5 GROUP BY 1, 2"
+    assert becomes(by_day, "SELECT service, count(*) FROM t WHERE 5 < id AND service <> 'x' GROUP BY service ORDER BY service",
+        "SELECT service AS service, coalesce(sum(n), 0) AS \"count(*)\" FROM t WHERE service <> 'x' GROUP BY service ORDER BY 1")
+    assert becomes(by_day, "SELECT date_trunc('day', x.at) d, avg(ms) FROM t x WHERE id > 5 GROUP BY d HAVING max(service) > 'a' ORDER BY sum(ms)",
+        "SELECT day AS d, sum(s)::float8 / nullif(sum(c), 0) AS \"avg(ms)\" FROM t GROUP BY day HAVING max(service) > 'a' ORDER BY sum(s)")
+    // Without the condition of the rollup, with a column or an aggregate that it doesn't have, or with rows instead of groups.
+    assert answered(by_day, "SELECT service, count(*) FROM t GROUP BY service") is .None
+    assert answered(by_day, "SELECT service, count(*) FROM t WHERE id > 5 AND ms > 1 GROUP BY service") is .None
+    assert answered(by_day, "SELECT service, max(ms) FROM t WHERE id > 5 GROUP BY service") is .None
+    assert answered(by_day, "SELECT sum(id) FROM t WHERE id > 5") is .None && answered(by_day, "SELECT service FROM t WHERE id > 5") is .None
+}

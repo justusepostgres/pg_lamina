@@ -1,0 +1,107 @@
+// Bound expressions: names resolved to column positions, patterns compiled.
+namespace lamina.exec
+
+/// A cast target. Integers narrower than 64 bits keep their bounds; text may have a width.
+@derive(Copy)
+pub struct Target { ty: Ty, lo: i64 = std.i64.MIN, hi: i64 = std.i64.MAX, width: Option<u64> = .None, sub: SubType = .Plain, name: Narrow = .Wide }
+
+@derive(Copy, Eq)
+pub enum Narrow { Wide, Small, Integer, Real }
+
+pub enum Ex {
+    Col { i: u64 },
+    Const { c: Column },
+    Binary { op: lamina.sql.BinOp, l: Box<Ex>, r: Box<Ex> },
+    Not { x: Box<Ex> },
+    Neg { x: Box<Ex> },
+    IsNull { x: Box<Ex>, negated: bool },
+    IsBool { x: Box<Ex>, value: bool, negated: bool },
+    Distinct { l: Box<Ex>, r: Box<Ex>, negated: bool },
+    /// Membership in `Context.sets[set]`.
+    InSet { x: Box<Ex>, set: u64, negated: bool },
+    Like { x: Box<Ex>, pattern: LikePattern, negated: bool },
+    /// LIKE with a pattern that differs per row.
+    LikeRow { x: Box<Ex>, pattern: Box<Ex>, insensitive: bool, negated: bool },
+    Matches { x: Box<Ex>, pattern: u64, negated: bool },
+    Replace { x: Box<Ex>, pattern: u64, template: str, all: bool },
+    Capture { x: Box<Ex>, pattern: u64, group: Option<u64> },
+    Case { conds: Vec<Ex>, results: Vec<Ex>, otherwise: Box<Ex> },
+    Cast { x: Box<Ex>, to: Target, lenient: bool },
+    Interval { x: Box<Ex>, months: i64, us: i64 },
+    Call { name: str, args: Vec<Ex> },
+    /// `Context.tables[table]` indexed by the dictionary code in column `col`.
+    Lookup { col: u64, table: u64 },
+    /// Whether the code in column `col` is in `Context.masks[mask]`.
+    InMask { col: u64, mask: u64, negated: bool },
+    /// Whether the code in column `col` lies in `[lo, hi)`.
+    CodeRange { col: u64, lo: u64, hi: u64, negated: bool },
+    /// The codes in column `col`, as integers.
+    Code { col: u64 },
+    /// Integers that are codes of `Context.dicts[dict]`.
+    Coded { x: Box<Ex>, dict: u64 },
+}
+
+/// Add every input column `x` reads to `out`, once each.
+pub fn Ex.columns(x: Ex, mut out: Vec<u64>) {
+    match x {
+        .Col { i } => { if !out.contains(i) { out.push(i) } }
+        .Lookup { col, .. } => { if !out.contains(col) { out.push(col) } }
+        .InMask { col, .. } => { if !out.contains(col) { out.push(col) } }
+        .CodeRange { col, .. } => { if !out.contains(col) { out.push(col) } }
+        .Code { col } => { if !out.contains(col) { out.push(col) } }
+        .Coded { x, .. } => x.view().columns(mut out),
+        .Const { .. } => {}
+        .Binary { l, r, .. } => { l.view().columns(mut out); r.view().columns(mut out) }
+        .Distinct { l, r, .. } => { l.view().columns(mut out); r.view().columns(mut out) }
+        .LikeRow { x, pattern, .. } => { x.view().columns(mut out); pattern.view().columns(mut out) }
+        .Not { x } => x.view().columns(mut out),
+        .Neg { x } => x.view().columns(mut out),
+        .IsNull { x, .. } => x.view().columns(mut out),
+        .IsBool { x, .. } => x.view().columns(mut out),
+        .InSet { x, .. } => x.view().columns(mut out),
+        .Like { x, .. } => x.view().columns(mut out),
+        .Matches { x, .. } => x.view().columns(mut out),
+        .Replace { x, .. } => x.view().columns(mut out),
+        .Capture { x, .. } => x.view().columns(mut out),
+        .Cast { x, .. } => x.view().columns(mut out),
+        .Interval { x, .. } => x.view().columns(mut out),
+        .Case { conds, results, otherwise } => {
+            for c in conds { c.columns(mut out) }
+            for r in results { r.columns(mut out) }
+            otherwise.view().columns(mut out)
+        }
+        .Call { args, .. } => { for a in args { a.columns(mut out) } }
+    }
+}
+
+fn each(xs: [Ex], f: |Ex| -> Ex) -> Vec<Ex> {
+    let out: Vec<Ex> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(f(x)) }
+    out
+}
+
+fn inner(x: Box<Ex>, f: |Ex| -> Ex) -> Box<Ex> { Box.new(f(x.view())) }
+
+/// The same node over children changed by `f`.
+pub fn Ex.map(x: Ex, f: |Ex| -> Ex) -> Ex {
+    match x {
+        .Col { .. } | .Const { .. } | .Lookup { .. } | .InMask { .. } | .CodeRange { .. } | .Code { .. } => x.clone(),
+        .Coded { x, dict } => .Coded { x: inner(x, f), dict },
+        .Binary { op, l, r } => .Binary { op, l: inner(l, f), r: inner(r, f) },
+        .Not { x } => .Not { x: inner(x, f) },
+        .Neg { x } => .Neg { x: inner(x, f) },
+        .IsNull { x, negated } => .IsNull { x: inner(x, f), negated },
+        .IsBool { x, value, negated } => .IsBool { x: inner(x, f), value, negated },
+        .Distinct { l, r, negated } => .Distinct { l: inner(l, f), r: inner(r, f), negated },
+        .InSet { x, set, negated } => .InSet { x: inner(x, f), set, negated },
+        .Like { x, pattern, negated } => .Like { x: inner(x, f), pattern: pattern.clone(), negated },
+        .LikeRow { x, pattern, insensitive, negated } => .LikeRow { x: inner(x, f), pattern: inner(pattern, f), insensitive, negated },
+        .Matches { x, pattern, negated } => .Matches { x: inner(x, f), pattern, negated },
+        .Replace { x, pattern, template, all } => .Replace { x: inner(x, f), pattern, template: template.clone(), all },
+        .Capture { x, pattern, group } => .Capture { x: inner(x, f), pattern, group },
+        .Case { conds, results, otherwise } => .Case { conds: each(conds, f), results: each(results, f), otherwise: inner(otherwise, f) },
+        .Cast { x, to, lenient } => .Cast { x: inner(x, f), to, lenient },
+        .Interval { x, months, us } => .Interval { x: inner(x, f), months, us },
+        .Call { name, args } => .Call { name: name.clone(), args: each(args, f) },
+    }
+}

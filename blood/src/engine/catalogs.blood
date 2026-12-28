@@ -1,0 +1,125 @@
+// Opened parts that stay open between queries.
+namespace lamina.engine
+
+/// Catalogs kept at a time. Each has its own copy of the metadata of its parts, so queries over many different sets
+/// of tables cost memory.
+const MOST_CATALOGS: u64 = 16
+
+/// What identifies a version of a part directory.
+@derive(Copy, Eq)
+struct Stamp { inode: u64, dev: u64, len: u64, modified: i64, changed: i64 }
+
+struct Seen { dir: str, stamp: Stamp, id: u64 }
+
+linear struct Kept { inputs: Vec<TableInput>, seen: Vec<Seen>, turn: u64, cat: std.sync.Shared<lamina.plan.Catalog> }
+
+pub linear struct Catalogs { priv all: Vec<Kept>, priv turn: u64 }
+
+pub fn Catalogs.new() -> Catalogs { Catalogs { all: Vec.new_linear(), turn: 0 } }
+
+fn drop_kept(move k: Kept) {
+    let Kept { cat, .. } = move k
+    std.sync.Shared.release(move cat)
+}
+
+pub fn Catalogs.close(move c: Catalogs) {
+    let Catalogs { all, .. } = move c
+    all.drain_with({ move k => drop_kept(move k) })
+}
+
+fn stamp_of(dir: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat("$dir/part.meta")?
+    Stamp { inode: s.inode, dev: s.dev, len: s.len, modified: s.modified.ns, changed: s.changed.ns }
+}
+
+fn is_under(dir: str, prefix: str) -> bool {
+    dir == prefix || (dir.starts_with(prefix) && (prefix.ends_with("/") || dir.byte(prefix.len()) == '/'))
+}
+
+/// Forget catalogs with a part below one of the directories.
+pub fn Catalogs.evict(mut c: Catalogs, prefixes: [str]) {
+    c.drop_where({ k => std.slice.any(k.seen, { s => std.slice.any(prefixes, { p => is_under(s.dir, p) }) }) })
+}
+
+/// Forget catalogs whose parts are gone, so that deleted files free their space.
+pub fn Catalogs.sweep(mut c: Catalogs) needs { std.sys.Fs } {
+    c.drop_where({ k => std.slice.any(k.seen, { s => match try stamp_of(s.dir) { .Ok(now) => now != s.stamp, .Err(_) => true } }) })
+}
+
+fn Catalogs.drop_at(mut c: Catalogs, i: u64) {
+    match move try c.all.swap_remove(i) { .Ok(k) => drop_kept(move k), .Err(_) => {} }
+}
+
+fn Catalogs.drop_where(mut c: Catalogs, gone: |Kept| -> bool) {
+    let i: u64 = 0
+    while i < c.all.len() {
+        if gone(c.all[i]) { c.drop_at(i) } else { i = i + 1 }
+    }
+}
+
+/// The catalog over `inputs`, whose part directories have the given stamps, if it is there.
+fn Catalogs.find(mut c: Catalogs, inputs: [TableInput], stamps: [Stamp]) -> Option<std.sync.Shared<lamina.plan.Catalog>> {
+    for i in 0..c.all.len() {
+        if !same_tables(c.all[i].inputs, inputs) { continue }
+        for j in 0..stamps.len() { if c.all[i].seen[j].stamp != stamps[j] { return .None } }
+        c.turn = c.turn + 1
+        c.all[i].turn = c.turn
+        return .Some(c.all[i].cat.share())
+    }
+    .None
+}
+
+fn same_tables(a: [TableInput], b: [TableInput]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].table_name != b[i].table_name || a[i].part_dirs != b[i].part_dirs || a[i].pg_oids != b[i].pg_oids { return false } }
+    true
+}
+
+/// The id of an opened part, so that all catalogs share its cached blocks.
+fn Catalogs.id_of(c: Catalogs, dir: str, stamp: Stamp) -> Option<u64> {
+    for i in 0..c.all.len() { for s in c.all[i].seen { if s.dir == dir && s.stamp == stamp { return .Some(s.id) } } }
+    .None
+}
+
+fn Catalogs.keep(mut c: Catalogs, inputs: [TableInput], move seen: Vec<Seen>, cat: std.sync.Shared<lamina.plan.Catalog>) {
+    c.drop_where({ k => same_tables(k.inputs, inputs) })
+    if c.all.len() >= MOST_CATALOGS {
+        let oldest: u64 = 0
+        for i in 0..c.all.len() { if c.all[i].turn < c.all[oldest].turn { oldest = i } }
+        c.drop_at(oldest)
+    }
+    c.turn = c.turn + 1
+    c.all.push_linear(Kept { inputs: inputs.to_vec(), seen: move seen, turn: c.turn, cat: cat.share() })
+}
+
+/// Open the tables of a request, or find them open. A missing directory is an error that names it.
+fn catalog_for(all: std.sync.Mutex<Catalogs>, inputs: [TableInput]) -> std.sync.Shared<lamina.plan.Catalog> needs { lamina.cache.Disk } fails { lamina.exec.QueryError } {
+    let dirs: Vec<str> = Vec.new()
+    for t in inputs { for d in t.part_dirs { dirs.push(d.clone()) } }
+    let stamps: Vec<Stamp> = Vec.new()
+    for d in dirs {
+        stamps.push(try { stamp_of(d)? } catch { std.sys.IoError { kind, .. } => { fail lamina.exec.QueryError { what: "open $d/part.meta: $kind" } } })
+    }
+    if all.with({ mut c => c.find(inputs, stamps) }) is .Some(cat) { return move cat }
+    let cat = lamina.plan.Catalog { store: [], tables: [] }
+    let seen: Vec<Seen> = Vec.new()
+    for t in inputs {
+        let table = lamina.plan.Table { name: t.table_name.lower(), parts: [] }
+        for d in t.part_dirs {
+            let p = try { lamina.part.open(d)? } catch {
+                lamina.format.Corrupt { what } => { fail lamina.exec.QueryError { what: "corrupt part $d: $what" } }
+                std.sys.IoError { path, kind } => { fail lamina.exec.QueryError { what: "open $path: $kind" } }
+            }
+            let stamp = stamps[seen.len()]
+            if all.with({ mut c => c.id_of(d, stamp) }) is .Some(id) { p.id = id }
+            for i in 0..std.num.min(t.pg_oids.len(), p.meta.columns.len()) { p.meta.columns[i].pg_oid = t.pg_oids[i] }
+            seen.push(Seen { dir: d.clone(), stamp, id: p.id })
+            table.parts.push(cat.store.len())
+            cat.store.push(move p)
+        }
+        cat.tables.push(move table)
+    }
+    let shared = std.sync.Shared.new(move cat)
+    all.with({ mut c => c.keep(inputs, seen.clone(), shared) })
+    shared
+}

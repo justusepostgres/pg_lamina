@@ -1,0 +1,86 @@
+namespace lamina.ingest
+
+test "patterns match like the shell's" {
+    assert fits("part_*.parquet", "part_12.parquet")
+    assert !fits("part_?.parquet", "part_12.parquet")
+    assert fits("[0-1]x[!a-c]", "1xd")
+    assert !fits("[0-1]x[^a-c]", "1xb")
+    assert fits("[]a]", "]")
+    assert fits("[-a]", "-") && fits("[a-]", "-")
+    assert fits("a[b", "a[b")
+    assert !fits("[z-a]", "m")
+    assert fits("*é*", "caféteria")
+    assert fits("**", "")
+}
+
+test "parts follow the machine's memory" {
+    let gib: u64 = 1 << 30
+    let rows: u64 = 99_997_497
+    assert part_ranges(rows, 24 * gib) == [(0, rows)]
+    assert part_ranges(rows, 16 * gib).len() > 1
+    assert part_ranges(64_000_000, 16 * gib).len() == 1
+    assert part_ranges(200_000_000, 384 * gib).len() == 1
+    assert part_ranges(200_000_000, 32 * gib).len() > 1
+    assert part_ranges(0, 0).len() == 0
+    let r = part_ranges(rows, 0)
+    assert r.len() == rows / TARGET_PART_ROWS
+    for i in 1..r.len() { assert r[i].0 == r[i - 1].1 && r[i].0 % lamina.format.GRANULE_ROWS == 0 }
+    assert r[r.len() - 1].1 == rows
+}
+
+test "repeated and packed numbers" {
+    let out: Vec<u32> = Vec.new()
+    // Eight packed numbers 0 to 7 of three bits, then four times 5.
+    packed_numbers([3, 0x88, 0xC6, 0xFA, 8, 5], 3, 12, mut out)?
+    assert out == [0, 1, 2, 3, 4, 5, 6, 7, 5, 5, 5, 5]
+    out.clear()
+    let short = try { packed_numbers([3, 0x88], 3, 8, mut out)?; false } catch { _ => true }
+    assert short
+}
+
+test "damaged metadata fails instead of crashing" {
+    let d: Vec<u8> = Vec.from_fn(64, { i: u64 => ((i * 37 + 11) & 0xFF).to_u8() })
+    for from in 0..64 {
+        let _ = try { let _ = decode_footer("x", d[from..], 100)?; true } catch { _ => false }
+        let at: u64 = 0
+        let _ = try { let _ = decode_page(d[from..], mut at)?; true } catch { _ => false }
+    }
+}
+
+test "16-bit floats" {
+    assert half(0x3C00) == 1.0
+    assert half(0xC000) == -2.0
+    assert half(1) == 1.0 / 16_777_216.0
+    assert half(0x7BFF) == 65504.0
+    assert std.f64.is_nan(half(0x7E00))
+}
+
+test "character(n) pads and varchar(n) does not" {
+    let v = lamina.dict.StrValues { offsets: [0], data: [] }
+    for s in ["x", "é", "ab    "] { v.push(std.bytes.of_str(s)) }
+    let t = Target { name: "c", col_type: .Utf8, pg_oid: 1042, width: 4 }
+    let p = t.cut(v.clone())?
+    assert p.entry(0) == b"x   " && p.entry(1).len() == 5 && p.entry(2) == b"ab  "
+    t.pg_oid = 1043
+    assert t.cut(v.clone())?.entry(0) == b"x"
+    t.width = 1
+    let long = try { let _ = t.cut(move v)?; false } catch { _ => true }
+    assert long
+}
+
+test "numbers at the edges of what a file can say fail instead of trapping" {
+    // A packed run of 2^63 - 1 groups.
+    let long: Vec<u8> = Vec.filled(9, 0xFF)
+    long.push(1)
+    let out: Vec<u32> = Vec.new()
+    assert (try packed_numbers(long, 3, 12, mut out)) is .Err(_)
+    // Bytes of a fixed length of 0.
+    let empty = Column { name: "c", kind: .Binary, physical: .Fixed, width: 0, optional: false, leaf: 0 }
+    assert (try plain_text(empty, b"abc", 2)) is .Err(_)
+    assert (try page_numbers(empty, BYTE_STREAM_SPLIT, b"abc", 2, mut Vec<i64>.new())) is .Err(_)
+    // More children than any file has.
+    let schema: Vec<Element> = [Element { children: 1 }]
+    for _ in 0..3 { schema.push(Element { children: std.i64.MAX.to_u64() }) }
+    let leaves: u64 = 0
+    assert (try columns_of(schema, mut leaves)) is .Err(_)
+}

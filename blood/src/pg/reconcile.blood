@@ -1,0 +1,381 @@
+// Bringing a table up to date with its heap, and its parts into good shape.
+namespace lamina.pg
+
+/// Parts of a table or partition from which on it is worth merging them while adding rows.
+const MANY_PARTS: u64 = 16
+
+/// What to do when somebody else works on the table or its heap.
+@derive(Copy, Eq)
+enum Patience { Wait, WaitBriefly, Leave }
+
+/// Tries, a millisecond apart, before it counts as waiting.
+const TRIES: u64 = 200
+
+struct CatalogPart { id: i64, name: str, rows: i64, appended: bool, key: lamina.partition.Key }
+
+/// The heap behind a table, as it is now.
+struct Source { oid: i64, name: str, node: Option<i64>, columns: Vec<TableColumn> }
+
+/// A table with its row and counters locked, so that only we change it. Its heap, if it has one, keeps its columns.
+struct Work { table: Known, pending: i64, needs_rebuild: bool, next: i64, parts: Vec<CatalogPart>, source: Option<Source> }
+
+fn Work.is_parquet(w: Work) -> bool { w.table.source.starts_with("parquet:") }
+
+enum Taken { Got { work: Work }, Busy, Gone }
+
+fn try_wait(mut tries: u64, p: Patience) -> bool needs { Backend } fails { Failed } {
+    if p == .Leave || tries >= TRIES { return false }
+    tries = tries + 1
+    check(Backend.nap().to_i64())?
+    true
+}
+
+/// Lock a table. Everybody locks the heap first, then the table, then its counters.
+fn take_table(id: i64, p: Patience) -> Taken needs { Server } fails { Failed } {
+    need_read_committed()?
+    let tries: u64 = 0
+    while true {
+        let r = sql("$KNOWN WHERE id = $$1::bigint", [number(id)])?
+        if r.len() == 0 { return .Gone }
+        if r.int(0, 10) == 1 { fail old_format(r.text(0, 1)) }
+        if r.int(0, 10) != 2 { return .Gone }
+        let heap: Option<i64> = if r.text(0, 4).starts_with("parquet:") { .None } else { r.maybe(0, 5) }
+        if heap is .Some(oid) {
+            let got = Backend.share_relation(oid.to_u32(), 0)
+            check(got.to_i64())?
+            if got == 0 {
+                if try_wait(mut tries, p)? { continue }
+                if p != .Wait { return .Busy }
+                check(Backend.share_relation(oid.to_u32(), 1).to_i64())?
+            }
+        }
+        // Waiting here while others wait for the heap could be a deadlock, so first try without.
+        let skip = if p == .Wait && tries >= TRIES { "" } else { " SKIP LOCKED" }
+        let t = sql("$KNOWN WHERE id = $$1::bigint AND format_version = 2 FOR UPDATE$skip", [number(id)])?
+        if t.len() != 0 {
+            if t.maybe(0, 5) == r.maybe(0, 5) && t.text(0, 4).starts_with("parquet:") == r.text(0, 4).starts_with("parquet:") {
+                return take_counters(known_in(t)?, p)?
+            }
+            // Its heap changed meanwhile; the row stays ours, so the next round will do.
+        }
+        if heap is .Some(oid) { check(Backend.unshare_relation(oid.to_u32()).to_i64())? }
+        if t.len() == 0 && !try_wait(mut tries, p)? && p != .Wait { return .Busy }
+    }
+    .Gone
+}
+
+fn take_counters(t: Known, p: Patience) -> Taken needs { Server } fails { Failed } {
+    if t.source.starts_with("parquet:") { make_counters(t.id)? }
+    let skip = if p == .Wait { "" } else { " SKIP LOCKED" }
+    let tries: u64 = 0
+    while true {
+        let s = sql("SELECT pending_inserts, needs_rebuild, next_part_id FROM lamina.sync_state WHERE table_id = $$1::bigint FOR UPDATE$skip", [number(t.id)])?
+        if s.len() == 0 {
+            if holds("SELECT EXISTS (SELECT FROM lamina.sync_state WHERE table_id = $$1::bigint)", [number(t.id)])? {
+                if try_wait(mut tries, p)? { continue }
+                return .Busy
+            }
+            if p == .Leave { return .Gone }
+            fail say_no("no sync_state found for lamina table id ${t.id}")
+        }
+        let w = Work { table: t.clone(), pending: s.int(0, 0), needs_rebuild: s.flag(0, 1), next: s.int(0, 2), parts: catalog_parts(t.id)?, source: .None }
+        let known: Vec<i64> = Vec.new()
+        for x in w.parts { known.push(x.id) }
+        drop_strays(t.id, w.next, known)?
+        drop_projection_strays(t.id)?
+        return .Got { work: move w }
+    }
+    .Gone
+}
+
+fn make_counters(table: i64) needs { Backend } fails { Failed } {
+    let _ = sql("INSERT INTO lamina.sync_state (table_id, next_part_id) VALUES ($$1::bigint, COALESCE((SELECT MAX(part_id) + 1 FROM lamina.parts WHERE table_id = $$1::bigint), 0)) ON CONFLICT (table_id) DO NOTHING", [number(table)])?
+}
+
+fn catalog_parts(table: i64) -> Vec<CatalogPart> needs { Backend } fails { Failed } {
+    let r = sql("SELECT part_id, rel_path, row_count, is_appended, partition_key, partition_is_null FROM lamina.parts WHERE table_id = $$1::bigint ORDER BY part_id", [number(table)])?
+    let out: Vec<CatalogPart> = Vec.new()
+    for i in 0..r.len() { out.push(CatalogPart { id: r.int(i, 0), name: r.text(i, 1), rows: r.int(i, 2), appended: r.flag(i, 3), key: if r.flag(i, 5) { lamina.partition.Key.null() } else { lamina.partition.Key.of(r.text(i, 4)) } }) }
+    out
+}
+
+/// Where the part is, or should be if it is not there.
+fn CatalogPart.find(p: CatalogPart) -> Result<str, str> needs { Backend, std.sys.Fs } fails { Failed } {
+    if database_of(p.name) is .Some(d) { if d != ask(.Database) { return .Err("${data_directory()?}/${p.name}") } }
+    let dir = part_dir(p.name)?
+    if is_there("$dir/part.meta") { .Ok(dir) } else { .Err(dir) }
+}
+
+/// Whether nobody can make the rows of the part again. Those of Parquet tables count as the table's own.
+fn Work.is_foreign(w: Work, p: CatalogPart) -> bool { p.appended && !w.is_parquet() }
+
+fn parquet_part_lost(table: str, dir: str) -> Failed {
+    say_no("missing Format v2 part data for Parquet-ingested table '$table' at '$dir/part.meta'; Format v2 part files under $$PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. Parquet-ingested tables have no linked source heap table; restore $$PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)")
+}
+
+/// Look for parts whose files are gone. Returns the first of those that the heap can give back.
+fn Work.lost_part(w: Work) -> Option<str> needs { Server } fails { Failed } {
+    let out: Option<str> = .None
+    for p in w.parts {
+        if p.find()? is .Err(dir) {
+            if w.is_parquet() { fail parquet_part_lost(w.table.name, dir) }
+            if p.appended {
+                fail say_no("missing appended Format v2 part data for table '${w.table.name}' at '$dir/part.meta'; Format v2 part files under $$PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump, and appended (is_appended) parts cannot be reconstructed from the linked heap table. Restore $$PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert/re-ingest")
+            }
+            if out is .None { out = .Some(dir.clone()) }
+        }
+    }
+    out
+}
+
+/// The heap called `name`, or nothing if it is gone.
+fn source_now(oid: i64) -> Option<Source> needs { Backend } fails { Failed } {
+    let r = sql("SELECT pg_catalog.format('%I.%I', n.nspname, c.relname), c.relfilenode::bigint, $RESERVED FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $$1::oid", [number(oid)])?
+    if r.len() == 0 { return .None }
+    .Some(Source { oid, name: if r.flag(0, 2) { "a reserved schema" } else { r.text(0, 0) }, node: if r.int(0, 1) != 0 { .Some(r.int(0, 1)) } else { .None }, columns: live_columns(oid)? })
+}
+
+/// Find the heap again. `lost` is a part that has to come from it.
+fn Work.find_source(mut w: Work, lost: Option<str>) needs { Backend } fails { Failed } {
+    let t = w.table
+    let .Some(oid) = t.source_oid else {
+        if lost is .Some(dir) { fail say_no("linked source heap table was dropped or is missing (missing Format v2 part data at '$dir/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert or re-ingest)") }
+        fail say_no("linked source heap table was dropped or is missing")
+    }
+    let .Some(s) = source_now(oid)? else {
+        let why = if lost is .Some(dir) { "missing Format v2 part data at '$dir/part.meta' cannot be rebuilt from heap; " } else { "" }
+        fail say_no("linked source heap table was dropped or is missing (source table '${t.source}' with source_relid=$oid not found; ${why}if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert from '${t.source}')")
+    }
+    if s.name != t.source {
+        let why = if lost is .Some(dir) { "missing Format v2 part data at '$dir/part.meta'; " } else { "" }
+        fail say_no("linked source heap table '${t.source}' (source_relid=$oid) is missing or resolves to '${s.name}' instead of '${t.source}' (${why}common after pg_dump/pg_restore where OIDs are not preserved); delete the row from lamina.tables and re-convert from '${t.source}'")
+    }
+    w.source = .Some(s)
+}
+
+/// Whether the heap has other columns than the table.
+fn Work.has_new_columns(w: Work) -> bool { if w.source is .Some(s) { !is_unchanged(w.table.columns, s.columns) } else { false } }
+
+fn Work.is_moved(w: Work) -> bool {
+    if w.source is .Some(s) { if s.node is .Some(live) { if w.table.source_node is .Some(stored) { return live != stored } } }
+    false
+}
+
+@derive(Copy, Eq)
+enum Mode { Reconcile, Compact }
+
+/// Rows of the table, and whether anything was done.
+@derive(Copy, Eq)
+enum Outcome { UpToDate { rows: i64 }, Changed { rows: i64 }, Skipped }
+
+fn reconcile(id: i64, mode: Mode, p: Patience) -> Outcome needs { Server } fails { Failed } {
+    let w = match move take_table(id, p)? { .Got { work } => work, .Busy => { return .Skipped }, .Gone => { return .UpToDate { rows: 0 } } }
+    let lost = w.lost_part()?
+    if w.is_parquet() {
+        if mode == .Reconcile { fail say_no("Parquet-ingested table has no linked heap source table to reconcile") }
+    } else { w.find_source(lost)? }
+    if w.source is .Some(s) {
+        // Compacting also repairs: whatever happened to the files, the heap has the rows.
+        if mode == .Compact || w.needs_rebuild || w.has_new_columns() || w.is_moved() || lost is .Some(_) { return .Changed { rows: w.rebuild(s.clone(), w.table.partition_by, mode == .Compact)? } }
+    }
+    let many = w.pending > 0 && w.most_parts() >= MANY_PARTS
+    if mode == .Reconcile && w.pending <= 0 { return .UpToDate { rows: w.table.rows } }
+    .Changed { rows: w.tidy(if mode == .Compact { .All } else if many { .Full } else { .None })? }
+}
+
+/// Parts of the largest partition.
+fn Work.most_parts(w: Work) -> u64 {
+    let most: u64 = 0
+    for p in w.parts {
+        let n: u64 = 0
+        for q in w.parts { if q.key == p.key { n = n + 1 } }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+/// Which partitions to merge: those with many parts, all, or one.
+enum Merge { None, Full, All, One { key: lamina.partition.Key } }
+
+/// Add the rows that wait in the delta table, and merge parts. Returns the rows of the table.
+fn Work.tidy(mut w: Work, how: Merge) -> i64 needs { Server } fails { Failed } {
+    let t = w.table
+    let l = Layout.of(t.id, t.columns, t.sort_by, t.partition_by)?
+    let added = w.waiting(l)?
+    base_extended(t.id, added)?
+    let keys: Vec<lamina.partition.Key> = Vec.new()
+    for p in w.parts { if !keys.contains(p.key) { keys.push(p.key.clone()) } }
+    for p in added { if !keys.contains(p.key) { keys.push(p.key.clone()) } }
+    keys.sort()
+    let next = w.next
+    for k in keys {
+        let new: Vec<Piece> = Vec.new()
+        for p in added { if p.key == k { new.push(p.clone()) } }
+        let own: Vec<CatalogPart> = Vec.new()
+        let foreign: Vec<CatalogPart> = Vec.new()
+        for p in w.parts { if p.key == k { if w.is_foreign(p) { foreign.push(p.clone()) } else { own.push(p.clone()) } } }
+        let merge = match how { .None => false, .Full => own.len() + foreign.len() + new.len() >= MANY_PARTS, .All => true, .One { key } => key == k }
+        if !merge { next = l.take_in(new, next, false)?; continue }
+        next = l.merge_parts(own, new, next, false)?
+        next = l.merge_parts(foreign, [], next, true)?
+    }
+    let rows = count_rows_of(t.id)?
+    done(t.id, next)?
+    rows
+}
+
+/// The rows of the delta table as pieces; it is empty then.
+fn Work.waiting(w: Work, l: Layout) -> Vec<Piece> needs { Server } fails { Failed } {
+    if w.pending <= 0 || w.is_parquet() { return [] }
+    let .Some(name) = w.table.delta else { fail say_no("missing delta_table for incremental flush") }
+    let delta = "lamina.${quoted(name)}"
+    let relation = sql("SELECT $$1::regclass::oid::bigint", [text(delta)])?.int(0, 0)
+    let out = l.load(relation, delta)?
+    run("DELETE FROM $delta")?
+    out
+}
+
+/// Replace parts of one partition, along with new rows for it, by as few as possible.
+fn Layout.merge_parts(l: Layout, parts: [CatalogPart], new: [Piece], first: i64, appended: bool) -> i64 needs { Server } fails { Failed } {
+    let old: Vec<CatalogPart> = Vec.new()
+    // Without an order, full parts are as good as they can be.
+    for p in parts { if l.keys.len() != 0 || p.rows < (PART_ROWS / 2).to_i64() { old.push(p.clone()) } }
+    let dirs: Vec<str> = Vec.new()
+    for p in old { dirs.push(part_dir(p.name)?) }
+    for p in new { dirs.push(p.dir.clone()) }
+    if dirs.len() == 0 { return first }
+    if dirs.len() == 1 {
+        if old.len() == 0 { return l.take_in(new, first, appended)? }
+        if l.is_in_order(dirs[0])? { return first }
+    }
+    let made = l.merge(dirs, .Some(if old.len() != 0 { old[0].key.clone() } else { new[0].key.clone() }))?
+    for p in new { discard(p.dir) }
+    remove_parts(l.table, old)?
+    l.take_in(made, first, appended)?
+}
+
+fn Layout.is_in_order(l: Layout, dir: str) -> bool needs { Server } fails { Failed } {
+    if l.keys.len() == 0 { return true }
+    try { lamina.rewrite.open(dir, l.specs)?.is_sorted_by(l.keys) } catch { lamina.rewrite.RewriteError { what } => { fail say_no(what) } }
+}
+
+fn remove_parts(table: i64, parts: [CatalogPart]) needs { Server } fails { Failed } {
+    if parts.len() == 0 { return }
+    let ids: Vec<i64> = Vec.new()
+    for p in parts { ids.push(p.id) }
+    let _ = sql("DELETE FROM lamina.parts WHERE table_id = $$1::bigint AND part_id = ANY($$2::bigint[])", [number(table), numbers(ids)])?
+    for p in parts { if p.find()? is .Ok(dir) { retire(table, dir)? } }
+}
+
+/// Make the table's parts anew from the heap `s`, with its columns, split by `partition_by`. With `merge`, appended parts become as few
+/// as possible. Returns the rows.
+fn Work.rebuild(mut w: Work, s: Source, partition_by: Option<str>, merge: bool) -> i64 needs { Server } fails { Failed } {
+    if s.columns.len() == 0 { fail say_no("zero-column tables are unsupported") }
+    let t = w.table
+    let changed = w.has_new_columns()
+    let sort_by = if changed { moved_names(t.sort_by, t.columns, s.columns) } else { t.sort_by.clone() }
+    let l = Layout.of(t.id, s.columns, sort_by, partition_by)?
+    let pieces = l.load(s.oid, s.name)?
+    let own: Vec<CatalogPart> = Vec.new()
+    let foreign: Vec<CatalogPart> = Vec.new()
+    for p in w.parts { if p.appended { foreign.push(p.clone()) } else { own.push(p.clone()) } }
+    let next = w.next
+    // Appended rows exist only in the parts, so these get the new columns or partitions themselves.
+    if foreign.len() != 0 && (changed || partition_by != t.partition_by) {
+        let dirs: Vec<str> = Vec.new()
+        for p in foreign { dirs.push(part_dir(p.name)?) }
+        let made: Vec<Piece> = if changed { l.migrate(dirs, t.columns, s.oid)? } else { l.merge(dirs, .None)? }
+        remove_parts(t.id, foreign)?
+        next = l.take_in(made, next, true)?
+    } else if merge {
+        let keys: Vec<lamina.partition.Key> = Vec.new()
+        for p in foreign { if !keys.contains(p.key) { keys.push(p.key.clone()) } }
+        for k in keys {
+            let same: Vec<CatalogPart> = Vec.new()
+            for p in foreign { if p.key == k { same.push(p.clone()) } }
+            next = l.merge_parts(same, [], next, true)?
+        }
+    }
+    remove_parts(t.id, own)?
+    next = l.take_in(pieces, next, false)?
+    let delta = t.delta.clone()
+    if delta is .Some(d) {
+        if changed {
+            run("DROP TABLE IF EXISTS lamina.${quoted(d)}")?
+            delta = .Some(make_delta(t.id, s.columns)?)
+        } else { run("DELETE FROM lamina.${quoted(d)}")? }
+    }
+    let node: Option<str> = if s.node is .Some(n) { number(n) } else { .None }
+    let _ = sql("UPDATE lamina.tables SET source_name = $$1, source_schema = $$2::jsonb, sort_keys = $$3::text[], delta_table = $$4, source_relfilenode = COALESCE($$5::oid, source_relfilenode), partition_by = $$6 WHERE id = $$7::bigint",
+        [text(s.name), text(encode_columns(s.columns)?), if sort_by.len() == 0 { .None } else { array(sort_by) }, delta, node, partition_by.clone(), number(t.id)])?
+    let rows = count_rows_of(t.id)?
+    done(t.id, next)?
+    base_rebuilt(t.id)?
+    rows
+}
+
+/// Bring the table's number of rows up to date.
+fn count_rows_of(table: i64) -> i64 needs { Backend } fails { Failed } {
+    sql("UPDATE lamina.tables SET row_count = COALESCE((SELECT sum(row_count)::bigint FROM lamina.parts WHERE table_id = $$1::bigint), 0) WHERE id = $$1::bigint RETURNING row_count", [number(table)])?.int(0, 0)
+}
+
+fn done(table: i64, next: i64) needs { Backend } fails { Failed } {
+    let _ = sql("UPDATE lamina.sync_state SET pending_inserts = 0, needs_rebuild = false, dirty_since = NULL, next_part_id = $$1::bigint, last_reconciled_at = now(), last_error = NULL WHERE table_id = $$2::bigint", [number(next), number(table)])?
+}
+
+// ---- What SQL calls ----
+
+fn table_id(name: str) -> i64 needs { Backend } fails { Failed } {
+    let r = sql("SELECT id, format_version FROM lamina.tables WHERE name = $$1", [text(name)])?
+    if r.len() != 0 { if r.int(0, 1) == 1 { fail old_format(name) } }
+    if r.len() == 0 || r.int(0, 1) != 2 { fail say_no("lamina v2 table '$name' not found") }
+    r.int(0, 0)
+}
+
+fn reconcile_by_name(name: str, mode: Mode) -> i64 needs { Server } fails { Failed } {
+    need_read_committed()?
+    let out = reconcile(table_id(name)?, mode, .Wait)?
+    clean_up()?
+    match out { .UpToDate { rows } | .Changed { rows } => rows, .Skipped => 0 }
+}
+
+/// Reconcile every table that needs it, except those that others work on. Returns how many.
+fn reconcile_all() -> i64 needs { Server } fails { Failed } {
+    need_read_committed()?
+    run("LOCK TABLE lamina.tables IN ROW EXCLUSIVE MODE")?
+    let n: i64 = 0
+    for id in dirty_tables()? { if reconcile(id, .Reconcile, .WaitBriefly)? is .Changed { .. } { n = n + 1 } }
+    clean_up()?
+    n
+}
+
+fn dirty_tables() -> Vec<i64> needs { Backend } fails { Failed } {
+    let r = sql("SELECT t.id FROM lamina.tables t JOIN lamina.sync_state s ON s.table_id = t.id WHERE t.format_version = 2 AND (s.needs_rebuild OR s.pending_inserts > 0) ORDER BY t.source_relid NULLS LAST, t.id", [])?
+    let out: Vec<i64> = Vec.new()
+    for i in 0..r.len() { out.push(r.int(i, 0)) }
+    out
+}
+
+/// What earlier transactions had to leave.
+fn clean_up() needs { Server } fails { Failed } {
+    take_out_trash()?
+    detach_left_triggers()?
+}
+
+/// Drop triggers of tables that are gone, which could not be dropped along with them.
+fn detach_left_triggers() needs { Server } fails { Failed } {
+    let dir = "${root_dir()?}/_detach"
+    for n in names_in(dir) {
+        let words = std.text.split(n, "_")
+        if words.len() != 3 || words[0] != "${ask(.Database)}" || !is_number(words[1]) || !is_number(words[2]) { continue }
+        let heap = std.num.parse_i64(words[1]) ?? 0
+        let table = std.num.parse_i64(words[2]) ?? 0
+        if holds("SELECT EXISTS (SELECT FROM lamina.tables WHERE id = $$1::bigint AND source_relid = $$2::oid)", [number(table), number(heap)])? { continue }
+        let got = Backend.lock_relation(heap.to_u32())
+        check(got.to_i64())?
+        if got == 0 { continue }
+        if plain_name(heap)? is .Some(name) { unfollow(name, table)? }
+        discard("$dir/$n")
+    }
+    discard_empty(dir)
+}

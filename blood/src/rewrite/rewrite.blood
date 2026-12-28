@@ -1,0 +1,294 @@
+// Rows of existing parts in a new order, for new parts.
+namespace lamina.rewrite
+
+pub struct RewriteError { what: str }
+
+fn wrong(what: str) -> RewriteError { RewriteError { what: what.clone() } }
+
+/// A part to read. Column `i` of the table is its column `columns[i]`.
+pub struct Input { part: lamina.part.Part, columns: Vec<u64> }
+
+/// Open a part that has at least the columns `specs`.
+pub fn open(dir: str, specs: [lamina.write.ColumnSpec]) -> Input needs { lamina.cache.Disk } fails { RewriteError } {
+    let p = try { lamina.part.open(dir)? } catch {
+        lamina.format.Corrupt { what } => { fail wrong("corrupt part $dir: $what") }
+        std.sys.IoError { path, kind } => { fail wrong("open $path: $kind") }
+    }
+    let columns: Vec<u64> = Vec.new()
+    for s in specs {
+        let .Some(i) = p.column_index(s.name) else { fail wrong("part $dir has no column '${s.name}'") }
+        if p.meta.columns[i].col_type != s.col_type { fail wrong("part $dir has column '${s.name}' with another type") }
+        columns.push(i)
+    }
+    Input { part: move p, columns: move columns }
+}
+
+/// Whether the rows of the part are in the order of the table's columns `keys`.
+pub fn Input.is_sorted_by(x: Input, keys: [u64]) -> bool {
+    let has = x.part.meta.sort_keys
+    if has.len() != keys.len() { return false }
+    for i in 0..keys.len() { if has[i] != x.columns[keys[i]] { return false } }
+    true
+}
+
+fn all_of(inputs: [Input]) -> Vec<(u64, u64)> { let out: Vec<(u64, u64)> = Vec.new(); for x in inputs { out.push((0, x.part.meta.granule_count.to_u64())) }; out }
+
+fn in_part(x: Input, c: u64, what: str) -> RewriteError { wrong("${x.part.dir}: column ${x.part.meta.columns[x.columns[c]].name}: $what") }
+
+/// Granules read by one worker at a time.
+const RUN: u64 = 16
+
+/// Column `c` of the table, from the granules `spans`.
+fn load(inputs: [Input], c: u64, spans: Vec<(u64, u64)>) -> lamina.write.Loaded needs { lamina.cache.Disk, std.tasks.Tasks } fails { RewriteError } {
+    let ty = inputs[0].part.meta.columns[inputs[0].columns[c]].col_type
+    let out = lamina.write.Loaded.new(ty)
+    let bases: Vec<u64> = Vec.new()
+    let ints: Vec<Vec<i64>> = Vec.new()
+    // Entries per block of the text dictionaries.
+    let blocks: Vec<u64> = Vec.filled(inputs.len(), 1)
+    let jobs: Vec<(u64, u64, u64)> = Vec.new()
+    for i in 0..inputs.len() {
+        let x = inputs[i]
+        let col = x.columns[c]
+        let values: Vec<i64> = Vec.new()
+        let base: u64 = 0
+        if spans[i].0 < spans[i].1 {
+            try {
+                match x.part.meta.columns[col].encoding {
+                    .DictU16 | .DictU32 => {
+                        base = out.pieces()
+                        for b in move entries(x.part, col)? { blocks[i] = std.num.max(blocks[i], b.len()); let _ = out.add_piece(move b, true) }
+                    }
+                    .IntDictU16 | .IntDictU32 => { values = x.part.int_dict_values(col)? }
+                    _ => {}
+                }
+            } catch {
+                lamina.format.Corrupt { what } => { fail in_part(x, c, what) }
+                std.sys.IoError { path, kind } => { fail wrong("read $path: $kind") }
+            }
+        }
+        bases.push(base)
+        ints.push(move values)
+        let g = spans[i].0
+        while g < spans[i].1 { jobs.push((i, g, std.num.min(g + RUN, spans[i].1))); g = g + RUN }
+    }
+    let done = std.tasks.par_map_dynamic(jobs, 1, { j => read_run(inputs[j.0], c, ints[j.0], blocks[j.0], j.1, j.2) })
+    let j: u64 = 0
+    for d in move done {
+        match move d {
+            .Ok(x) => {
+                let base = bases[jobs[j].0]
+                if x.pieces.len() != 0 {
+                    base = out.pieces()
+                    for p in 0..x.pieces.len() { let _ = out.add_piece(std.mem.replace(mut x.pieces[p], lamina.dict.StrValues.new()), false) }
+                }
+                out.add(move x.rows, base)
+            }
+            .Err(e) => { fail e }
+        }
+        j = j + 1
+    }
+    out
+}
+
+/// All entries of a text dictionary, block by block.
+fn entries(p: lamina.part.Part, col: u64) -> Vec<lamina.dict.StrValues> needs { lamina.cache.Disk } fails { lamina.format.Corrupt, std.sys.IoError } {
+    let d = p.str_dict(col)?
+    let fd = std.sys.Fs.open("${p.dir}/col_$col.dict", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<lamina.dict.StrValues> = Vec.new()
+    let raw: Vec<u8> = Vec.new()
+    for b in 0..d.blocks.len() {
+        let at = d.blocks[b].data
+        let v = lamina.dict.StrValues.new()
+        d.decode_block(b, std.sys.Fs.read_exact_at(fd, at.off, at.len)?, mut raw, mut v)?
+        out.push(move v)
+    }
+    out
+}
+
+struct Run { rows: lamina.write.Chunk, pieces: Vec<lamina.dict.StrValues> }
+
+fn read_run(x: Input, c: u64, dictionary: [i64], block: u64, from: u64, to: u64) -> Result<Run, RewriteError> needs { lamina.cache.Disk } {
+    let col = x.columns[c]
+    let m = x.part.meta.columns[col]
+    let out = Run { rows: lamina.write.Chunk { numbers: [], at: [], nulls: [], rows: 0 }, pieces: [] }
+    try {
+        let k = x.part.cursor(col)?
+        defer lamina.part.Cursor.close(move k)
+        let codes: Vec<i64> = Vec.new()
+        let floats: Vec<f64> = Vec.new()
+        for g in from..to {
+            let rows = x.part.meta.rows_in(g)
+            let nulls: Vec<u8> = Vec.new()
+            match m.encoding {
+                .DictU16 | .DictU32 | .IntDictU16 | .IntDictU32 => {
+                    codes.clear()
+                    k.load_ints(g, rows, mut codes, mut nulls)?
+                    let text = m.col_type == .Utf8
+                    for r in 0..rows {
+                        let none = nulls.len() != 0 && nulls[r] != 0
+                        if text { out.rows.at.push(if none { lamina.write.NO_TEXT } else { lamina.write.place(codes[r].to_u64() / block, codes[r].to_u64() % block) }); continue }
+                        if !none && codes[r].to_u64() >= dictionary.len() { fail lamina.format.Corrupt { what: "dictionary code out of range" } }
+                        out.rows.numbers.push(if none { 0 } else { dictionary[codes[r].to_u64()] })
+                    }
+                }
+                _ => match m.col_type {
+                    .Utf8 => {
+                        let piece = lamina.dict.StrValues { offsets: [0], data: [] }
+                        k.load_strings(g, rows, mut piece, mut nulls)?
+                        for r in 0..rows { out.rows.at.push(if nulls.len() != 0 && nulls[r] != 0 { lamina.write.NO_TEXT } else { lamina.write.place(out.pieces.len(), r) }) }
+                        out.pieces.push(move piece)
+                    }
+                    .F64 => {
+                        floats.clear()
+                        k.load_floats(g, rows, mut floats, mut nulls)?
+                        for f in floats { out.rows.numbers.push(std.f64.to_bits(f).to_i64()) }
+                    }
+                    t => {
+                        codes.clear()
+                        if t == .Bool { k.load_bools(g, rows, mut codes, mut nulls)? } else { k.load_ints(g, rows, mut codes, mut nulls)? }
+                        for n in codes { out.rows.numbers.push(n) }
+                    }
+                }
+            }
+            // Granules without NULL have no flags, but once one has them, all need them.
+            if nulls.len() != 0 || out.rows.nulls.len() != 0 {
+                out.rows.nulls.resize_u8(out.rows.rows, 0)
+                if nulls.len() != 0 { out.rows.nulls.push_bytes(nulls) } else { out.rows.nulls.resize_u8(out.rows.rows + rows, 0) }
+            }
+            out.rows.rows = out.rows.rows + rows
+        }
+        .Ok(move out)
+    } catch {
+        lamina.format.Corrupt { what } => .Err(in_part(x, c, what))
+        std.sys.IoError { path, kind } => .Err(wrong("read $path: $kind"))
+    }
+}
+
+/// Column `c` of all inputs, one after the other.
+pub fn whole_column(inputs: [Input], c: u64) -> lamina.write.ColumnData needs { lamina.cache.Disk, std.tasks.Tasks } fails { RewriteError } {
+    let l = load(inputs, c, all_of(inputs))?
+    let out = l.frame()
+    l.fill([], 0, l.rows(), mut out)
+    out
+}
+
+/// Rows for one new part: `[from, to)` in the new order, all of the same group.
+@derive(Copy, Eq)
+pub struct Target { from: u64, to: u64, group: u64 }
+
+/// How rows of the inputs go into new parts. Rows are numbered through all inputs, whose first rows are `starts`.
+pub struct Plan { targets: Vec<Target>, priv starts: Vec<u64>, order: Vec<u32>, priv types: Vec<lamina.format.ColType>, priv keys: Vec<lamina.write.SortKey> }
+
+/// The columns `keys` give the order. With `groups`, every row's group, each group gets its own parts.
+pub fn plan(inputs: [Input], specs: [lamina.write.ColumnSpec], keys: [u64], groups: [u32], part_rows: u64) -> Plan needs { lamina.cache.Disk, std.tasks.Tasks } fails { RewriteError } {
+    let starts: Vec<u64> = [0]
+    let rows: u64 = 0
+    for x in inputs { rows = rows + x.part.meta.row_count; starts.push(rows) }
+    if rows > 0xFFFF_FFFF { fail wrong("$rows rows are too many to rewrite at once") }
+    let sorts: Vec<lamina.write.SortKey> = Vec.new()
+    if rows != 0 { for k in keys { sorts.push(lamina.write.SortKey { data: whole_column(inputs, k)?, padded: specs[k].pg_oid == PADDED }) } }
+    let out = arrange(rows, types_of(specs, keys), move sorts, inputs.len() == 1 && inputs[0].is_sorted_by(keys), groups, part_rows)
+    out.starts = move starts
+    out
+}
+
+pub fn types_of(specs: [lamina.write.ColumnSpec], keys: [u64]) -> Vec<lamina.format.ColType> { let out: Vec<lamina.format.ColType> = Vec.new(); for k in keys { out.push(specs[k].col_type) }; out }
+
+/// The same for rows in memory, whose sort columns are `keys`. Rows that are not `sorted` by them yet will be.
+pub fn arrange(rows: u64, move types: Vec<lamina.format.ColType>, move keys: Vec<lamina.write.SortKey>, sorted: bool, groups: [u32], part_rows: u64) -> Plan needs { std.tasks.Tasks } {
+    let out = Plan { targets: [], starts: [0, rows], order: [], types: move types, keys: move keys }
+    if rows == 0 { return out }
+    if out.keys.len() != 0 && !sorted { out.order = lamina.write.sorted_rows(out.keys, rows) }
+    if groups.len() == 0 { out.cut(0, rows, 0, part_rows) } else { out.gather(groups, part_rows) }
+    out
+}
+
+const PADDED: u32 = 1042
+
+/// Parts for the rows `[from, to)`. All but the last end with a whole granule.
+fn Plan.cut(mut p: Plan, from: u64, to: u64, group: u64, part_rows: u64) {
+    let parts = std.num.max((to - from + part_rows / 2) / part_rows, 1)
+    let granules = (to - from + lamina.format.GRANULE_ROWS - 1) / lamina.format.GRANULE_ROWS
+    let step = (granules + parts - 1) / parts * lamina.format.GRANULE_ROWS
+    let at = from
+    while at < to { p.targets.push(Target { from: at, to: std.num.min(at + step, to), group }); at = at + step }
+}
+
+/// Bring the rows of each group together, without changing their order.
+fn Plan.gather(mut p: Plan, groups: [u32], part_rows: u64) {
+    let sizes: Vec<u64> = Vec.new()
+    for g in groups { while sizes.len() <= g.to_u64() { sizes.push(0) }; sizes[g.to_u64()] = sizes[g.to_u64()] + 1 }
+    let at: Vec<u64> = Vec.new()
+    let sum: u64 = 0
+    for g in 0..sizes.len() { at.push(sum); if sizes[g] != 0 { p.cut(sum, sum + sizes[g], g, part_rows) }; sum = sum + sizes[g] }
+    let order: Vec<u32> = Vec.filled(groups.len(), 0)
+    for i in 0..groups.len() {
+        let row = if p.order.len() == 0 { i } else { p.order[i].to_u64() }
+        let g = groups[row].to_u64()
+        order[at[g]] = row.to_u32()
+        at[g] = at[g] + 1
+    }
+    p.order = move order
+}
+
+/// The rows `[from, to)` of a plan: the granules that have them, and where in those each row is.
+pub struct Selected { priv spans: Vec<(u64, u64)>, order: Vec<u32>, from: u64 }
+
+/// The input that has `row`; neighbours are mostly in the same one, so the search starts with the last.
+@inline
+fn Plan.input_of(p: Plan, row: u64, last: u64) -> u64 {
+    let i = last
+    while p.starts[i] > row { i = i - 1 }
+    while p.starts[i + 1] <= row { i = i + 1 }
+    i
+}
+
+@inline
+fn Plan.row(p: Plan, i: u64) -> u64 { if p.order.len() == 0 { i } else { p.order[i].to_u64() } }
+
+/// The rows of neighbouring targets, which are then read together.
+pub fn Plan.select(p: Plan, inputs: [Input], targets: [Target]) -> Selected {
+    let t = Target { from: targets[0].from, to: targets[targets.len() - 1].to, group: 0 }
+    let least: Vec<u64> = Vec.filled(inputs.len(), std.u64.MAX)
+    let most: Vec<u64> = Vec.filled(inputs.len(), 0)
+    let input: u64 = 0
+    for i in t.from..t.to {
+        let row = p.row(i)
+        input = p.input_of(row, input)
+        if row < least[input] { least[input] = row }
+        if row > most[input] { most[input] = row }
+    }
+    let spans: Vec<(u64, u64)> = Vec.new()
+    // For each input the first row that is read, and its place in what is read.
+    let firsts: Vec<u64> = Vec.new()
+    let places: Vec<u64> = Vec.new()
+    let sum: u64 = 0
+    for i in 0..inputs.len() {
+        firsts.push(0)
+        places.push(sum)
+        if least[i] > most[i] { spans.push((0, 0)); continue }
+        let from = (least[i] - p.starts[i]) / lamina.format.GRANULE_ROWS
+        let to = (most[i] - p.starts[i]) / lamina.format.GRANULE_ROWS + 1
+        spans.push((from, to))
+        firsts[i] = p.starts[i] + from * lamina.format.GRANULE_ROWS
+        sum = sum + std.num.min(p.starts[i] + to * lamina.format.GRANULE_ROWS, p.starts[i + 1]) - firsts[i]
+    }
+    let order: Vec<u32> = Vec.with_capacity(t.to - t.from)
+    for i in t.from..t.to {
+        let row = p.row(i)
+        input = p.input_of(row, input)
+        order.push((places[input] + row - firsts[input]).to_u32())
+    }
+    Selected { spans: move spans, order: move order, from: t.from }
+}
+
+/// Column `c` of those rows. `order` says where each of them is in it.
+pub fn Selected.column(s: Selected, inputs: [Input], c: u64) -> lamina.write.Loaded needs { lamina.cache.Disk, std.tasks.Tasks } fails { RewriteError } { load(inputs, c, s.spans)? }
+
+/// The primary index of a target, if the rows are sorted.
+pub fn Plan.index(p: Plan, t: Target) -> Option<Vec<u8>> {
+    if p.keys.len() == 0 { return .None }
+    .Some(lamina.write.primary_index(p.types, p.keys, p.order, t.from, t.to - t.from))
+}

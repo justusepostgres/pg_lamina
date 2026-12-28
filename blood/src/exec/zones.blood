@@ -1,0 +1,123 @@
+// Whole granules from their zone maps, without reading a value.
+namespace lamina.exec
+
+/// The zone maps an aggregation needs: `of[c]` has one per morsel for source column `c`, or none.
+pub struct ZoneMaps { of: Vec<Vec<Zone>> }
+
+/// What a zone map says about one granule of an integer column, or as bits of a float column. `lo` and `hi` are only known for stored values.
+@derive(Copy)
+pub struct Zone { nulls: u64, lo: i64, hi: i64, sum: u64, sum_high: u64 }
+
+/// Whether a zone map of floats leaves something open: there are NaNs, or the sum overflowed on the way.
+fn Zone.is_vague(z: Zone) -> bool { z.sum_high != 0 }
+
+/// Zone maps to sum granules up with, if there may be granules where all states and keys follow from them.
+fn Aggregation.zones(p: Aggregation, store: [lamina.part.Part], src: Source, cx: Context) -> Option<ZoneMaps> needs { Access } fails { QueryError } {
+    let .Table { parts, cols, morsels } = src else { return .None }
+    if p.sets.len() + p.samples.len() != 0 { return .None }
+    let used: Vec<u64> = Vec.new()
+    for k in p.keys {
+        let .Col { i } = k else { return .None }
+        if !(keeps_values(cols[i]) || is_coded_integer(cols[i])) || cols[i].reads != .Values { return .None }
+        used.push(i)
+    }
+    if p.filters.len() > 64 { return .None }
+    for s in p.layout.states {
+        if s.by is .Some(_) || s.cond is .Some(_) { return .None }
+        match s.op {
+            .Count | .SumNarrow | .SumWide | .Min { rep: .Int } | .Max { rep: .Int } => {}
+            // Sums of floats depend on the order, so only take them where it is always the same.
+            .SumFloat | .Min { rep: .Float } | .Max { rep: .Float } => { if !p.is_whole() { return .None } }
+            _ => { return .None }
+        }
+        let .Some(a) = s.arg else { continue }
+        let .Some(c) = p.stored[a] else { return .None }
+        if cols[c].reads != .Values { match s.op { .Min { .. } | .Max { .. } => { return .None }, _ => {} } }
+        used.push(c)
+    }
+    let out = ZoneMaps { of: Vec.from_fn(cols.len(), { i: u64 => Vec.new() }) }
+    for c in used {
+        if out.of[c].len() != 0 { continue }
+        for q in 0..parts.len() {
+            let part = store[parts[q].part]
+            let bytes: Vec<u8> = Vec.new()
+            if cols[c].reads == .Values {
+                bytes = try { part.zone_bytes(cols[c].at)?.to_vec() } catch { lamina.format.Corrupt { what } => { fail from_corrupt(what) } }
+            } else {
+                let .Some(z) = part.length_zones(cols[c].at) else { return .None }
+                bytes = z.to_vec()
+            }
+            for m in morsels { if m.part == q { out.of[c].push(read_zone(bytes, cols[c].reads, m)) } }
+        }
+    }
+    for k in p.keys { if k is .Col { i } { if cols[i].dict is .Some(d) { to_codes(cx.dicts[d], mut out.of[i])? } } }
+    .Some(move out)
+}
+
+fn is_coded_integer(c: ScanColumn) -> bool { c.dict is .Some(_) && (c.ty == .Int || c.ty == .Date || c.ty == .Timestamp) }
+
+/// Turn the value of granules that hold just one into its code, and mark all others as holding several.
+fn to_codes(d: Dict, mut zones: Vec<Zone>) needs { Access } fails { QueryError } {
+    let last: Option<(i64, i64)> = .None
+    for z in mut zones {
+        if z.lo != z.hi || z.nulls != 0 { z.lo = 0; z.hi = 1; continue }
+        let known = if last is .Some(l) { l.0 == z.lo } else { false }
+        if !known {
+            let .Some(code) = d.code_of(Column.int(d.ty, z.lo, 1))? else { z.lo = 0; z.hi = 1; continue }
+            last = .Some((z.lo, code.to_i64()))
+        }
+        if last is .Some(l) { z.lo = l.1; z.hi = l.1 }
+    }
+}
+
+/// Whether the column's zone maps are about the integers that a scan of it yields.
+pub fn keeps_values(c: ScanColumn) -> bool { c.dict is .None && (c.ty == .Int || c.ty == .Date || c.ty == .Timestamp) }
+
+/// `column op value`, with a value of the column's own type.
+pub fn zone_test(f: Ex, cols: [ScanColumn]) -> Option<(lamina.sql.BinOp, u64, i64)> {
+    let .Binary { op, l, r } = f else { return .None }
+    let .Col { i } = l.view() else { return .None }
+    let .Const { c } = r.view() else { return .None }
+    if c.is_null_constant() || c.ty != cols[i].ty || c.ints.len() == 0 { return .None }
+    .Some((op, i, c.ints[0]))
+}
+
+pub fn read_zone(b: [u8], reads: Reads, m: Morsel) -> Zone {
+    if reads == .Values {
+        let at = m.granule * lamina.format.FIXED_ZONE_BYTES
+        return Zone {
+            nulls: lamina.format.read_u32(b, at), lo: lamina.format.read_u64(b, at + 4).to_i64(), hi: lamina.format.read_u64(b, at + 12).to_i64(),
+            sum: lamina.format.read_u64(b, at + 20), sum_high: lamina.format.read_u64(b, at + 28),
+        }
+    }
+    let at = m.granule * lamina.format.LENGTH_ZONE_BYTES
+    let filled = lamina.format.read_u32(b, at + 16)
+    let nulls = lamina.format.read_u32(b, at + 20)
+    Zone { nulls, lo: if filled + nulls == m.rows { 1 } else { 0 }, hi: std.i64.MAX, sum: lamina.format.read_u64(b, at + (if reads == .Characters { 8 } else { 0 })), sum_high: 0 }
+}
+
+/// The whole of morsel `m` as one row of the aggregation's table, if its zone maps tell: all rows pass the filters
+/// and are in the same group.
+fn Aggregation.sum_up(p: Aggregation, src: Source, z: ZoneMaps, m: u64, mut row: Vec<u64>) -> bool {
+    let .Table { morsels, .. } = src else { return false }
+    let at = morsels[m]
+    for i in 0..p.filters.len() { if at.sure >> i & 1 == 0 { return false } }
+    let l = p.layout
+    row = l.init.clone()
+    for k in 0..p.keys.len() {
+        let .Col { i } = p.keys[k] else { return false }
+        let v = z.of[i][m]
+        if v.nulls != 0 || v.lo != v.hi { return false }
+        if l.parts[k].is_whole() { row[l.parts[k].word] = v.lo.to_u64() } else { l.parts[k].put(mut row, 0, v.lo) }
+    }
+    for s in l.states {
+        let .Some(a) = s.arg else { row[s.at] = at.rows; continue }
+        let c = p.stored[a] ?? 0
+        let v = z.of[c][m]
+        if v.nulls >= at.rows { continue }
+        if src.is_float(c) && v.is_vague() { return false }
+        row[s.at] = match s.op { .Count => at.rows - v.nulls, .Min { .. } => v.lo.to_u64(), .Max { .. } => v.hi.to_u64(), _ => v.sum }
+        if s.op == .SumWide { row[s.at + 1] = v.sum_high }
+    }
+    true
+}

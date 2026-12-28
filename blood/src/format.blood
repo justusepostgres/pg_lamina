@@ -1,0 +1,184 @@
+// Format v2 part metadata, granule marks and little-endian readers.
+namespace lamina.format
+
+pub const VERSION: u32 = 1
+pub const GRANULE_ROWS: u64 = 8192
+pub const MARK_BYTES: u64 = 24
+pub const FIXED_ZONE_BYTES: u64 = 36
+pub const TEXT_ZONE_BYTES: u64 = 40
+
+/// A part file that breaks the format's rules.
+@derive(Show)
+pub struct Corrupt { what: str }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColType { Bool, I16, I32, I64, F64, Date32, TsMicro, Utf8 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Encoding { Plain, DictU16, DictU32, FrameOfRef, IntDictU16, IntDictU32 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Codec { Lz4, Zstd }
+
+@derive(std.Json)
+pub struct ColumnMeta {
+    name: str,
+    col_type: ColType,
+    pg_oid: u32,
+    nullable: bool,
+    encoding: Encoding,
+    codec: Codec,
+    has_nulls: bool,
+    data_bytes: u64,
+}
+
+@derive(std.Json)
+pub struct PartMeta {
+    version: u32,
+    row_count: u64,
+    granule_rows: u32,
+    granule_count: u32,
+    sort_keys: Vec<u64>,
+    columns: Vec<ColumnMeta>,
+}
+
+/// Byte width of an integer-family column's native values, `0` for the other types.
+pub fn ColType.int_width(t: ColType) -> u64 {
+    match t {
+        .I16 => 2,
+        .I32 | .Date32 => 4,
+        .I64 | .TsMicro => 8,
+        .Bool | .F64 | .Utf8 => 0,
+    }
+}
+
+/// Bytes of a value of the type outside of parts, 0 for text.
+pub fn ColType.native_width(t: ColType) -> u64 { match t { .Bool => 1, .F64 => 8, _ => t.int_width() } }
+
+/// Value `i` of a list of native values, sign included.
+@inline
+pub fn ColType.read_native(t: ColType, d: [u8], i: u64) -> i64 {
+    match t {
+        .Bool => d[i].to_i64(),
+        .I16 => read_u16(d, i * 2).to_u16().to_i16().to_i64(),
+        .I32 | .Date32 => read_u32(d, i * 4).to_u32().to_i32().to_i64(),
+        _ => read_u64(d, i * 8).to_i64(),
+    }
+}
+
+pub fn read_u16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+pub fn read_u32(d: [u8], at: u64) -> u64 {
+    read_u16(d, at) | (read_u16(d, at + 2) << 16)
+}
+
+pub fn read_u64(d: [u8], at: u64) -> u64 {
+    read_u32(d, at) | (read_u32(d, at + 4) << 32)
+}
+
+/// Rows in `granule`; the last one may be short.
+pub fn PartMeta.rows_in(m: PartMeta, granule: u64) -> u64 {
+    let per = m.granule_rows.to_u64()
+    if per == 0 || granule > m.row_count / per { return 0 }
+    std.num.min(m.row_count - granule * per, per)
+}
+
+pub fn decode_meta(bytes: [u8]) -> PartMeta fails { Corrupt } {
+    if bytes.len() < 8 || bytes[0..4] != b"LMN2" {
+        fail Corrupt { what: "invalid part.meta magic" }
+    }
+    let len = read_u32(bytes, 4)
+    if bytes.len() - 8 < len { fail Corrupt { what: "truncated part.meta" } }
+    let meta = try { std.json.decode_bytes<PartMeta>(bytes[8..8 + len])? } catch {
+        e => { fail Corrupt { what: "decode part.meta: $e" } }
+    }
+    if meta.version != VERSION {
+        fail Corrupt { what: "unsupported format_v2 version ${meta.version}" }
+    }
+    let rows = meta.row_count
+    let granules = rows / GRANULE_ROWS + (if rows % GRANULE_ROWS != 0 { 1 } else { 0 })
+    if meta.granule_rows.to_u64() != GRANULE_ROWS || meta.granule_count.to_u64() != granules {
+        fail Corrupt { what: "$rows rows do not make ${meta.granule_count} granules of ${meta.granule_rows}" }
+    }
+    for k in meta.sort_keys { if k >= meta.columns.len() { fail Corrupt { what: "sort key $k is not a column" } } }
+    for c in meta.columns { if !c.encoding.fits(c.col_type) { fail Corrupt { what: "column ${c.name} is ${c.col_type} with encoding ${c.encoding}" } } }
+    meta
+}
+
+fn Encoding.fits(e: Encoding, t: ColType) -> bool {
+    match e {
+        .Plain => true,
+        .DictU16 | .DictU32 => t == .Utf8,
+        .FrameOfRef | .IntDictU16 | .IntDictU32 => t.int_width() != 0,
+    }
+}
+
+/// Bytes per granule of a column's zone maps.
+pub fn ColType.zone_width(t: ColType) -> u64 { if t == .Utf8 { TEXT_ZONE_BYTES } else { FIXED_ZONE_BYTES } }
+
+pub fn encode_meta(m: PartMeta) -> Vec<u8> {
+    let json = std.json.encode(m)
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(b"LMN2")
+    out.push_u32_le(json.len().to_u32())
+    out.push_str(json)
+    out
+}
+
+/// The two bits that stand for three bytes in a granule's bloom filter.
+@overflow(wrap)
+pub fn trigram_bits(a: u8, b: u8, c: u8) -> (u64, u64) {
+    let h = (a.to_u32() | b.to_u32() << 8 | c.to_u32() << 16) * 0x9E37_79B1
+    ((h >> 16).to_u64(), ((h ^ (h >> 11)) & 0xFFFF).to_u64())
+}
+
+/// Where one granule lives: a compressed block in the file and a range inside it.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    block_offset: u64,
+    compressed_len: u64,
+    uncompressed_len: u64,
+    offset_in_block: u64,
+    granule_len: u64,
+}
+
+/// Bytes per granule of a text column's length zone maps.
+pub const LENGTH_ZONE_BYTES: u64 = 24
+
+pub fn decode_marks(bytes: [u8]) -> Vec<Mark> fails { Corrupt } {
+    if bytes.len() % MARK_BYTES != 0 { fail Corrupt { what: "marks length is not a multiple of 24" } }
+    let out: Vec<Mark> = Vec.with_capacity(bytes.len() / MARK_BYTES)
+    for i in 0..bytes.len() / MARK_BYTES {
+        let at = i * MARK_BYTES
+        let m = Mark {
+            block_offset: read_u64(bytes, at),
+            compressed_len: read_u32(bytes, at + 8),
+            uncompressed_len: read_u32(bytes, at + 12),
+            offset_in_block: read_u32(bytes, at + 16),
+            granule_len: read_u32(bytes, at + 20),
+        }
+        if m.offset_in_block + m.granule_len > m.uncompressed_len {
+            fail Corrupt { what: "corrupt mark $i: granule exceeds block" }
+        }
+        out.push(m)
+    }
+    out
+}
+
+fn test_meta(rows: u64, granules: u32, key: u64, t: ColType, e: Encoding) -> PartMeta {
+    let c = ColumnMeta { name: "c", col_type: t, pg_oid: 20, nullable: true, encoding: e, codec: .Lz4, has_nulls: false, data_bytes: 1 }
+    PartMeta { version: VERSION, row_count: rows, granule_rows: GRANULE_ROWS.to_u32(), granule_count: granules, sort_keys: [key], columns: [move c] }
+}
+
+test "metadata that contradicts itself is refused" {
+    assert decode_meta(encode_meta(test_meta(8193, 2, 0, .I64, .FrameOfRef)))?.row_count == 8193
+    assert decode_meta(encode_meta(test_meta(0, 0, 0, .Utf8, .DictU16)))?.row_count == 0
+    let small = test_meta(8193, 2, 0, .I64, .Plain)
+    small.granule_rows = 1
+    for m in [test_meta(8193, 1, 0, .I64, .Plain), test_meta(std.u64.MAX, 2, 0, .I64, .Plain), small, test_meta(1, 1, 1, .I64, .Plain),
+              test_meta(1, 1, 0, .F64, .IntDictU16), test_meta(1, 1, 0, .I64, .DictU16), test_meta(1, 1, 0, .Utf8, .FrameOfRef)] {
+        assert (try decode_meta(encode_meta(m))) is .Err(_)
+    }
+}

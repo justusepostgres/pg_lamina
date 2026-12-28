@@ -1,0 +1,113 @@
+// INTERVAL literals.
+namespace lamina.calendar
+
+/// A span of whole months plus microseconds.
+@derive(Copy, Eq, Show)
+pub struct Span { months: i64 = 0, us: i64 = 0 }
+
+fn number(text: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64_bytes(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// `qty` units. Fractions of a month count as days of a 30-day month.
+fn Span.add(mut s: Span, qty: f64, u: Unit) -> bool {
+    let limit: f64 = 4611686018427387904.0
+    if u.months() == 0 {
+        let us = qty * u.fixed_us().to_f64()
+        if !(std.f64.abs(us) < limit) { return false }
+        s.us = s.us + std.f64.round(us).to_i64()
+        return true
+    }
+    let m = qty * u.months().to_f64()
+    if !(std.f64.abs(m) < 1000000000000.0) { return false }
+    let whole = std.f64.trunc(m)
+    s.months = s.months + whole.to_i64()
+    s.us = s.us + std.f64.round((m - whole) * 30.0 * DAY.to_f64()).to_i64()
+    true
+}
+
+/// `[-]hours:minutes[:seconds[.fraction]]` in microseconds.
+fn clock(text: str) -> Option<i64> {
+    let d = std.bytes.of_str(text)
+    let negative = d.len() > 0 && d[0] == '-'
+    let at: u64 = if d.len() > 0 && (d[0] == '-' || d[0] == '+') { 1 } else { 0 }
+    let us: i64 = 0
+    let part: u64 = 0
+    while part < 3 {
+        let end = at
+        while end < d.len() && d[end] >= '0' && d[end] <= '9' { end = end + 1 }
+        let .Some(v) = digits(d, at, end) else { return .None }
+        if part > 0 && v >= 60 { return .None }
+        us = us + v * (if part == 0 { HOUR } else if part == 1 { MINUTE } else { SECOND })
+        at = end
+        part = part + 1
+        if at == d.len() || d[at] != ':' { break }
+        at = at + 1
+    }
+    if part < 2 { return .None }
+    if at < d.len() {
+        if part != 3 || d[at] != '.' { return .None }
+        let scale: i64 = SECOND
+        let frac: i64 = 0
+        let i = at + 1
+        if i == d.len() { return .None }
+        while i < d.len() {
+            if d[i] < '0' || d[i] > '9' { return .None }
+            scale = scale / 10
+            frac = frac + (d[i] - '0').to_i64() * scale
+            if i == at + 7 && d[i] >= '5' { frac = frac + 1 }
+            i = i + 1
+        }
+        us = us + frac
+    }
+    .Some(if negative { -us } else { us })
+}
+
+fn unit_of_interval(text: str) -> Option<Unit> {
+    let s = std.text.ascii_lower_str(text.trim())
+    if s.ends_with(",") { s = s[0..s.len() - 1].clone() }
+    if s == "mons" { return .Some(.Month) }
+    if s == "yr" || s == "yrs" { return .Some(.Year) }
+    if s == "hr" || s == "hrs" { return .Some(.Hour) }
+    if s == "msec" || s == "msecs" { return .Some(.Millisecond) }
+    if s == "usec" || s == "usecs" { return .Some(.Microsecond) }
+    Unit.parse(s)
+}
+
+/// Read `INTERVAL 'text' unit`. Without `unit` the text names its own units.
+pub fn parse_interval(text: str, unit: str) -> Option<Span> {
+    let out = Span {}
+    if unit.len() != 0 {
+        let .Some(u) = unit_of_interval(unit) else { return .None }
+        let .Some(q) = number(text.trim()) else { return .None }
+        return if out.add(q, u) { Option.Some(out) } else { .None }
+    }
+    let words: Vec<str> = Vec.new()
+    for w in std.text.split_views(text, " ") { if w.trim().len() != 0 { words.push(w.trim().clone()) } }
+    if words.len() == 0 { return .None }
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i].contains(":") {
+            let .Some(us) = clock(words[i]) else { return .None }
+            out.us = out.us + us
+            i = i + 1
+            continue
+        }
+        let .Some(q) = number(words[i]) else { return .None }
+        if words.len() == 1 { return if out.add(q, .Second) { Option.Some(out) } else { .None } }
+        if i + 1 == words.len() { return .None }
+        let .Some(u) = unit_of_interval(words[i + 1]) else { return .None }
+        if !out.add(q, u) { return .None }
+        i = i + 2
+    }
+    .Some(out)
+}
+
+test "intervals" {
+    assert parse_interval("1 day", "") == .Some(Span { us: DAY })
+    assert parse_interval("1 year 2 mons -3 days 04:05:06.5", "") == .Some(Span { months: 14, us: 4 * HOUR + 5 * MINUTE + 6 * SECOND + 500000 - 3 * DAY })
+    assert parse_interval("1.5", "month") == .Some(Span { months: 1, us: 15 * DAY })
+    assert parse_interval("90", "") == .Some(Span { us: 90 * SECOND })
+    assert parse_interval("-01:30", "") == .Some(Span { us: -90 * MINUTE })
+    assert parse_interval("1:75", "") == .None && parse_interval("two days", "") == .None
+}

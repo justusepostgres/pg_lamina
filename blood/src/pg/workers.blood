@@ -1,0 +1,305 @@
+// The background workers. `ext/workers.c` starts them:
+//  - the server, which answers queries with opened parts and cached blocks;
+//  - the launcher, which looks for databases with changes and starts a worker for each;
+//  - that worker, which reconciles the tables of its database, or cleans up after a crash.
+namespace lamina.pg
+
+@derive(Copy, Eq)
+enum Worker { Server, Launcher, Recover, Reconcile }
+
+const RECOVER: i32 = 2
+const RECONCILE: i32 = 3
+
+/// How long to look for changes again if that is switched off, since other things may need to be done.
+const OFF_MS: i64 = 1000
+/// How often to look for databases that were dropped, and for files that nobody reads any more.
+const SWEEP_NS: u64 = 5_000_000_000
+/// Tries to start a worker after a crash, when all may start at the same time.
+const STARTS: u64 = 5
+
+@export("lamina_work")
+pub fn lamina_work(kind: i32, database: u32) {
+    provide { Backend, Signals, std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.NoBlocks, lamina.patience.Patience = UntilCancelled } {
+        report(match kind { 0 => try serve_queries(), 1 => try launch(), RECOVER => try recover_database(), _ => try reconcile_database(database.to_i64()) })
+    }
+}
+
+/// Wait, and say whether to go on.
+fn idle(ms: i64) -> bool needs { Backend } fails { Failed } {
+    let r = Backend.idle(ms.to_i32())
+    check(r.to_i64())?
+    r == 1
+}
+
+/// The end of a worker's transaction: what it returned, or what went wrong.
+fn concluded<T>(move r: Result<T, Failed>) -> Result<T, str> needs { Backend } {
+    match move r {
+        .Ok(x) => {
+            if Backend.end_transaction(1) >= 0 { return .Ok(move x) }
+            .Err(undone(""))
+        }
+        .Err(e) => .Err(undone(e.what)),
+    }
+}
+
+/// Undo the transaction. Returns `what`, or if that is empty the error that PostgreSQL reported.
+fn undone(what: str) -> str needs { Backend } {
+    let theirs = try text_of(Backend.forgive())
+    let _ = Backend.end_transaction(0)
+    if what.len() != 0 { what.clone() } else if theirs is .Ok(t) { t.clone() } else { "unknown error" }
+}
+
+// ---- The server ----
+
+/// How often to look whether the server still works.
+const LOOK_MS: i64 = 1000
+
+fn serve_queries() needs { Server } fails { Failed } {
+    let mb = ask(.BlockCacheMb)
+    let budget: u64 = if mb < 0 { 0 } else if mb > 0 { mb.to_u64() << 20 } else { lamina.cache.automatic_budget(lamina.engine.machine_memory()) }
+    let path = engine_socket()?
+    let listener = try { lamina.engine.listen(path)? } catch { lamina.exec.QueryError { what } => { fail say_no("pg_lamina native engine: $what") } }
+    defer { let _ = try std.sys.Net.close(move listener); let _ = try std.sys.Fs.remove(path) }
+    log("pg_lamina native engine: block cache ${budget >> 20} MiB")?
+    let ended: Result<(), Failed> = .Ok(())
+    provide { lamina.cache.Blocks = lamina.cache.MemoryBlocks(budget) } {
+        scope {
+            let token = std.tasks.scope_token()
+            let serving = fork { lamina.engine.serve(listener) }
+            // Only this thread may call PostgreSQL.
+            ended = try idle_until_told({ => token.is_cancelled() })
+            token.cancel()
+            serving.join_ok()
+        }
+    }
+    ended?
+}
+
+/// Wait until the server should end. A trap, a bug in the engine, cancels its tasks, so that nobody would answer any more. Then
+/// end the process at once: that closes all connections, and the postmaster starts another.
+fn idle_until_told(is_broken: () -> bool) needs { Backend } fails { Failed } { while idle(LOOK_MS)? { if is_broken() { Backend.quit() } } }
+
+// ---- The launcher ----
+
+/// The databases that a directory has something about, from the names of its entries.
+fn databases_in(dir: str, separator: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = Vec.new()
+    for n in names_in(dir) {
+        let first = std.text.split(n, separator)[0].clone()
+        if !is_number(first) { continue }
+        let db = std.num.parse_i64(first) ?? 0
+        if !out.contains(db) { out.push(db) }
+    }
+    out.sort()
+    out
+}
+
+/// A database and whether it accepts connections.
+struct Database { id: i64, is_open: bool }
+
+fn databases() -> Vec<Database> needs { Backend } fails { Failed } {
+    let bytes = answer_of(Backend.databases())?
+    let out: Vec<Database> = Vec.new()
+    for i in 0..bytes.len() / 8 { out.push(Database { id: lamina.format.read_u32(bytes, i * 8).to_i64(), is_open: lamina.format.read_u32(bytes, i * 8 + 4) != 0 }) }
+    out
+}
+
+fn launch() needs { Server } fails { Failed } {
+    let root = root_dir()?
+    forget_dropped(root)?
+    for n in names_in("$root/_dirty") { if n.starts_with(INFLIGHT) { discard("$root/_dirty/$n") } }
+    // Everything that a crash can leave is in the directory of a database.
+    recover_all(databases_in(root, "/"))?
+    let swept = std.perf.now_ns()
+    while idle(if ask(.ReconcileInterval) > 0 { ask(.ReconcileInterval) } else { OFF_MS })? {
+        let is_on = ask(.ReconcileInterval) > 0
+        let dirty: Vec<i64> = if is_on { databases_in("$root/_dirty", "/") } else { [] }
+        let todo = dirty.clone()
+        for db in databases_in("$root/_detach", "_") { if !todo.contains(db) { todo.push(db) } }
+        if std.perf.now_ns() - swept >= SWEEP_NS {
+            forget_dropped(root)?
+            for db in databases_in(root, "/") { if !todo.contains(db) && is_there("$root/$db/_trash") { todo.push(db) } }
+            swept = std.perf.now_ns()
+        }
+        if todo.len() != 0 { reconcile_all_databases(root, todo, dirty)? }
+    }
+}
+
+/// Before a worker starts, `_dirty/N` becomes `_dirty/.inflight_N`, so that changes made meanwhile are noticed. The
+/// worker removes that when it is done.
+const INFLIGHT: str = ".inflight_"
+
+fn reconcile_all_databases(root: str, todo: [i64], dirty: [i64]) needs { Server } fails { Failed } {
+    let all = databases()?
+    let dir = "$root/_dirty"
+    for db in todo {
+        if std.slice.find_index(all, { d => d.id == db && d.is_open }) is .None { discard("$dir/$db"); continue }
+        if std.slice.any(dirty, { d => d == db }) { let _ = try std.sys.Fs.rename("$dir/$db", "$dir/$INFLIGHT$db") }
+        check(Backend.start_worker(db.to_u32(), RECONCILE).to_i64())?
+    }
+    check(Backend.wait_for_workers().to_i64())?
+    for db in todo {
+        let left = "$dir/$INFLIGHT$db"
+        if is_there(left) { let _ = try std.sys.Fs.rename(left, "$dir/$db") }
+    }
+}
+
+fn recover_all(dirs: [i64]) needs { Server } fails { Failed } {
+    let all = databases()?
+    for db in dirs {
+        if std.slice.find_index(all, { d => d.id == db && d.is_open }) is .None { continue }
+        for attempt in 0..STARTS {
+            let ok = Backend.start_worker(db.to_u32(), RECOVER)
+            check(ok.to_i64())?
+            if ok == 1 { break }
+            if attempt + 1 == STARTS { warn("pg_lamina startup crash recovery failed to spawn worker for db $db")? }
+            if !idle(100)? { return }
+        }
+        check(Backend.wait_for_workers().to_i64())?
+    }
+}
+
+/// Remove everything about databases that don't exist any more.
+fn forget_dropped(root: str) needs { Server } fails { Failed } {
+    // First the files, then the databases: a new database is there before its files.
+    let dirs = databases_in(root, "/")
+    let notes: Vec<(str, i64)> = Vec.new()
+    for d in ["_dirty", "_detach"] { for n in names_in("$root/$d") { let first = std.text.split(n, "_")[0].clone(); if is_number(first) { notes.push(("$root/$d/$n", std.num.parse_i64(first) ?? 0)) } } }
+    if dirs.len() == 0 && notes.len() == 0 { return }
+    let all = databases()?
+    let gone: Vec<str> = Vec.new()
+    for db in dirs { if !std.slice.any(all, { d => d.id == db }) { discard("$root/$db"); gone.push("$root/$db") } }
+    for n in notes { if !std.slice.any(all, { d => d.id == n.1 }) { discard(n.0) } }
+    forget_parts(gone)?
+}
+
+// ---- The worker of a database ----
+
+fn has_catalog() -> bool needs { Backend } fails { Failed } {
+    holds("SELECT pg_catalog.to_regclass('lamina.tables') IS NOT NULL AND pg_catalog.to_regclass('lamina.parts') IS NOT NULL AND pg_catalog.to_regclass('lamina.sync_state') IS NOT NULL", [])?
+}
+
+fn begin_transaction() needs { Backend } fails { Failed } { check(Backend.begin_transaction().to_i64())? }
+
+fn reconcile_database(db: i64) needs { Server } fails { Failed } {
+    begin_transaction()?
+    let ids = match move concluded(try tables_to_reconcile()) { .Ok(x) => move x, .Err(e) => { warn("pg_lamina auto-reconcile failed listing dirty tables in db $db: $e")?; return } }
+    let again = false
+    for id in ids {
+        if !idle(0)? { again = true; break }
+        begin_transaction()?
+        match concluded(try reconcile(id, .Reconcile, .Leave)) {
+            .Ok(.Skipped) => { again = true }
+            .Ok(_) => {}
+            .Err(e) => {
+                again = true
+                warn("pg_lamina auto-reconcile failed for table_id $id in db $db: $e")?
+                begin_transaction()?
+                let _ = concluded(try note_error(id, e))
+            }
+        }
+    }
+    begin_transaction()?
+    if concluded(try clean_up_database()) is .Err(e) { warn("pg_lamina could not clean up db $db: $e")? }
+    if !again { discard("${root_dir()?}/_dirty/$INFLIGHT$db") }
+}
+
+/// Those that changed first come first.
+fn tables_to_reconcile() -> Vec<i64> needs { Server } fails { Failed } {
+    let out: Vec<i64> = Vec.new()
+    // Tables in other encodings are from older versions, and nobody can read them.
+    if ask(.Utf8) == 0 || !has_catalog()? { return out }
+    let r = sql("SELECT t.id FROM lamina.tables t JOIN lamina.sync_state s ON s.table_id = t.id WHERE t.format_version = 2 AND (s.needs_rebuild OR s.pending_inserts > 0) ORDER BY s.dirty_since NULLS LAST, t.id", [])?
+    for i in 0..r.len() { out.push(r.int(i, 0)) }
+    out
+}
+
+fn note_error(table: i64, what: str) needs { Backend } fails { Failed } { let _ = sql("UPDATE lamina.sync_state SET last_error = $$1 WHERE table_id = $$2::bigint", [text(what), number(table)])? }
+
+fn clean_up_database() needs { Server } fails { Failed } { if has_catalog()? { clean_up()? } else { take_out_trash()? } }
+
+// ---- After a crash ----
+
+fn recover_database() needs { Server } fails { Failed } {
+    begin_transaction()?
+    if concluded(try recover()) is .Err(e) { warn("pg_lamina crash recovery failed for db ${ask(.Database)}: $e")? }
+}
+
+/// Whether the file or directory was changed before the server started.
+fn is_from_before(path: str) -> bool needs { Backend, std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(s) => s.modified.ns / 1000 < ask(.StartedAt), .Err(_) => false } }
+
+/// Whether the process that made an entry of `_tmp` can't finish it any more.
+fn is_abandoned(dir: str, name: str) -> bool needs { Backend, std.sys.Fs } {
+    if is_from_before("$dir/$name") { return true }
+    if maker_of(name) is .Some(pid) { Backend.is_backend(pid.to_i32()) == 0 } else { false }
+}
+
+/// The process in `tTABLE_PROCESS_TIME_NUMBER`, `tTABLE_pPART_PROCESS` or `_stash_tTABLE_PROCESS_NUMBER`.
+fn maker_of(name: str) -> Option<i64> {
+    let words = std.text.split(name, "_")
+    let at: u64 = if name.starts_with("_stash_t") { 3 } else if words.len() > 1 && words[1].starts_with("p") { 2 } else { 1 }
+    if words.len() <= at || !is_number(words[at]) { return .None }
+    .Some(std.num.parse_i64(words[at]) ?? 0)
+}
+
+/// The table in `_stash_tTABLE_PROCESS_NUMBER`.
+fn stashed_table(name: str) -> Option<i64> {
+    if !name.starts_with("_stash_t") { return .None }
+    let id = std.text.split(name, "_")[2].clone()
+    // Behind the t.
+    let digits = id[1..id.len()].clone()
+    if is_number(digits) { .Some(std.num.parse_i64(digits) ?? 0) } else { .None }
+}
+
+/// Remove what transactions left that a crash ended, and look for tables to reconcile.
+fn recover() needs { Server } fails { Failed } {
+    let dir = database_dir()?
+    if !is_there(dir) { return }
+    let known = has_catalog()?
+    for n in names_in("$dir/_tmp") {
+        if !is_abandoned("$dir/_tmp", n) { continue }
+        // The transaction that moved the files away may have failed, which the catalog knows.
+        if known { if stashed_table(n) is .Some(t) { bring_back(t, "$dir/_tmp/$n")? } }
+        discard("$dir/_tmp/$n")
+    }
+    for n in names_in(dir) {
+        if !is_number(n) { continue }
+        let id = std.num.parse_i64(n) ?? 0
+        if known {
+            if holds("SELECT EXISTS (SELECT FROM lamina.tables WHERE id = $$1::bigint)", [number(id)])? {
+                // Locking the table removes the parts that no transaction finished.
+                check(Backend.begin().to_i64())?
+                attempted(match try take_table(id, .Leave) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) })?
+                continue
+            }
+        }
+        if !is_from_before("$dir/$n") { continue }
+        let got = Backend.lock(id, 0)
+        check(got.to_i64())?
+        if got == 1 { discard("$dir/$n") }
+    }
+    take_out_trash()?
+    if known { if tables_to_reconcile()?.len() != 0 { mark_changed()? } }
+}
+
+/// Move parts that the catalog has, and that are not where they should be, back from `stash`.
+fn bring_back(table: i64, stash: str) needs { Server } fails { Failed } {
+    let names: Vec<str> = Vec.new()
+    for p in catalog_parts(table)? { names.push(p.name.clone()) }
+    for p in projections_of(table, "true")? { for n in p.parts { names.push(n.clone()) } }
+    let home = "pg_lamina/${ask(.Database)}/$table/"
+    for n in names {
+        if !n.starts_with(home) { continue }
+        let dir = part_dir(n)?
+        if is_there("$dir/part.meta") { continue }
+        let from = "$stash/${n[home.len()..n.len()]}"
+        if !is_there("$from/part.meta") { continue }
+        try { std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?; std.sys.Fs.rename(from, dir)? } catch { std.sys.IoError { path, kind } => { fail say_no("cannot move $from back: $path: $kind") } }
+    }
+}
+
+test "names of unfinished files tell who made them" {
+    assert maker_of("t7_p3_4711") == .Some(4711) && maker_of("_stash_t7_4711_2") == .Some(4711) && maker_of("x") is .None
+    assert maker_of("t7_4711_1798243200000000000_0") == .Some(4711)
+    assert stashed_table("_stash_t7_4711_2") == .Some(7) && stashed_table("t7_p3_4711") is .None
+}

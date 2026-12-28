@@ -1,0 +1,78 @@
+// Walk and rebuild syntax trees.
+namespace lamina.sql
+
+fn all(xs: [Expr], f: |Expr| -> Option<Expr>) -> Vec<Expr> {
+    let out: Vec<Expr> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(x.rewrite(f)) }
+    out
+}
+
+fn boxed(x: Box<Expr>, f: |Expr| -> Option<Expr>) -> Box<Expr> { Box.new(x.view().rewrite(f)) }
+
+fn order_items(xs: [OrderItem], f: |Expr| -> Option<Expr>) -> Vec<OrderItem> {
+    let out: Vec<OrderItem> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(OrderItem { expr: x.expr.rewrite(f), asc: x.asc, nulls_first: x.nulls_first }) }
+    out
+}
+
+pub fn Window.rewrite(w: Window, f: |Expr| -> Option<Expr>) -> Window {
+    let out = w.clone()
+    out.partition = all(w.partition, f)
+    out.order = order_items(w.order, f)
+    out
+}
+
+/// `e` with every node that `f` answers replaced by the answer. Subqueries are left alone.
+pub fn Expr.rewrite(e: Expr, f: |Expr| -> Option<Expr>) -> Expr {
+    if f(e) is .Some(r) { return r }
+    match e {
+        .Unary { op, x } => .Unary { op, x: boxed(x, f) },
+        .Binary { op, l, r } => .Binary { op, l: boxed(l, f), r: boxed(r, f) },
+        .IsNull { x, negated } => .IsNull { x: boxed(x, f), negated },
+        .IsBool { x, value, negated } => .IsBool { x: boxed(x, f), value, negated },
+        .IsDistinct { l, r, negated } => .IsDistinct { l: boxed(l, f), r: boxed(r, f), negated },
+        .InList { x, items, negated } => .InList { x: boxed(x, f), items: all(items, f), negated },
+        .InQuery { x, query, negated } => .InQuery { x: boxed(x, f), query: query.clone(), negated },
+        .Between { x, lo, hi, negated } => .Between { x: boxed(x, f), lo: boxed(lo, f), hi: boxed(hi, f), negated },
+        .Like { x, pattern, escape, insensitive, negated } => .Like { x: boxed(x, f), pattern: boxed(pattern, f), escape: escape.clone(), insensitive, negated },
+        .Case { subject, arms, otherwise } => {
+            let made: Vec<WhenArm> = Vec.with_capacity(arms.len())
+            for a in arms { made.push(WhenArm { cond: a.cond.rewrite(f), then: a.then.rewrite(f) }) }
+            .Case { subject: all(subject, f), arms: move made, otherwise: all(otherwise, f) }
+        }
+        .Cast { x, ty, lenient } => .Cast { x: boxed(x, f), ty: ty.clone(), lenient },
+        .Extract { field, x } => .Extract { field: field.clone(), x: boxed(x, f) },
+        .Call { call } => {
+            let c = call.view()
+            let over: Vec<Window> = Vec.new()
+            for w in c.over { over.push(w.rewrite(f)) }
+            .Call { call: Box.new(Call {
+                name: c.name.clone(), params: c.params.clone(), args: all(c.args, f), star: c.star, distinct: c.distinct,
+                order: order_items(c.order, f), within: order_items(c.within, f), filter: all(c.filter, f), over: move over,
+            }) }
+        }
+        .Tuple { items } => .Tuple { items: all(items, f) },
+        .Array { items } => .Array { items: all(items, f) },
+        .Index { x, at } => .Index { x: boxed(x, f), at: boxed(at, f) },
+        _ => e.clone(),
+    }
+}
+
+/// Whether `f` holds for `e` or anything inside it, subqueries excluded.
+pub fn Expr.any(e: Expr, f: |Expr| -> bool) -> bool {
+    let found = false
+    let _ = e.rewrite({ x =>
+        if found { return .Some(Expr.Null) }
+        if f(x) { found = true; return .Some(Expr.Null) }
+        .None
+    })
+    found
+}
+
+/// Split on AND.
+pub fn Expr.conjuncts(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        .Binary { op: .And, l, r } => { l.view().conjuncts(mut out); r.view().conjuncts(mut out) }
+        _ => out.push(e.clone()),
+    }
+}

@@ -1,0 +1,218 @@
+// PostgreSQL as this side sees it: statements, settings and locks. The C side is in `ext/`.
+namespace lamina.pg
+
+/// Failures are negative results; the C side then keeps PostgreSQL's error and throws it after we have returned.
+pub extern service Backend {
+    fn sql(text: [u8], args: [u8]) -> i64 = "lamina_sql";
+    fn look(text: [u8], args: [u8]) -> i64 = "lamina_look";
+    fn take(mut out: [u8]) = "lamina_take";
+    fn open(text: [u8]) -> i32 = "lamina_open";
+    fn read(most: i32) -> i64 = "lamina_read";
+    fn close() -> i32 = "lamina_close";
+    fn become_owner(relation: u32) -> i32 = "lamina_become_owner";
+    fn become_ourselves() -> i32 = "lamina_become_ourselves";
+    fn give(bytes: [u8]) -> i32 = "lamina_give";
+    fn fail_with(text: [u8]) = "lamina_fail";
+    fn forgive() -> i64 = "lamina_forgive";
+    fn say(level: i32, text: [u8]) -> i32 = "lamina_say";
+    fn check_interrupts() -> i32 = "lamina_check_interrupts";
+    fn begin() -> i32 = "lamina_begin";
+    fn end(keep: i32) -> i32 = "lamina_end";
+    fn show_transition_tables() -> i32 = "lamina_show_transition_tables";
+    fn fact(which: i32) -> i64 = "lamina_fact";
+    fn is_backend(pid: i32) -> i32 = "lamina_is_backend";
+    fn data_directory() -> i64 = "lamina_data_directory";
+    fn ledger() -> i64 = "lamina_ledger";
+    fn set_ledger(bytes: [u8]) -> i32 = "lamina_set_ledger";
+    fn pin(table: i64) -> i32 = "lamina_pin";
+    fn unpin(table: i64) -> i32 = "lamina_unpin";
+    fn lock(table: i64, wait: i32) -> i32 = "lamina_lock";
+    fn unlock(table: i64) -> i32 = "lamina_unlock";
+    fn lock_relation(relation: u32) -> i32 = "lamina_lock_relation";
+    fn share_relation(relation: u32, wait: i32) -> i32 = "lamina_share_relation";
+    fn unshare_relation(relation: u32) -> i32 = "lamina_unshare_relation";
+    fn nap() -> i32 = "lamina_nap";
+    fn idle(ms: i32) -> i32 = "lamina_idle";
+    fn begin_transaction() -> i32 = "lamina_begin_transaction";
+    fn end_transaction(keep: i32) -> i32 = "lamina_end_transaction";
+    fn databases() -> i64 = "lamina_databases";
+    fn start_worker(database: u32, kind: i32) -> i32 = "lamina_start_worker";
+    fn quit() = "lamina_quit";
+    fn wait_for_workers() -> i32 = "lamina_wait_for_workers";
+}
+
+/// The one part of PostgreSQL that any thread may call.
+shareable extern service Signals {
+    fn is_cancelled() -> i32 = "lamina_is_cancelled";
+}
+
+/// Lasts until the statement is cancelled or the backend has to end.
+layer UntilCancelled: lamina.patience.Patience needs { Signals } {
+    fn is_over() -> bool { Signals.is_cancelled() != 0 }
+}
+
+/// What went wrong. Without `what`, PostgreSQL has reported an error, which the C side holds.
+/// `is_query` if a projection's query does not suit the columns of its table.
+pub struct Failed { what: str, is_query: bool = false }
+
+fn say_no(what: str) -> Failed { Failed { what: what.clone() } }
+
+/// Fail if the C side could not do its part.
+fn check(status: i64) needs {} fails { Failed } { if status < 0 { fail Failed { what: "" } } }
+
+/// The numbers that the C side can tell, in the order of `lamina_fact` there.
+@derive(Copy)
+enum Fact {
+    Database, Subtransaction, Process, Superuser, WholeTransactionSnapshot, InRecovery, StorageCompression, StorageFormat, QueryWorkers,
+    ReconcileInterval, BlockCacheMb, MaxMemoryMb, DictCodeCounts, SqlDialect, StartedAt, User, Utf8,
+}
+
+fn ask(f: Fact) -> i64 needs { Backend } {
+    Backend.fact(match f {
+        .Database => 0, .Subtransaction => 1, .Process => 2, .Superuser => 3, .WholeTransactionSnapshot => 4, .InRecovery => 5, .StorageCompression => 6,
+        .StorageFormat => 7, .QueryWorkers => 8, .ReconcileInterval => 9, .BlockCacheMb => 10, .MaxMemoryMb => 11, .DictCodeCounts => 12, .SqlDialect => 13,
+        .StartedAt => 14, .User => 15, .Utf8 => 16,
+    })
+}
+
+/// The answer of the last call, which said that it is `len` bytes long.
+fn answer_of(len: i64) -> Vec<u8> needs { Backend } fails { Failed } {
+    check(len)?
+    let out: Vec<u8> = Vec.filled(len.to_u64(), 0)
+    Backend.take(mut out)
+    out
+}
+
+fn text_of(len: i64) -> str needs { Backend } fails { Failed } { std.text.from_utf8_lossy(answer_of(len)?) }
+
+/// A list of values, each with its length in front, -1 for NULL.
+struct Cells { bytes: Vec<u8> }
+
+fn Cells.new() -> Cells { Cells { bytes: [] } }
+
+fn Cells.add(mut c: Cells, value: Option<str>) {
+    match value {
+        .Some(s) => { c.bytes.push_u32_le(s.len().to_u32()); c.bytes.push_str(s) }
+        .None => c.bytes.push_u32_le(0xFFFF_FFFF),
+    }
+}
+
+/// Read cells from `at` on.
+fn read_cells(bytes: [u8], at: u64) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.new()
+    let i = at
+    while i + 4 <= bytes.len() {
+        let len = lamina.format.read_u32(bytes, i)
+        i = i + 4
+        if len == 0xFFFF_FFFF { out.push(.None); continue }
+        out.push(.Some(std.text.from_utf8_lossy(bytes[i..i + len])))
+        i = i + len
+    }
+    out
+}
+
+/// The rows of a statement as text, and how many rows it touched.
+pub struct Rows { touched: u64, cols: u64, cells: Vec<Option<str>> }
+
+pub fn Rows.len(r: Rows) -> u64 { if r.cols == 0 { 0 } else { r.cells.len() / r.cols } }
+
+pub fn Rows.at(r: Rows, row: u64, col: u64) -> Option<str> { r.cells[row * r.cols + col].clone() }
+
+/// The value as text, empty for NULL.
+pub fn Rows.text(r: Rows, row: u64, col: u64) -> str { r.at(row, col) ?? "" }
+
+/// The value as a number, 0 for NULL.
+pub fn Rows.int(r: Rows, row: u64, col: u64) -> i64 { std.num.parse_i64(r.text(row, col)) ?? 0 }
+
+pub fn Rows.flag(r: Rows, row: u64, col: u64) -> bool { r.text(row, col) == "t" }
+
+/// A list that the statement returns as JSON, empty for NULL.
+pub fn Rows.list(r: Rows, row: u64, col: u64) -> Vec<str> { try { std.json.decode<Vec<str>>(r.text(row, col))? } catch { std.json.Bad { .. } => [] } }
+
+/// Run a statement. Parameters are text, so it casts them: `$1::bigint`.
+pub fn sql(text: str, args: [Option<str>]) -> Rows needs { Backend } fails { Failed } {
+    let c = Cells.new()
+    for a in args { c.add(a) }
+    rows_of(answer_of(Backend.sql(std.bytes.of_str(text), c.bytes))?)
+}
+
+/// As `holds`, for a query that sees what is committed now, also if the transaction has an older snapshot.
+fn holds_now(text: str, args: [Option<str>]) -> bool needs { Backend } fails { Failed } {
+    let c = Cells.new()
+    for a in args { c.add(a) }
+    let r = rows_of(answer_of(Backend.look(std.bytes.of_str(text), c.bytes))?)
+    r.len() != 0 && r.flag(0, 0)
+}
+
+fn rows_of(bytes: [u8]) -> Rows { Rows { touched: lamina.format.read_u64(bytes, 0), cols: lamina.format.read_u32(bytes, 8), cells: read_cells(bytes, 16) } }
+
+pub fn run(text: str) needs { Backend } fails { Failed } { let _ = sql(text, [])? }
+
+/// Do something with the rights of the owner of `relation`, whose code it may run.
+fn as_owner<T>(relation: i64, body: () -> T fails E) -> T needs { Backend } fails { Failed, E } {
+    check(Backend.become_owner(relation.to_u32()).to_i64())?
+    let out = body()?
+    check(Backend.become_ourselves().to_i64())?
+    out
+}
+
+/// Whether a statement's first value is true.
+pub fn holds(text: str, args: [Option<str>]) -> bool needs { Backend } fails { Failed } {
+    let r = sql(text, args)?
+    r.len() != 0 && r.flag(0, 0)
+}
+
+/// Parameters.
+fn text(s: str) -> Option<str> { .Some(s.clone()) }
+
+fn flag(b: bool) -> Option<str> { .Some(if b { "t" } else { "f" }) }
+
+fn number(n: i64) -> Option<str> { .Some("$n") }
+
+/// A `text[]` parameter.
+fn array(items: [str]) -> Option<str> {
+    let out: Vec<u8> = Vec.new()
+    out.push('{')
+    for i in 0..items.len() {
+        if i != 0 { out.push(',') }
+        out.push('"')
+        for b in std.bytes.of_str(items[i]) { if b == '"' || b == '\\' { out.push('\\') }; out.push(b) }
+        out.push('"')
+    }
+    out.push('}')
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// A `bigint[]` parameter.
+fn numbers(items: [i64]) -> Option<str> {
+    let words: Vec<str> = Vec.new()
+    for i in items { words.push("$i") }
+    array(words)
+}
+
+/// A name in SQL.
+pub fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// A string in SQL.
+fn literal(s: str) -> str {
+    let body = s.replace("'", "''")
+    if s.contains("\\") { "E'${body.replace("\\", "\\\\")}'" } else { "'$body'" }
+}
+
+fn log(what: str) needs { Backend } fails { Failed } { check(Backend.say(3, std.bytes.of_str(what)).to_i64())? }
+
+fn note(what: str) needs { Backend } fails { Failed } { check(Backend.say(1, std.bytes.of_str(what)).to_i64())? }
+
+fn warn(what: str) needs { Backend } fails { Failed } { check(Backend.say(2, std.bytes.of_str(what)).to_i64())? }
+
+test "cells keep NULL apart from empty text" {
+    let c = Cells.new()
+    for v in [Option.Some("a"), .None, .Some("")] { c.add(v) }
+    let back = read_cells(c.bytes, 0)
+    assert back.len() == 3 && back[0] == .Some("a") && back[1] is .None && back[2] == .Some("")
+}
+
+test "names, strings and arrays are quoted" {
+    assert quoted("a\"b") == "\"a\"\"b\"" && literal("it's") == "'it''s'" && literal("a\\b") == "E'a\\\\b'"
+    assert array(["a", "b\"c", "d\\"]) == .Some("{\"a\",\"b\\\"c\",\"d\\\\\"}")
+}

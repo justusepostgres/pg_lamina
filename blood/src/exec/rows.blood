@@ -1,0 +1,143 @@
+// Queries without aggregation: filter in parallel, keep the first rows, fetch the other columns last.
+namespace lamina.exec
+
+/// Which rows a scan should return: those passing `filters`, first by `order`, at most `limit`.
+/// `bounds`, if known, says per morsel how early its rows can come by the first sort key: see `rank`.
+pub struct RowScan { filters: Vec<Ex>, order: Vec<Ex>, dirs: Vec<SortKey>, limit: Option<u64>, need: Vec<u64>, bounds: Vec<i64> = [] }
+
+const ROW_BITS: u64 = 16
+
+/// The sort columns of candidate rows, followed by their position: morsel, then row.
+struct Found { batch: Batch, first: u64, held: u64 = 0 }
+
+/// A number that is smaller the earlier a key comes.
+pub fn rank(v: i64, desc: bool) -> i64 { if desc { -1 - v } else { v } }
+
+/// Keep only the best `n` candidates.
+fn shrink(mut b: Batch, dirs: [SortKey], n: u64) {
+    if b.rows > n { b = b.gather(sort_rows(b.cols, dirs, b.rows, .Some(n))) }
+}
+
+fn find_rows(p: RowScan, visit: [u64], store: [lamina.part.Part], src: Source, cx: Context, shared: Shared) -> Vec<Found> needs { Access } fails { QueryError } {
+    let out: Vec<Found> = Vec.new()
+    let kept = Batch { rows: 0, cols: [] }
+    let used: Vec<u64> = Vec.new()
+    for o in p.order { o.columns(mut used) }
+    // Joined rows cannot be found again later, so carry everything they need.
+    let carried: Vec<u64> = if src is .Join { .. } { p.need.clone() } else { Vec.new() }
+    for c in carried { if !used.contains(c) { used.push(c) } }
+    let picked: Vec<u32> = Vec.new()
+    let held: u64 = 0
+    let reader = src.reader()
+    defer Reader.close(move reader)
+    let total = src.morsels()
+    let sorted = p.order.len() != 0
+    let m: u64 = 0
+    while shared.failed.load(.Relaxed) == 0 {
+        let rest = !reader.is_done()
+        let turn = if rest { 0 } else { shared.next.fetch_add(1, .Relaxed) }
+        if turn >= total { break }
+        if !rest { m = if visit.len() == 0 { turn } else { visit[turn] } }
+        // Morsels come in the order of their bounds, so none of the rest can do better either.
+        if visit.len() != 0 && p.bounds[m] > shared.bound.load(.Relaxed) { break }
+        let b = if rest { reader.more(src, p.filters, cx)? } else { reader.load(store, src, m, p.filters, used, cx, mut picked)? }
+        if b.rows == 0 { continue }
+        let cols: Vec<Column> = Vec.new()
+        for o in p.order { cols.push(eval(o, b, cx)?.expand()) }
+        for c in carried { cols.push(b.cols[c].expand()) }
+        let ids: Vec<i64> = Vec.with_capacity(b.rows)
+        for r in 0..b.rows { ids.push(((m << ROW_BITS) | (if picked.len() == 0 { r } else { picked[r].to_u64() })).to_i64()) }
+        cols.push(Column.of_ints(.Int, move ids, []))
+        let one = Batch { rows: b.rows, cols: move cols }
+        if sorted {
+            if p.limit is .Some(n) { shrink(mut one, p.dirs, n) }
+            kept.append(one)?
+            if p.limit is .None { let more = one.bytes(); take(more)?; held = held + more }
+            if p.limit is .Some(n) {
+                if kept.rows / 4 > std.u64.saturating_add(n, 1024) || (visit.len() != 0 && kept.rows > n) { shrink(mut kept, p.dirs, n) }
+                if visit.len() != 0 && kept.rows == n {
+                    // This worker alone has enough rows up to here.
+                    if !kept.cols[0].is_null(n - 1) {
+                        // Another worker's better bound may get lost here; then a few more morsels are read.
+                        let worst = rank(kept.cols[0].int_at(n - 1), p.dirs[0].desc)
+                        if worst < shared.bound.load(.Relaxed) { shared.bound.store(worst, .Relaxed) }
+                    }
+                }
+            }
+            continue
+        }
+        // Morsels are claimed in order, so once enough rows are found no later morsel is needed.
+        let count = one.rows
+        let size = one.bytes()
+        take(size)?
+        out.push(Found { batch: move one, first: m, held: size })
+        if p.limit is .Some(n) { if shared.rows.fetch_add(count, .Relaxed) + count >= n { shared.failed.store(2, .Relaxed) } }
+    }
+    if sorted {
+        if p.limit is .Some(n) { shrink(mut kept, p.dirs, n) }
+        out.push(Found { batch: move kept, first: 0, held })
+    }
+    out
+}
+
+/// Column `c` of the rows at `ids`, in that order.
+fn fetch(store: [lamina.part.Part], src: Source, c: u64, ids: [i64], order: [u32], cx: Context) -> Column needs { Access } fails { QueryError } {
+    let reader = src.reader()
+    defer Reader.close(move reader)
+    let out = src.shape().cols[c].clone()
+    let pick: Vec<u32> = Vec.new()
+    let at: u64 = 0
+    while at < order.len() {
+        let m = ids[order[at].to_u64()].to_u64() >> ROW_BITS
+        pick.clear()
+        while at < order.len() && ids[order[at].to_u64()].to_u64() >> ROW_BITS == m {
+            pick.push((ids[order[at].to_u64()].to_u64() & ((1u64 << ROW_BITS) - 1)).to_u32())
+            at = at + 1
+        }
+        out.append(reader.column(store, src, m, c, cx, false, pick)?)?
+    }
+    // `out` is in storage order; put it back in the order asked for.
+    let back: Vec<u32> = Vec.filled(order.len(), 0)
+    for i in 0..order.len() { back[order[i].to_u64()] = i.to_u32() }
+    out.gather(back)
+}
+
+/// Run the scan. Only the columns in `need` are filled in.
+pub fn scan_rows(p: RowScan, store: [lamina.part.Part], src: Source, cx: Context) -> Batch needs { Access, std.tasks.Tasks } fails { QueryError } {
+    if p.limit == Option.Some(0) || Meter.explains() { return src.shape() }
+    let visit: Vec<u64> = Vec.from_fn(p.bounds.len(), { i: u64 => i })
+    visit.sort_unstable_by({ (a: u64, b: u64) -> Ordering => p.bounds[a].cmp(p.bounds[b]) })
+    let shared = Shared { next: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(0u64), rows: std.sync.Atomic.new(0u64), bound: std.sync.Atomic.new(std.i64.MAX) }
+    let workers = workers_for(src.morsels())
+    let found = collect(std.tasks.run_workers(workers) { w =>
+        let r = try find_rows(p, visit, store, src, cx, shared)
+        if r is .Err(_) { shared.failed.store(1, .Relaxed) }
+        r
+    })?
+    let pieces: Vec<Found> = Vec.new()
+    for f in found { for one in f { pieces.push(one.clone()) } }
+    pieces.sort_by_key({ x => x.first })
+    let all = Batch { rows: 0, cols: [] }
+    for f in pieces { if f.batch.rows != 0 { all.append(f.batch)? } }
+    let held: u64 = 0
+    for f in pieces { held = held + f.held }
+    if p.order.len() != 0 && p.limit is .Some(n) { shrink(mut all, p.dirs, n) }
+    if p.limit is .Some(n) { if all.rows > n { all = all.gather(Vec.from_fn(n, { i: u64 => i.to_u32() })) } }
+    let out = src.shape()
+    out.rows = all.rows
+    if all.rows == 0 { return out }
+    if src is .Join { .. } {
+        for i in 0..p.need.len() { out.cols[p.need[i]] = all.cols[p.order.len() + i].clone() }
+        Meter.give(held)
+        take(out.bytes())?
+        return out
+    }
+    let ids = all.cols[all.cols.len() - 1].ints.clone()
+    let order: Vec<u32> = Vec.from_fn(ids.len(), { i: u64 => i.to_u32() })
+    order.sort_unstable_by({ (a: u32, b: u32) -> Ordering => ids[a.to_u64()].cmp(ids[b.to_u64()]) })
+    let cols = collect(std.tasks.par_map_dynamic(p.need, 1, { c => try fetch(store, src, c, ids, order, cx) }))?
+    for i in 0..p.need.len() { out.cols[p.need[i]] = cols[i].clone() }
+    Meter.give(held)
+    take(out.bytes())?
+    out
+}

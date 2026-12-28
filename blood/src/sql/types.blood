@@ -1,0 +1,41 @@
+// Type names: many spellings, one name each, so equal casts have equal trees.
+namespace lamina.sql
+
+/// Catalog names that mean the same with quotes. `"char"` is another type, and other quoted names are none.
+fn is_quoted_type(name: str) -> bool {
+    match name {
+        "bool" | "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" => true,
+        "date" | "text" | "varchar" | "bpchar" | "timestamp" | "timestamptz" => true,
+        _ => false,
+    }
+}
+
+/// The one spelling of an unquoted type name in lower case. Unknown names stay as they are.
+fn one_name(name: str, clickhouse: bool) -> str {
+    match name {
+        "boolean" => "bool",
+        "int2" | "int16" => "smallint",
+        "integer" | "int4" | "int32" | "mediumint" => "int",
+        "int64" | "long" => "bigint",
+        "int8" => if clickhouse { "tinyint" } else { "bigint" },
+        "real" | "float32" => "float4",
+        "double" | "float64" => "float8",
+        "decimal" | "dec" => "numeric",
+        "date32" => "date",
+        "string" => "text",
+        "character" => "char",
+        _ => name.clone(),
+    }
+}
+
+/// A type name with its canonical spelling and arguments.
+fn canonical_type(name: str, move args: Vec<str>, clickhouse: bool) -> TypeName {
+    let name = one_name(name, clickhouse)
+    let bits: u64 = if args.len() == 1 { try { std.num.parse_u64(args[0])? } catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+    if name == "float" && args.len() == 0 { name = "float8" }
+    if name == "float" && bits >= 1 && bits <= 53 { return TypeName { name: if bits <= 24 { "float4" } else { "float8" }, args: [] } }
+    if name == "numeric" && args.len() == 1 { args.push("0") }
+    if name == "char" && args.len() == 0 { args.push("1") }
+    if name == "bpchar" && args.len() == 1 { name = "char" }
+    TypeName { name, args }
+}

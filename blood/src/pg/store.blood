@@ -1,0 +1,213 @@
+// Rows into the parts of a table. New parts are first made in a directory of their own, as pieces; publishing them
+// gives them a number and their place.
+namespace lamina.pg
+
+/// Rows of a full part.
+const PART_ROWS: u64 = 8 << 20
+
+/// How a table or projection keeps its rows. `home` is where its parts are in the directory of the database.
+struct Layout { table: i64, home: str, columns: Vec<TableColumn>, specs: Vec<lamina.write.ColumnSpec>, keys: Vec<u64>, by: Option<lamina.partition.By> }
+
+fn specs_of(cols: [TableColumn]) -> Vec<lamina.write.ColumnSpec> fails { Failed } { let out: Vec<lamina.write.ColumnSpec> = Vec.new(); for c in cols { out.push(c.spec()?) }; out }
+
+fn partition_rule(text: str, cols: [TableColumn]) -> lamina.partition.By fails { Failed } { try { lamina.partition.parse(text, specs_of(cols)?)? } catch { lamina.partition.Invalid { what } => { fail say_no(what) }, Failed { what } => { fail Failed { what } } } }
+
+fn Layout.of(table: i64, cols: [TableColumn], sort_by: [str], partition_by: Option<str>) -> Layout fails { Failed } {
+    let by: Option<lamina.partition.By> = if partition_by is .Some(s) { .Some(partition_rule(s, cols)?) } else { .None }
+    let copy: Vec<TableColumn> = Vec.new()
+    for c in cols { copy.push(c.clone()) }
+    Layout { table, home: "$table", columns: move copy, specs: specs_of(cols)?, keys: places_of(cols, sort_by)?, by }
+}
+
+/// A complete part that no table has yet.
+struct Piece { key: lamina.partition.Key, dir: str, rows: u64, bytes: u64 }
+
+/// What the catalog says about a part.
+pub struct PartRecord { id: i64, name: str, rows: u64, bytes: u64, granules: u64, key: lamina.partition.Key }
+
+fn granules_in(rows: u64) -> u64 { (rows + lamina.format.GRANULE_ROWS - 1) / lamina.format.GRANULE_ROWS }
+
+fn write_options() -> lamina.write.Options needs { Backend, std.sys.Fs } { lamina.write.Options { ram: lamina.engine.machine_memory(), counts: ask(.DictCodeCounts) != 0, codec: if ask(.StorageCompression) == 0 { .Zstd } else { .Lz4 } } }
+
+/// A piece being written.
+struct Making { key: lamina.partition.Key, dir: str, target: lamina.rewrite.Target, writer: lamina.write.PartWriter }
+
+/// Begin a piece for every target. `keys` are the partitions that their groups stand for.
+fn Layout.start(l: Layout, targets: [lamina.rewrite.Target], keys: [lamina.partition.Key]) -> Vec<Making> needs { Server } fails { Failed } {
+    let base = "${database_dir()?}/_tmp/t${l.table}_${ask(.Process)}_${std.sys.Clock.wall().ns}"
+    let notes: Vec<Entry> = Vec.new()
+    for i in 0..targets.len() { notes.push(Entry { act: .Undo, path: "${base}_$i" }) }
+    note_down(move notes)?
+    let out: Vec<Making> = Vec.new()
+    let options = write_options()
+    for i in 0..targets.len() {
+        let dir = "${base}_$i"
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { path, kind } => { fail say_no("create staging dir $path: $kind") } }
+        let t = targets[i]
+        out.push(Making { key: keys[t.group].clone(), dir: dir.clone(), target: t, writer: lamina.write.PartWriter.new(dir, t.to - t.from, options) })
+    }
+    out
+}
+
+fn Making.add(mut m: Making, spec: lamina.write.ColumnSpec, data: lamina.write.ColumnData) needs { lamina.write.Writing } fails { Failed } {
+    try { m.writer.add(spec, data)? } catch { lamina.write.WriteError { what } => { fail say_no(what) }, std.sys.IoError { path, kind } => { fail say_no("$path: $kind") } }
+}
+
+fn Layout.finish(l: Layout, p: lamina.rewrite.Plan, move all: Vec<Making>) -> Vec<Piece> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<Piece> = Vec.new()
+    for m in move all {
+        let index = p.index(m.target)
+        let rows = m.target.to - m.target.from
+        let bytes = try { m.writer.finish(l.keys, move index)? } catch { std.sys.IoError { path, kind } => { fail say_no("$path: $kind") } }
+        out.push(Piece { key: move m.key, dir: move m.dir, rows, bytes })
+    }
+    out
+}
+
+/// The partition of rows that are not partitioned.
+fn everything() -> Vec<lamina.partition.Key> { [lamina.partition.Key.of("")] }
+
+/// Write rows from memory, split by partition. Rows that are not `sorted` yet will be.
+fn Rowset.store(move s: Rowset, l: Layout, sorted: bool) -> Vec<Piece> needs { Server } fails { Failed } {
+    let groups = lamina.partition.Groups { keys: everything(), of: [] }
+    if l.by is .Some(b) { groups = b.groups(l.specs[b.column], s.cols[b.column].whole()) }
+    let sorts: Vec<lamina.write.SortKey> = Vec.new()
+    for k in l.keys { sorts.push(lamina.write.SortKey { data: s.cols[k].whole(), padded: l.specs[k].pg_oid == PADDED }) }
+    let p = lamina.rewrite.arrange(s.rows, lamina.rewrite.types_of(l.specs, l.keys), move sorts, sorted, groups.of, PART_ROWS)
+    let all = l.start(p.targets, groups.keys)?
+    let c: u64 = 0
+    for g in move s.cols {
+        check(Backend.check_interrupts().to_i64())?
+        let data = g.frame()
+        for i in 0..all.len() {
+            let t = all[i].target
+            g.fill(p.order, t.from, t.to, mut data)
+            all[i].add(l.specs[c], data)?
+        }
+        c = c + 1
+    }
+    l.finish(p, move all)?
+}
+
+/// Write the rows of parts anew, sorted by the table's keys and split by partition unless all are in `key`.
+fn Layout.merge(l: Layout, dirs: [str], key: Option<lamina.partition.Key>) -> Vec<Piece> needs { Server } fails { Failed } { l.merge_rows(dirs, key, [])? }
+
+/// The same for the rows whose number in `dropped` is 0. The others have 1.
+fn Layout.merge_kept(l: Layout, dirs: [str], dropped: [u32]) -> Vec<Piece> needs { Server } fails { Failed } { l.merge_rows(dirs, .Some(lamina.partition.Key.of("")), dropped)? }
+
+fn Layout.merge_rows(l: Layout, dirs: [str], key: Option<lamina.partition.Key>, dropped: [u32]) -> Vec<Piece> needs { Server } fails { Failed } {
+    if dirs.len() == 0 { return [] }
+    try {
+        let inputs: Vec<lamina.rewrite.Input> = Vec.new()
+        for d in dirs { inputs.push(lamina.rewrite.open(d, l.specs)?) }
+        let groups = lamina.partition.Groups { keys: if key is .Some(k) { [k.clone()] } else { everything() }, of: dropped.to_vec() }
+        if key is .None { if l.by is .Some(b) { groups = b.groups(l.specs[b.column], lamina.rewrite.whole_column(inputs, b.column)?) } }
+        let p = lamina.rewrite.plan(inputs, l.specs, l.keys, groups.of, PART_ROWS)?
+        if dropped.len() != 0 { p.targets.retain({ t => t.group == 0 }) }
+        let out: Vec<Piece> = Vec.new()
+        let from: u64 = 0
+        while from < p.targets.len() {
+            // Small parts are made together, so that columns are read once for all of them.
+            let to = from + 1
+            while to < p.targets.len() && p.targets[to].to - p.targets[from].from <= PART_ROWS { to = to + 1 }
+            let targets = p.targets[from..to]
+            let rows = p.select(inputs, targets)
+            let all = l.start(targets, groups.keys)?
+            for c in 0..l.specs.len() {
+                check(Backend.check_interrupts().to_i64())?
+                let column = rows.column(inputs, c)?
+                let data = column.frame()
+                for i in 0..all.len() {
+                    let t = all[i].target
+                    column.fill(rows.order, t.from - rows.from, t.to - rows.from, mut data)
+                    all[i].add(l.specs[c], data)?
+                }
+            }
+            out.append_move(l.finish(p, move all)?)
+            from = to
+        }
+        out
+    } catch {
+        lamina.rewrite.RewriteError { what } => { fail say_no(what) }
+        Failed { what } => { fail Failed { what } }
+    }
+}
+
+/// Write the rows of relation `from`, whose name is `name`, in the order of the table's keys.
+fn Layout.load(l: Layout, from: i64, name: str) -> Vec<Piece> needs { Server } fails { Failed } {
+    let out: Vec<Piece> = Vec.new()
+    let query = select_all(name, l.columns, l.keys)
+    as_owner(from, { => check(Backend.open(std.bytes.of_str(query)).to_i64())? })?
+    let loads: u64 = 0
+    while true {
+        let s = as_owner(from, { => read_rows(l.columns, PART_ROWS)? })?
+        if s.rows == 0 { break }
+        let last = s.rows < PART_ROWS
+        out.append_move(s.store(l, true)?)
+        loads = loads + 1
+        if last { break }
+    }
+    check(Backend.close().to_i64())?
+    if l.by is .None || loads < 2 { return out }
+    l.join(move out)?
+}
+
+/// Put small pieces of the same partition together.
+fn Layout.join(l: Layout, move pieces: Vec<Piece>) -> Vec<Piece> needs { Server } fails { Failed } {
+    let keys: Vec<lamina.partition.Key> = Vec.new()
+    for p in pieces { if !keys.contains(p.key) { keys.push(p.key.clone()) } }
+    keys.sort()
+    let out: Vec<Piece> = Vec.new()
+    for k in keys {
+        let small: Vec<str> = Vec.new()
+        for p in pieces { if p.key == k && p.rows < PART_ROWS / 2 { small.push(p.dir.clone()) } }
+        for p in pieces { if p.key == k && (p.rows >= PART_ROWS / 2 || small.len() == 1) { out.push(p.clone()) } }
+        if small.len() < 2 { continue }
+        out.append_move(l.merge(small, .Some(k.clone()))?)
+        for d in small { discard(d) }
+    }
+    out
+}
+
+/// Move pieces to their places as parts of the table, numbered from `first` on.
+fn Layout.publish(l: Layout, pieces: [Piece], first: i64) -> Vec<PartRecord> needs { Server } fails { Failed } {
+    let base = data_directory()?
+    let out: Vec<PartRecord> = Vec.new()
+    let notes: Vec<Entry> = Vec.new()
+    for i in 0..pieces.len() {
+        let name = part_name(l.home, first + i.to_i64())
+        notes.push(Entry { act: .Undo, path: "$base/$name" })
+        out.push(PartRecord { id: first + i.to_i64(), name, rows: pieces[i].rows, bytes: pieces[i].bytes, granules: granules_in(pieces[i].rows), key: pieces[i].key.clone() })
+    }
+    note_down(move notes)?
+    for i in 0..pieces.len() { try { lamina.write.publish(pieces[i].dir, "$base/${out[i].name}")? } catch { std.sys.IoError { path, kind } => { fail say_no("$path: $kind") } } }
+    out
+}
+
+fn add_parts(table: i64, parts: [PartRecord], appended: bool) needs { Backend } fails { Failed } {
+    if is_old_catalog()? {
+        if appended { fail say_no("the catalog of pg_lamina 0.4.0 cannot take appended parts; run ALTER EXTENSION pg_lamina UPDATE first") }
+        for p in parts {
+            let _ = sql("INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count) VALUES ($$1::bigint, $$2::bigint, $$3, $$4::bigint, $$5::bigint, $$6::integer)", p.values(table))?
+        }
+        return
+    }
+    for p in parts {
+        let values = p.values(table)
+        for v in [flag(appended), text(p.key.text), flag(p.key.is_null)] { values.push(v.clone()) }
+        let _ = sql("INSERT INTO lamina.parts (table_id, part_id, rel_path, row_count, byte_size, granule_count, is_appended, partition_key, partition_is_null) VALUES ($$1::bigint, $$2::bigint, $$3, $$4::bigint, $$5::bigint, $$6::integer, $$7::boolean, $$8, $$9::boolean)", values)?
+    }
+}
+
+fn PartRecord.values(p: PartRecord, table: i64) -> Vec<Option<str>> {
+    [number(table), number(p.id), text(p.name), number(p.rows.to_i64()), number(p.bytes.to_i64()), number(p.granules.to_i64())]
+}
+
+/// Publish pieces and tell the catalog. Returns the number for the next part.
+fn Layout.take_in(l: Layout, pieces: [Piece], first: i64, appended: bool) -> i64 needs { Server } fails { Failed } {
+    if pieces.len() == 0 { return first }
+    add_parts(l.table, l.publish(pieces, first)?, appended)?
+    first + pieces.len().to_i64()
+}
+
+fn rows_in(pieces: [Piece]) -> i64 { let n: u64 = 0; for p in pieces { n = n + p.rows }; n.to_i64() }

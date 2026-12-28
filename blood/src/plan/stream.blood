@@ -1,0 +1,71 @@
+// Reading one table without ever holding all of its rows, as PostgreSQL's foreign scans do.
+namespace lamina.plan
+
+/// The columns and conditions of a scan, still to be read from morsel `at` on.
+pub struct Stream { src: lamina.exec.Source, filters: Vec<lamina.exec.Ex>, need: Vec<u64>, cx: lamina.exec.Context, at: u64 = 0, wave: u64 = 1 }
+
+/// `SELECT columns FROM table WHERE conditions` as the names of the columns and the conditions.
+pub fn simple_scan(q: lamina.sql.Query) -> Option<(Vec<str>, Vec<lamina.sql.Expr>)> {
+    let .Select { select } = q.body else { return .None }
+    let names: Vec<str> = Vec.new()
+    for i in select.view().items { if i.expr is .Column { name, .. } { names.push(name.clone()) } }
+    let conds: Vec<lamina.sql.Expr> = Vec.new()
+    for f in select.view().filter { f.conjuncts(mut conds) }
+    .Some((move names, move conds))
+}
+
+/// `q` without the conditions that mention one of `columns`.
+pub fn without_conditions_on(q: lamina.sql.Query, columns: [str]) -> lamina.sql.Query {
+    let .Select { select } = q.body else { return q.clone() }
+    let s = select.get()
+    let conds: Vec<lamina.sql.Expr> = Vec.new()
+    for f in s.filter { f.conjuncts(mut conds) }
+    conds.retain({ c => !c.any({ e => match e { .Column { name, .. } => lamina.sql.is_any(name, columns), _ => false } }) })
+    s.filter = move conds
+    let out = q.clone()
+    out.body = .Select { select: Box.new(move s) }
+    out
+}
+
+/// Start to read the only table of `cat`, which has parts.
+pub fn open_stream(cat: Catalog, columns: [str], conds: [lamina.sql.Expr], env: Env) -> Stream needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let t = cat.tables[0]
+    let scope = Scope { fields: [], aliases: [] }
+    for i in 0..t.columns.len() { scope.fields.push(Field { qualifier: "", name: t.columns[i].0.clone(), col: i, hidden: false }) }
+    let wheres: Vec<lamina.sql.Expr> = Vec.new()
+    for c in conds { wheres.push(scope.resolve(c, env.clickhouse)?) }
+    let every = wheres.clone()
+    for c in columns { every.push(scope.resolve(.Column { qualifier: "", name: c.clone() }, env.clickhouse)?) }
+    let used = columns_used(every)
+    let b = Binder.new(env, lamina.exec.Batch { rows: 0, cols: [] })
+    let src = scan(cat, t, used, mut b.cx)?
+    add_lengths(cat, mut src, only_lengths(every, used), mut b.cx)
+    b.shape = src.shape()
+    renumber_all(mut wheres, used)
+    let filters = b.filters(wheres, mut src, cat, env)?
+    note_scan(cat, src, true)
+    let need: Vec<u64> = Vec.new()
+    for i in wheres.len()..every.len() { if place_of(every[i], used) is .Some(k) { need.push(k) } }
+    Stream { src: move src, filters: move filters, need: move need, cx: b.cx.clone() }
+}
+
+/// The next rows. Starts with one morsel, since the reader may want just a few rows, and then takes more at a time.
+pub fn Stream.next(mut s: Stream, store: [lamina.part.Part]) -> Option<Vec<lamina.exec.Batch>> needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let all = s.src.morsels()
+    if s.at >= all { return .None }
+    let to = std.num.min(s.at + s.wave, all)
+    let out = lamina.exec.read_morsels(store, s.src, s.filters, s.need, s.cx, s.at, to)?
+    s.at = to
+    s.wave = std.num.min(s.wave * 2, lamina.exec.workers_for(std.u64.MAX) * 2)
+    .Some(move out)
+}
+
+pub fn Stream.is_done(s: Stream) -> bool { s.at >= s.src.morsels() }
+
+test "conditions on some columns can be left out" {
+    let q = lamina.sql.parse("SELECT \"a\", \"B\" FROM t WHERE a = 1 AND (b < 2 OR c LIKE 'x') AND d IS NULL")?
+    let .Some(s) = simple_scan(q) else { assert false; return }
+    assert s.0 == ["a", "B"] && s.1.len() == 3
+    let .Some(less) = simple_scan(without_conditions_on(q, ["c", "z"])) else { assert false; return }
+    assert less.1.len() == 2 && less.0 == s.0
+}

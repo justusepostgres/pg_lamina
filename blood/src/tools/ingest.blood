@@ -1,0 +1,47 @@
+// Turn Parquet files into parts.
+// usage: ingest INPUT DEST_DIR [sort=COLUMN,COLUMN...] [like=PART_DIR] [types=COLUMN:OID,...]
+// INPUT is a file, a directory or a pattern. `like` takes names, types and sort order from an existing part;
+// `types` lists the columns of the table with PostgreSQL's numbers for their types.
+namespace lamina.tools.ingest
+
+fn type_of(oid: str) -> lamina.format.ColType {
+    match oid { "16" => .Bool, "21" => .I16, "23" => .I32, "20" => .I64, "701" => .F64, "1082" => .Date32, "1114" => .TsMicro, _ => .Utf8 }
+}
+
+fn run(args: [str]) needs { std.sys.Host, lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience, std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt, lamina.ingest.IngestError, lamina.write.WriteError } {
+    let r = lamina.ingest.Request { targets: .None, sort_by: [], options: lamina.write.Options { ram: lamina.engine.machine_memory() } }
+    for a in args[2..] {
+        if a.starts_with("sort=") { r.sort_by = std.text.split(a[5..].clone(), ",") }
+        if a.starts_with("types=") {
+            let targets: Vec<lamina.ingest.Target> = Vec.new()
+            for c in std.text.split(a[6..].clone(), ",") {
+                let f = std.text.split(c, ":")
+                if f.len() == 2 { targets.push(lamina.ingest.Target { name: f[0].clone(), col_type: type_of(f[1]), pg_oid: std.num.parse_u32(f[1]) ?? 25 }) }
+            }
+            r.targets = .Some(move targets)
+        }
+        if a.starts_with("like=") {
+            let p = lamina.part.open(a[5..].clone())?
+            let targets: Vec<lamina.ingest.Target> = Vec.new()
+            for c in p.meta.columns { targets.push(lamina.ingest.Target { name: c.name.clone(), col_type: c.col_type, pg_oid: c.pg_oid }) }
+            if r.sort_by.len() == 0 { for k in p.meta.sort_keys { r.sort_by.push(p.meta.columns[k].name.clone()) } }
+            r.targets = .Some(move targets)
+        }
+    }
+    let start = std.perf.now_ns()
+    let made = lamina.ingest.ingest(lamina.ingest.files_at(args[0])?, r, { p => ("${args[1]}/.staging_$p", "${args[1]}/$p") }, { what => std.sys.Stdio.eprintln("${(std.perf.now_ns() - start) / 1_000_000} ms $what") })?
+    for m in made { std.sys.Stdio.write_out("${m.dir}\t${m.rows}\t${m.bytes}\n")? }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.NoBlocks, lamina.patience.Endless } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("usage: ingest INPUT DEST_DIR [sort=COLUMN,...] [like=PART_DIR] [types=COLUMN:OID,...]"); return 2 }
+        try { run(args)?; 0 } catch {
+            lamina.format.Corrupt { what } => { std.sys.Stdio.eprintln("corrupt part: $what"); 1 }
+            lamina.ingest.IngestError { what } => { std.sys.Stdio.eprintln("cannot ingest: $what"); 1 }
+            lamina.write.WriteError { what } => { std.sys.Stdio.eprintln("cannot write: $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}

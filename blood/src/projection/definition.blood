@@ -1,0 +1,277 @@
+// Projections: the rows of a table kept a second time, grouped or in another order. This module knows what their
+// queries mean; it has nothing to do with files or PostgreSQL.
+namespace lamina.projection
+
+/// A query that no projection can have.
+@derive(Show)
+pub struct Invalid { what: str }
+
+fn invalid(what: str) -> Invalid { Invalid { what: what.clone() } }
+
+@derive(std.Json)
+pub struct BaseColumn { name: str, is_float: bool = false, is_text: bool = false }
+
+/// The table that projections belong to.
+@derive(std.Json)
+pub struct Base { name: str, columns: Vec<BaseColumn> }
+
+@derive(Copy, Eq, Show)
+pub enum What { CountRows, Count, Sum, Min, Max, Avg }
+
+/// A column that rows are grouped by.
+pub struct Key { x: lamina.sql.Expr, name: str }
+
+/// An aggregate that is kept for each group: an average as its sum and count, the others as one column.
+pub struct Kept { what: What, arg: Option<lamina.sql.Expr>, is_float: bool, names: Vec<str> }
+
+/// `Sorted` has the positions of its columns in the table.
+pub enum Shape { Rollup { keys: Vec<Key>, kept: Vec<Kept> }, Sorted { columns: Vec<u64> } }
+
+/// `filter` are the conditions for a row of the table to be there, `sort` names columns of the projection.
+pub struct Definition { shape: Shape, filter: Vec<lamina.sql.Expr>, sort: Vec<str>, clickhouse: bool }
+
+pub fn Definition.is_rollup(d: Definition) -> bool { d.shape is .Rollup { .. } }
+
+fn Base.find(b: Base, name: str) -> Option<u64> { std.slice.find_index(b.columns, { c => c.name.lower() == name.lower() }) }
+
+fn has_window(e: lamina.sql.Expr) -> bool { e.any({ x => match x { .Call { call } => call.view().over.len() != 0, _ => false } }) }
+
+fn has_query(e: lamina.sql.Expr) -> bool { e.any({ x => x is .InQuery { .. } || x is .Scalar { .. } || x is .Exists { .. } }) }
+
+fn column(name: str) -> lamina.sql.Expr { .Column { qualifier: "", name: name.clone() } }
+
+/// `e` with the names of columns as the table has them. `alias` is what the query calls the table.
+fn Base.plain(b: Base, e: lamina.sql.Expr, alias: str) -> lamina.sql.Expr fails { Invalid } {
+    let problem: Option<Invalid> = .None
+    let out = e.rewrite({ x =>
+        let .Column { qualifier, name } = x else { return .None }
+        let q = qualifier.lower()
+        if q.len() != 0 && q != alias.lower() && q != b.name.lower() { if problem is .None { problem = .Some(invalid("unknown table qualifier '$qualifier' in projection")) }; return .Some(x.clone()) }
+        if b.find(name) is .Some(i) { return .Some(column(b.columns[i].name)) }
+        if problem is .None { problem = .Some(invalid("column '$name' does not exist in base table")) }
+        .Some(x.clone())
+    })
+    if problem is .Some(why) { fail why }
+    out
+}
+
+fn conjuncts(xs: [lamina.sql.Expr]) -> Vec<lamina.sql.Expr> { let out: Vec<lamina.sql.Expr> = Vec.new(); for x in xs { x.conjuncts(mut out) }; out }
+
+/// The only table that a query reads, with the name it has there.
+fn only_source(s: lamina.sql.Select) -> Option<(str, str)> {
+    if s.from.len() != 1 || s.joins.len() != 0 || s.from[0].columns.len() != 0 { return .None }
+    match s.from[0].rel { .Table { name } => .Some((name.clone(), s.from[0].alias.clone())), .Sub { .. } => .None }
+}
+
+fn select_of(q: lamina.sql.Query) -> Option<lamina.sql.Select> { match q.body { .Select { select } => .Some(select.get()), _ => .None } }
+
+/// The select list item with a number, if `e` is one.
+fn numbered(e: lamina.sql.Expr) -> Option<u64> {
+    let .Number { text } = e else { return .None }
+    .Some(std.num.parse_u64(text) ?? std.u64.MAX)
+}
+
+fn check_condition(e: lamina.sql.Expr, clause: str) fails { Invalid } {
+    if lamina.plan.has_aggregate(e) || has_window(e) || has_query(e) { fail invalid("$clause clause in projection cannot contain aggregates, windows, or subqueries") }
+}
+
+/// What the query of a projection means. `sort` are the columns the user wants it sorted by, if any.
+pub fn define(sql: str, sort: [str], base: Base, clickhouse: bool) -> Definition fails { Invalid } {
+    if sql.trim().len() == 0 { fail invalid("projection query_sql cannot be empty") }
+    let q = try { lamina.sql.parse_dialect(sql, clickhouse)? } catch { lamina.sql.SyntaxError { at, what } => { fail invalid("invalid projection SQL: cannot parse it at $at: $what") } }
+    if q.ctes.len() != 0 { fail invalid("CTEs (WITH) are not supported in projections") }
+    if q.limit.len() != 0 || q.offset.len() != 0 || q.limit_by.len() != 0 { fail invalid("LIMIT / OFFSET is not supported in projections") }
+    let .Some(s) = select_of(q) else { fail invalid("projection query must be a single SELECT statement") }
+    if s.from.len() != 1 || s.joins.len() != 0 { fail invalid("projection query must reference exactly one table without JOINs") }
+    let .Some(from) = only_source(s) else { fail invalid("projection FROM clause must be a base lamina table") }
+    if from.0.lower() != base.name.lower() { fail invalid("projection query references table '${from.0}', expected '${base.name}'") }
+    if s.distinct { fail invalid("DISTINCT is not supported in projections") }
+    if s.having.len() != 0 || s.qualify.len() != 0 { fail invalid("HAVING is not supported in projection definitions") }
+    if s.windows.len() != 0 { fail invalid("WINDOW clauses are not supported in projections") }
+    for i in s.items { if has_window(i.expr) || has_query(i.expr) { fail invalid("window functions and subqueries are not supported in projections") } }
+    let out = Definition { shape: .Sorted { columns: [] }, filter: [], sort: [], clickhouse }
+    for c in s.prewhere { check_condition(c, "PREWHERE")?; base.plain(c, from.1)?.conjuncts(mut out.filter) }
+    for c in s.filter { check_condition(c, "WHERE")?; base.plain(c, from.1)?.conjuncts(mut out.filter) }
+    if s.modifier != .None || s.totals { fail invalid("GROUP BY modifiers (WITH TOTALS / ROLLUP / CUBE) are not supported in projection definitions") }
+    if s.grouping == .All { fail invalid("GROUP BY ALL is not supported in projection definitions") }
+    if s.sets.len() > 1 { fail invalid("ROLLUP / CUBE / GROUPING SETS are not supported in projection definitions") }
+    if s.sets.len() == 0 && !std.slice.any(s.items, { i => lamina.plan.has_aggregate(i.expr) }) {
+        out.define_sorted(s, q, from.1, sort, base)?
+        return out
+    }
+    if q.order_by.len() != 0 || q.order_all { fail invalid("ORDER BY is not supported in rollup projection definitions; pass sort_keys instead") }
+    if s.sets.len() == 0 || s.sets[0].len() == 0 { fail invalid("rollup projection must specify GROUP BY") }
+    out.define_rollup(s, from.1, sort, base)?
+    out
+}
+
+fn Definition.define_sorted(mut d: Definition, s: lamina.sql.Select, q: lamina.sql.Query, alias: str, sort: [str], base: Base) fails { Invalid } {
+    let columns: Vec<u64> = Vec.new()
+    for i in s.items {
+        if i.expr is .Star { .. } { for c in 0..base.columns.len() { if !columns.contains(c) { columns.push(c) } }; continue }
+        let x = base.plain(i.expr, alias)?
+        let .Column { name, .. } = x else { fail invalid("non-rollup projection SELECT item '${i.shown}' must be a column reference") }
+        let c = base.find(name) ?? 0
+        if i.alias is .Some(a) { if a.lower() != name.lower() { fail invalid("sorted projection column alias '$a' must match base column '$name'") } }
+        if columns.contains(c) { fail invalid("duplicate column '$name' in projection") }
+        columns.push(c)
+    }
+    if columns.len() == 0 { fail invalid("projection SELECT list cannot be empty") }
+    for k in sort {
+        let has = if base.find(k) is .Some(c) { columns.contains(c) } else { false }
+        if !has { fail invalid("sort key '$k' must be included in the projection's SELECT columns") }
+        d.sort.push(base.columns[base.find(k) ?? 0].name.clone())
+    }
+    if sort.len() == 0 {
+        for o in q.order_by {
+            let at: Option<u64> = if base.plain(o.expr, alias)? is .Column { name, .. } { base.find(name) } else { .None }
+            let fits = if at is .Some(c) { columns.contains(c) } else { false }
+            if !fits { fail invalid("ORDER BY in sorted projection must reference projected columns; pass sort_keys instead") }
+            d.sort.push(base.columns[at ?? 0].name.clone())
+        }
+    }
+    d.shape = .Sorted { columns: move columns }
+}
+
+/// Names of the columns of a rollup, each of which is there once.
+struct Names { taken: Vec<str> }
+
+fn Names.take(mut n: Names, wish: Option<str>, otherwise: str) -> str {
+    let name = otherwise.clone()
+    if wish is .Some(w) { if !n.taken.contains(w.lower()) { name = w.clone() } }
+    n.taken.push(name.lower())
+    name
+}
+
+/// The alias of an item if it can name a column.
+fn wished(i: lamina.sql.SelectItem) -> Option<str> {
+    if i.alias is .Some(a) { if lamina.sql.is_simple_name(a.lower()) { return .Some(a.lower()) } }
+    .None
+}
+
+fn Definition.define_rollup(mut d: Definition, s: lamina.sql.Select, alias: str, sort: [str], base: Base) fails { Invalid } {
+    let names = Names { taken: [] }
+    let keys: Vec<Key> = Vec.new()
+    for g in 0..s.sets[0].len() {
+        let e = s.sets[0][g].clone()
+        if numbered(e) is .Some(n) {
+            if n == 0 || n > s.items.len() { fail invalid("GROUP BY ordinal $n out of range") }
+            e = s.items[n - 1].expr.clone()
+            if e is .Star { .. } { fail invalid("wildcard not allowed with GROUP BY ordinal") }
+        } else if e is .Column { qualifier, name } {
+            if qualifier.len() == 0 && base.find(name) is .None {
+                let .Some(i) = std.slice.find_index(s.items, { i => i.alias == .Some(name.clone()) }) else { fail invalid("column '$name' does not exist in base table") }
+                e = s.items[i].expr.clone()
+            }
+        }
+        let x = base.plain(e, alias)?
+        if lamina.plan.has_aggregate(x) || has_query(x) || has_window(x) { fail invalid("GROUP BY expression cannot contain aggregates or subqueries") }
+        if std.slice.any(keys, { k => is_same(k.x, x) }) { continue }
+        let wish: Option<str> = .None
+        if x is .Column { name, .. } { wish = .Some(name.clone()) } else {
+            for i in s.items { if wish is .None && !(i.expr is .Star { .. }) { if is_same(base.plain(i.expr, alias)?, x) { wish = wished(i) } } }
+        }
+        keys.push(Key { x: move x, name: names.take(wish, "_lamina_gk_$g") })
+    }
+    let kept: Vec<Kept> = Vec.new()
+    for n in 0..s.items.len() {
+        let i = s.items[n]
+        if i.expr is .Star { .. } { fail invalid("wildcards (*) are not supported in rollup projection definitions") }
+        let x = base.plain(i.expr, alias)?
+        if lamina.plan.is_aggregate(x) {
+            let k = aggregate_of(x, i.shown, base, d.clickhouse)?
+            if k.what == .Avg { k.names = ["_lamina_avg_sum_$n", "_lamina_avg_cnt_$n"] } else { k.names = [names.take(wished(i), "_lamina_agg_$n")] }
+            kept.push(move k)
+            continue
+        }
+        if lamina.plan.has_aggregate(x) { fail invalid("complex aggregate expression '${i.shown}' is not supported in rollup projection") }
+        if !std.slice.any(keys, { k => is_same(k.x, x) }) { fail invalid("SELECT expression '${i.shown}' must be in GROUP BY or an aggregate") }
+    }
+    if sort.len() == 0 { for k in keys { d.sort.push(k.name.clone()) } }
+    d.shape = .Rollup { keys: move keys, kept: move kept }
+    let all = d.names(base)
+    for k in sort {
+        let .Some(at) = std.slice.find_index(all, { n => n.lower() == k.lower() }) else { fail invalid("sort key '$k' is not a column in projection output") }
+        d.sort.push(all[at].clone())
+    }
+}
+
+/// Whether the call has nothing but a name and arguments.
+fn is_simple(c: lamina.sql.Call) -> bool { !c.distinct && c.params.len() == 0 && c.order.len() == 0 && c.within.len() == 0 && c.filter.len() == 0 && c.over.len() == 0 }
+
+fn is_literal(e: lamina.sql.Expr) -> bool { e is .Number { .. } || e is .Text { .. } || e is .Bool { .. } }
+
+fn aggregate_of(x: lamina.sql.Expr, shown: str, base: Base, clickhouse: bool) -> Kept fails { Invalid } {
+    let .Call { call } = x else { fail invalid("unsupported aggregate syntax '$shown' in projection") }
+    let c = call.view()
+    if c.filter.len() != 0 || c.over.len() != 0 || c.within.len() != 0 { fail invalid("FILTER, OVER, and WITHIN GROUP are not supported on projection aggregates") }
+    if !is_simple(c) { fail invalid("DISTINCT / clauses are not supported on aggregate '$shown' in projection") }
+    if c.args.len() > 1 { fail invalid("unsupported multi-argument aggregate '$shown' in projection") }
+    let what: Option<What> = match c.name { "count" => .Some(.Count), "sum" => .Some(.Sum), "min" => .Some(.Min), "max" => .Some(.Max), "avg" => .Some(.Avg), _ => .None }
+    let .Some(w) = what else { fail invalid("unsupported aggregate '${c.name}' in projection (supported: count, sum, min, max, avg)") }
+    if c.args.len() == 0 {
+        if w != .Count { fail invalid("${c.name}() requires a single expression argument") }
+        return Kept { what: .CountRows, arg: .None, is_float: false, names: [] }
+    }
+    let a = c.args[0]
+    if w == .Count && a is .Null { fail invalid("count(NULL) is not supported in projection") }
+    if w == .Count && is_literal(a) { return Kept { what: .CountRows, arg: .None, is_float: false, names: [] } }
+    if lamina.plan.has_aggregate(a) { fail invalid("nested aggregates are not supported in projection") }
+    let is_float = a.any({ e => match e {
+        .Column { name, .. } => match base.find(name) { .Some(i) => base.columns[i].is_float, .None => false },
+        .Binary { op, .. } => op == .Div && clickhouse,
+        _ => false,
+    } })
+    Kept { what: w, arg: .Some(a.clone()), is_float: is_float && w != .Count, names: [] }
+}
+
+/// The names of the projection's columns.
+pub fn Definition.names(d: Definition, base: Base) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match d.shape {
+        .Rollup { keys, kept } => { for k in keys { out.push(k.name.clone()) }; for a in kept { for n in a.names { out.push(n.clone()) } } }
+        .Sorted { columns } => { for c in columns { out.push(base.columns[c].name.clone()) } }
+    }
+    out
+}
+
+fn Base.origin(b: Base, x: lamina.sql.Expr) -> Option<u64> { if x is .Column { name, .. } { b.find(name) } else { .None } }
+
+/// For each column of the projection the one of the table whose type it has.
+pub fn Definition.origins(d: Definition, base: Base) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.new()
+    match d.shape {
+        .Rollup { keys, kept } => {
+            for k in keys { out.push(base.origin(k.x)) }
+            for a in kept { for _ in a.names { out.push(if a.what != .Min && a.what != .Max { .None } else if a.arg is .Some(x) { base.origin(x) } else { .None }) } }
+        }
+        .Sorted { columns } => { for c in columns { out.push(.Some(c)) } }
+    }
+    out
+}
+
+test "definitions name their columns" {
+    let base = test_base()
+    let d = define("SELECT service AS s, date_trunc('day', at) AS Day, count(*), count(ms) AS n, sum(ms) AS service, avg(T.ms) FROM t WHERE id > 5 AND ms IS NOT NULL GROUP BY s, 2, service", [], base, false)?
+    assert d.names(base) == ["service", "day", "_lamina_agg_2", "n", "_lamina_agg_4", "_lamina_avg_sum_5", "_lamina_avg_cnt_5"]
+    assert d.sort == ["service", "day"] && d.filter.len() == 2 && d.origins(base)[0] == .Some(1) && d.origins(base)[1] is .None
+    let s = define("SELECT x.id, service FROM t x ORDER BY service", [], base, false)?
+    assert s.names(base) == ["id", "service"] && s.sort == ["service"] && !s.is_rollup()
+    assert define("SELECT * FROM t", ["MS"], base, true)?.sort == ["ms"]
+}
+
+fn test_base() -> Base { Base { name: "t", columns: [BaseColumn { name: "id" }, BaseColumn { name: "service", is_text: true }, BaseColumn { name: "ms", is_float: true }, BaseColumn { name: "at" }] } }
+
+fn refusal(sql: str) -> str { match try define(sql, [], test_base(), false) { .Ok(_) => "", .Err(e) => e.what.clone() } }
+
+test "queries that cannot be kept are refused" {
+    assert refusal("SELECT service, count(*) FROM u GROUP BY service") == "projection query references table 'u', expected 't'"
+    assert refusal("SELECT service, count(*) FROM t") == "rollup projection must specify GROUP BY"
+    assert refusal("SELECT nothing FROM t") == "column 'nothing' does not exist in base table"
+    assert refusal("SELECT id + 1 FROM t") == "non-rollup projection SELECT item 'id + 1' must be a column reference"
+    assert refusal("SELECT service, 1 + count(*) FROM t GROUP BY service") == "complex aggregate expression '1 + count(*)' is not supported in rollup projection"
+    assert refusal("SELECT id, count(*) FROM t GROUP BY service") == "SELECT expression 'id' must be in GROUP BY or an aggregate"
+    assert refusal("SELECT service, count(DISTINCT id) FROM t GROUP BY service") == "DISTINCT / clauses are not supported on aggregate 'count(DISTINCT id)' in projection"
+    assert refusal("SELECT service, count(*) FROM t GROUP BY ROLLUP(service)") == "ROLLUP / CUBE / GROUPING SETS are not supported in projection definitions"
+    assert refusal("SELECT a.id FROM t a JOIN t b ON a.id = b.id") == "projection query must reference exactly one table without JOINs"
+}

@@ -1,0 +1,72 @@
+// The queries that fill projections. All run over a table with the name of the base.
+namespace lamina.projection
+
+fn call(name: str, move args: Vec<lamina.sql.Expr>) -> lamina.sql.Expr {
+    .Call { call: Box.new(lamina.sql.Call { name: name.clone(), star: args.len() == 0, params: [], args: move args, order: [], within: [], filter: [], over: [] }) }
+}
+
+fn to_float(move x: lamina.sql.Expr) -> lamina.sql.Expr { .Cast { x: Box.new(move x), ty: lamina.sql.TypeName { name: "float8", args: [] }, lenient: false } }
+
+/// The sum, or NULL if there was nothing to add in either dialect.
+fn sum_or_null(x: lamina.sql.Expr, is_average: bool) -> lamina.sql.Expr {
+    let none: lamina.sql.Expr = .Binary { op: .Eq, l: Box.new(call("count", [x.clone()])), r: Box.new(zero()) }
+    let sum = call("sum", [x.clone()])
+    .Case { subject: [], arms: [lamina.sql.WhenArm { cond: move none, then: .Null }], otherwise: [if is_average { to_float(move sum) } else { sum }] }
+}
+
+fn zero() -> lamina.sql.Expr { .Number { text: "0" } }
+
+fn all_of(xs: [lamina.sql.Expr]) -> Vec<lamina.sql.Expr> {
+    if xs.len() == 0 { return [] }
+    let out = xs[0].clone()
+    for x in xs[1..] { out = .Binary { op: .And, l: Box.new(move out), r: Box.new(x.clone()) } }
+    [move out]
+}
+
+fn select(items: [lamina.sql.Expr], from: str, filter: [lamina.sql.Expr], groups: [lamina.sql.Expr]) -> lamina.sql.Query {
+    let list: Vec<lamina.sql.SelectItem> = Vec.new()
+    for i in items { list.push(lamina.sql.SelectItem { expr: i.clone(), alias: .None, shown: "" }) }
+    let s = lamina.sql.Select {
+        distinct: false, distinct_on: [], items: move list, joins: [], prewhere: [], filter: all_of(filter), modifier: .None, totals: false, having: [], qualify: [], windows: [],
+        from: [lamina.sql.Source { rel: .Table { name: from.lower() }, alias: from.lower(), columns: [] }],
+        grouping: if groups.len() == 0 { .Plain } else { .Sets }, sets: if groups.len() == 0 { [] } else { [groups.to_vec()] },
+    }
+    lamina.sql.Query { ctes: [], body: .Select { select: Box.new(move s) }, order_by: [], order_all: false, limit_by: [], limit: [], offset: [] }
+}
+
+/// The groups of a rollup from rows of the table, with a column for each of its names.
+pub fn Definition.groups(d: Definition, base: Base) -> lamina.sql.Query {
+    let .Rollup { keys, kept } = d.shape else { return d.keeps(base) }
+    let by: Vec<lamina.sql.Expr> = Vec.new()
+    for k in keys { by.push(k.x.clone()) }
+    let items = by.clone()
+    for a in kept {
+        let x = a.arg.clone() ?? zero()
+        match a.what {
+            .CountRows => items.push(call("count", [])),
+            .Count => items.push(call("count", [move x])),
+            .Sum => items.push(sum_or_null(x, false)),
+            .Min => items.push(call("min", [move x])),
+            .Max => items.push(call("max", [move x])),
+            .Avg => { items.push(sum_or_null(x, true)); items.push(call("count", [move x])) }
+        }
+    }
+    select(items, base.name, d.filter, by)
+}
+
+/// The same groups from rows of the rollup, of which there may be several for each. This is PostgreSQL's dialect,
+/// where the sum of nothing is NULL.
+pub fn Definition.regroup(d: Definition, base: Base) -> lamina.sql.Query {
+    let .Rollup { keys, kept } = d.shape else { return d.keeps(base) }
+    let by: Vec<lamina.sql.Expr> = Vec.new()
+    for k in keys { by.push(column(k.name)) }
+    let items = by.clone()
+    for a in kept { for n in a.names { items.push(call(match a.what { .Min => "min", .Max => "max", _ => "sum" }, [column(n)])) } }
+    select(items, base.name, [], by)
+}
+
+/// For every row of the table whether a sorted projection has it.
+pub fn Definition.keeps(d: Definition, base: Base) -> lamina.sql.Query {
+    let all = all_of(d.filter)
+    select([if all.len() == 0 { lamina.sql.Expr.Bool { value: true } } else { .IsBool { x: Box.new(all[0].clone()), value: true, negated: false } }], base.name, [], [])
+}

@@ -1,0 +1,146 @@
+// Decode columns of a real part and check them against the statistics stored beside them.
+// usage: inspect PART_DIR [COLUMN_NAME...]
+namespace lamina.tools.inspect
+
+fn bad(what: str) -> lamina.format.Corrupt { lamina.format.Corrupt { what: what.clone() } }
+
+/// Rewrite dictionary codes as native 8-byte values, so sums use one code path.
+fn expand_codes(raw: [u8], rows: u64, width: u64, values: Vec<i64>, mut out: Vec<u8>) fails { lamina.format.Corrupt } {
+    if raw.len() == 0 { fail bad("empty granule") }
+    let at = 1 + (if raw[0] & 1 != 0 { (rows + 7) / 8 } else { 0 })
+    if raw.len() < at + rows * width { fail bad("truncated codes") }
+    out.clear()
+    out.push_bytes(raw[0..at])
+    for r in 0..rows {
+        let code = if width == 2 { lamina.format.read_u16(raw, at + r * 2) } else { lamina.format.read_u32(raw, at + r * 4) }
+        let null = at > 1 && !lamina.granule.bit_is_set(raw[1..at], r)
+        if !null && code >= values.len() { fail bad("code out of range") }
+        out.push_u64_le(if null { 0 } else { values[code].to_u64() })
+    }
+}
+
+/// Integers: every granule's sum and null count must equal its zone map.
+fn check_ints(p: lamina.part.Part, col: u64) -> str needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let meta = p.meta.columns[col]
+    let zones = p.zone_bytes(col)?
+    let code_width: u64 = match meta.encoding { .IntDictU16 => 2, .IntDictU32 => 4, _ => 0 }
+    let values: Vec<i64> = if code_width == 0 { Vec.new() } else { p.int_dict_values(col)? }
+    let width = if code_width == 0 { meta.col_type.int_width() } else { 8 }
+    let cur = p.cursor(col)?
+    defer lamina.part.Cursor.close(move cur)
+    let total = lamina.granule.Sum {}
+    let native: Vec<u8> = Vec.new()
+    for g in 0..p.meta.granule_count.to_u64() {
+        let rows = p.meta.rows_in(g)
+        let one = lamina.granule.Sum {}
+        let raw = cur.load(g)?
+        if code_width == 0 { lamina.granule.add_ints(raw, rows, width, mut one)? } else {
+            expand_codes(raw, rows, code_width, values, mut native)?
+            lamina.granule.add_ints(native, rows, 8, mut one)?
+        }
+        let z = g * lamina.format.FIXED_ZONE_BYTES
+        let got = one.to_i128()
+        if got.0 != lamina.format.read_u64(zones, z + 20) || got.1.to_u64() != lamina.format.read_u64(zones, z + 28)
+            || one.count + lamina.format.read_u32(zones, z) != rows {
+            fail bad("${meta.name}: granule $g disagrees with its zone map")
+        }
+        total.hi = total.hi + one.hi
+        total.lo = total.lo + one.lo
+        total.count = total.count + one.count
+    }
+    let wide = total.to_i128()
+    "count=${total.count} sum=${wide.1}:${wide.0}"
+}
+
+/// Strings: recount every code and compare with the dictionary's stored row counts and byte totals.
+fn check_strings(p: lamina.part.Part, col: u64) -> str needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let meta = p.meta.columns[col]
+    let width: u64 = if meta.encoding == .DictU16 { 2 } else { 4 }
+    let d = p.str_dict(col)?
+    let counts: Vec<u32> = Vec.new()
+    let cur = p.cursor(col)?
+    defer lamina.part.Cursor.close(move cur)
+    let present: u64 = 0
+    for g in 0..p.meta.granule_count.to_u64() {
+        let rows = p.meta.rows_in(g)
+        let raw = cur.load(g)?
+        if raw.len() == 0 { fail bad("empty granule") }
+        let at = 1 + (if raw[0] & 1 != 0 { (rows + 7) / 8 } else { 0 })
+        if raw.len() < at + rows * width { fail bad("truncated codes") }
+        for r in 0..rows {
+            if at > 1 && !lamina.granule.bit_is_set(raw[1..at], r) { continue }
+            let code = if width == 2 { lamina.format.read_u16(raw, at + r * 2) } else { lamina.format.read_u32(raw, at + r * 4) }
+            while counts.len() <= code { counts.push(0) }
+            counts[code] = counts[code] + 1
+            present = present + 1
+        }
+    }
+    let fd = std.sys.Fs.open("${p.dir}/col_$col.dict", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw: Vec<u8> = Vec.new()
+    let v = lamina.dict.StrValues.new()
+    let stored: Vec<u32> = Vec.new()
+    let bytes: u64 = 0
+    let entries: u64 = 0
+    for b in 0..d.blocks.len() {
+        let x = d.blocks[b]
+        d.decode_block(b, std.sys.Fs.read_exact_at(fd, x.data.off, x.data.len)?, mut raw, mut v)?
+        let block_rows: u64 = 0
+        let block_bytes: u64 = 0
+        stored.clear()
+        if d.has_counts { lamina.dict.decode_counts(std.sys.Fs.read_exact_at(fd, x.counts.off, x.counts.len)?, x.entries, mut raw, mut stored)? }
+        if d.layout != .Monolithic && v.len() > 0 && v.entry(0) != d.first_key(b) { fail bad("${meta.name}: first key of block $b differs") }
+        for i in 0..v.len() {
+            let n: u64 = if entries + i < counts.len() { counts[entries + i].to_u64() } else { 0 }
+            if d.has_counts && stored[i].to_u64() != n { fail bad("${meta.name}: code ${entries + i} has a wrong stored count") }
+            if d.sorted && i > 0 && std.bytes.cmp(v.entry(i - 1), v.entry(i)) != .Less { fail bad("${meta.name}: dictionary is not sorted") }
+            block_rows = block_rows + n
+            block_bytes = block_bytes + n * v.entry(i).len()
+        }
+        if d.has_counts && (block_rows != x.rows || block_bytes != x.bytes_sum) { fail bad("${meta.name}: block $b totals differ") }
+        entries = entries + v.len()
+        bytes = bytes + block_bytes
+    }
+    if counts.len() > entries { fail bad("${meta.name}: code out of range") }
+    "count=$present bytes=$bytes distinct=$entries stored_counts=${d.has_counts}"
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host, lamina.cache.NoBlocks } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: inspect PART_DIR [COLUMN...]")
+            return 2
+        }
+        try { run(args)?; 0 } catch {
+            lamina.format.Corrupt { what } => { std.sys.Stdio.eprintln("corrupt part: $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}
+
+fn run(args: Vec<str>) needs { lamina.cache.Disk, std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let p = lamina.part.open(args[0])?
+    say("rows=${p.meta.row_count} granules=${p.meta.granule_count} columns=${p.meta.columns.len()}")?
+    let checked: u64 = 0
+    for col in 0..p.meta.columns.len() {
+        let c = p.meta.columns[col]
+        let wanted = args.len() == 1
+        for i in 1..args.len() { if args[i] == c.name { wanted = true } }
+        if !wanted { continue }
+        let start = std.perf.now_ns()
+        let dict_str = c.encoding == .DictU16 || c.encoding == .DictU32
+        if !dict_str && c.col_type.int_width() == 0 {
+            say("skip ${c.name}: ${c.col_type} ${c.encoding} is not supported yet")?
+            continue
+        }
+        let line = if dict_str { check_strings(p, col)? } else { check_ints(p, col)? }
+        say("ok ${c.name} ${c.encoding} $line ${(std.perf.now_ns() - start) / 1_000_000}ms")?
+        checked = checked + 1
+    }
+    say("checked $checked columns")?
+}

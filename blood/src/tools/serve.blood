@@ -1,0 +1,32 @@
+// The query server as a program of its own.
+// usage: serve SOCKET
+//        serve --pgdata DIR
+// LAMINA_CACHE_MB sets the size of the block cache. SIGTERM and SIGINT end the server.
+namespace lamina.tools.serve
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let budget: u64 = 0
+    provide { std.sys.Host } { budget = lamina.engine.cache_budget() }
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let path: str = ""
+        if args.len() == 1 { path = args[0].clone() }
+        if args.len() == 2 && args[0] == "--pgdata" { path = lamina.engine.socket_path(args[1], std.os.current_euid() ?? 0) }
+        if path == "" { std.sys.Stdio.eprintln("usage: serve SOCKET | serve --pgdata DIR"); return 2 }
+        // Before any thread starts, so that all of them leave the signals to the watcher.
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { let _ = try std.sys.SignalWatcher.close(move signals) }
+        let listener = try { lamina.engine.listen(path)? } catch { lamina.exec.QueryError { what } => { std.sys.Stdio.eprintln(what); return 1 } }
+        defer { let _ = try std.sys.Net.close(move listener); let _ = try std.sys.Fs.remove(path) }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.Blocks = lamina.cache.MemoryBlocks(budget) } {
+            scope {
+                let token = std.tasks.scope_token()
+                let serving = fork { lamina.engine.serve(listener) }
+                while (try std.sys.Signals.wait(signals, .None)) is .Ok(.None) {}
+                token.cancel()
+                serving.join_ok()
+            }
+        }
+    }
+    0
+}

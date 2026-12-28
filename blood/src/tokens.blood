@@ -1,0 +1,267 @@
+// Token indexes (`LTX1`-`LTX3`): which dictionary codes hold which runs of ASCII letters.
+// Only the header stays resident; token tables and postings are read on demand.
+namespace lamina.tokens
+
+/// Shorter runs of letters are not indexed.
+const MIN_TOKEN: u64 = 3
+pub const HEADER: u64 = 28
+const CHUNK_ENTRY: u64 = 16
+const TABLE_ENTRY: u64 = 28
+/// Per token table: 4 KiB for its trigrams, then 4 KiB for its quadgrams.
+pub const BLOOM: u64 = 8192
+const MAX_TABLE: u64 = 64 << 20
+const MAX_ONLY_TABLE: u64 = 256 << 20
+const MAX_CHUNK: u64 = 16 << 20
+
+/// A compressed stretch of the file and its length once decompressed.
+@derive(Copy)
+pub struct Packed { at: lamina.dict.Extent, raw_len: u64 }
+
+@derive(Copy)
+pub struct TableRef { data: Packed, entries: u64, token_bytes: u64 }
+
+/// `firsts` holds the first token of every table; an index with one table for everything has none.
+pub struct Index { codes: u64, chunks: Vec<Packed>, tables: Vec<TableRef>, firsts: lamina.dict.StrValues, blooms: Option<lamina.dict.Extent> }
+
+/// Where the codes of one token are: `count` varint deltas at `at` of a chunk. `count` is 0 when the token is in
+/// so many entries that they were not written down.
+@derive(Copy)
+pub struct Postings { chunk: u32, at: u32, count: u32 }
+
+/// Tokens in ascending order, each with its postings.
+pub struct Table { tokens: lamina.dict.StrValues, postings: Vec<Postings> }
+
+/// How an indexed token relates to the letters looked for.
+@derive(Copy, Eq)
+pub enum Rule { Contains, StartsWith, EndsWith, Equals }
+
+/// The part `[from, to)` of a needle to look up.
+@derive(Copy)
+pub struct Span { from: u64, to: u64, rule: Rule }
+
+fn corrupt(what: str) -> lamina.format.Corrupt { lamina.format.Corrupt { what: "token index: $what" } }
+
+struct Head { version: u64, codes: u64, tokens: u64, token_bytes: u64, chunks: u64, a: u64, b: u64 }
+
+fn head_of(h: [u8]) -> Head fails { lamina.format.Corrupt } {
+    if h.len() < HEADER || h[0..3] != b"LTX" || h[3] < '1' || h[3] > '3' { fail corrupt("bad header") }
+    Head {
+        version: (h[3] - '0').to_u64(), codes: lamina.format.read_u32(h, 4), tokens: lamina.format.read_u32(h, 8),
+        token_bytes: lamina.format.read_u32(h, 12), chunks: lamina.format.read_u32(h, 16), a: lamina.format.read_u32(h, 20), b: lamina.format.read_u32(h, 24),
+    }
+}
+
+/// Bytes to read before `decode`, given the first `HEADER` bytes.
+pub fn header_len(head: [u8], file_len: u64) -> u64 fails { lamina.format.Corrupt } {
+    let h = head_of(head)?
+    let n = HEADER + h.chunks * CHUNK_ENTRY + (if h.version == 1 { 0 } else { h.a * TABLE_ENTRY + h.b })
+    if n > file_len { fail corrupt("header runs past the file") }
+    n
+}
+
+pub fn decode(d: [u8], file_len: u64) -> Index fails { lamina.format.Corrupt } {
+    let h = head_of(d)?
+    if d.len() != header_len(d, file_len)? { fail corrupt("truncated header") }
+    let blooms: Option<lamina.dict.Extent> = if h.version == 3 { .Some(lamina.dict.Extent { off: d.len(), len: h.a * BLOOM }) } else { .None }
+    let body = d.len() + (if h.version == 3 { h.a * BLOOM } else { 0 })
+    let out = Index { codes: h.codes, chunks: Vec.with_capacity(h.chunks), tables: [], firsts: lamina.dict.StrValues { offsets: [0], data: [] }, blooms }
+    for i in 0..h.chunks { out.chunks.push(packed(d, HEADER + i * CHUNK_ENTRY, body, file_len, MAX_CHUNK)?) }
+    if h.version == 1 {
+        if h.a > MAX_ONLY_TABLE || h.b > file_len - body { fail corrupt("bad token table") }
+        out.tables.push(TableRef { data: Packed { at: lamina.dict.Extent { off: body, len: h.b }, raw_len: h.a }, entries: h.tokens, token_bytes: h.token_bytes })
+        return out
+    }
+    let at = HEADER + h.chunks * CHUNK_ENTRY
+    let first = at + h.a * TABLE_ENTRY
+    let tokens: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..h.a {
+        let e = at + i * TABLE_ENTRY
+        let t = TableRef { data: packed(d, e, body, file_len, MAX_TABLE)?, entries: lamina.format.read_u32(d, e + 16), token_bytes: lamina.format.read_u32(d, e + 20) }
+        let n = lamina.format.read_u32(d, e + 24)
+        if t.entries == 0 || n < MIN_TOKEN || n > t.token_bytes || n > d.len() - first { fail corrupt("bad token table $i") }
+        out.firsts.push(d[first..first + n])
+        if i > 0 && std.bytes.cmp(out.firsts.entry(i - 1), out.firsts.entry(i)) != .Less { fail corrupt("token tables are not in order") }
+        first = first + n
+        tokens = tokens + t.entries
+        bytes = bytes + t.token_bytes
+        out.tables.push(t)
+    }
+    if first != d.len() || tokens != h.tokens || bytes != h.token_bytes { fail corrupt("token tables do not add up") }
+    out
+}
+
+fn packed(d: [u8], e: u64, body: u64, file_len: u64, most: u64) -> Packed fails { lamina.format.Corrupt } {
+    let p = Packed { at: lamina.dict.Extent { off: lamina.format.read_u64(d, e), len: lamina.format.read_u32(d, e + 8) }, raw_len: lamina.format.read_u32(d, e + 12) }
+    if p.at.off < body || p.at.off > file_len || p.at.len > file_len - p.at.off || p.raw_len > most { fail corrupt("block outside the file") }
+    p
+}
+
+pub fn unpack(p: Packed, comp: [u8]) -> Vec<u8> fails { lamina.format.Corrupt } {
+    let raw: Vec<u8> = Vec.new()
+    try { let _ = std.compress.zstd.decompress_into(comp, p.raw_len, mut raw)? } catch { _ => { fail corrupt("zstd failed") } }
+    if raw.len() != p.raw_len { fail corrupt("block has the wrong length") }
+    raw
+}
+
+fn number(raw: [u8], mut pos: u64) -> u64 fails { lamina.format.Corrupt } {
+    let .Some(v) = lamina.granule.varint(raw, pos) else { fail corrupt("bad number") }
+    pos = v.1
+    v.0
+}
+
+/// `entries x (shared prefix | suffix length | suffix | count | (chunk | offset, unless count is 0))`.
+pub fn Index.decode_table(x: Index, t: TableRef, comp: [u8]) -> Table fails { lamina.format.Corrupt } {
+    let raw = unpack(t.data, comp)?
+    // A token takes at least 3 bytes.
+    if t.entries > raw.len() / 3 { fail corrupt("bad token table") }
+    let out = Table { tokens: lamina.dict.StrValues { offsets: [0], data: [] }, postings: Vec.with_capacity(t.entries) }
+    out.tokens.offsets.reserve(t.entries)
+    let pos: u64 = 0
+    let last: u64 = 0
+    for _ in 0..t.entries {
+        let shared = number(raw, mut pos)?
+        let more = number(raw, mut pos)?
+        let start = out.tokens.data.len()
+        if shared > start - last || more > raw.len() - pos || start + shared + more > t.token_bytes { fail corrupt("bad token") }
+        for k in 0..shared { let c = out.tokens.data[last + k]; out.tokens.data.push(c) }
+        out.tokens.push(raw.view_of()[pos..pos + more])
+        pos = pos + more
+        last = start
+        let p = Postings { chunk: 0, at: 0, count: 0 }
+        let count = number(raw, mut pos)?
+        if count != 0 {
+            let chunk = number(raw, mut pos)?
+            let at = number(raw, mut pos)?
+            if count > x.codes || chunk >= x.chunks.len() || at > MAX_CHUNK { fail corrupt("bad postings") }
+            p = Postings { chunk: chunk.to_u32(), at: at.to_u32(), count: count.to_u32() }
+        }
+        out.postings.push(p)
+    }
+    if pos != raw.len() || out.tokens.data.len() != t.token_bytes { fail corrupt("bad token table") }
+    out
+}
+
+/// Add the codes of one token to `out`.
+pub fn Index.read_codes(x: Index, p: Postings, chunk: [u8], mut out: Vec<u32>) fails { lamina.format.Corrupt } {
+    let pos = p.at.to_u64()
+    let code: u64 = 0
+    for _ in 0..p.count {
+        code = code + std.num.min(number(chunk, mut pos)?, x.codes)
+        if code >= x.codes { fail corrupt("code out of range") }
+        out.push(code.to_u32())
+    }
+}
+
+/// The first of tokens `0..n` that is not below `key`.
+fn lower_bound(t: lamina.dict.StrValues, key: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(t.entry(mid), key) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Tables that can hold a token related to `key`, for the rules that need no scan.
+pub fn Index.tables_from(x: Index, key: [u8], rule: Rule) -> Vec<u64> {
+    if x.firsts.len() == 0 { return Vec.from_fn(x.tables.len(), { i: u64 => i }) }
+    let next = lower_bound(x.firsts, key)
+    let out: Vec<u64> = Vec.new()
+    // The table before the first one that starts at or after `key` may hold it in the middle.
+    if next > 0 { out.push(next - 1) }
+    while next < x.tables.len() && (if rule == .Equals { x.firsts.entry(next) == key } else { x.firsts.entry(next).starts_with(key) }) {
+        out.push(next)
+        next = next + 1
+    }
+    out
+}
+
+/// Bits of a table's Bloom filter, as (byte, mask), that are set if it has a token with `key` inside.
+@overflow(wrap)
+pub fn probes(key: [u8]) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = Vec.new()
+    for size in 3u64..5 {
+        if key.len() < size { continue }
+        for i in 0..key.len() - size + 1 {
+            let v: u32 = 0
+            for k in 0..size { v = v | (key[i + k].to_u32() << (8 * k).to_u32()) }
+            for h in [v * 0x9E37_79B1u32, v * 0x85EB_CA77u32] {
+                let bit = ((h >> 17) & 32767).to_u64()
+                out.push(((size - 3) * (BLOOM / 2) + bit / 8, 1u8 << (bit % 8).to_u8()))
+            }
+        }
+    }
+    out
+}
+
+/// Note the letters of one more token in a table's bloom filter.
+pub fn add_to_bloom(mut bloom: Vec<u8>, token: [u8]) { for b in probes(token) { bloom[b.0] = bloom[b.0] | b.1 } }
+
+/// Whether table `t` passes all `probes` of `blooms`.
+pub fn may_hold(blooms: [u8], t: u64, bits: [(u64, u8)]) -> bool {
+    for b in bits { if blooms[t * BLOOM + b.0] & b.1 == 0 { return false } }
+    true
+}
+
+/// Add the postings of all tokens related to `key` to `out`; false if one of them has none written down.
+pub fn Table.find(t: Table, key: [u8], rule: Rule, mut out: Vec<Postings>) -> bool {
+    let n = t.tokens.len()
+    if rule == .Equals || rule == .StartsWith {
+        for i in lower_bound(t.tokens, key)..n {
+            let e = t.tokens.entry(i)
+            if if rule == .Equals { e != key } else { !e.starts_with(key) } { break }
+            if t.postings[i].count == 0 { return false }
+            out.push(t.postings[i])
+        }
+        return true
+    }
+    let d = t.tokens.data.view_of()
+    let from: u64 = 0
+    let row: u64 = 0
+    while from < d.len() {
+        let at = std.bytes.find(d, from, d.len(), key)
+        if at >= d.len() { break }
+        row = lamina.exec.row_of(t.tokens.offsets, row, at)
+        let end = t.tokens.offsets[row + 1].to_u64()
+        let stop = at + key.len()
+        if stop > end || (rule == .EndsWith && stop != end) { from = at + 1; continue }
+        if t.postings[row].count == 0 { return false }
+        out.push(t.postings[row])
+        from = end
+    }
+    true
+}
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The longest run of letters in `needle`, if it is long enough to be indexed. Where another byte bounds the run,
+/// the token ends there too.
+pub fn best_span(needle: [u8]) -> Option<Span> {
+    let from: u64 = 0
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < needle.len() {
+        let s = i
+        while i < needle.len() && is_letter(needle[i]) { i = i + 1 }
+        if i - s > to - from { from = s; to = i }
+        i = i + 1
+    }
+    if to - from < MIN_TOKEN { return .None }
+    let left = from > 0
+    let right = to < needle.len()
+    .Some(Span { from, to, rule: if left && right { .Equals } else if left { .StartsWith } else if right { .EndsWith } else { .Contains } })
+}
+
+test "the longest run of letters and its bounds" {
+    let .Some(a) = best_span(b"google") else { assert false; return }
+    assert a.from == 0 && a.to == 6 && a.rule == .Contains
+    let .Some(b) = best_span(b".google.com") else { assert false; return }
+    assert b.from == 1 && b.to == 7 && b.rule == .Equals
+    let .Some(c) = best_span(b"ab://xyz") else { assert false; return }
+    assert c.from == 5 && c.rule == .StartsWith
+    let .Some(d) = best_span(b"xyz1") else { assert false; return }
+    assert d.rule == .EndsWith
+    assert best_span(b"ab12cd") is .None
+}

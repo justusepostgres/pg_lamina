@@ -1,0 +1,305 @@
+// The files of tables: `pg_lamina/DATABASE/TABLE/PART` in the data directory, and how they come and go.
+namespace lamina.pg
+
+/// What work on tables needs.
+pub bundle Server = { Backend, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.tasks.Tasks, lamina.cache.Blocks, lamina.patience.Patience }
+
+fn data_directory() -> str needs { Backend } fails { Failed } { text_of(Backend.data_directory())? }
+
+fn root_dir() -> str needs { Backend } fails { Failed } { "${data_directory()?}/pg_lamina" }
+
+fn database_dir() -> str needs { Backend } fails { Failed } { "${root_dir()?}/${ask(.Database)}" }
+
+fn table_dir(table: i64) -> str needs { Backend } fails { Failed } { "${database_dir()?}/$table" }
+
+fn io(e: std.sys.IoError) -> Failed { say_no("${e.path}: ${e.kind}") }
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Remove a file or directory, as far as possible.
+fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+fn discard_empty(dir: str) needs { std.os.Libc } { let _ = try std.os.rmdir(dir) }
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    match try std.sys.Fs.list(dir) { .Ok(all) => { for e in all { out.push(e.name.clone()) } }, .Err(_) => {} }
+    out
+}
+
+/// Retry `make` in a directory that others may remove because it was empty for a moment.
+fn write_into(dir: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for attempt in 0..4 {
+        std.sys.Fs.make_dir_all(dir)?
+        match try std.sys.Fs.write_atomic(path, bytes) { .Ok(_) => { return }, .Err(e) => { if e.kind != .NotFound || attempt == 3 { fail e } } }
+    }
+}
+
+// ---- The ledger of the transaction ----
+
+fn ledger() -> Ledger needs { Backend } fails { Failed } {
+    let bytes = answer_of(Backend.ledger())?
+    if bytes.len() == 0 { return Ledger {} }
+    try { std.json.decode_bytes<Ledger>(bytes)? } catch { std.json.Bad { .. } => { fail say_no("the ledger of the transaction is damaged") } }
+}
+
+fn save(l: Ledger) needs { Backend } fails { Failed } { check(Backend.set_ledger(std.bytes.of_str(std.json.encode(l))).to_i64())? }
+
+fn note_down(move entries: Vec<Entry>) needs { Backend } fails { Failed } {
+    let l = ledger()?
+    let sub = ask(.Subtransaction)
+    for e in move entries { l.add(sub, move e) }
+    save(l)?
+}
+
+fn undo_later(path: str) needs { Backend } fails { Failed } { note_down([Entry { act: .Undo, path: path.clone() }])? }
+
+/// Remove files of a table after the commit, or once nobody reads them any more.
+fn retire(table: i64, path: str) needs { Backend, std.sys.Fs } fails { Failed } {
+    let e = Entry { act: .Retire, path: path.clone(), table }
+    match try std.sys.Fs.lstat(path) { .Ok(s) => { e.inode = s.inode; e.dev = s.dev }, .Err(_) => {} }
+    note_down([move e])?
+}
+
+fn mark_changed() needs { Backend } fails { Failed } { note_down([Entry { act: .Dirty }])? }
+
+/// Remove the directories of this database after the commit if nothing is left in them.
+fn prune_later(database_is_empty: bool) needs { Backend, std.sys.Fs } fails { Failed } {
+    let dir = database_dir()?
+    let out: Vec<Entry> = Vec.new()
+    for d in ["$dir/_tmp", "$dir/_trash", dir.clone()] { out.push(Entry { act: .Prune, path: d.clone() }) }
+    if database_is_empty {
+        out.push(Entry { act: .Remove, path: dirty_marker()? })
+        out.push(Entry { act: .Clean })
+    }
+    note_down(move out)?
+}
+
+fn dirty_marker() -> str needs { Backend } fails { Failed } { "${root_dir()?}/_dirty/${ask(.Database)}" }
+
+/// The end of a transaction or subtransaction, as `ext/transaction.c` reports it.
+fn at_transaction_event(event: i32, sub: i64, parent: i64) needs { Server } fails { Failed } {
+    let l = ledger()?
+    match event {
+        0 => {
+            for t in l.to_lock() { let got = Backend.lock(t, 0); check(got.to_i64())?; if got == 1 { l.add(0, Entry { act: .Hold, table: t }) } }
+            save(l)?
+        }
+        1 => settle(l.commit())?,
+        2 => undo(l.abort())?,
+        3 => { l.keep(sub, parent); save(l)? }
+        _ => { let failed = l.drop_sub(sub); save(l)?; undo(failed.abort())? }
+    }
+}
+
+fn settle(d: Done) needs { Server } fails { Failed } {
+    for p in d.remove { discard(p) }
+    let tables: Vec<i64> = Vec.new()
+    for e in d.later { if !tables.contains(e.table) { tables.push(e.table) } }
+    for t in tables {
+        let paths: Vec<str> = Vec.new()
+        for e in d.later {
+            if e.table != t { continue }
+            // Not if the path has other files by now.
+            match try std.sys.Fs.lstat(e.path) { .Ok(s) => { if s.inode == e.inode && s.dev == e.dev { paths.push(e.path.clone()) } }, .Err(_) => {} }
+        }
+        leave_as_trash(t, paths)?
+    }
+    for x in d.detach {
+        let dir = "${root_dir()?}/_detach"
+        let _ = try write_into(dir, "$dir/${ask(.Database)}_${x.0}_${x.1}", [])
+    }
+    for p in d.prune { discard_empty(p) }
+    forget_parts(d.remove)?
+    if d.dirty { let m = dirty_marker()?; let _ = try write_into(std.path.parent(m) ?? "/", m, []) }
+}
+
+fn undo(u: Undone) needs { Server } fails { Failed } {
+    let gone: Vec<str> = Vec.new()
+    for p in u.remove {
+        discard(p)
+        // The directory of a table that this transaction made. Others are not empty.
+        let parent = std.path.parent(p) ?? "/"
+        if is_number(std.path.file_name(parent) ?? "") {
+            discard_empty(parent)
+            let above = std.path.parent(parent) ?? "/"
+            if (std.path.file_name(above) ?? "") == "_projections" { discard_empty(above) }
+        }
+        gone.push(p.clone())
+    }
+    for r in u.restore {
+        if is_there(r.0) { discard_empty(r.1); let _ = try std.sys.Fs.rename(r.0, r.1) }
+        gone.push(r.1.clone())
+    }
+    forget_parts(gone)?
+}
+
+fn is_number(s: str) -> bool { s.len() != 0 && std.slice.all(std.bytes.of_str(s), { b => b >= '0' && b <= '9' }) }
+
+/// Tell the query server that files are gone. It finds out by itself later, so failures do not matter.
+fn forget_parts(paths: [str]) needs { Server } fails { Failed } {
+    if paths.len() == 0 { return }
+    lamina.engine.forget(engine_socket()?, paths)
+}
+
+fn engine_socket() -> str needs { Backend, std.sys.Fs } fails { Failed } { lamina.engine.socket_path(data_directory()?, ask(.User).to_u32()) }
+
+// ---- Files that were still read when they became old ----
+
+/// Write a list of old files, which `take_out_trash` removes when nobody reads the table.
+fn leave_as_trash(table: i64, paths: [str]) needs { Server } fails { Failed } {
+    if paths.len() == 0 { return }
+    let base = "${data_directory()?}/"
+    let body = "$table\n"
+    for p in paths { body = "$body${if p.starts_with(base) { p[base.len()..p.len()].clone() } else { p.clone() }}\n" }
+    let dir = "${database_dir()?}/_trash"
+    let _ = try write_into(dir, "$dir/retire_${table}_${ask(.Process)}_${std.sys.Clock.wall().ns}.list", std.bytes.of_str(body))
+}
+
+/// The lists for `table`, or all of them, with their tables.
+fn trash_lists(table: Option<i64>) -> Vec<(str, i64)> needs { Server } fails { Failed } {
+    let dir = "${database_dir()?}/_trash"
+    let out: Vec<(str, i64)> = Vec.new()
+    for n in names_in(dir) {
+        if !n.ends_with(".list") { continue }
+        let path = "$dir/$n"
+        match trash_table(path) {
+            .Some(t) => if table is .None || table == .Some(t) { out.push((path, t)) },
+            .None => if table is .None { discard(path) },
+        }
+    }
+    out
+}
+
+fn trash_table(list: str) -> Option<i64> needs { std.sys.Fs } {
+    let first = std.text.split(std.sys.Fs.read_text(list) ?? "", "\n")
+    if !is_number(first[0].trim()) { return .None }
+    .Some(std.num.parse_i64(first[0].trim()) ?? 0)
+}
+
+/// Remove the files of a list, except `keep`, and the list. Returns the files.
+fn empty_list(list: str, keep: str) -> Vec<str> needs { Server } fails { Failed } {
+    let out: Vec<str> = Vec.new()
+    let lines = std.text.split(std.sys.Fs.read_text(list) ?? "", "\n")
+    for i in 1..std.num.max(lines.len(), 1) {
+        let name = lines[i].trim()
+        if name.len() == 0 { continue }
+        let path = if name.starts_with("/") { name.clone() } else { "${data_directory()?}/$name" }
+        if path == keep { continue }
+        discard(path)
+        out.push(path)
+    }
+    discard(list)
+    out
+}
+
+/// Remove old files of this database that nobody reads any more.
+fn take_out_trash() needs { Server } fails { Failed } {
+    let dir = database_dir()?
+    if !is_there("$dir/_trash") { return }
+    let gone: Vec<str> = Vec.new()
+    for l in trash_lists(.None)? {
+        let got = Backend.lock(l.1, 0)
+        check(got.to_i64())?
+        if got == 0 { continue }
+        // Somebody else may have done it before we had the lock.
+        if trash_table(l.0) == .Some(l.1) { gone.append_move(empty_list(l.0, "")?) }
+        check(Backend.unlock(l.1).to_i64())?
+    }
+    for d in ["$dir/_trash", "$dir/_tmp", dir.clone()] { discard_empty(d) }
+    forget_parts(gone)?
+}
+
+// ---- New files ----
+
+/// Make room for the files of a new table. A dump that was restored can use a number again that has files.
+fn prepare_table_dir(table: i64) needs { Server } fails { Failed } {
+    let dir = table_dir(table)?
+    let lists = trash_lists(.Some(table))?
+    let used = is_there(dir)
+    if !used && lists.len() == 0 { return }
+    let l = ledger()?
+    // Files of a table that this transaction deleted come back if it fails.
+    let ours = used && std.slice.any(l.entries, { e => (e.act == .Remove || e.act == .Retire) && is_within(dir, e.path) })
+    let held = l.holds(table)
+    if !held { check(Backend.lock(table, 1).to_i64())? }
+    let gone: Vec<str> = Vec.new()
+    for x in lists { gone.append_move(empty_list(x.0, if ours { dir } else { "" })?) }
+    if used {
+        gone.push(dir.clone())
+        if ours {
+            let sub = ask(.Subtransaction)
+            if !held { l.add(sub, Entry { act: .Hold, table }) }
+            let tmp = "${database_dir()?}/_tmp"
+            let stash = "$tmp/_stash_t${table}_${ask(.Process)}_${l.next()}"
+            // First the note, so that no failure can lose the files.
+            l.add(sub, Entry { act: .Stash, path: stash.clone(), other: dir.clone() })
+            save(l)?
+            try { std.sys.Fs.make_dir_all(tmp)?; std.sys.Fs.rename(dir, stash)? } catch { std.sys.IoError { path, kind } => { fail say_no("cannot move $dir away: $path: $kind") } }
+        } else {
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { path, kind } => { fail say_no("remove stale table dir $path: $kind") } }
+        }
+    }
+    if !ours && !held { check(Backend.unlock(table).to_i64())? }
+    forget_parts(gone)?
+}
+
+/// Where a part is made, and where it goes when it is complete, relative to the data directory.
+struct Place { staged: str, name: str }
+
+/// A new name for a part of the table or projection whose directory is `home`.
+fn part_name(home: str, part: i64) -> str needs { Backend, std.sys.Clock } {
+    let stamp: Vec<u8> = Vec.new()
+    stamp.push_hex(std.sys.Clock.wall().ns.to_u64(), 16, .Lower)
+    "pg_lamina/${ask(.Database)}/$home/${part}_g${std.text.from_utf8_lossy(stamp)}_${ask(.Process)}"
+}
+
+fn new_part(table: i64, part: i64) -> Place needs { Server } fails { Failed } {
+    let staged = "${database_dir()?}/_tmp/t${table}_p${part}_${ask(.Process)}"
+    empty_dir(staged)?
+    Place { staged, name: part_name("$table", part) }
+}
+
+fn empty_dir(dir: str) needs { Server } fails { Failed } {
+    undo_later(dir)?
+    try { std.sys.Fs.remove_tree(dir)?; std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { path, kind } => { fail say_no("create staging dir $path: $kind") } }
+}
+
+/// The number of a part from the name of its directory: `7` or `7_gSTAMP`.
+fn part_number(name: str) -> Option<i64> {
+    let digits = match try std.text.find(name, "_g") { .Ok(at) => name[0..at].clone(), .Err(_) => name.clone() }
+    let rest = if digits.len() == name.len() { "0" } else { name[digits.len() + 2..name.len()].clone() }
+    if !is_number(digits) || rest.len() == 0 || !std.slice.all(std.bytes.of_str(rest), { b => b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '-' }) { return .None }
+    .Some(std.num.parse_i64(digits) ?? 0)
+}
+
+/// The database that a part's path names.
+fn database_of(name: str) -> Option<i64> {
+    let words = std.text.split(name, "/")
+    if words.len() < 3 || words[0] != "pg_lamina" || !is_number(words[1]) { return .None }
+    .Some(std.num.parse_i64(words[1]) ?? 0)
+}
+
+/// The directory of a part that the catalog names.
+fn part_dir(name: str) -> str needs { Backend } fails { Failed } {
+    if name.starts_with("/") || name.contains("..") { fail say_no("invalid part rel_path: $name") }
+    let here = ask(.Database)
+    if database_of(name) is .Some(d) {
+        if d != here { fail say_no("Format v2 part path '$name' belongs to database OID $d, not current database OID $here (common after pg_dump/pg_restore; Format v2 part files under $$PGDATA/pg_lamina/ are not included in pg_dump)") }
+    }
+    "${data_directory()?}/$name"
+}
+
+/// Remove directories of parts that no transaction made: numbers from `next` on that are not in `known`.
+fn drop_strays(table: i64, next: i64, known: [i64]) needs { Server } fails { Failed } {
+    let dir = table_dir(table)?
+    for n in names_in(dir) {
+        if part_number(n) is .Some(p) { if p >= next && !std.slice.any(known, { k => k == p }) { discard("$dir/$n") } }
+    }
+}
+
+test "part directories have a number and perhaps a stamp" {
+    assert part_number("12") == .Some(12) && part_number("3_g18af_9_1") == .Some(3)
+    assert part_number("_tmp") is .None && part_number("3_g") is .None && part_number("3_x") is .None && part_number("3_ga/b") is .None
+    assert database_of("pg_lamina/5/1/0") == .Some(5) && database_of("elsewhere/5/1/0") is .None
+}

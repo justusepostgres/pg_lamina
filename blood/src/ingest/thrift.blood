@@ -1,0 +1,110 @@
+// Thrift's compact protocol, as far as Parquet's metadata needs it. Every read is checked: files may be damaged.
+namespace lamina.ingest
+
+@derive(Show)
+pub struct IngestError { what: str }
+
+fn wrong(what: str) -> IngestError { IngestError { what: what.clone() } }
+
+const STOP: u8 = 0
+const TRUE: u8 = 1
+const FALSE: u8 = 2
+const BYTE: u8 = 3
+const DOUBLE: u8 = 7
+const BINARY: u8 = 8
+const LIST: u8 = 9
+const SET: u8 = 10
+const MAP: u8 = 11
+const STRUCT: u8 = 12
+const DEEPEST: u64 = 32
+
+fn next_byte(d: [u8], mut at: u64) -> u8 fails { IngestError } {
+    if at >= d.len() { fail wrong("truncated metadata") }
+    at = at + 1
+    d[at - 1]
+}
+
+fn varint(d: [u8], mut at: u64) -> u64 fails { IngestError } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = next_byte(d, mut at)?
+        if shift == 63 && b > 1 { fail wrong("a number in the metadata is too long") }
+        v = v | ((b & 0x7F).to_u64() << shift)
+        if b < 0x80 { return v }
+        shift = shift + 7
+        if shift > 63 { fail wrong("a number in the metadata is too long") }
+    }
+}
+
+@overflow(wrap)
+fn unzigzag(v: u64) -> i64 { ((v >> 1) ^ (0 - (v & 1))).to_i64() }
+
+fn number(d: [u8], mut at: u64) -> i64 fails { IngestError } { unzigzag(varint(d, mut at)?) }
+
+/// A number that counts something.
+fn count(d: [u8], mut at: u64) -> u64 fails { IngestError } {
+    let v = number(d, mut at)?
+    if v < 0 { fail wrong("negative count in the metadata") }
+    v.to_u64()
+}
+
+/// The next field of a struct: its id, given the one before, and its type. `STOP` ends the struct.
+fn field(d: [u8], mut at: u64, mut id: i64) -> u8 fails { IngestError } {
+    let b = next_byte(d, mut at)?
+    let ty = b & 15
+    if ty == STOP { return STOP }
+    if b >> 4 != 0 { id = id + (b >> 4).to_i64() } else {
+        id = number(d, mut at)?
+        if id < 0 || id > 0x7FFF { fail wrong("bad field in the metadata") }
+    }
+    ty
+}
+
+/// The number of items of a list and their type.
+fn list(d: [u8], mut at: u64) -> (u64, u8) fails { IngestError } {
+    let b = next_byte(d, mut at)?
+    let n = if b >> 4 == 15 { varint(d, mut at)? } else { (b >> 4).to_u64() }
+    // Each item takes at least a byte.
+    if n > d.len() - at { fail wrong("truncated list in the metadata") }
+    (n, b & 15)
+}
+
+fn binary(d: [u8], mut at: u64) -> [u8] from { d } fails { IngestError } {
+    let n = varint(d, mut at)?
+    if n > d.len() - at { fail wrong("truncated text in the metadata") }
+    at = at + n
+    d[at - n..at]
+}
+
+fn skip(d: [u8], mut at: u64, ty: u8, depth: u64) fails { IngestError } {
+    if depth > DEEPEST { fail wrong("metadata is nested too deeply") }
+    if ty == TRUE || ty == FALSE { return }
+    if ty == BYTE { let _ = next_byte(d, mut at)?; return }
+    if ty < DOUBLE { let _ = varint(d, mut at)?; return }
+    if ty == DOUBLE { for _ in 0..8 { let _ = next_byte(d, mut at)? }; return }
+    if ty == BINARY { let _ = binary(d, mut at)?; return }
+    if ty == LIST || ty == SET {
+        let n = list(d, mut at)?
+        // Booleans take a byte each in lists.
+        for _ in 0..n.0 { skip(d, mut at, if n.1 == TRUE || n.1 == FALSE { BYTE } else { n.1 }, depth + 1)? }
+        return
+    }
+    if ty == MAP {
+        let n = varint(d, mut at)?
+        if n == 0 { return }
+        if n > d.len() - at { fail wrong("truncated map in the metadata") }
+        let types = next_byte(d, mut at)?
+        for _ in 0..n { skip(d, mut at, map_type(types >> 4), depth + 1)?; skip(d, mut at, map_type(types & 15), depth + 1)? }
+        return
+    }
+    if ty != STRUCT { fail wrong("unknown type in the metadata") }
+    let id: i64 = 0
+    loop {
+        let t = field(d, mut at, mut id)?
+        if t == STOP { return }
+        skip(d, mut at, t, depth + 1)?
+    }
+}
+
+fn map_type(t: u8) -> u8 { if t == TRUE || t == FALSE { BYTE } else { t } }

@@ -1,0 +1,230 @@
+// Columns and batches that flow between operators.
+namespace lamina.exec
+
+/// A query that cannot run, or failed while running.
+@derive(Show)
+pub struct QueryError { what: str }
+
+pub fn err(what: str) -> QueryError { QueryError { what: what.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum Ty { Null, Bool, Int, Float, Text, Date, Timestamp }
+
+pub fn Ty.is_temporal(t: Ty) -> bool { t == .Date || t == .Timestamp }
+pub fn Ty.is_numeric(t: Ty) -> bool { t == .Bool || t == .Int || t == .Float }
+
+/// The SQL name used in error messages.
+pub fn Ty.sql(t: Ty) -> str {
+    match t {
+        .Null => "unknown", .Bool => "boolean", .Int => "bigint", .Float => "double precision",
+        .Text => "text", .Date => "date", .Timestamp => "timestamp",
+    }
+}
+
+/// The SQL type of text or floats, where it changes what they mean.
+@derive(Copy, Eq)
+pub enum SubType {
+    Plain,
+    /// A text literal, which takes the type of what it meets.
+    Literal,
+    Varchar,
+    /// character(n): trailing spaces are padding that comparisons and functions ignore.
+    Padded,
+    /// real: floats that print with the digits of a float32.
+    Real,
+}
+
+/// The type of values of both types.
+pub fn SubType.with(a: SubType, b: SubType) -> SubType {
+    if a == b || b == .Literal { return a }
+    if a == .Literal { return b }
+    if (a == .Padded && b == .Varchar) || (a == .Varchar && b == .Padded) { .Padded } else { .Plain }
+}
+
+/// Which of two compared values lose their padding first.
+pub fn SubType.trims(a: SubType, b: SubType) -> (bool, bool) {
+    let both = a.with(b) == .Padded
+    (both || a == .Padded, both || b == .Padded)
+}
+
+/// One vector of values. `ints` holds Bool, Int, Date and Timestamp values, and codes when `dict` is set;
+/// text columns may carry their values beside the codes.
+/// A constant stores one value for all `len` rows.
+pub struct Column {
+    ty: Ty,
+    len: u64,
+    constant: bool = false,
+    sub: SubType = .Plain,
+    dict: Option<u64> = .None,
+    ints: Vec<i64> = [],
+    floats: Vec<f64> = [],
+    text: lamina.dict.StrValues = lamina.dict.StrValues { offsets: [], data: [] },
+    /// Empty when nothing is null, otherwise one byte per stored value.
+    nulls: Vec<u8> = [],
+}
+
+pub struct Batch { rows: u64, cols: Vec<Column> }
+
+pub fn Column.of_ints(ty: Ty, move ints: Vec<i64>, move nulls: Vec<u8>) -> Column {
+    Column { ty, len: ints.len(), ints: move ints, nulls: move nulls }
+}
+
+pub fn Column.of_floats(move floats: Vec<f64>, move nulls: Vec<u8>) -> Column {
+    Column { ty: .Float, len: floats.len(), floats: move floats, nulls: move nulls }
+}
+
+pub fn Column.of_text(move text: lamina.dict.StrValues, move nulls: Vec<u8>) -> Column {
+    Column { ty: .Text, len: text.len(), text: move text, nulls: move nulls }
+}
+
+pub fn Column.empty(ty: Ty) -> Column { Column { ty, len: 0 } }
+
+pub fn Column.null(len: u64) -> Column { Column { ty: .Null, len, constant: true, ints: [0], nulls: [1] } }
+
+pub fn Column.int(ty: Ty, v: i64, len: u64) -> Column { Column { ty, len, constant: true, ints: [v] } }
+
+pub fn Column.bool(v: bool, len: u64) -> Column { Column.int(.Bool, if v { 1 } else { 0 }, len) }
+
+pub fn Column.float(v: f64, len: u64) -> Column { Column { ty: .Float, len, constant: true, floats: [v] } }
+
+pub fn Column.str(v: [u8], len: u64) -> Column {
+    let t = lamina.dict.StrValues { offsets: [0], data: [] }
+    t.push(v)
+    Column { ty: .Text, len, constant: true, text: move t }
+}
+
+/// Where row `r` is stored.
+@inline
+pub fn Column.at(c: Column, r: u64) -> u64 { if c.constant { 0 } else { r } }
+
+@inline
+pub fn Column.is_null(c: Column, r: u64) -> bool { c.nulls.len() != 0 && c.nulls[if c.constant { 0 } else { r }] != 0 }
+
+@inline
+pub fn Column.int_at(c: Column, r: u64) -> i64 { c.ints[if c.constant { 0 } else { r }] }
+
+@inline
+pub fn Column.float_at(c: Column, r: u64) -> f64 { c.floats[if c.constant { 0 } else { r }] }
+
+@inline
+pub fn Column.text_at(c: Column, r: u64) -> [u8] { c.text.entry(if c.constant { 0 } else { r }) }
+
+pub fn Column.is_null_constant(c: Column) -> bool { c.ty == .Null || (c.constant && c.is_null(0)) }
+
+fn lower_bound_text(v: lamina.dict.StrValues, key: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(v.entry(mid), key) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn lower_bound_ints(v: [i64], key: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rows at `pick`, in that order. Constants stay constant.
+pub fn Column.gather(c: Column, pick: [u32]) -> Column {
+    if c.constant {
+        let k = c.clone()
+        k.len = pick.len()
+        return k
+    }
+    let nulls: Vec<u8> = Vec.new()
+    if c.nulls.len() != 0 {
+        nulls.reserve(pick.len())
+        for i in 0..pick.len() { nulls.push(c.nulls[pick[i].to_u64()]) }
+    }
+    let out = Column { ty: c.ty, len: pick.len(), dict: c.dict, sub: c.sub, nulls: move nulls }
+    if c.ty == .Float {
+        out.floats.reserve(pick.len())
+        for i in 0..pick.len() { out.floats.push(c.floats[pick[i].to_u64()]) }
+    } else if c.ty == .Text && (c.dict is .None || c.text.len() == c.len) {
+        out.text = lamina.dict.StrValues { offsets: Vec.with_capacity(pick.len() + 1), data: [] }
+        out.text.offsets.push(0)
+        for i in 0..pick.len() { out.text.push(c.text.entry(pick[i].to_u64())) }
+    }
+    if c.ty != .Float && (c.ty != .Text || c.dict is .Some(_)) {
+        out.ints.reserve(pick.len())
+        for i in 0..pick.len() { out.ints.push(c.ints[pick[i].to_u64()]) }
+    }
+    out
+}
+
+/// The same rows without the constant shorthand.
+pub fn Column.expand(c: Column) -> Column {
+    if !c.constant { return c.clone() }
+    let pick: Vec<u32> = Vec.filled(c.len, 0)
+    let k = c.clone()
+    k.constant = false
+    k.gather(pick)
+}
+
+/// Plain text of character(n) text.
+pub fn Column.without_padding(c: Column) -> Column {
+    let out = Column { ty: .Text, len: c.len, constant: c.constant, text: lamina.dict.StrValues { offsets: [0], data: [] }, nulls: c.nulls.clone() }
+    for r in 0..c.text.len() {
+        let t = c.text.entry(r)
+        let n = t.len()
+        while n > 0 && t[n - 1] == ' ' { n = n - 1 }
+        out.text.push(t[0..n])
+    }
+    out
+}
+
+/// Append `more` to `c`. Both must have the same type and dictionary; NULL constants fit any type.
+pub fn Column.append(mut c: Column, more: Column) fails { QueryError } {
+    if more.len == 0 && c.len != 0 { return }
+    if c.len == 0 && (c.ty == .Null || c.ty == more.ty) { c = more.expand(); return }
+    if c.constant { c = c.expand() }
+    if c.ty == .Null && more.ty != .Null {
+        let nulls: Vec<u8> = Vec.filled(c.len, 1)
+        c = Column { ty: more.ty, len: c.len, dict: more.dict, sub: more.sub, ints: Vec.filled(c.len, 0), nulls: move nulls }
+        if more.ty == .Float { c.floats = Vec.filled(c.len, 0.0) }
+        if more.ty == .Text && more.dict is .None { c.text = lamina.dict.StrValues { offsets: Vec.filled(c.len + 1, 0), data: [] } }
+    }
+    let all_null = more.ty == .Null
+    if !all_null && (more.ty != c.ty || more.dict != c.dict) { fail err("cannot combine ${c.ty.sql()} with ${more.ty.sql()}") }
+    if c.nulls.len() != 0 || more.nulls.len() != 0 {
+        if c.nulls.len() == 0 { c.nulls = Vec.filled(c.len, 0) }
+        for r in 0..more.len { c.nulls.push(if more.is_null(r) { 1 } else { 0 }) }
+    }
+    if !all_null && c.sub != more.sub {
+        let sub = c.sub.with(more.sub)
+        if more.sub == .Padded && sub != .Padded { c.append(more.without_padding())?; return }
+        if c.sub == .Padded && sub != .Padded { c = c.without_padding() }
+        c.sub = sub
+    }
+    let coded = c.dict is .Some(_)
+    if c.ty == .Float {
+        for r in 0..more.len { c.floats.push(if all_null { 0.0 } else { more.float_at(r) }) }
+    } else if c.ty == .Text && !coded {
+        for r in 0..more.len { if all_null { c.text.push(b"") } else { c.text.push(more.text_at(r)) } }
+    } else if !more.constant && !all_null {
+        c.ints.append_copy(more.ints)
+    } else {
+        for r in 0..more.len { c.ints.push(if all_null { 0 } else { more.int_at(r) }) }
+    }
+    c.len = c.len + more.len
+}
+
+/// The rows at `pick`. Columns that were never read stay empty.
+pub fn Batch.gather(b: Batch, pick: [u32]) -> Batch {
+    let cols: Vec<Column> = Vec.with_capacity(b.cols.len())
+    for c in b.cols { cols.push(if c.len == 0 && b.rows != 0 { c.clone() } else { c.gather(pick) }) }
+    Batch { rows: pick.len(), cols: move cols }
+}
+
+pub fn Batch.append(mut b: Batch, more: Batch) fails { QueryError } {
+    if b.cols.len() == 0 && b.rows == 0 { b = more.clone(); return }
+    for i in 0..b.cols.len() { b.cols[i].append(more.cols[i])? }
+    b.rows = b.rows + more.rows
+}

@@ -1,0 +1,297 @@
+// Window functions over a finished batch.
+namespace lamina.exec
+
+/// Rows in partition and sort order. Positions below refer to that order.
+pub struct Arranged {
+    rows: Vec<u32>,
+    /// First and past-the-end position of every partition.
+    parts: Vec<(u64, u64)>,
+    /// Per position, the span of rows that sort equal to it.
+    peers: Vec<(u64, u64)>,
+}
+
+/// One end of a frame.
+pub enum Edge {
+    First,
+    Last,
+    Current,
+    /// So many rows away; negative is before.
+    Rows { by: i64 },
+    Int { by: i64 },
+    Float { by: f64 },
+    Time { months: i64, us: i64 },
+}
+
+pub struct Frame { by_rows: bool, start: Edge, end: Edge }
+
+@derive(Copy, Eq)
+pub enum Accumulate { Count, Sum, SumFloat, Avg, Min, Max }
+
+pub enum WindowFn {
+    RowNumber,
+    Rank,
+    DenseRank,
+    /// The value `offset` rows later, or `otherwise`. Negative offsets look back.
+    Shift { forward: bool, value: Column, offset: Column, otherwise: Column },
+    FirstValue { value: Column },
+    LastValue { value: Column },
+    /// `value` is not read by COUNT(*), which has no nulls to skip.
+    Aggregate { how: Accumulate, value: Column, filter: Option<Column>, zero_if_empty: bool },
+}
+
+pub fn arrange(partition: [Column], order: [Column], dirs: [SortKey], rows: u64) -> Arranged {
+    let cols: Vec<Column> = Vec.new()
+    let keys: Vec<SortKey> = Vec.new()
+    for p in partition { cols.push(p.clone()); keys.push(SortKey { desc: false, nulls_first: false }) }
+    for o in order { cols.push(o.clone()) }
+    for d in dirs { keys.push(d) }
+    let out = Arranged { rows: sort_rows(cols, keys, rows, .None), parts: [], peers: Vec.filled(rows, (0, 0)) }
+    let from: u64 = 0
+    let peer: u64 = 0
+    for i in 1..rows + 1 {
+        let new_part = i == rows
+        let new_peer = new_part
+        if !new_part {
+            let a = out.rows[i - 1].to_u64()
+            let b = out.rows[i].to_u64()
+            new_part = row_cmp(partition, a, partition, b, keys[0..partition.len()]) != .Equal
+            new_peer = new_part || row_cmp(order, a, order, b, dirs) != .Equal
+        }
+        if new_peer {
+            for k in peer..i { out.peers[k] = (peer, i) }
+            peer = i
+        }
+        if new_part {
+            if rows != 0 { out.parts.push((from, i)) }
+            from = i
+        }
+    }
+    out
+}
+
+/// The sort key moved by a RANGE offset, for the start or the end of a frame.
+/// -Infinity moved by Infinity, or the reverse, reaches every number, as in PostgreSQL.
+fn shifted(key: Column, r: u64, e: Edge, before: bool, desc: bool, start: bool) -> Column {
+    let back = before != desc
+    match e {
+        .Int { by } => Column.int(.Int, if back { std.i64.saturating_sub(key.int_at(r), by) } else { std.i64.saturating_add(key.int_at(r), by) }, 1),
+        .Float { by } => {
+            let from = key.float_at(r)
+            let to = if back { from - by } else { from + by }
+            let every = to != to && from == from
+            Column.float(if !every { to } else if start == desc { std.f64.INFINITY } else { -std.f64.INFINITY }, 1)
+        }
+        .Time { months, us } => {
+            let sign: i64 = if back { -1 } else { 1 }
+            // Beyond every timestamp the last one does as well.
+            let to = try { std.i64.checked_add(lamina.calendar.add_months_us(key.int_at(r), months * sign)?, us * sign)? } catch { std.Overflow => if back { std.i64.MIN } else { std.i64.MAX } }
+            Column.int(.Timestamp, to, 1)
+        }
+        _ => Column.int(.Int, 0, 1),
+    }
+}
+
+/// The first position in `[lo, hi)` whose key lies past `target`, or at it unless `past`.
+fn seek(a: Arranged, key: Column, target: Column, lo: u64, hi: u64, desc: bool, past: bool) -> u64 {
+    let from = lo
+    let to = hi
+    while from < to {
+        let mid = (from + to) / 2
+        let o = value_cmp(key, a.rows[mid].to_u64(), target, 0)
+        if desc { o = o.reverse() }
+        if o == .Less || (past && o == .Equal) { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// The frame of every position, as first and past-the-end position. Empty frames have both equal.
+/// `key` is the single sort key when an edge is a distance in it; `before` says on which side each edge lies.
+fn frames(a: Arranged, f: Frame, before: (bool, bool), key: Option<Column>, dir: Option<SortKey>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(a.rows.len())
+    let desc = if dir is .Some(d) { d.desc } else { false }
+    for p in a.parts {
+        // Rows with a key; NULLs sort to one end of the partition.
+        let lo = p.0
+        let hi = p.1
+        if key is .Some(k) {
+            while lo < hi && k.is_null(a.rows[lo].to_u64()) { lo = lo + 1 }
+            while lo < hi && k.is_null(a.rows[hi - 1].to_u64()) { hi = hi - 1 }
+        }
+        for i in p.0..p.1 {
+            let r = a.rows[i].to_u64()
+            let start = match f.start {
+                .First => p.0,
+                .Last => p.1,
+                .Current => if f.by_rows { i } else { a.peers[i].0 },
+                .Rows { by } => std.num.clamp(i.to_i64() + by, p.0.to_i64(), p.1.to_i64()).to_u64(),
+                _ => {
+                    let at = a.peers[i].0
+                    if key is .Some(k) { if !k.is_null(r) { at = seek(a, k, shifted(k, r, f.start, before.0, desc, true), lo, hi, desc, false) } }
+                    at
+                }
+            }
+            let end = match f.end {
+                .First => p.0,
+                .Last => p.1,
+                .Current => if f.by_rows { i + 1 } else { a.peers[i].1 },
+                .Rows { by } => std.num.clamp(i.to_i64() + by + 1, p.0.to_i64(), p.1.to_i64()).to_u64(),
+                _ => {
+                    let at = a.peers[i].1
+                    if key is .Some(k) { if !k.is_null(r) { at = seek(a, k, shifted(k, r, f.end, before.1, desc, false), lo, hi, desc, true) } }
+                    at
+                }
+            }
+            out.push((start, std.num.max(start, end)))
+        }
+    }
+    out
+}
+
+/// A running aggregate: rows seen, a 128-bit sum in two words, a float sum, and one past the best row.
+@derive(Copy)
+struct Acc { n: u64, lo: u64, hi: u64, sum: f64, best: u64 }
+
+const NOTHING: Acc = Acc { n: 0, lo: 0, hi: 0, sum: 0.0, best: 0 }
+
+fn acc_of(how: Accumulate, value: Column, filter: Option<Column>, r: u64) -> Acc {
+    if filter is .Some(f) { if f.is_null(r) || f.int_at(r) == 0 { return NOTHING } }
+    if value.ty == .Null || value.is_null(r) { return NOTHING }
+    match how {
+        .Count => Acc { n: 1, lo: 0, hi: 0, sum: 0.0, best: 0 },
+        .Sum => { let v = value.int_at(r); Acc { n: 1, lo: v.to_u64(), hi: (v >> 63).to_u64(), sum: 0.0, best: 0 } }
+        .SumFloat | .Avg => Acc { n: 1, lo: 0, hi: 0, sum: value.float_at(r), best: 0 },
+        .Min | .Max => Acc { n: 1, lo: 0, hi: 0, sum: 0.0, best: r + 1 },
+    }
+}
+
+@overflow(wrap)
+fn combine(how: Accumulate, value: Column, a: Acc, b: Acc) -> Acc fails { QueryError } {
+    if a.n == 0 { return b }
+    if b.n == 0 { return a }
+    let out = Acc { n: a.n + b.n, lo: a.lo + b.lo, hi: a.hi + b.hi, sum: add_floats(a.sum, b.sum)?, best: a.best }
+    if out.lo < a.lo { out.hi = out.hi + 1 }
+    if how == .Min || how == .Max {
+        let o = value_cmp(value, b.best - 1, value, a.best - 1)
+        if (how == .Min && o == .Less) || (how == .Max && o == .Greater) { out.best = b.best }
+    }
+    out
+}
+
+/// One aggregate per frame. Frames move forward, so a queue made of two stacks avoids subtracting,
+/// which floats, minima and maxima do not allow.
+fn slide(a: Arranged, spans: [(u64, u64)], how: Accumulate, value: Column, filter: Option<Column>) -> Vec<Acc> fails { QueryError } {
+    let out: Vec<Acc> = Vec.with_capacity(spans.len())
+    let front: Vec<Acc> = Vec.new()
+    let back: Vec<Acc> = Vec.new()
+    let behind = NOTHING
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for s in spans {
+        if s.0 >= s.1 { out.push(NOTHING); continue }
+        if s.0 >= hi {
+            front.clear()
+            back.clear()
+            behind = NOTHING
+            lo = s.0
+            hi = s.0
+        }
+        while hi < s.1 {
+            let v = acc_of(how, value, filter, a.rows[hi].to_u64())
+            behind = combine(how, value, behind, v)?
+            back.push(v)
+            hi = hi + 1
+        }
+        while lo < s.0 {
+            if front.len() == 0 {
+                for i in 0..back.len() {
+                    let v = back[back.len() - 1 - i]
+                    front.push(if front.len() == 0 { v } else { combine(how, value, v, front[front.len() - 1])? })
+                }
+                back.clear()
+                behind = NOTHING
+            }
+            front.truncate(front.len() - 1)
+            lo = lo + 1
+        }
+        out.push(if front.len() == 0 { behind } else { combine(how, value, front[front.len() - 1], behind)? })
+    }
+    out
+}
+
+fn settle_aggregate(found: [Acc], how: Accumulate, value: Column, zero_if_empty: bool) -> Column fails { QueryError } {
+    let n = found.len()
+    let nulls: Vec<u8> = Vec.with_capacity(n)
+    for f in found { nulls.push(if f.n == 0 && !(how == .Count) && !(zero_if_empty && (how == .Sum || how == .SumFloat)) { 1 } else { 0 }) }
+    match how {
+        .Count => Column.of_ints(.Int, Vec.from_fn(n, { i: u64 => found[i].n.to_i64() }), []),
+        .Sum => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for f in found { out.push(wide_to_i64(f.lo, f.hi)?) }
+            Column.of_ints(.Int, move out, move nulls)
+        }
+        .SumFloat => Column.of_floats(Vec.from_fn(n, { i: u64 => found[i].sum }), move nulls),
+        .Avg => Column.of_floats(Vec.from_fn(n, { i: u64 => if found[i].n == 0 { 0.0 } else { found[i].sum / found[i].n.to_f64() } }), move nulls),
+        .Min | .Max => {
+            let pick: Vec<u32> = Vec.with_capacity(n)
+            for f in found { pick.push(if f.best == 0 { NO_ROW } else { (f.best - 1).to_u32() }) }
+            let out = value.gather_optional(pick)
+            if out.sub == .Real { out.sub = .Plain }
+            out
+        }
+    }
+}
+
+/// Evaluate one window function. The result is in the order of the input rows.
+pub fn window(a: Arranged, f: WindowFn, frame: Frame, before: (bool, bool), key: Option<Column>, dir: Option<SortKey>) -> Column fails { QueryError } {
+    let n = a.rows.len()
+    let made: Column = match f {
+        .RowNumber => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for p in a.parts { for i in p.0..p.1 { out.push((i - p.0 + 1).to_i64()) } }
+            Column.of_ints(.Int, move out, [])
+        }
+        .Rank => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for p in a.parts { for i in p.0..p.1 { out.push((a.peers[i].0 - p.0 + 1).to_i64()) } }
+            Column.of_ints(.Int, move out, [])
+        }
+        .DenseRank => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for p in a.parts {
+                let rank: i64 = 0
+                for i in p.0..p.1 { if a.peers[i].0 == i { rank = rank + 1 }; out.push(rank) }
+            }
+            Column.of_ints(.Int, move out, [])
+        }
+        .Shift { forward, value, offset, otherwise } => {
+            // Values and defaults end to end: position `n + r` is the default of row `r`.
+            let pool = value.expand()
+            pool.append(otherwise)?
+            let pick: Vec<u32> = Vec.with_capacity(n)
+            for p in a.parts {
+                for i in p.0..p.1 {
+                    let r = a.rows[i].to_u64()
+                    if offset.ty == .Null || offset.is_null(r) { pick.push(NO_ROW); continue }
+                    let by = std.num.clamp(offset.int_at(r), -4611686018427387904, 4611686018427387904)
+                    let at = if forward { i.to_i64() + by } else { i.to_i64() - by }
+                    pick.push(if at >= p.0.to_i64() && at < p.1.to_i64() { a.rows[at.to_u64()] } else { (n + r).to_u32() })
+                }
+            }
+            pool.gather_optional(pick)
+        }
+        .FirstValue { value } => {
+            let pick: Vec<u32> = Vec.with_capacity(n)
+            for s in frames(a, frame, before, key, dir) { pick.push(if s.0 >= s.1 { NO_ROW } else { a.rows[s.0] }) }
+            value.gather_optional(pick)
+        }
+        .LastValue { value } => {
+            let pick: Vec<u32> = Vec.with_capacity(n)
+            for s in frames(a, frame, before, key, dir) { pick.push(if s.0 >= s.1 { NO_ROW } else { a.rows[s.1 - 1] }) }
+            value.gather_optional(pick)
+        }
+        .Aggregate { how, value, filter, zero_if_empty } => settle_aggregate(slide(a, frames(a, frame, before, key, dir), how, value, filter)?, how, value, zero_if_empty)?,
+    }
+    let back: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n { back[a.rows[i].to_u64()] = i.to_u32() }
+    made.gather(back)
+}

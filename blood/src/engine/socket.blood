@@ -1,0 +1,81 @@
+// Where the socket is.
+namespace lamina.engine
+
+/// Longer paths do not fit into a socket address on every system.
+const MOST_PATH: u64 = 96
+
+@overflow(wrap)
+fn fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x0100_0000_01b3 }
+    h
+}
+
+/// `pg_lamina/engine.sock` in the data directory or, if that is too long, a directory of the user `uid` in /tmp.
+pub fn socket_path(pgdata: str, uid: u32) -> str needs { std.sys.Fs } {
+    let direct = if pgdata.ends_with("/") { "${pgdata}pg_lamina/engine.sock" } else { "$pgdata/pg_lamina/engine.sock" }
+    if direct.len() < MOST_PATH { return direct }
+    let real = try { std.sys.Fs.resolve(pgdata)? } catch { std.sys.IoError { .. } => pgdata.clone() }
+    let name: Vec<u8> = Vec.new()
+    name.push_hex(fnv1a(std.bytes.of_str(real)), 16, .Lower)
+    "/tmp/pgl_$uid/${std.text.from_utf8_lossy(name)}.sock"
+}
+
+/// Whether `path` came from [[socket_path]] as a directory in /tmp, where every user can write.
+fn is_shared_place(path: str) -> bool { path.starts_with("/tmp/pgl_") }
+
+/// Make the directory of the socket. One in /tmp could have been put there by somebody else to take the socket's place,
+/// so it must be a directory of ours that nobody else can enter.
+pub fn prepare_socket_dir(socket: str) needs { std.sys.Fs, std.os.Libc } fails { lamina.exec.QueryError, std.sys.IoError } {
+    let dir = std.path.parent(socket) ?? "."
+    if is_shared_place(socket) {
+        match try std.sys.Fs.create_dir_mode(dir, 0o700) { .Ok(_) => {}, .Err(e) => { if e.kind != .Exists { fail e } } }
+        make_private(dir)?
+    } else {
+        std.sys.Fs.make_dir_all(dir)?
+        if std.sys.Fs.lstat(dir)?.kind != .Dir { fail lamina.exec.QueryError { what: "unsafe socket parent $dir (not a regular directory)" } }
+    }
+}
+
+/// Only the owner can change the mode of a directory, so this also shows whose it is.
+fn make_private(dir: str) needs { std.sys.Fs, std.os.Libc } fails { lamina.exec.QueryError, std.sys.IoError } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail lamina.exec.QueryError { what: "unsafe socket parent $dir (not a regular directory)" } }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    try { std.os.fchmod(fd.borrow().raw_fd(), 0o700)? } catch { std.os.Errno { .. } => { fail lamina.exec.QueryError { what: "socket parent $dir belongs to another user" } } }
+}
+
+/// Listen on the socket at `path`, where only its owner may connect.
+pub fn listen(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.os.Libc } fails { lamina.exec.QueryError } {
+    try {
+        prepare_socket_dir(path)?
+        // Left over from a server that could not clean up.
+        let _ = try std.sys.Fs.remove(path)
+        std.sys.Unix.listen_with_mode(path, 128, 0o600)?
+    } catch {
+        lamina.exec.QueryError { what } => { fail lamina.exec.QueryError { what } }
+        std.sys.IoError { path: place, kind } => { fail lamina.exec.QueryError { what: "$place: $kind" } }
+    }
+}
+
+fn is_safe(socket: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let done: Option<()> = try prepare_socket_dir(socket)
+    done is .Some(_)
+}
+
+test "a socket directory in a shared place is made private" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "/tmp/pgl_test_${std.sys.Clock.wall().ns}"
+        std.sys.Fs.create_dir_mode(root, 0o755)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        prepare_socket_dir("$root/a.sock")?
+        assert std.sys.Fs.stat(root)?.mode & 0o777 == 0o700
+        // A link or a file in its place is refused, a place of somebody else too.
+        std.sys.Fs.symlink(root, "$root/link")?
+        assert !is_safe("$root/link/a.sock")
+        std.sys.Fs.write("$root/file", [1])?
+        assert !is_safe("$root/file/a.sock")
+        let usr: Option<()> = try make_private("/usr")
+        assert usr is .None
+    }
+}

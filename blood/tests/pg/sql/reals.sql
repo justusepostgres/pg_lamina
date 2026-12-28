@@ -1,0 +1,22 @@
+-- Values of type real: how they print, compare and add up.
+CREATE EXTENSION pg_lamina;
+CREATE TABLE h (id int, d float8);
+INSERT INTO h VALUES (1, 0.1), (2, 1.5), (3, 1e25), (4, 16777217), (5, NULL), (6, -2.7);
+SELECT lamina.convert_table('h', 'l');
+SELECT lamina.query('SELECT id, d FROM l ORDER BY id');
+SELECT lamina.query('SELECT id, d::real AS d FROM l ORDER BY id');
+SELECT lamina.query('SELECT id, d::real + 1 AS p, d::real * 2 AS m, -(d::real) AS neg, abs(d::real) AS a, round(d::real) AS r FROM l ORDER BY id');
+SELECT lamina.query('SELECT sum(d::real) AS s, avg(d::real) AS a, min(d::real) AS lo, max(d::real) AS hi FROM l WHERE id <> 3');
+SELECT lamina.query('SELECT count(*) AS c FROM l WHERE d::real = 0.1');
+SELECT lamina.query('SELECT count(*) AS c FROM l WHERE d::real = d');
+SELECT lamina.query('SELECT count(*) AS c FROM l WHERE d::real = 0.1::real');
+SELECT lamina.query('SELECT d::real::text AS t, d::real::float8 AS w, concat(d::real, ''x'') AS c FROM l ORDER BY id');
+SELECT lamina.query('SELECT d::real AS k, count(*) AS c FROM l GROUP BY d::real ORDER BY 1');
+SELECT lamina.query('SELECT coalesce(d::real, 0.1) AS k, CASE WHEN id = 1 THEN d::real ELSE 0.2 END AS c, greatest(d::real, 0.3) AS g FROM l ORDER BY id');
+SELECT lamina.query('SELECT x FROM (SELECT d::real AS x FROM l) t ORDER BY x LIMIT 3');
+SELECT lamina.query('SELECT first_value(d::real) OVER (ORDER BY id) AS w, sum(d::real) OVER (ORDER BY id) AS s FROM l WHERE id < 3');
+SELECT lamina.query('SELECT 0.1::real AS a, 0.1::real::float8 AS b, 16777217::real AS c, 1e25::real AS d, 1.0::real AS e FROM l LIMIT 1');
+SELECT lamina.query('SELECT toFloat32(d) AS f, toFloat32(d) * 2 AS g FROM l ORDER BY id');
+SET lamina.sql_dialect = 'postgres';
+SELECT lamina.query('SELECT id, d::real AS d, d::real + 1 AS p, d::real / 3 AS q FROM l ORDER BY id');
+SELECT lamina.query('SELECT d::real::text AS t, d::real::float8 AS w FROM l ORDER BY id');

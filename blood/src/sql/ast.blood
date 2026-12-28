@@ -1,0 +1,145 @@
+// Syntax tree for read-only queries.
+namespace lamina.sql
+
+@derive(Copy, Eq, Show)
+pub enum BinOp { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Concat, Pow, RegexMatch, RegexIMatch, BitAnd, BitOr, JsonGet, JsonGetText }
+
+@derive(Copy, Eq, Show)
+pub enum UnOp { Not, Neg, Plus }
+
+@derive(Eq, Show)
+pub struct TypeName { name: str, args: Vec<str> }
+
+@derive(Eq, Show)
+pub struct OrderItem { expr: Expr, asc: bool = true, nulls_first: Option<bool> }
+
+@derive(Copy, Eq, Show)
+pub enum FrameUnit { Rows, Range, Groups }
+
+@derive(Eq, Show)
+pub enum Bound { UnboundedPreceding, Preceding { n: Box<Expr> }, CurrentRow, Following { n: Box<Expr> }, UnboundedFollowing }
+
+@derive(Eq, Show)
+pub struct Window {
+    base: Option<str> = .None,
+    partition: Vec<Expr>,
+    order: Vec<OrderItem>,
+    unit: Option<FrameUnit> = .None,
+    start: Option<Bound> = .None,
+    end: Option<Bound> = .None,
+}
+
+@derive(Eq, Show)
+pub struct Call {
+    name: str,
+    /// ClickHouse parameters: `quantile(0.95)(x)`.
+    params: Vec<Expr>,
+    args: Vec<Expr>,
+    star: bool = false,
+    distinct: bool = false,
+    order: Vec<OrderItem>,
+    within: Vec<OrderItem>,
+    filter: Vec<Expr>,
+    over: Vec<Window>,
+}
+
+@derive(Eq, Show)
+pub struct WhenArm { cond: Expr, then: Expr }
+
+@derive(Eq, Show)
+pub enum Expr {
+    Column { qualifier: str, name: str },
+    Star { qualifier: str },
+    Number { text: str },
+    Text { text: str },
+    Bool { value: bool },
+    Null,
+    Typed { ty: TypeName, text: str },
+    Interval { text: str, unit: str },
+    Unary { op: UnOp, x: Box<Expr> },
+    Binary { op: BinOp, l: Box<Expr>, r: Box<Expr> },
+    IsNull { x: Box<Expr>, negated: bool },
+    IsBool { x: Box<Expr>, value: bool, negated: bool },
+    IsDistinct { l: Box<Expr>, r: Box<Expr>, negated: bool },
+    InList { x: Box<Expr>, items: Vec<Expr>, negated: bool },
+    InQuery { x: Box<Expr>, query: Box<Query>, negated: bool },
+    Between { x: Box<Expr>, lo: Box<Expr>, hi: Box<Expr>, negated: bool },
+    Like { x: Box<Expr>, pattern: Box<Expr>, escape: Option<str>, insensitive: bool, negated: bool },
+    Case { subject: Vec<Expr>, arms: Vec<WhenArm>, otherwise: Vec<Expr> },
+    Cast { x: Box<Expr>, ty: TypeName, lenient: bool },
+    Extract { field: str, x: Box<Expr> },
+    Call { call: Box<Call> },
+    Scalar { query: Box<Query> },
+    Exists { query: Box<Query>, negated: bool },
+    Tuple { items: Vec<Expr> },
+    Array { items: Vec<Expr> },
+    Index { x: Box<Expr>, at: Box<Expr> },
+}
+
+@derive(Eq, Show)
+/// `shown` is the expression as text, which names the column when there is no alias.
+pub struct SelectItem { expr: Expr, alias: Option<str>, shown: str }
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind { Inner, Left, Right, Full, Cross, Semi, Anti }
+
+@derive(Eq, Show)
+pub enum Relation { Table { name: str }, Sub { query: Box<Query> } }
+
+@derive(Eq, Show)
+pub struct Source { rel: Relation, alias: str, columns: Vec<str> }
+
+@derive(Eq, Show)
+pub struct Join { kind: JoinKind, source: Source, on: Vec<Expr>, using_cols: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum Grouping { Plain, All, Sets }
+
+/// ClickHouse's `GROUP BY ... WITH ROLLUP` and `WITH CUBE`.
+@derive(Copy, Eq, Show)
+pub enum Modifier { None, Rollup, Cube }
+
+@derive(Eq, Show)
+pub struct NamedWindow { name: str, window: Window }
+
+@derive(Eq, Show)
+pub struct Select {
+    distinct: bool,
+    distinct_on: Vec<Expr>,
+    items: Vec<SelectItem>,
+    from: Vec<Source>,
+    joins: Vec<Join>,
+    prewhere: Vec<Expr>,
+    filter: Vec<Expr>,
+    grouping: Grouping,
+    /// GROUP BY as grouping sets; a plain list is one set.
+    sets: Vec<Vec<Expr>>,
+    modifier: Modifier,
+    totals: bool,
+    having: Vec<Expr>,
+    qualify: Vec<Expr>,
+    windows: Vec<NamedWindow>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SetOp { Union, Intersect, Except }
+
+@derive(Eq, Show)
+pub enum Body { Select { select: Box<Select> }, Nested { query: Box<Query> }, Set { op: SetOp, all: bool, l: Box<Body>, r: Box<Body> } }
+
+@derive(Eq, Show)
+pub struct Cte { name: str, columns: Vec<str>, query: Query }
+
+@derive(Eq, Show)
+pub struct LimitBy { count: Expr, offset: Vec<Expr>, by: Vec<Expr> }
+
+@derive(Eq, Show)
+pub struct Query {
+    ctes: Vec<Cte>,
+    body: Body,
+    order_by: Vec<OrderItem>,
+    order_all: bool,
+    limit_by: Vec<LimitBy>,
+    limit: Vec<Expr>,
+    offset: Vec<Expr>,
+}

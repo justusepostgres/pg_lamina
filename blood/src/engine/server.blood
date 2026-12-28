@@ -1,0 +1,139 @@
+// The server behind `engine.sock`: PostgreSQL backends send it their queries, so opened parts and cached blocks last.
+namespace lamina.engine
+
+/// Connections served at once. Any more are closed, and their backends run their queries themselves.
+const MOST_CLIENTS: u64 = 64
+/// A connection without a request for this long is closed; the backend connects again when it needs to.
+const IDLE_SECONDS: i64 = 60
+
+/// How often the server looks for parts that are gone.
+const SWEEP_SECONDS: i64 = 2
+
+pub bundle Serving = { std.os.Libc, std.sys.Net, std.sys.Clock, lamina.cache.Disk, std.tasks.Tasks }
+
+/// Lasts until the other side of a connection closes it.
+layer Connection(fd: i32): lamina.patience.Patience needs { std.os.Libc } {
+    fn is_over() -> bool { std.os.term_poll(fd, 0, 0) > 0 }
+}
+
+/// Read until `into` has `want` bytes. `false` if the other side closed before the first one.
+fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while into.len() < want {
+        if std.sys.Net.recv_upto(fd, mut into, want - into.len())? == 0 {
+            if into.len() == 0 { return false }
+            fail std.sys.IoError { path: "engine.sock", kind: .UnexpectedEof }
+        }
+    }
+    true
+}
+
+/// The next request, `.None` when there will be none.
+fn next_request(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !receive(fd, mut head, 4)? { return .None }
+    let len = lamina.format.read_u32(head.view_of(), 0)
+    if len > MOST_REQUEST { return .None }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if len != 0 { if !receive(fd, mut body, len)? { return .None } }
+    .Some(body.view_of().to_vec())
+}
+
+fn reply(fd: std.os.Fd, r: Response) needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = r.encode()
+    let head: Vec<u8> = Vec.new()
+    head.push_u32_le(body.len().to_u32())
+    std.sys.Net.send(fd, head)?
+    std.sys.Net.send(fd, body)?
+}
+
+/// Answer one request.
+pub fn answer(bytes: [u8], all: std.sync.Mutex<Catalogs>) -> Response needs { std.sys.Clock, lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience } {
+    let r = try { std.json.decode_bytes<Request>(bytes)? } catch { std.json.Bad { .. } => { return .Failed { what: "decode worker request: not a valid request" } } }
+    if r.evict_prefixes is .Some(prefixes) {
+        all.with({ mut c => c.evict(prefixes) })
+        return .Done
+    }
+    let inputs = r.inputs()
+    if std.slice.any(inputs, { t => t.part_dirs.len() == 0 }) { return .Fallback }
+    let o = Options { clickhouse: r.dialect != "Postgres", now_us: std.sys.Clock.wall().ns / 1000, max_memory_mb: r.generic_max_memory_mb, workers: r.workers }
+    try {
+        let q = read(r.sql, o.clickhouse, inputs)?
+        let cat = catalog_for(all, inputs)?
+        let out = cat.with({ c => if r.explain_only { match try explain(q, c, o) { .Ok(s) => Response.Plan { s }, .Err(e) => Response.Failed { what: e.what.clone() } } }
+            else { match try execute(q, c, o) { .Ok(a) => Response.Rows { a: a.clone() }, .Err(e) => Response.Failed { what: e.what.clone() } } } })
+        std.sync.Shared.release(move cat)
+        for t in inputs { out.add_pruned(t.pruned_parts, t.pruned_granules) }
+        out
+    } catch { lamina.exec.QueryError { what } => .Failed { what } }
+}
+
+/// Count the parts that the backend left out of the request.
+fn Response.add_pruned(mut r: Response, parts: u64, granules: u64) {
+    r = match move std.mem.replace(mut r, .Done) {
+        .Rows { a } => { let b = a; b.stats.scan.parts = b.stats.scan.parts + parts; b.stats.scan.granules = b.stats.scan.granules + granules; .Rows { a: move b } }
+        .Plan { s } => { let t = s; t.scan.parts = t.scan.parts + parts; t.scan.granules = t.scan.granules + granules; .Plan { s: t } }
+        other => other,
+    }
+}
+
+/// Answer the requests on `fd` until there are no more.
+fn converse(fd: std.os.Fd, all: std.sync.Mutex<Catalogs>) needs { Serving } fails { std.sys.IoError, std.tasks.Timeout } {
+    while true {
+        let request = with_timeout(std.time.seconds(IDLE_SECONDS)) { next_request(fd)? }
+        let .Some(bytes) = request else { return }
+        let r = provide { lamina.patience.Patience = Connection(fd.borrow().raw_fd()) } { answer(bytes, all) }
+        reply(fd, r)?
+    }
+}
+
+fn serve_client(move fd: std.os.Fd, all: std.sync.Mutex<Catalogs>) needs { Serving } {
+    let _done: Option<()> = try converse(fd, all)
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Serve one connection after the other until there will be no more.
+fn attend(fresh: std.sync.Channel<std.os.Fd>, active: std.sync.Atomic<u64>, all: std.sync.Mutex<Catalogs>) needs { Serving } {
+    while true {
+        match move try fresh.recv() { .Ok(fd) => serve_client(move fd, all), .Err(_) => { return } }
+        let _ = active.fetch_sub(1, .Relaxed)
+    }
+}
+
+/// Close parts that are gone, again and again until the surrounding scope is cancelled.
+fn sweep_often(all: std.sync.Mutex<Catalogs>) needs { Serving } {
+    while (try std.tasks.sleep(std.time.seconds(SWEEP_SECONDS))) is .Ok(_) { all.with({ mut c => c.sweep() }) }
+}
+
+/// Serve connections on `listener` until the surrounding scope is cancelled.
+pub fn serve(listener: std.os.Fd) needs { Serving } {
+    let all = std.sync.Mutex.new(Catalogs.new())
+    let active = std.sync.Atomic.new(0u64)
+    let fresh: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    scope {
+        let token = std.tasks.scope_token()
+        // As many attendants as there ever were connections at a time.
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let sweeper = fork { sweep_often(all) }
+        while !token.is_cancelled() {
+            match move try std.sys.Net.accept(listener) {
+                .Ok(fd) => {
+                    let others = active.fetch_add(1, .Relaxed)
+                    if others >= MOST_CLIENTS {
+                        let _ = active.fetch_sub(1, .Relaxed)
+                        let _ = try std.sys.Net.close(move fd)
+                        continue
+                    }
+                    if others >= crew.len() { crew.push_linear(fork { attend(fresh, active, all) }) }
+                    match move fresh.send(move fd) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => { let _ = try std.sys.Net.close(move item) } }
+                }
+                // Out of descriptors, for example: do not spin.
+                .Err(_) => { let _ = try std.tasks.sleep(std.time.millis(10)) }
+            }
+        }
+        std.sync.Channel.close(fresh)
+        crew.drain_with({ move t => t.join_ok() })
+        sweeper.join_ok()
+    }
+    std.sync.Channel.close_drain(move fresh) { move fd => let _ = try std.sys.Net.close(move fd) }
+    all.into_inner().close()
+}

@@ -1,0 +1,117 @@
+// Joining the sorted-out keys of many workers into one ascending list without duplicates.
+namespace lamina.write
+
+/// Keys per task when merging.
+const SHARE: u64 = 16384
+
+/// Key `at` of worker `list`.
+@derive(Copy)
+struct Member { list: u32, at: u32 }
+
+/// Several lists of distinct keys, in no particular order.
+trait KeyLists {
+    fn size(k: Self, list: u64) -> u64
+    /// Smaller for smaller keys; equal keys have equal ranks.
+    fn rank(k: Self, m: Member) -> u64
+    /// The order of two keys with the same rank.
+    fn compare(k: Self, a: Member, b: Member) -> Ordering
+}
+
+@derive(Copy)
+struct Ranked { rank: u64, m: Member }
+
+/// A stretch of the merged list: key `i` is held by `members[starts[i]..starts[i + 1]]`, workers in order.
+struct Stretch { members: Vec<Member>, starts: Vec<u32> }
+
+fn Stretch.len(s: Stretch) -> u64 { s.starts.len() - 1 }
+
+fn order<K: KeyLists>(k: K, a: Ranked, b: Ranked) -> Ordering {
+    if a.rank != b.rank { return if a.rank < b.rank { .Less } else { .Greater } }
+    k.compare(a.m, b.m)
+}
+
+/// All keys of `lists` workers, ascending, in stretches that follow each other.
+fn merge<K: KeyLists + std.Shareable>(k: K, lists: u64) -> Vec<Stretch> needs { std.tasks.Tasks } {
+    let total: u64 = 0
+    for l in 0..lists { total = total + k.size(l) }
+    let cuts = cut_points(k, lists, total, std.num.min(total / SHARE, 1024))
+    let ids: Vec<u64> = Vec.from_fn(lists, { l: u64 => l })
+    let spread = std.tasks.par_map_dynamic(ids, 1, { l => deal(k, l, cuts) })
+    let parts: Vec<u64> = Vec.from_fn(cuts.len() + 1, { b: u64 => b })
+    std.tasks.par_map_dynamic(parts, 1, { b => merge_stretch(k, spread, b) })
+}
+
+/// Up to `n` keys that split all of them into shares of about the same size.
+fn cut_points<K: KeyLists>(k: K, lists: u64, total: u64, n: u64) -> Vec<Ranked> {
+    let out: Vec<Ranked> = Vec.new()
+    if n < 2 { return out }
+    let step = std.num.max(total / (n * 16), 1)
+    let sample: Vec<Ranked> = Vec.new()
+    let skip: u64 = 0
+    for l in 0..lists {
+        let at = skip
+        let size = k.size(l)
+        while at < size {
+            let m = Member { list: l.to_u32(), at: at.to_u32() }
+            sample.push(Ranked { rank: k.rank(m), m })
+            at = at + step
+        }
+        skip = at - size
+    }
+    sample.sort_unstable_by({ (a: Ranked, b: Ranked) -> Ordering => order(k, a, b) })
+    let at: u64 = 16
+    while at < sample.len() {
+        let c = sample[at]
+        if out.len() == 0 || order(k, out[out.len() - 1], c) == .Less { out.push(c) }
+        at = at + 16
+    }
+    out
+}
+
+/// One worker's keys grouped by stretch: stretch `b` has `keys[starts[b]..starts[b + 1]]`.
+struct Dealt { keys: Vec<Ranked>, starts: Vec<u64> }
+
+fn deal<K: KeyLists>(k: K, list: u64, cuts: [Ranked]) -> Dealt {
+    let n = k.size(list)
+    let keys: Vec<Ranked> = Vec.with_capacity(n)
+    let to: Vec<u32> = Vec.with_capacity(n)
+    let starts: Vec<u64> = Vec.filled(cuts.len() + 2, 0)
+    for i in 0..n {
+        let m = Member { list: list.to_u32(), at: i.to_u32() }
+        let key = Ranked { rank: k.rank(m), m }
+        let lo: u64 = 0
+        let hi = cuts.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if order(k, cuts[mid], key) == .Greater { hi = mid } else { lo = mid + 1 }
+        }
+        keys.push(key)
+        to.push(lo.to_u32())
+        starts[lo + 1] = starts[lo + 1] + 1
+    }
+    for b in 0..cuts.len() + 1 { starts[b + 1] = starts[b + 1] + starts[b] }
+    let next = starts.clone()
+    let out: Vec<Ranked> = keys.clone()
+    for i in 0..n {
+        let b = to[i].to_u64()
+        out[next[b]] = keys[i]
+        next[b] = next[b] + 1
+    }
+    Dealt { keys: move out, starts: move starts }
+}
+
+fn merge_stretch<K: KeyLists>(k: K, spread: [Dealt], b: u64) -> Stretch {
+    let all: Vec<Ranked> = Vec.new()
+    for d in spread { for i in d.starts[b]..d.starts[b + 1] { all.push(d.keys[i]) } }
+    all.sort_unstable_by({ (a: Ranked, b: Ranked) -> Ordering =>
+        let o = order(k, a, b)
+        if o == .Equal { a.m.list.cmp(b.m.list) } else { o }
+    })
+    let out = Stretch { members: Vec.with_capacity(all.len()), starts: [] }
+    for i in 0..all.len() {
+        if i == 0 || order(k, all[i - 1], all[i]) != .Equal { out.starts.push(i.to_u32()) }
+        out.members.push(all[i].m)
+    }
+    out.starts.push(all.len().to_u32())
+    out
+}

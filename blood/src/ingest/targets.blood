@@ -1,0 +1,124 @@
+// Which columns a table gets, and which column of every file feeds each of them.
+namespace lamina.ingest
+
+const PADDED: u32 = 1042
+
+/// A column of the table to make. `width` is the most characters of text, or 0 for any number.
+pub struct Target { name: str, col_type: lamina.format.ColType, pg_oid: u32, width: u64 = 0 }
+
+/// Apply `character(n)` and `varchar(n)`: pad with spaces, and drop spaces past the end.
+pub fn Target.cut(t: Target, move v: lamina.dict.StrValues) -> lamina.dict.StrValues fails { IngestError } {
+    if t.width == 0 { return v }
+    let out = lamina.dict.StrValues { offsets: Vec.with_capacity(v.len() + 1), data: [] }
+    out.offsets.push(0)
+    for i in 0..v.len() {
+        let s = v.entry(i)
+        let chars: u64 = 0
+        let end = s.len()
+        for k in 0..s.len() {
+            if s[k] & 0xC0 == 0x80 { continue }
+            if chars == t.width { end = k; break }
+            chars = chars + 1
+        }
+        if std.slice.any(s[end..], { b => b != ' ' }) { fail wrong("value too long for type character${if t.pg_oid == PADDED { "" } else { " varying" }}(${t.width})") }
+        out.data.push_bytes(s[..end])
+        if t.pg_oid == PADDED { for _ in chars..t.width { out.data.push(' ') } }
+        out.offsets.push(out.data.len().to_u32())
+    }
+    out
+}
+
+/// The targets, and for each the number of its column in every file.
+pub struct Mapping { targets: Vec<Target>, columns: Vec<Vec<u64>> }
+
+fn same_name(a: str, b: str, folded: bool) -> bool { if folded { lower(a) == lower(b) } else { a == b } }
+
+/// The column called `name`: exactly if there is one, else in another case.
+fn column_named(f: File, name: str) -> Option<u64> fails { IngestError } {
+    for folded in [false, true] {
+        let found: Option<u64> = .None
+        for i in 0..f.columns.len() {
+            if !same_name(f.columns[i].name, name, folded) { continue }
+            if found.is_some() { fail wrong("${f.path}: more than one column fits $name") }
+            found = .Some(i)
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// The columns of `f` for `names`, or `None` if one is missing.
+fn columns_named(f: File, names: [str]) -> Option<Vec<u64>> fails { IngestError } {
+    let out: Vec<u64> = Vec.new()
+    for n in names {
+        let .Some(i) = column_named(f, n)? else { return .None }
+        if out.contains(i) { fail wrong("${f.path}: two columns of the table fit ${f.columns[i].name}") }
+        out.push(i)
+    }
+    .Some(move out)
+}
+
+fn distinct(f: File, folded: bool) -> bool {
+    let names: Vec<str> = Vec.new()
+    for c in f.columns { names.push(if folded { lower(c.name) } else { c.name.clone() }) }
+    names.sort()
+    for i in 1..std.num.max(names.len(), 1) { if names[i] == names[i - 1] { return false } }
+    true
+}
+
+/// Match the files to `wanted`, or make up the table from the first file.
+pub fn resolve(files: [File], wanted: Option<Vec<Target>>) -> Mapping fails { IngestError } {
+    if files.len() == 0 { fail wrong("no Parquet files found") }
+    let first = files[0]
+    let per_file: Vec<Vec<u64>> = Vec.new()
+    let targets: Vec<Target> = Vec.new()
+    if wanted is .Some(w) {
+        if w.len() == 0 { fail wrong("a table without columns is not supported") }
+        let names: Vec<str> = Vec.new()
+        for t in w { names.push(t.name.clone()); targets.push(t.clone()) }
+        // By name if all are there, else by position in the first file and by its names in the others.
+        if columns_named(first, names)? is .None {
+            if first.columns.len() != w.len() { fail wrong("${first.path} has ${first.columns.len()} columns, the table ${w.len()}") }
+            if !distinct(first, false) { fail wrong("${first.path}: duplicate column name") }
+            names.clear()
+            for c in first.columns { names.push(c.name.clone()) }
+            for f in files { if f.columns.len() != w.len() { fail wrong("${f.path} has ${f.columns.len()} columns, the table ${w.len()}") } }
+        }
+        for f in files {
+            match columns_named(f, names)? { .Some(x) => per_file.push(move x), .None => { fail wrong("${f.path}: a column of the table is missing") } }
+        }
+    } else {
+        if first.columns.len() == 0 { fail wrong("files without columns are not supported") }
+        if !distinct(first, false) { fail wrong("${first.path}: duplicate column name") }
+        let folded = distinct(first, true)
+        for c in first.columns {
+            let n = c.natural()?
+            targets.push(Target { name: if folded { lower(c.name) } else { c.name.clone() }, col_type: n.0, pg_oid: n.1 })
+        }
+        for f in files {
+            if f.columns.len() != targets.len() { fail wrong("${f.path} has ${f.columns.len()} columns instead of ${targets.len()}") }
+            if !distinct(f, folded) { fail wrong("${f.path}: duplicate column name") }
+            let which: Vec<u64> = Vec.new()
+            for t in targets {
+                let found: Option<u64> = .None
+                for i in 0..f.columns.len() { if same_name(f.columns[i].name, t.name, folded) { found = .Some(i); break } }
+                let .Some(i) = found else { fail wrong("${f.path}: column ${t.name} is missing") }
+                if f.columns[i].natural()?.0 != t.col_type { fail wrong("${f.path}: column ${t.name} has another type than in ${first.path}") }
+                which.push(i)
+            }
+            per_file.push(move which)
+        }
+    }
+    let columns: Vec<Vec<u64>> = Vec.new()
+    for t in 0..targets.len() {
+        let one: Vec<u64> = Vec.new()
+        for w in per_file { one.push(w[t]) }
+        columns.push(move one)
+    }
+    Mapping { targets: move targets, columns: move columns }
+}
+
+fn target_named(targets: [Target], name: str) -> u64 fails { IngestError } {
+    for folded in [false, true] { for i in 0..targets.len() { if same_name(targets[i].name, name, folded) { return i } } }
+    fail wrong("there is no column $name to sort by")
+}

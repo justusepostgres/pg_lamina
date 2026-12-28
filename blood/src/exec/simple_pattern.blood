@@ -1,0 +1,275 @@
+// A backtracking matcher for plain regular expressions: literals, classes, optional groups and greedy or lazy
+// repeats. Everything else, and every text it is not sure about, goes to the general engine.
+namespace lamina.exec
+
+/// The span of a group that took no part in the match.
+pub const NO_SPAN: (u64, u64) = (0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF)
+
+enum Step {
+    Text { bytes: Vec<u8> },
+    /// `least` (0 or 1) up to `most` characters whose bytes are in `table`. With `ascii`, the class has members
+    /// beyond ASCII that the table does not know.
+    Class { table: Vec<bool>, every: bool, ascii: bool, least: u64, many: bool, lazy: bool },
+    Open { group: u64 },
+    Close { group: u64 },
+    /// A group that may be left out: go on with the next step or with step `past`.
+    Maybe { past: u64, lazy: bool },
+    End,
+}
+
+pub struct SimplePattern { priv steps: Vec<Step>, priv start: bool, groups: u64 }
+
+/// Where the last match and its groups are, and how much work matching may still take.
+pub struct Search { spans: Vec<(u64, u64)>, priv fuel: u64, unsure: bool }
+
+pub fn Search.new() -> Search { Search { spans: [], fuel: 0, unsure: false } }
+
+/// Steps before `sealed` are complete: a later literal must not be added to them.
+struct Reading { d: Vec<u8>, i: u64, dot_all: bool, steps: Vec<Step>, groups: u64, sealed: u64 }
+
+fn byte_class(b: u8) -> Step {
+    let table: Vec<bool> = Vec.filled(256, false)
+    table[b.to_u64()] = true
+    .Class { table: move table, every: false, ascii: false, least: 1, many: false, lazy: false }
+}
+
+/// `\d`, `\w` or `\s`.
+fn named_class(c: u8) -> Option<Step> {
+    if c != 'd' && c != 'w' && c != 's' { return .None }
+    let table: Vec<bool> = Vec.filled(256, false)
+    for i in 0..128 {
+        let b = i.to_u8()
+        let digit = b >= '0' && b <= '9'
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        table[i] = if c == 'd' { digit } else if c == 'w' { digit || letter } else { b == ' ' || (b >= 9 && b <= 13) }
+    }
+    .Some(.Class { table: move table, every: false, ascii: true, least: 1, many: false, lazy: false })
+}
+
+fn is_punctuation(c: u8) -> bool { c > ' ' && c < 0x7F && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) }
+
+/// The character after a backslash, if it stands for one byte.
+fn escaped(c: u8) -> Option<u8> {
+    if is_punctuation(c) && c != '<' && c != '>' { return .Some(c) }
+    match c { 'n' => .Some(10), 't' => .Some(9), 'r' => .Some(13), _ => .None }
+}
+
+/// `[...]`, starting after the bracket.
+fn Reading.class(mut r: Reading) -> Option<Step> {
+    let n = r.d.len()
+    let negated = r.i < n && r.d[r.i] == '^'
+    if negated { r.i = r.i + 1 }
+    let table: Vec<bool> = Vec.filled(256, false)
+    let first = true
+    let prev: Option<u8> = .None
+    while true {
+        if r.i >= n { return .None }
+        let c = r.d[r.i]
+        r.i = r.i + 1
+        if c == ']' { if first { return .None }; break }
+        // Nested classes, set operations and characters beyond ASCII are left to the general engine.
+        if c >= 0x80 || c == '[' || ((c == '&' || c == '~' || c == '-') && r.i < n && r.d[r.i] == c) { return .None }
+        first = false
+        if c == '-' && prev is .Some(_) && r.i < n && r.d[r.i] != ']' {
+            let to = r.d[r.i]
+            r.i = r.i + 1
+            if to >= 0x80 || to == '[' { return .None }
+            if to == '\\' {
+                if r.i >= n { return .None }
+                let .Some(e) = escaped(r.d[r.i]) else { return .None }
+                to = e
+                r.i = r.i + 1
+            }
+            let from = prev ?? 0
+            if from > to { return .None }
+            for b in from.to_u64()..to.to_u64() + 1 { table[b] = true }
+            prev = .None
+            continue
+        }
+        let b = c
+        if c == '\\' {
+            if r.i >= n { return .None }
+            let .Some(e) = escaped(r.d[r.i]) else { return .None }
+            b = e
+            r.i = r.i + 1
+        }
+        table[b.to_u64()] = true
+        prev = .Some(b)
+    }
+    if negated { for t in mut table { t = !t } }
+    .Some(.Class { table: move table, every: false, ascii: false, least: 1, many: false, lazy: false })
+}
+
+/// `?`, `*` or `+`, maybe lazy: least, many, lazy.
+fn Reading.repeat(mut r: Reading) -> Option<(u64, bool, bool)> {
+    if r.i >= r.d.len() { return .None }
+    let c = r.d[r.i]
+    if c != '?' && c != '*' && c != '+' { return .None }
+    r.i = r.i + 1
+    let lazy = r.i < r.d.len() && r.d[r.i] == '?'
+    if lazy { r.i = r.i + 1 }
+    .Some((if c == '+' { 1 } else { 0 }, c != '?', lazy))
+}
+
+/// Steps up to the closing parenthesis or the end. `false` when the pattern is not plain.
+fn Reading.sequence(mut r: Reading, inside: bool) -> bool {
+    let n = r.d.len()
+    while r.i < n {
+        let c = r.d[r.i]
+        r.i = r.i + 1
+        if c == ')' { return inside }
+        if c == '|' || c == '{' || c == '*' || c == '+' || c == '?' || c == '^' || c == ']' || c == '}' { return false }
+        if c == '$' {
+            if r.i != n { return false }
+            r.steps.push(.End)
+            continue
+        }
+        if c == '(' {
+            let group: Option<u64> = .None
+            if r.i < n && r.d[r.i] == '?' {
+                if r.i + 1 >= n || r.d[r.i + 1] != ':' { return false }
+                r.i = r.i + 2
+            } else {
+                group = .Some(r.groups)
+                r.groups = r.groups + 1
+            }
+            let at = r.steps.len()
+            r.steps.push(.Maybe { past: 0, lazy: false })
+            r.sealed = r.steps.len()
+            if group is .Some(g) { r.steps.push(.Open { group: g }) }
+            if !r.sequence(true) { return false }
+            if group is .Some(g) { r.steps.push(.Close { group: g }) }
+            if r.repeat() is .Some(q) {
+                if q.1 { return false }
+                r.steps[at] = .Maybe { past: r.steps.len(), lazy: q.2 }
+            } else { r.steps[at] = .Text { bytes: [] } }
+            r.sealed = r.steps.len()
+            continue
+        }
+        let one: Step = .End
+        if c == '.' {
+            let table: Vec<bool> = Vec.filled(256, true)
+            table[10] = r.dot_all
+            one = .Class { table: move table, every: r.dot_all, ascii: false, least: 1, many: false, lazy: false }
+        } else if c == '[' {
+            let .Some(s) = r.class() else { return false }
+            one = s
+        } else if c == '\\' {
+            if r.i >= n { return false }
+            let e = r.d[r.i]
+            r.i = r.i + 1
+            if named_class(e) is .Some(s) { one = s } else {
+                let .Some(b) = escaped(e) else { return false }
+                one = byte_class(b)
+            }
+        } else { one = byte_class(c) }
+        if r.repeat() is .Some(q) {
+            // A repeated character beyond ASCII is more than one byte.
+            if c >= 0x80 { return false }
+            let .Class { table, every, ascii, .. } = one else { return false }
+            r.steps.push(.Class { table: table.clone(), every, ascii, least: q.0, many: q.1, lazy: q.2 })
+            continue
+        }
+        let single: Option<u8> = if c == '\\' { escaped(r.d[r.i - 1]) } else if c == '.' || c == '[' { .None } else { .Some(c) }
+        let .Some(b) = single else { r.steps.push(move one); continue }
+        let last = r.steps.len()
+        if last > r.sealed { if r.steps[last - 1] is .Text { bytes } { let more = bytes.clone(); more.push(b); r.steps[last - 1] = .Text { bytes: move more }; continue } }
+        r.steps.push(.Text { bytes: [b] })
+    }
+    !inside
+}
+
+pub fn SimplePattern.parse(text: str) -> Option<SimplePattern> {
+    let d: Vec<u8> = Vec.new()
+    d.push_bytes(std.bytes.of_str(text))
+    let r = Reading { d: move d, i: 0, dot_all: false, steps: [], groups: 1, sealed: 0 }
+    if text.starts_with("(?s)") { r.dot_all = true; r.i = 4 }
+    let start = r.i < r.d.len() && r.d[r.i] == '^'
+    if start { r.i = r.i + 1 }
+    if !r.sequence(false) { return .None }
+    .Some(SimplePattern { steps: move r.steps, start, groups: r.groups })
+}
+
+/// Match from step `k` at `pos` to the end of the pattern; the end of the match.
+fn SimplePattern.run(p: SimplePattern, d: [u8], k0: u64, pos0: u64, mut s: Search) -> Option<u64> {
+    let k = k0
+    let pos = pos0
+    while k < p.steps.len() {
+        if s.fuel == 0 { s.unsure = true }
+        if s.unsure { return .None }
+        s.fuel = s.fuel - 1
+        match p.steps[k] {
+            .Text { bytes } => {
+                if bytes.len() > d.len() - pos { return .None }
+                for i in 0..bytes.len() { if d[pos + i] != bytes[i] { return .None } }
+                pos = pos + bytes.len()
+            }
+            .End => { if pos != d.len() { return .None } }
+            .Open { group } => {
+                let old = s.spans[group]
+                s.spans[group] = (pos, old.1)
+                let end = p.run(d, k + 1, pos, mut s)
+                if end is .None { s.spans[group] = old }
+                return end
+            }
+            .Close { group } => {
+                let old = s.spans[group]
+                s.spans[group] = (old.0, pos)
+                let end = p.run(d, k + 1, pos, mut s)
+                if end is .None { s.spans[group] = old }
+                return end
+            }
+            .Maybe { past, lazy } => {
+                if p.run(d, if lazy { past } else { k + 1 }, pos, mut s) is .Some(end) { return .Some(end) }
+                k = if lazy { k } else { past - 1 }
+            }
+            .Class { table, every, ascii, least, many, lazy } => {
+                let most = pos
+                if every && many { most = d.len() } else {
+                    let first = true
+                    while most < d.len() && (many || first) {
+                        let b = d[most]
+                        if ascii && b >= 0x80 { s.unsure = true; return .None }
+                        if !table[b.to_u64()] { break }
+                        most = most + (if b < 0x80 { 1 } else { std.num.min(char_len(b), d.len() - most) })
+                        first = false
+                    }
+                }
+                if least == 1 && !many {
+                    if most == pos { return .None }
+                    pos = most
+                } else {
+                    let from = pos
+                    if least == 1 { if pos == most { return .None }; from = pos + std.num.min(char_len(d[pos]), d.len() - pos) }
+                    if k + 1 == p.steps.len() { return .Some(if lazy { from } else { most }) }
+                    let at = if lazy { from } else { most }
+                    while true {
+                        if at == d.len() || d[at] & 0xC0 != 0x80 { if p.run(d, k + 1, at, mut s) is .Some(end) { return .Some(end) } }
+                        if s.unsure || at == (if lazy { most } else { from }) { return .None }
+                        at = if lazy { at + 1 } else { at - 1 }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    .Some(pos)
+}
+
+/// The first match at or after `from`. Check `s.unsure` before believing that there is none.
+pub fn SimplePattern.find(p: SimplePattern, d: [u8], from: u64, mut s: Search) -> bool {
+    s.unsure = false
+    s.fuel = 64 * (d.len() + 64)
+    s.spans.clear()
+    for _ in 0..p.groups { s.spans.push(NO_SPAN) }
+    let last = if p.start { 0 } else { d.len() }
+    let at = from
+    while at <= last {
+        if at == d.len() || d[at] & 0xC0 != 0x80 {
+            if p.run(d, 0, at, mut s) is .Some(end) { s.spans[0] = (at, end); return true }
+            if s.unsure { return false }
+        }
+        at = at + 1
+    }
+    false
+}

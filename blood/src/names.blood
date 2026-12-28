@@ -1,0 +1,65 @@
+// A hash table that numbers strings.
+namespace lamina.names
+
+/// Distinct strings, numbered from 1 so that 0 can mean "none".
+pub struct Interner { text: lamina.dict.StrValues, hashes: Vec<u64>, priv slots: Vec<u32> }
+
+pub fn Interner.new() -> Interner { Interner { text: lamina.dict.StrValues { offsets: [0], data: [] }, hashes: [], slots: Vec.filled(16, 0) } }
+
+pub fn Interner.clear(mut t: Interner) {
+    t.text.offsets.truncate(1)
+    t.text.data.clear()
+    t.hashes.clear()
+    std.slice.fill(mut t.slots.view_of_mut(), 0)
+}
+
+@overflow(wrap)
+pub fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 0x9E37_79B9_7F4A_7C15 ^ s.len()
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = (h ^ lamina.format.read_u64(s, i)) * 0xFF51_AFD7_ED55_8CCD
+        h = h ^ (h >> 32)
+        i = i + 8
+    }
+    let last: u64 = 0
+    while i < s.len() { last = last << 8 | s[i].to_u64(); i = i + 1 }
+    h = (h ^ last) * 0xC4CE_B9FE_1A85_EC53
+    h ^ (h >> 29)
+}
+
+/// The slot that holds `s`, or the free slot where it belongs.
+fn Interner.slot(t: Interner, s: [u8], h: u64) -> u64 {
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    while t.slots[at] != 0 {
+        let i = (t.slots[at] - 1).to_u64()
+        if t.hashes[i] == h { if t.text.entry(i) == s { return at } }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+pub fn Interner.id_of(mut t: Interner, s: [u8], h: u64) -> u64 {
+    let at = t.slot(s, h)
+    if t.slots[at] != 0 { return t.slots[at].to_u64() }
+    t.text.push(s)
+    t.hashes.push(h)
+    let id = t.hashes.len()
+    t.slots[at] = id.to_u32()
+    if id * 4 > t.slots.len() * 3 {
+        let mask = t.slots.len() * 2 - 1
+        t.slots = Vec.filled(mask + 1, 0)
+        for i in 0..id {
+            let to = t.hashes[i] & mask
+            while t.slots[to] != 0 { to = (to + 1) & mask }
+            t.slots[to] = (i + 1).to_u32()
+        }
+    }
+    id
+}
+
+pub fn Interner.id(mut t: Interner, s: [u8]) -> u64 { t.id_of(s, hash_bytes(s)) }
+
+/// The number of `s`, or 0 if it has none.
+pub fn Interner.find(t: Interner, s: [u8]) -> u64 { t.slots[t.slot(s, hash_bytes(s))].to_u64() }

@@ -1,0 +1,90 @@
+namespace lamina.sql
+
+fn select_of(q: Query) -> Option<Select> {
+    match q.body { .Select { select } => .Some(select.get()), _ => .None }
+}
+
+fn first_expr(sql: str) -> str fails { SyntaxError } {
+    let q = parse(sql)?
+    match q.body { .Select { select } => "${select.view().items[0].expr}", _ => "" }
+}
+
+fn refused(sql: str) -> bool { (try parse(sql)) is .Err(_) }
+
+test "precedence groups as in PostgreSQL" {
+    assert first_expr("SELECT 1 + 2 * 3")? == first_expr("SELECT 1 + (2 * 3)")?
+    assert first_expr("SELECT NOT a = b OR c")? == first_expr("SELECT (NOT (a = b)) OR c")?
+    assert first_expr("SELECT a OR b AND c")? == first_expr("SELECT a OR (b AND c)")?
+    assert first_expr("SELECT 10 - 4 - 3")? == first_expr("SELECT (10 - 4) - 3")?
+    assert first_expr("SELECT -a::int")? == first_expr("SELECT -(a::int)")?
+    assert first_expr("SELECT a BETWEEN 1 AND 2 AND b")? == first_expr("SELECT (a BETWEEN 1 AND 2) AND b")?
+    assert first_expr("SELECT a || b LIKE c")? == first_expr("SELECT (a || b) LIKE c")?
+}
+
+test "names fold, quoted names do not" {
+    assert first_expr("SELECT UserID")? == first_expr("SELECT userid")?
+    assert first_expr("SELECT \"UserID\"")? != first_expr("SELECT userid")?
+}
+
+test "text literals and comments" {
+    assert first_expr("SELECT 'it''s' -- note")? == "${Expr.Text { text: "it's" }}"
+    assert first_expr("SELECT /* a /* nested */ b */ E'a\\nb'")? == "${Expr.Text { text: "a\nb" }}"
+    assert first_expr("SELECT '\\1'")? == "${Expr.Text { text: "\\1" }}"
+}
+
+test "clauses land in their fields" {
+    let q = parse("WITH t AS (SELECT 1 AS x) SELECT DISTINCT a, count(*) FILTER (WHERE b > 1) c FROM t LEFT JOIN u ON t.x = u.x WHERE a IN (1, 2) GROUP BY a HAVING count(*) > 1 ORDER BY c DESC NULLS LAST LIMIT 10 OFFSET 5")?
+    assert q.ctes.len() == 1 && q.limit.len() == 1 && q.offset.len() == 1
+    assert !q.order_by[0].asc
+    let .Some(s) = select_of(q) else { assert false; return }
+    assert s.distinct && s.items.len() == 2 && s.joins.len() == 1 && s.joins[0].kind == .Left
+    assert s.sets[0].len() == 1 && s.having.len() == 1
+}
+
+test "clickhouse clauses" {
+    let q = parse_dialect("SELECT toStartOfHour(t) AS h, countIf(x > 1), quantile(0.95)(y) FROM e PREWHERE z GROUP BY ALL WITH TOTALS ORDER BY ALL LIMIT 5 BY h LIMIT 10, 20 SETTINGS max_threads = 4 FORMAT JSON", true)?
+    assert q.order_all && q.limit_by.len() == 1 && q.offset.len() == 1
+    let .Some(s) = select_of(q) else { assert false; return }
+    assert s.grouping == .All && s.totals && s.prewhere.len() == 1
+    match s.items[2].expr { .Call { call } => { assert call.view().params.len() == 1 && call.view().args.len() == 1 }, _ => { assert false } }
+}
+
+test "windows, sets, unions and subqueries" {
+    let _ = parse("SELECT sum(x) OVER (PARTITION BY a ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), rank() OVER w FROM t WINDOW w AS (ORDER BY c)")?
+    let _ = parse("SELECT a, b FROM t GROUP BY GROUPING SETS ((a, b), (a), ())")?
+    let _ = parse("SELECT a FROM t GROUP BY ROLLUP(a) UNION ALL (SELECT b FROM u LIMIT 1) ORDER BY 1")?
+    let _ = parse("SELECT * FROM (SELECT 1) s WHERE EXISTS (SELECT 1 FROM t) AND a NOT IN (SELECT b FROM u) AND c = (SELECT max(d) FROM v)")?
+    let _ = parse("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t QUALIFY row_number() OVER (ORDER BY x) = 1")?
+    let _ = parse("SELECT CASE a WHEN 1 THEN 'x' ELSE 'y' END, now() - INTERVAL '1 day', INTERVAL 3 DAY, left(a, 2), DATE '2020-01-01' FROM t")?
+}
+
+test "bad queries are refused" {
+    assert refused("SELECT")
+    assert refused("SELECT 1 FROM")
+    assert refused("SELECT 'open")
+    assert refused("SELECT 1; SELECT 2")
+    assert refused("DROP TABLE t")
+    assert refused("SELECT (1")
+    assert refused("SELECT 1x")
+    let deep = ""
+    for _ in 0..5000 { deep.push("(") }
+    assert refused("SELECT ${deep}1")
+}
+
+fn shown(item: str) -> str fails { SyntaxError } {
+    let q = parse_dialect("select $item from t", true)?
+    match q.body { .Select { select } => select.view().items[0].shown.clone(), _ => "" }
+}
+
+test "a column without an alias is named by its expression" {
+    assert shown("Count( * )")? == "count(*)"
+    assert shown("SUM(id)/count(*)")? == "SUM(id) / count(*)"
+    assert shown("case when id>1 then 'a' else 'it''s' end")? == "CASE WHEN id > 1 THEN 'a' ELSE 'it''s' END"
+    assert shown("(id+1)*-2")? == "(id + 1) * -2"
+    assert shown("id::numeric(10,2)")? == "id::NUMERIC(10,2)"
+    assert shown("cast(id as double precision)")? == "CAST(id AS DOUBLE PRECISION)"
+    assert shown("extract(year from d)")? == "EXTRACT(YEAR FROM d)"
+    assert shown("t not in ('a','b')")? == "t NOT IN ('a', 'b')"
+    assert shown("sum(id) over (partition by t.a order by id desc)")? == "sum(id) OVER (PARTITION BY t.a ORDER BY id DESC)"
+    assert shown("position('e' in t)")? == "POSITION('e' IN t)"
+}

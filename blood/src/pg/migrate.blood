@@ -1,0 +1,242 @@
+// Appended rows when the heap gets other columns: they exist only in parts, so these are converted.
+namespace lamina.pg
+
+/// For each of the `new` columns the one of `old` that it was. Renaming a column keeps its number.
+fn origins(old: [TableColumn], new: [TableColumn]) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.new()
+    for n in new {
+        let at: Option<u64> = .None
+        if n.attnum is .Some(_) {
+            at = std.slice.find_index(old, { o => o.attnum == n.attnum })
+            if at is .None { at = std.slice.find_index(old, { o => o.attnum is .None && o.name == n.name }) }
+        } else { at = std.slice.find_index(old, { o => o.name == n.name }) }
+        out.push(at)
+    }
+    out
+}
+
+/// What the columns `names` are called now; dropped ones disappear.
+fn moved_names(names: [str], old: [TableColumn], new: [TableColumn]) -> Vec<str> {
+    let from = origins(old, new)
+    let out: Vec<str> = Vec.new()
+    for n in names {
+        let .Some(at) = std.slice.find_index(old, { o => o.name == n }) else { continue }
+        for i in 0..new.len() { if from[i] == .Some(at) || (from[i] is .None && new[i].name == n) { out.push(new[i].name.clone()); break } }
+    }
+    out
+}
+
+fn sql_type(c: TableColumn) -> str needs { Backend } fails { Failed } { sql("SELECT pg_catalog.format_type($$1::oid, $$2::integer)", [number(c.oid.to_i64()), number(c.typmod ?? -1)])?.text(0, 0) }
+
+const HEAD: str = "cannot migrate appended parts"
+
+/// Do something that may fail without harm, and say why it did.
+fn attempt_column(query: str, col: TableColumn) -> Result<Gathered, str> needs { Backend } fails { Failed } {
+    check(Backend.begin().to_i64())?
+    let r = try read_column(query, col)
+    let why = ""
+    if r is .Err(e) { why = if e.what.len() != 0 { e.what.clone() } else { text_of(Backend.forgive())? } }
+    check(Backend.end(if r is .Ok(_) { 1 } else { 0 }).to_i64())?
+    match move r { .Ok(g) => .Ok(g), .Err(_) => .Err(why) }
+}
+
+/// The value that appended rows get in a column that the heap has gained. Its owner decides what that runs.
+fn default_of(heap: i64, c: TableColumn) -> Gathered needs { Backend } fails { Failed } {
+    let r = sql("SELECT a.attgenerated <> '', a.attnotnull, a.atthasdef, a.atthasmissing, a.attmissingval::text, pg_catalog.pg_get_expr(d.adbin, d.adrelid) FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = $$1::oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = $$2", [number(heap), text(c.name)])?
+    if r.len() == 0 { fail say_no("column '${c.name}' not found on source table") }
+    if r.flag(0, 0) { fail say_no("$HEAD: newly added generated column '${c.name}' cannot be populated for appended rows") }
+    let ty = sql_type(c)?
+    if r.flag(0, 3) { return read_column("SELECT (${literal(r.text(0, 4))}::$ty[])[1]", c)? }
+    if !r.flag(0, 2) {
+        if r.flag(0, 1) { fail say_no("$HEAD: newly added NOT NULL column '${c.name}' has no default value") }
+        return read_column("SELECT NULL::$ty", c)?
+    }
+    let g = match move attempt_column("SELECT (${r.text(0, 5)})::$ty", c)? { .Ok(x) => x, .Err(why) => { fail say_no("$HEAD: failed to evaluate default for column '${c.name}': $why") } }
+    if r.flag(0, 1) && g.nulls[0] != 0 { fail say_no("$HEAD: newly added NOT NULL column '${c.name}' default evaluated to NULL") }
+    g
+}
+
+/// Values converted at a time, and the bytes of text that these may have unless a single one has more.
+const CASTS: u64 = 65536
+const CAST_BYTES: u64 = 64 << 20
+
+/// The end of the values that are converted together from `from` on.
+fn end_of_batch(d: lamina.write.ColumnData, from: u64) -> u64 {
+    let most = std.num.min(from + CASTS, d.rows())
+    let .Text { t, .. } = d.values else { return most }
+    let to = from
+    let bytes: u64 = 0
+    while to < most && bytes < CAST_BYTES { bytes = bytes + lamina.write.text_at(t, to).len(); to = to + 1 }
+    to
+}
+
+fn is_text(oid: u32) -> bool { oid == TEXT || oid == PADDED || oid == VARYING }
+
+/// The rows of column `was` as column `is`.
+fn converted(move d: lamina.write.ColumnData, was: TableColumn, is_now: TableColumn) -> lamina.write.ColumnData needs { Backend } fails { Failed } {
+    if was.oid == is_now.oid && was.typmod == is_now.typmod { return d }
+    let rows = d.rows()
+    let wide = (was.oid == 21 && (is_now.oid == 23 || is_now.oid == 20)) || (was.oid == 23 && is_now.oid == 20)
+    if wide { return d }
+    if d.values is .Ints { v } {
+        if is_now.oid == 701 && (was.oid == 21 || was.oid == 23 || was.oid == 20) { return lamina.write.ColumnData { values: .Floats { v: Vec.from_fn(rows, { r: u64 => v[r].to_f64() }) }, nulls: d.nulls.clone() } }
+        if was.oid == 1082 && is_now.oid == 1114 {
+            let out: Vec<i64> = Vec.with_capacity(rows)
+            for x in v { out.push(try { lamina.calendar.midnight(x)? } catch { std.Overflow => { fail say_no("$HEAD for column '${is_now.name}': date out of range for timestamp") } }) }
+            return lamina.write.ColumnData { values: .Ints { v: move out }, nulls: d.nulls.clone() }
+        }
+    }
+    let head = "$HEAD for column '${is_now.name}'"
+    let pieces: Vec<lamina.dict.StrValues> = Vec.new()
+    let at: Vec<u64> = Vec.new()
+    let ints: Vec<i64> = Vec.new()
+    let floats: Vec<f64> = Vec.new()
+    let nulls: Vec<u8> = Vec.new()
+    if is_text(was.oid) && is_text(is_now.oid) {
+        let t = lamina.ingest.Target { name: is_now.name.clone(), col_type: .Utf8, pg_oid: is_now.oid, width: is_now.width() }
+        let from: u64 = 0
+        while from < rows {
+            let to = end_of_batch(d, from)
+            let v = lamina.dict.StrValues { offsets: [0], data: [] }
+            for r in from..to {
+                let s = value_text(d, was, r)
+                if was.oid == PADDED && is_now.oid != PADDED { v.data.push_bytes(without_padding(s)) } else { v.data.push_bytes(s) }
+                v.offsets.push(v.data.len().to_u32())
+                at.push(if is_missing(d, r) { lamina.write.NO_TEXT } else { lamina.write.place(pieces.len(), r - from) })
+            }
+            pieces.push(try { t.cut(move v)? } catch { lamina.ingest.IngestError { what } => { fail say_no("$head: $what") } })
+            from = to
+        }
+        return lamina.write.ColumnData { values: .Text { t: lamina.write.Texts { pieces: move pieces, at: move at }, rows }, nulls: d.nulls.clone() }
+    }
+    // PostgreSQL does the rest.
+    let old = sql_type(was)?
+    let new = sql_type(is_now)?
+    let from: u64 = 0
+    while from < rows || from == 0 {
+        let to = end_of_batch(d, from)
+        let words: Vec<u8> = Vec.new()
+        for r in from..to {
+            if r != from { words.push(',') }
+            if is_missing(d, r) { words.push_str("NULL"); continue }
+            words.push('"')
+            for b in value_text(d, was, r) { if b == '"' || b == '\\' { words.push('\\') }; words.push(b) }
+            words.push('"')
+        }
+        // The types are checked even if there are no rows.
+        let list = if rows == 0 { "{NULL}" } else { "{${std.text.from_utf8_lossy(words)}}" }
+        let g = match move attempt_column("SELECT (v::$old)::$new FROM pg_catalog.unnest(${literal(list)}::text[]) AS t(v)", is_now)? { .Ok(x) => x, .Err(why) => { fail say_no("$head from $old to $new: $why") } }
+        if rows == 0 { break }
+        let base = pieces.len()
+        let part = g.frame()
+        g.fill([], 0, to - from, mut part)
+        match move part.values {
+            .Ints { v } => ints.append_move(move v),
+            .Floats { v } => floats.append_move(move v),
+            .Text { t, .. } => { for a in t.at { at.push(if a == lamina.write.NO_TEXT { a } else { a + lamina.write.place(base, 0) }) }; pieces.append_move(move t.pieces) }
+        }
+        nulls.push_bytes(g.nulls)
+        from = to
+    }
+    let values: lamina.write.Values = match type_of(is_now.oid)? { .Utf8 => .Text { t: lamina.write.Texts { pieces: move pieces, at: move at }, rows }, .F64 => .Floats { v: move floats }, _ => .Ints { v: move ints } }
+    if !std.slice.any(nulls, { x => x != 0 }) { nulls = [] }
+    lamina.write.ColumnData { values: move values, nulls: move nulls }
+}
+
+fn is_missing(d: lamina.write.ColumnData, r: u64) -> bool { if d.nulls.len() == 0 { false } else { d.nulls[r] != 0 } }
+
+fn without_padding(s: [u8]) -> [u8] from { s } {
+    let end = s.len()
+    while end > 0 && s[end - 1] == ' ' { end = end - 1 }
+    s[0..end]
+}
+
+/// A value as PostgreSQL reads it.
+fn value_text(d: lamina.write.ColumnData, c: TableColumn, r: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if is_missing(d, r) { return out }
+    match d.values {
+        .Text { t, .. } => out.push_bytes(lamina.write.text_at(t, r)),
+        .Floats { v } => lamina.exec.write_float(mut out, v[r]),
+        .Ints { v } => match c.oid {
+            16 => out.push_str(if v[r] != 0 { "t" } else { "f" }),
+            1082 => write_moment(mut out, v[r], 0, true),
+            1114 => { let day = lamina.calendar.floor_div(v[r], lamina.calendar.DAY); write_moment(mut out, day, v[r] - day * lamina.calendar.DAY, false) },
+            _ => out.push_str("${v[r]}"),
+        },
+    }
+    out
+}
+
+/// Day `days`, and the time `day` in it unless only the date matters.
+fn write_moment(mut out: Vec<u8>, days: i64, day: i64, date: bool) {
+    let c = lamina.calendar.civil(days)
+    // There is no year 0: before year 1 comes 1 BC.
+    let era = c.year <= 0
+    let year = if era { 1 - c.year } else { c.year }
+    let s = "$year"
+    for _ in s.len()..std.num.max(4, s.len()) { out.push('0') }
+    out.push_str("$s-${c.month}-${c.day}")
+    if !date { out.push_str(" ${day / lamina.calendar.HOUR}:${day / lamina.calendar.MINUTE % 60}:${day / lamina.calendar.SECOND % 60}"); let f = "${day % lamina.calendar.SECOND + 1_000_000}"; out.push_str(".${f[1..7]}") }
+    if era { out.push_str(" BC") }
+}
+
+/// Write the rows of the parts `dirs`, which have the columns `old`, with the columns of the layout.
+fn Layout.migrate(l: Layout, dirs: [str], old: [TableColumn], heap: i64) -> Vec<Piece> needs { Server } fails { Failed } {
+    let from = origins(old, l.columns)
+    let defaults: Vec<Option<Gathered>> = Vec.new()
+    let strict: Vec<bool> = Vec.new()
+    for i in 0..l.columns.len() {
+        defaults.push(if from[i] is .None { .Some(as_owner(heap, { => default_of(heap, l.columns[i])? })?) } else { .None })
+        strict.push(holds("SELECT attnotnull FROM pg_catalog.pg_attribute WHERE attrelid = $$1::oid AND attname = $$2 AND NOT attisdropped", [number(heap), text(l.columns[i].name)])?)
+    }
+    // First with the new columns, then in the new order.
+    let plain = Layout { table: l.table, home: l.home.clone(), columns: l.columns.clone(), specs: l.specs.clone(), keys: [], by: .None }
+    let whole: Vec<Piece> = Vec.new()
+    for d in dirs {
+        let input = [try { lamina.rewrite.open(d, specs_of(old)?)? } catch { lamina.rewrite.RewriteError { what } => { fail say_no(what) }, Failed { what } => { fail Failed { what } } }]
+        let rows = input[0].part.meta.row_count
+        if rows == 0 { continue }
+        let p = lamina.rewrite.arrange(rows, [], [], true, [], std.u64.MAX / 4)
+        let all = plain.start(p.targets, everything())?
+        for i in 0..l.columns.len() {
+            let c = l.columns[i]
+            let data = if from[i] is .Some(o) {
+                converted(try { lamina.rewrite.whole_column(input, o)? } catch { lamina.rewrite.RewriteError { what } => { fail say_no(what) } }, old[o], c)?
+            } else if defaults[i] is .Some(g) { repeated(g, rows) } else { fail say_no("column '${c.name}' has no origin") }
+            if strict[i] && data.nulls.len() != 0 { fail say_no("$HEAD: column '${c.name}' is NOT NULL on source table but appended rows contain NULL values") }
+            all[0].add(l.specs[i], data)?
+        }
+        whole.append_move(plain.finish(p, move all)?)
+    }
+    let made: Vec<str> = Vec.new()
+    for p in whole { made.push(p.dir.clone()) }
+    let out = l.merge(made, .None)?
+    for d in made { discard(d) }
+    out
+}
+
+/// One value for all rows.
+fn repeated(g: Gathered, rows: u64) -> lamina.write.ColumnData {
+    let copy = g.clone()
+    let out = copy.frame()
+    copy.fill(Vec.filled(rows, 0u32), 0, rows, mut out)
+    out
+}
+
+fn numbered(n: str, a: i64) -> TableColumn { TableColumn { name: n.clone(), oid: 23, attnum: .Some(a), typmod: .None } }
+
+test "columns are followed through renames" {
+    let old = [numbered("a", 1), numbered("b", 2), numbered("c", 3)]
+    let new = [numbered("b2", 2), numbered("c", 3), numbered("a", 4)]
+    assert origins(old, new) == [Option.Some(1u64), .Some(2), .None]
+    assert moved_names(["b", "c"], old, new) == ["b2", "c"] && moved_names(["a"], old, new) == ["a"]
+}
+
+test "moments are written for PostgreSQL" {
+    let out: Vec<u8> = Vec.new()
+    write_moment(mut out, 0, 1_500_000, false)
+    out.push('|')
+    write_moment(mut out, lamina.calendar.days_from(-1, 12, 10), 0, true)
+    assert std.text.from_utf8_lossy(out) == "1970-1-1 0:0:1.500000|0002-12-10 BC"
+}

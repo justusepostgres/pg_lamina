@@ -1,0 +1,112 @@
+// From what a Parquet file stores to the types of lamina.
+namespace lamina.ingest
+
+const DAY_US: i64 = 86_400_000_000
+
+/// The lamina type of a column when nobody asks for another, and PostgreSQL's number for it.
+pub fn Column.natural(c: Column) -> (lamina.format.ColType, u32) fails { IngestError } {
+    match c.kind {
+        .Bool => (.Bool, 16),
+        .I8 | .I16 | .U8 => (.I16, 21),
+        .I32 | .U16 => (.I32, 23),
+        .I64 | .U32 | .U64 => (.I64, 20),
+        .Half | .Float | .Double => (.F64, 701),
+        .Date | .DayMillis => (.Date32, 1082),
+        .Seconds | .Millis | .Micros | .Nanos => (.TsMicro, 1114),
+        .Utf8 | .Binary | .Nothing => (.Utf8, 25),
+        .Other => { fail wrong("column ${c.name} has an unsupported type; supported: boolean, integers, floats, date, timestamp, text") }
+    }
+}
+
+fn limits(t: lamina.format.ColType) -> (i64, i64) {
+    match t {
+        .I16 => (-32_768, 32_767),
+        .I32 | .Date32 => (-2_147_483_648, 2_147_483_647),
+        _ => (std.i64.MIN, std.i64.MAX),
+    }
+}
+
+fn is_float(k: Kind) -> bool { k == .Half || k == .Float || k == .Double }
+
+fn is_integer(k: Kind) -> bool { match k { .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 => true, _ => false } }
+
+/// Whether values of kind `k` can become `t`.
+pub fn can_become(k: Kind, t: lamina.format.ColType) -> bool {
+    match t {
+        .Utf8 => k != .Other,
+        _ if k == .Utf8 || k == .Nothing => true,
+        .Bool | .I16 | .F64 => k == .Bool || is_integer(k) || is_float(k),
+        .I32 => k == .Bool || is_integer(k) || is_float(k) || k == .Date,
+        .I64 => k == .Bool || is_integer(k) || is_float(k) || k == .Date || is_time(k),
+        .Date32 => k == .Date || is_time(k) || k == .I16 || k == .U16 || k == .I32 || k == .I64,
+        .TsMicro => k == .Date || is_time(k) || k == .I32 || k == .U32 || k == .I64,
+    }
+}
+
+fn is_time(k: Kind) -> bool { k == .Seconds || k == .Millis || k == .Micros || k == .Nanos || k == .DayMillis }
+
+/// Drop the bits that the file stores beyond the size of the kind.
+fn trim_bits(c: Column, mut v: Vec<i64>, from: u64) {
+    match c.kind {
+        .I8 => { for i in from..v.len() { v[i] = low_bits(v[i], 8) } }
+        .I16 => { for i in from..v.len() { v[i] = low_bits(v[i], 16) } }
+        .U8 => { for i in from..v.len() { v[i] = v[i] & 0xFF } }
+        .U16 => { for i in from..v.len() { v[i] = v[i] & 0xFFFF } }
+        .U32 => { for i in from..v.len() { v[i] = v[i] & 0xFFFF_FFFF } }
+        _ => {}
+    }
+}
+
+/// Turn the numbers from `from` on, as read from the file, into those of type `t`.
+fn convert(c: Column, t: lamina.format.ColType, mut v: Vec<i64>, from: u64) fails { IngestError } {
+    trim_bits(c, mut v, from)
+    if c.kind == .U64 && t != .F64 && t != .Bool { for i in from..v.len() { if v[i] < 0 { fail too_large(c) } } }
+    if t == .F64 {
+        if is_float(c.kind) { return }
+        for i in from..v.len() { v[i] = std.f64.to_bits(if c.kind == .U64 { v[i].to_u64().to_f64() } else { v[i].to_f64() }).to_i64() }
+        return
+    }
+    if is_float(c.kind) {
+        for i in from..v.len() { v[i] = whole(c, t, std.f64.from_bits(v[i].to_u64()))? }
+        return
+    }
+    if t == .Bool { for i in from..v.len() { v[i] = if v[i] != 0 { 1 } else { 0 } }; return }
+    if t == .TsMicro {
+        for i in from..v.len() { v[i] = micros(c, v[i])? }
+        return
+    }
+    if t == .Date32 && is_time(c.kind) {
+        let day: i64 = match c.kind { .Seconds => 86_400, .Millis | .DayMillis => DAY_US / 1000, .Micros => DAY_US, _ => DAY_US * 1000 }
+        for i in from..v.len() { v[i] = std.i64.div_floor(v[i], day) }
+    }
+    let l = limits(t)
+    if l.0 == std.i64.MIN { return }
+    for i in from..v.len() { if v[i] < l.0 || v[i] > l.1 { fail too_large(c) } }
+}
+
+fn too_large(c: Column) -> IngestError { wrong("column ${c.name} has a value that does not fit its type") }
+
+/// The whole part of a float.
+fn whole(c: Column, t: lamina.format.ColType, x: f64) -> i64 fails { IngestError } {
+    if t == .Bool { return if x != 0.0 { 1 } else { 0 } }
+    let l = limits(t)
+    // 2^63 itself is a float but no longer an `i64`.
+    let fits = if l.0 == std.i64.MIN { x >= -9_223_372_036_854_775_808.0 && x < 9_223_372_036_854_775_808.0 } else { x > l.0.to_f64() - 1.0 && x < l.1.to_f64() + 1.0 }
+    if !fits { fail too_large(c) }
+    x.to_i64()
+}
+
+/// Microseconds since 1970. Plain integers may count seconds, milliseconds or microseconds; their size tells.
+fn micros(c: Column, v: i64) -> i64 fails { IngestError } {
+    let scale: i64 = match c.kind {
+        .Micros => 1,
+        .Nanos => { return v / 1000 }
+        .Millis | .DayMillis => 1000,
+        .Date => DAY_US,
+        .I64 => if v > -100_000_000_000 && v < 100_000_000_000 { 1_000_000 } else if v > -100_000_000_000_000 && v < 100_000_000_000_000 { 1000 } else { 1 },
+        _ => 1_000_000,
+    }
+    let most = std.i64.MAX / scale
+    if v > most || v < -most { fail too_large(c) }
+    v * scale
+}

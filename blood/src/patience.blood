@@ -1,0 +1,13 @@
+// Whether work should go on. Long work asks before every piece of it.
+namespace lamina.patience
+
+pub const CANCELLED: str = "canceling statement due to user request"
+
+/// Whether anybody still waits for the result.
+pub shareable service Patience default Endless {
+    fn is_over() -> bool;
+}
+
+pub layer Endless: Patience {
+    fn is_over() -> bool { false }
+}

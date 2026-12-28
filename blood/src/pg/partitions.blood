@@ -1,0 +1,117 @@
+// Tables split into partitions, and what one can do with a partition.
+namespace lamina.pg
+
+/// Lock a table for a change of its partitions.
+fn take_partitions(name: str) -> Work needs { Server } fails { Failed } {
+    let id = table_id(name)?
+    make_counters(id)?
+    let .Got { work } = move take_table(id, .Wait)? else { fail say_no("lamina v2 table '$name' not found") }
+    // Without its heap a table keeps what it has.
+    if !work.is_parquet() { if work.table.source_oid is .Some(oid) { work.source = source_now(oid)? } }
+    work
+}
+
+/// Whether the parts are not what the heap has, so that a rebuild will replace them.
+fn Work.is_outdated(w: Work) -> bool { !w.is_parquet() && (w.needs_rebuild || w.has_new_columns()) }
+
+fn Work.must_rebuild(w: Work) -> bool fails { Failed } {
+    if !w.is_outdated() { return false }
+    if w.source is .None { fail say_no("linked source heap table was dropped or is missing") }
+    true
+}
+
+/// Split a table by `expression`. Returns its rows.
+fn set_partition_by(name: str, expression: str) -> i64 needs { Server } fails { Failed } {
+    let rule = expression.trim().clone()
+    if rule.len() == 0 { fail say_no("partition_expr cannot be empty") }
+    let w = take_partitions(name)?
+    let t = w.table.clone()
+    if w.must_rebuild()? { if w.source is .Some(s) { return w.rebuild(s.clone(), .Some(rule), false)? } }
+    let l = Layout.of(t.id, t.columns, t.sort_by, .Some(rule.clone()))?
+    let next = w.next
+    let added = w.waiting(l)?
+    for foreign in [false, true] {
+        let dirs: Vec<str> = Vec.new()
+        for p in w.parts { if w.is_foreign(p) == foreign { dirs.push(part_dir(p.name)?) } }
+        if !foreign { for p in added { dirs.push(p.dir.clone()) } }
+        next = l.take_in(l.merge(dirs, .None)?, next, foreign)?
+    }
+    for p in added { discard(p.dir) }
+    remove_parts(t.id, w.parts)?
+    let _ = sql("UPDATE lamina.tables SET partition_by = $$1 WHERE id = $$2::bigint", [text(rule), number(t.id)])?
+    let rows = count_rows_of(t.id)?
+    done(t.id, next)?
+    base_rebuilt(t.id)?
+    rows
+}
+
+/// The partitions with their parts, rows and bytes, as rows for SQL.
+fn list_partitions(name: str) -> Vec<Option<str>> needs { Backend } fails { Failed } {
+    let r = sql("SELECT id, partition_by FROM lamina.tables WHERE name = $$1 AND format_version = 2", [text(name)])?
+    if r.len() == 0 { fail say_no("lamina v2 table '$name' not found") }
+    if r.at(0, 1) is .None { return [] }
+    sql("SELECT CASE WHEN partition_is_null THEN NULL ELSE partition_key END, count(*)::bigint, COALESCE(sum(row_count), 0)::bigint, COALESCE(sum(byte_size), 0)::bigint FROM lamina.parts WHERE table_id = $$1::bigint GROUP BY partition_is_null, partition_key ORDER BY partition_is_null, partition_key", [number(r.int(0, 0))])?.cells
+}
+
+/// The partition that a user names.
+fn Work.partition(w: Work, name: str, key: Option<str>) -> lamina.partition.Key fails { Failed } {
+    let .Some(rule) = w.table.partition_by else { fail say_no("lamina table '$name' is not partitioned") }
+    let cols = if w.source is .Some(s) { s.columns.clone() } else { w.table.columns.clone() }
+    let by = partition_rule(rule, cols)?
+    by.key_of(key, cols[by.column].spec()?)
+}
+
+fn no_such_partition(name: str, k: lamina.partition.Key) -> Failed { say_no("partition ${k.label()} not found on table '$name'") }
+
+/// Remove a partition; with `keep`, leave its files under `_detached`. Returns its rows.
+fn remove_partition(name: str, key: Option<str>, keep: bool) -> i64 needs { Server } fails { Failed } {
+    let w = take_partitions(name)?
+    let k = w.partition(name, key)?
+    let t = w.table.id
+    // New rows may belong to the partition.
+    if w.pending > 0 && !w.needs_rebuild && !w.has_new_columns() { let _ = w.tidy(.None)?; w.parts = catalog_parts(t)? }
+    let gone: Vec<CatalogPart> = Vec.new()
+    let rows: i64 = 0
+    for p in w.parts { if p.key == k { rows = rows + p.rows; gone.push(p.clone()) } }
+    if gone.len() == 0 { fail no_such_partition(name, k) }
+    if keep { for p in gone { keep_part(t, p)? } }
+    remove_parts(t, gone)?
+    let _ = count_rows_of(t)?
+    // Projections may be made for columns that only the rebuild brings.
+    if w.is_outdated() { spoil_projections(t)? } else { base_rebuilt(t)? }
+    rows
+}
+
+fn keep_part(table: i64, p: CatalogPart) needs { Server } fails { Failed } {
+    let base = "${table_dir(table)?}/_detached/${p.key.file_name()}_${p.id}"
+    let to = base.clone()
+    let n: u64 = 0
+    while is_there(to) { n = n + 1; to = "${base}_$n" }
+    undo_later(to)?
+    let from = part_dir(p.name)?
+    try {
+        std.sys.Fs.make_dir_all(to)?
+        // The files never change, so both can share them.
+        for e in std.sys.Fs.list(from)? { if (try std.os.link_bytes(std.bytes.of_str("$from/${e.name}"), std.bytes.of_str("$to/${e.name}"))) is .Err(_) { std.sys.Fs.write_atomic("$to/${e.name}", std.sys.Fs.read("$from/${e.name}")?)? } }
+    } catch { std.sys.IoError { path, kind } => { fail say_no("$path: $kind") } }
+}
+
+/// Merge the parts of a partition. Returns its rows.
+fn compact_partition(name: str, key: Option<str>) -> i64 needs { Server } fails { Failed } {
+    let w = take_partitions(name)?
+    let k = w.partition(name, key)?
+    let t = w.table.id
+    if w.must_rebuild()? {
+        if w.source is .Some(s) { let _ = w.rebuild(s.clone(), w.table.partition_by, false)? }
+        // What was made just now is part of the table; go on from there.
+        let .Got { work } = move take_table(t, .Wait)? else { fail no_such_partition(name, k) }
+        w = move work
+    }
+    let _ = w.tidy(.One { key: k.clone() })?
+    let rows: i64 = 0
+    let found = false
+    for p in catalog_parts(t)? { if p.key == k { found = true; rows = rows + p.rows } }
+    if !found { fail no_such_partition(name, k) }
+    take_out_trash()?
+    rows
+}

@@ -1,0 +1,233 @@
+// Rewrite expressions to work on dictionary codes instead of values.
+namespace lamina.plan
+
+/// The dictionary column `x` reads, when that is the only column it reads.
+fn only_coded_column(x: lamina.exec.Ex, shape: lamina.exec.Batch) -> Option<u64> {
+    let used: Vec<u64> = Vec.new()
+    x.columns(mut used)
+    if used.len() != 1 { return .None }
+    if shape.cols[used[0]].dict is .Some(_) { Option.Some(used[0]) } else { .None }
+}
+
+/// Rewrites one query's expressions. `rows` is how many rows the scan yields at most.
+pub fn prepare(x: lamina.exec.Ex, shape: lamina.exec.Batch, rows: u64, mut cx: lamina.exec.Context) -> lamina.exec.Ex
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if x is .Col { .. } { return x.clone() }
+    if x is .Const { .. } { return x.clone() }
+    if stored_length(x, shape, cx) is .Some(r) { return r }
+    if code_range(x, shape, cx)? is .Some(r) { return r }
+    if code_set(x, shape, mut cx)? is .Some(r) { return r }
+    if like_mask(x, shape, mut cx)? is .Some(r) { return r }
+    if only_coded_column(x, shape) is .Some(col) {
+        if lookup(x, col, shape, rows, mut cx)? is .Some(r) { return r }
+    }
+    if code_case(x, shape, rows, mut cx)? is .Some(r) { return r }
+    if typed_comparison(x, shape)? is .Some(r) { return r }
+    // `map` takes no context, so rewrite the children first and hand them over in order.
+    let children: Vec<lamina.exec.Ex> = Vec.new()
+    let _ = x.map({ c => children.push(c.clone()); c.clone() })
+    let ready: Vec<lamina.exec.Ex> = Vec.new()
+    for c in children { ready.push(prepare(c, shape, rows, mut cx)?) }
+    let at: u64 = 0
+    x.map({ c => at = at + 1; ready[at - 1].clone() })
+}
+
+/// A dictionary of this many values is quicker to look at than one length per row.
+const FEW_VALUES: u64 = 65_536
+
+/// The length of a text column, or whether it is empty, from its stored lengths.
+pub fn stored_length(x: lamina.exec.Ex, shape: lamina.exec.Batch, cx: lamina.exec.Context) -> Option<lamina.exec.Ex> {
+    if cx.lengths.len() == 0 { return .None }
+    if x is .Call { name, args } {
+        if args.len() != 1 { return .None }
+        let .Col { i } = args[0] else { return .None }
+        let .Some(l) = lengths_of(i, shape, cx) else { return .None }
+        return match name {
+            "char_length" | "character_length" | "lengthutf8" => .Some(.Col { i: l.characters }),
+            "octet_length" | "lengthbytes" => .Some(.Col { i: l.bytes }),
+            "length" => .Some(.Col { i: if cx.clickhouse { l.bytes } else { l.characters } }),
+            _ => .None,
+        }
+    }
+    let .Some(c) = comparison(x) else { return .None }
+    if c.2.ty != .Text || c.2.is_null_constant() || c.2.text_at(0).len() != 0 { return .None }
+    let .Some(l) = lengths_of(c.1, shape, cx) else { return .None }
+    if !l.alone { return .None }
+    let op: lamina.sql.BinOp = match c.0 { .Eq | .Le => .Eq, .Ne | .Gt => .Ne, _ => { return .None } }
+    .Some(.Binary { op, l: box(.Col { i: l.bytes }), r: box(constant(lamina.exec.Column.int(.Int, 0, 1))) })
+}
+
+fn lengths_of(col: u64, shape: lamina.exec.Batch, cx: lamina.exec.Context) -> Option<lamina.exec.Lengths> {
+    if shape.cols[col].dict is .Some(id) { if cx.dicts[id].count <= FEW_VALUES { return .None } }
+    for l in cx.lengths { if l.of == col { return .Some(l) } }
+    .None
+}
+
+/// `column op constant` with the column first and the constant in the column's type.
+fn typed_comparison(x: lamina.exec.Ex, shape: lamina.exec.Batch) -> Option<lamina.exec.Ex> fails { lamina.exec.QueryError } {
+    let .Some(c) = comparison(x) else { return .None }
+    match c.0 { .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {}, _ => { return .None } }
+    let ty = shape.cols[c.1].ty
+    if ty != .Int && !ty.is_temporal() { return .None }
+    let .Some(v) = as_type(c.2, ty)? else { return .None }
+    .Some(.Binary { op: c.0, l: box(.Col { i: c.1 }), r: box(constant(v)) })
+}
+
+/// `coded column op constant` as a range of codes.
+fn code_range(x: lamina.exec.Ex, shape: lamina.exec.Batch, cx: lamina.exec.Context) -> Option<lamina.exec.Ex>
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Some(c) = comparison(x) else { return .None }
+    let .Some(id) = shape.cols[c.1].dict else { return .None }
+    match c.0 { .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {}, _ => { return .None } }
+    let d = cx.dicts[id]
+    let .Some(key) = as_type(c.2, d.ty)? else { return .None }
+    let at = d.lower_bound(key)?
+    let next = if c.0 == .Lt || c.0 == .Ge { at } else if d.code_of(key)? is .Some(_) { at + 1 } else { at }
+    .Some(match c.0 {
+        .Eq => .CodeRange { col: c.1, lo: at, hi: next, negated: false },
+        .Ne => .CodeRange { col: c.1, lo: at, hi: next, negated: true },
+        .Lt => .CodeRange { col: c.1, lo: 0, hi: at, negated: false },
+        .Le => .CodeRange { col: c.1, lo: 0, hi: next, negated: false },
+        .Gt => .CodeRange { col: c.1, lo: next, hi: d.count, negated: false },
+        _ => .CodeRange { col: c.1, lo: at, hi: d.count, negated: false },
+    })
+}
+
+/// Membership of a coded column in a small set, as membership of its code.
+fn code_set(x: lamina.exec.Ex, shape: lamina.exec.Batch, mut cx: lamina.exec.Context) -> Option<lamina.exec.Ex>
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .InSet { x: on, set, negated } = x else { return .None }
+    let .Col { i } = on.view() else { return .None }
+    let .Some(id) = shape.cols[i].dict else { return .None }
+    let s = cx.sets[set]
+    if s.ty != cx.dicts[id].ty || s.ints.len() + s.text.len() > 64 { return .None }
+    let codes: Vec<i64> = Vec.new()
+    let keys: Vec<lamina.exec.Column> = Vec.new()
+    for v in s.ints { keys.push(lamina.exec.Column.int(s.ty, v, 1)) }
+    for k in s.text.keys_view() { keys.push(lamina.exec.Column.str(k, 1)) }
+    for k in keys { if cx.dicts[id].code_of(k)? is .Some(at) { codes.push(at.to_i64()) } }
+    codes.sort_unstable()
+    let has_null = s.has_null
+    if !has_null {
+        let list: Vec<u32> = Vec.from_fn(codes.len(), { j: u64 => codes[j].to_u32() })
+        cx.masks.push(mask_of(list, cx.dicts[id].count))
+        return .Some(.InMask { col: i, mask: cx.masks.len() - 1, negated })
+    }
+    cx.sets.push(lamina.exec.ValueSet { ty: .Int, has_null, ints: move codes, floats: [], text: std.Map.new() })
+    .Some(.InSet { x: box(.Code { col: i }), set: cx.sets.len() - 1, negated })
+}
+
+/// A set of codes as a bitmap over `count` codes.
+pub fn mask_of(codes: [u32], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled((count + 63) / 64, 0)
+    for c in codes { let k = c.to_u64(); out[k >> 6] = out[k >> 6] | (1u64 << (k & 63)) }
+    out
+}
+
+/// LIKE over a coded column with token indexes, answered without reading the whole dictionary.
+fn like_mask(x: lamina.exec.Ex, shape: lamina.exec.Batch, mut cx: lamina.exec.Context) -> Option<lamina.exec.Ex>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let .Like { x: on, pattern, negated } = x else { return .None }
+    let .Col { i } = on.view() else { return .None }
+    let .Some(id) = shape.cols[i].dict else { return .None }
+    let .Some(k) = pattern.needle() else { return .None }
+    let .Some(found) = cx.dicts[id].containing(pattern.pieces[k].bytes)? else { return .None }
+    let codes = if found.exact && pattern.is_only_needle() { found.codes.clone() } else { verified(cx.dicts[id], pattern, found.codes)? }
+    cx.masks.push(mask_of(codes, cx.dicts[id].count))
+    .Some(.InMask { col: i, mask: cx.masks.len() - 1, negated })
+}
+
+/// Those of `codes`, which ascend, whose values match the pattern.
+fn verified(d: lamina.exec.Dict, pattern: lamina.exec.LikePattern, codes: [u32]) -> Vec<u32>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let size = d.block_size()
+    // Where the codes of each block that has any begin.
+    let starts: Vec<u64> = Vec.new()
+    for i in 0..codes.len() { if i == 0 || codes[i].to_u64() / size != codes[i - 1].to_u64() / size { starts.push(i) } }
+    let kept = lamina.exec.collect(std.tasks.par_map_dynamic(starts, 1, { s => try verify_block(d, pattern, codes[s..]) }))?
+    let out: Vec<u32> = Vec.new()
+    for k in kept { out.append_copy(k) }
+    out
+}
+
+/// As `verified`, for the codes in the block of the first one.
+fn verify_block(d: lamina.exec.Dict, pattern: lamina.exec.LikePattern, codes: [u32]) -> Vec<u32> needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let size = d.block_size()
+    let b = codes[0].to_u64() / size
+    let pick: Vec<u32> = Vec.new()
+    for c in codes { if c.to_u64() / size != b { break }; pick.push((c.to_u64() - b * size).to_u32()) }
+    let hits = d.with_block(b, { v => lamina.exec.like_rows(v.gather(pick), pattern, false, pick.len()) })?
+    let out: Vec<u32> = Vec.new()
+    for i in 0..pick.len() { if hits.ints[i] != 0 { out.push(codes[i]) } }
+    out
+}
+
+/// Evaluate `x` once per dictionary value of its only column.
+fn lookup(x: lamina.exec.Ex, col: u64, shape: lamina.exec.Batch, rows: u64, mut cx: lamina.exec.Context) -> Option<lamina.exec.Ex>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let id = shape.cols[col].dict ?? 0
+    if cx.dicts[id].count > rows { return .None }
+    let width = shape.cols.len()
+    let ty = shape.cols[col].ty
+    // The table has no entry for NULL, so NULL has to stay NULL.
+    let one = lamina.exec.Batch { rows: 1, cols: Vec.from_fn(width, { i: u64 => lamina.exec.Column.null(1) }) }
+    one.cols[col] = lamina.exec.cast_to(lamina.exec.Column.null(1), ty, true)?
+    let at_null = lamina.exec.eval(x, one, cx)?
+    if !at_null.is_null(0) { return .None }
+    let blocks: Vec<u64> = Vec.from_fn(cx.dicts[id].blocks(), { i: u64 => i })
+    let parts = lamina.exec.collect(std.tasks.par_map_dynamic(blocks, 1, { b => try lookup_block(x, col, width, cx.dicts[id], b, cx) }))?
+    let table = lamina.exec.Column.empty(.Null)
+    if at_null.ty == .Text {
+        let merged = merge_values(.Text, parts)
+        cx.dicts.push(merged.0.clone())
+        table = lamina.exec.Column { ty: .Text, len: 0, dict: .Some(cx.dicts.len() - 1) }
+        for i in 0..parts.len() {
+            table.append(lamina.exec.Column { ty: .Text, len: parts[i].len, dict: table.dict, ints: merged.1[i].clone(), nulls: parts[i].nulls.clone() })?
+        }
+    } else { for p in parts { table.append(p)? } }
+    if table.len == 0 { table.ty = at_null.ty }
+    cx.tables.push(table.expand())
+    .Some(.Lookup { col, table: cx.tables.len() - 1 })
+}
+
+fn lookup_block(x: lamina.exec.Ex, col: u64, width: u64, d: lamina.exec.Dict, b: u64, cx: lamina.exec.Context) -> lamina.exec.Column
+    needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    // The usual filter needs no copy of the values.
+    if x is .Like { x: on, pattern, negated } { if on.view() is .Col { .. } { return d.with_block(b, { c => lamina.exec.like_rows(c, pattern, negated, c.len) })? } }
+    let vals = d.block(b)?
+    let batch = lamina.exec.Batch { rows: vals.len, cols: Vec.from_fn(width, { i: u64 => lamina.exec.Column.empty(.Null) }) }
+    batch.cols[col] = move vals
+    lamina.exec.values(x, batch, cx)?.expand()
+}
+
+/// CASE that only chooses between one coded column and constants, choosing codes instead.
+fn code_case(x: lamina.exec.Ex, shape: lamina.exec.Batch, rows: u64, mut cx: lamina.exec.Context) -> Option<lamina.exec.Ex>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let .Case { conds, results, otherwise } = x else { return .None }
+    let all = results.clone()
+    all.push(otherwise.get())
+    let col: Option<u64> = .None
+    for r in all {
+        if r is .Col { i } { if col is .Some(c) { if c != i { return .None } }; col = .Some(i) }
+    }
+    let .Some(c) = col else { return .None }
+    let .Some(id) = shape.cols[c].dict else { return .None }
+    let codes: Vec<lamina.exec.Ex> = Vec.new()
+    for r in all {
+        match r {
+            .Col { i } => codes.push(.Code { col: i }),
+            .Const { c: v } => {
+                if v.is_null_constant() { codes.push(r.clone()); continue }
+                let .Some(key) = as_type(v, cx.dicts[id].ty)? else { return .None }
+                let .Some(code) = cx.dicts[id].code_of(key)? else { return .None }
+                codes.push(constant(lamina.exec.Column.int(.Int, code.to_i64(), 1)))
+            }
+            _ => { return .None }
+        }
+    }
+    let ready: Vec<lamina.exec.Ex> = Vec.new()
+    for k in conds { ready.push(prepare(k, shape, rows, mut cx)?) }
+    let last = codes[codes.len() - 1].clone()
+    codes.truncate(codes.len() - 1)
+    .Some(.Coded { x: box(.Case { conds: move ready, results: move codes, otherwise: box(move last) }), dict: id })
+}

@@ -1,0 +1,112 @@
+// Parquet files in, sorted parts out.
+namespace lamina.ingest
+
+const TARGET_PART_ROWS: u64 = 8 << 20
+const MAX_PARTS: u64 = 16
+
+/// Most rows that a machine keeps in one part. A single part has one dictionary per column, but needs more memory.
+fn most_in_one_part(ram: u64) -> u64 {
+    if ram >= 48 << 30 { 256_000_000 } else if ram >= 20 << 30 { 128_000_000 } else if ram >= 16 << 30 { 64_000_000 } else { 0 }
+}
+
+/// The rows of every part. All but the last end with a whole granule.
+pub fn part_ranges(rows: u64, ram: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    if rows == 0 { return out }
+    let parts = if rows <= most_in_one_part(ram) { 1 } else { std.num.clamp(rows / TARGET_PART_ROWS, 1, MAX_PARTS) }
+    let granule = lamina.format.GRANULE_ROWS
+    let granules = (rows + granule - 1) / granule
+    let step = (granules + parts - 1) / parts * granule
+    let at: u64 = 0
+    while at < rows { out.push((at, std.num.min(at + step, rows))); at = at + step }
+    out
+}
+
+/// What the files hold: their columns as a table has them, and their rows.
+pub struct Survey { targets: Vec<Target>, rows: u64 }
+
+pub fn survey(paths: [str], wanted: Option<Vec<Target>>) -> Survey needs { std.sys.Fs } fails { std.sys.IoError, IngestError } {
+    let o = open_all(paths)?
+    Survey { targets: resolve(o.files, wanted)?.targets, rows: o.rows }
+}
+
+struct Opened { files: Vec<File>, rows: u64 }
+
+fn open_all(paths: [str]) -> Opened needs { std.sys.Fs } fails { std.sys.IoError, IngestError } {
+    let o = Opened { files: [], rows: 0 }
+    for p in paths { let f = open(p)?; o.rows = o.rows + f.rows; o.files.push(move f) }
+    if o.rows > 0xFFFF_FFFF { fail wrong("the files have ${o.rows} rows, more than fit one table") }
+    o
+}
+
+pub struct Made { dir: str, rows: u64, bytes: u64 }
+
+/// What to make of the files.
+pub struct Request { targets: Option<Vec<Target>>, sort_by: Vec<str>, options: lamina.write.Options }
+
+/// Read `paths` and write them as parts. `place` tells for each part where to make it and where it goes when all are
+/// complete.
+pub fn ingest(paths: [str], r: Request, place: |u64| -> (str, str), progress: |str| -> ()) -> Vec<Made>
+    needs { lamina.write.Writing } fails { std.sys.IoError, IngestError, lamina.write.WriteError }
+{
+    let Opened { files, rows } = open_all(paths)?
+    let m = resolve(files, r.targets)?
+    let keys: Vec<u64> = Vec.new()
+    for k in r.sort_by { keys.push(target_named(m.targets, k)?) }
+    let ranges = part_ranges(rows, r.options.ram)
+    let staged: Vec<str> = Vec.new()
+    let dirs: Vec<str> = Vec.new()
+    for p in 0..ranges.len() { let x = place(p); staged.push(x.0); dirs.push(x.1) }
+    errdefer clear(staged)
+    for s in staged { std.sys.Fs.remove_tree(s)?; std.sys.Fs.make_dir_all(s)? }
+
+    let order: Vec<u32> = Vec.new()
+    let indexes: Vec<Option<Vec<u8>>> = Vec.new()
+    if keys.len() == 0 { for _ in ranges { indexes.push(.None) } } else {
+        let data: Vec<lamina.write.SortKey> = Vec.new()
+        let types: Vec<lamina.format.ColType> = Vec.new()
+        for k in keys {
+            let t = m.targets[k]
+            data.push(lamina.write.SortKey { data: whole_column(files, m.columns[k], t, rows)?, padded: t.pg_oid == PADDED })
+            types.push(t.col_type)
+        }
+        progress("read the sort keys")
+        order = lamina.write.sorted_rows(data, rows)
+        for p in ranges { indexes.push(.Some(lamina.write.primary_index(types, data, order, p.0, p.1 - p.0))) }
+        progress("sorted")
+    }
+
+    let writers: Vec<lamina.write.PartWriter> = Vec.new()
+    for p in 0..ranges.len() { writers.push(lamina.write.PartWriter.new(staged[p], ranges[p].1 - ranges[p].0, r.options)) }
+    for c in 0..m.targets.len() {
+        let t = m.targets[c]
+        let column = load(files, m.columns[c], t)?
+        let data = column.frame()
+        for p in 0..ranges.len() {
+            column.fill(order, ranges[p].0, ranges[p].1, mut data)
+            writers[p].add(lamina.write.ColumnSpec { name: t.name.clone(), col_type: t.col_type, pg_oid: t.pg_oid, nullable: true }, data)?
+        }
+        progress(t.name)
+    }
+    let out: Vec<Made> = Vec.new()
+    let p: u64 = 0
+    for w in move writers {
+        let bytes = w.finish(keys, std.mem.replace(mut indexes[p], .None))?
+        out.push(Made { dir: dirs[p].clone(), rows: ranges[p].1 - ranges[p].0, bytes })
+        p = p + 1
+    }
+    for i in 0..staged.len() { lamina.write.publish(staged[i], out[i].dir)? }
+    out
+}
+
+fn whole_column(files: [File], which: [u64], t: Target, rows: u64) -> lamina.write.ColumnData needs { lamina.write.Writing } fails { std.sys.IoError, IngestError } {
+    let column = load(files, which, t)?
+    let data = column.frame()
+    column.fill([], 0, rows, mut data)
+    data
+}
+
+/// Remove unfinished parts, as far as possible.
+fn clear(staged: [str]) needs { std.sys.Fs } {
+    for s in staged { let _ = try { std.sys.Fs.remove_tree(s)?; true } catch { _ => false } }
+}

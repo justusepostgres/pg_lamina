@@ -1,0 +1,131 @@
+// The columns of a table, as the catalog stores them and as PostgreSQL has them.
+namespace lamina.pg
+
+const TEXT: u32 = 25
+const PADDED: u32 = 1042
+const VARYING: u32 = 1043
+
+/// `arrow_type` names the type in the way the Rust version did; catalogs have it.
+@derive(Eq)
+pub struct TableColumn { name: str, oid: u32, attnum: Option<i64>, typmod: Option<i64> }
+
+fn type_of(oid: u32) -> lamina.format.ColType fails { Failed } {
+    match oid {
+        16 => .Bool, 20 => .I64, 21 => .I16, 23 => .I32, 1082 => .Date32, 1114 => .TsMicro, 701 => .F64, 25 | 1042 | 1043 => .Utf8,
+        _ => { fail say_no("unsupported PostgreSQL type OID $oid; supported: boolean, smallint, integer, bigint, date, timestamp, double precision, text, varchar, char") }
+    }
+}
+
+fn stored_type_name(t: lamina.format.ColType) -> str {
+    match t { .Bool => "Boolean", .I16 => "Int16", .I32 => "Int32", .I64 => "Int64", .F64 => "Float64", .Date32 => "Date32", .TsMicro => "TimestampMicrosecond", .Utf8 => "Utf8" }
+}
+
+/// The most characters of the text type, 0 for any number.
+fn TableColumn.width(c: TableColumn) -> u64 {
+    let m = c.typmod ?? 0
+    if (c.oid == PADDED || c.oid == VARYING) && m > 4 { (m - 4).to_u64() } else { 0 }
+}
+
+fn TableColumn.spec(c: TableColumn) -> lamina.write.ColumnSpec fails { Failed } { lamina.write.ColumnSpec { name: c.name.clone(), col_type: type_of(c.oid)?, pg_oid: c.oid, nullable: true } }
+
+@derive(std.Json)
+struct StoredColumn { name: str, type_oid: u32, arrow_type: str, attnum: Option<i64> = .None, atttypmod: Option<i64> = .None }
+
+fn encode_columns(cols: [TableColumn]) -> str fails { Failed } {
+    let out: Vec<str> = Vec.new()
+    for c in cols {
+        let more = ""
+        if c.attnum is .Some(n) { more = ",\"attnum\":$n" }
+        if c.typmod is .Some(m) { if m >= 0 { more = "$more,\"atttypmod\":$m" } }
+        out.push("{\"name\":${std.json.encode(c.name)},\"type_oid\":${c.oid},\"arrow_type\":\"${stored_type_name(type_of(c.oid)?)}\"$more}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn decode_columns(json: str) -> Vec<TableColumn> fails { Failed } {
+    let stored = try { std.json.decode<Vec<StoredColumn>>(json)? } catch { std.json.Bad { .. } => { fail say_no("source_schema is not a list of columns") } }
+    let out: Vec<TableColumn> = Vec.new()
+    for i in 0..stored.len() {
+        let s = stored[i]
+        if stored_type_name(type_of(s.type_oid)?) != s.arrow_type { fail say_no("source_schema[$i] type_oid ${s.type_oid} does not match arrow_type ${s.arrow_type}") }
+        if s.attnum is .Some(n) { if n <= 0 || n > 32767 { fail say_no("source_schema[$i].attnum must be a positive 16-bit integer") } }
+        let typmod = s.atttypmod
+        if typmod is .Some(m) { if m < -1 { fail say_no("source_schema[$i].atttypmod must be -1 or non-negative") }; if m < 0 { typmod = .None } }
+        out.push(TableColumn { name: s.name.clone(), oid: s.type_oid, attnum: s.attnum, typmod })
+    }
+    out
+}
+
+/// The columns of a relation as they are now.
+fn live_columns(relation: i64) -> Vec<TableColumn> needs { Backend } fails { Failed } {
+    let r = sql("SELECT attname, atttypid::oid::bigint, attnum, atttypmod FROM pg_catalog.pg_attribute WHERE attrelid = $$1::oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum", [number(relation)])?
+    let out: Vec<TableColumn> = Vec.new()
+    for i in 0..r.len() {
+        let c = TableColumn { name: r.text(i, 0), oid: r.int(i, 1).to_u32(), attnum: .Some(r.int(i, 2)), typmod: if r.int(i, 3) >= 0 { .Some(r.int(i, 3)) } else { .None } }
+        let _ = type_of(c.oid)?
+        out.push(move c)
+    }
+    out
+}
+
+fn shown(typmod: Option<i64>) -> str { if typmod is .Some(m) { "$m" } else { "unbounded" } }
+
+/// Refuse to add rows with the columns `got` to a table with the columns `want`.
+fn check_same_columns(want: [TableColumn], got: [TableColumn]) fails { Failed } {
+    if want.len() != got.len() { fail say_no("source schema column count mismatch: expected ${want.len()}, got ${got.len()}") }
+    for i in 0..want.len() {
+        let w = want[i]
+        let g = got[i]
+        if w.name != g.name || w.oid != g.oid { fail say_no("source schema mismatch at column ${i + 1}: expected '${w.name}' (oid ${w.oid}), got '${g.name}' (oid ${g.oid})") }
+        if w.oid == PADDED && w.typmod != g.typmod { fail say_no("source schema mismatch at column ${i + 1}: expected bpchar typmod ${shown(w.typmod)}, got ${shown(g.typmod)}") }
+        if w.oid == VARYING {
+            if w.typmod is .Some(m) {
+                let fits = if g.typmod is .Some(n) { n <= m } else { false }
+                if !fits { fail say_no("source schema mismatch at column ${i + 1}: expected varchar typmod <= $m, got ${shown(g.typmod)}") }
+            }
+        }
+    }
+}
+
+/// Whether the heap still has the columns it had when they were stored.
+fn is_unchanged(stored: [TableColumn], live: [TableColumn]) -> bool {
+    if stored.len() != live.len() { return false }
+    for i in 0..stored.len() {
+        let s = stored[i]
+        let l = live[i]
+        if s.name != l.name || s.oid != l.oid { return false }
+        if s.attnum is .Some(a) {
+            if l.attnum != .Some(a) || s.typmod != l.typmod { return false }
+        } else if s.typmod is .Some(m) { if l.typmod is .Some(n) { if m != n { return false } } }
+    }
+    true
+}
+
+/// Where the columns called `names` are, in any case if none has exactly that name.
+fn places_of(cols: [TableColumn], names: [str]) -> Vec<u64> fails { Failed } {
+    let out: Vec<u64> = Vec.new()
+    for n in names {
+        let found: Option<u64> = std.slice.find_index(cols, { c => c.name == n })
+        if found is .None { found = std.slice.find_index(cols, { c => c.name.lower() == n.lower() }) }
+        let .Some(i) = found else { fail say_no("sort key '$n' does not exist") }
+        if out.contains(i) { fail say_no("duplicate sort key '$n'") }
+        out.push(i)
+    }
+    out
+}
+
+test "columns survive the catalog" {
+    let cols: Vec<TableColumn> = [TableColumn { name: "a \"b\"", oid: 23, attnum: .Some(1), typmod: .None }, TableColumn { name: "c", oid: 1042, attnum: .None, typmod: .Some(9) }]
+    let json = encode_columns(cols)?
+    assert json == "[{\"name\":\"a \\\"b\\\"\",\"type_oid\":23,\"arrow_type\":\"Int32\",\"attnum\":1},{\"name\":\"c\",\"type_oid\":1042,\"arrow_type\":\"Utf8\",\"atttypmod\":9}]"
+    assert decode_columns(json)? == cols && cols[1].width() == 5
+}
+
+test "heaps that changed are noticed" {
+    let c = TableColumn { name: "a", oid: 1043, attnum: .Some(1), typmod: .Some(14) }
+    let wider = TableColumn { name: "a", oid: 1043, attnum: .Some(1), typmod: .Some(24) }
+    assert is_unchanged([c.clone()], [c.clone()]) && !is_unchanged([c.clone()], [wider.clone()]) && !is_unchanged([c.clone()], [])
+    let narrow: Option<()> = try check_same_columns([wider.clone()], [c.clone()])
+    let wide: Option<()> = try check_same_columns([c.clone()], [wider.clone()])
+    assert narrow is .Some(_) && wide is .None
+}

@@ -1,0 +1,35 @@
+// Rows in the order they are stored, a few morsels at a time, for a reader that decides when it wants more.
+namespace lamina.exec
+
+/// The rows of morsels `from..to` that pass `filters`, in the order of the morsels. Only the columns in `need` are filled in,
+/// with plain values.
+pub fn read_morsels(store: [lamina.part.Part], src: Source, filters: [Ex], need: [u64], cx: Context, from: u64, to: u64) -> Vec<Batch>
+    needs { Access, std.tasks.Tasks } fails { QueryError } {
+    let next = std.sync.Atomic.new(from)
+    let found = collect(std.tasks.run_workers(workers_for(to - from)) { _w => try read_some(store, src, filters, need, cx, next, to) })?
+    let all: Vec<(u64, Batch)> = Vec.new()
+    for f in found { for one in f { all.push(one.clone()) } }
+    all.sort_by_key({ x => x.0 })
+    let out: Vec<Batch> = Vec.with_capacity(all.len())
+    for x in all { out.push(x.1.clone()) }
+    out
+}
+
+fn read_some(store: [lamina.part.Part], src: Source, filters: [Ex], need: [u64], cx: Context, next: std.sync.Atomic<u64>, to: u64) -> Vec<(u64, Batch)> needs { Access } fails { QueryError } {
+    let out: Vec<(u64, Batch)> = Vec.new()
+    let picked: Vec<u32> = Vec.new()
+    let reader = src.reader()
+    defer Reader.close(move reader)
+    let m: u64 = 0
+    while true {
+        let rest = !reader.is_done()
+        if !rest { m = next.fetch_add(1, .Relaxed) }
+        if m >= to { break }
+        let b = if rest { reader.more(src, filters, cx)? } else { reader.load(store, src, m, filters, need, cx, mut picked)? }
+        if b.rows == 0 { continue }
+        let cols: Vec<Column> = Vec.with_capacity(need.len())
+        for c in need { cols.push(cx.plain(b.cols[c])?.expand()) }
+        out.push((m, Batch { rows: b.rows, cols: move cols }))
+    }
+    out
+}

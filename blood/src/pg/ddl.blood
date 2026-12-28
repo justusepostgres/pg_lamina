@@ -1,0 +1,67 @@
+// Following what happens to heaps themselves: other columns, another name, rewritten, dropped.
+namespace lamina.pg
+
+/// The tables that follow changes of heap `relation`, locked: id, name of the heap, columns and file node.
+fn followers(relation: i64) -> Rows needs { Backend } fails { Failed } {
+    sql("SELECT t.id, t.source_name, t.source_schema::text, t.source_relfilenode::bigint FROM lamina.tables t WHERE t.source_relid = $$1::oid AND t.format_version = 2 AND EXISTS (SELECT FROM pg_catalog.pg_trigger g WHERE NOT g.tgisinternal AND g.tgrelid = $$1::oid AND g.tgname IN ('_lamina_insert_' || t.id, '_lamina_mutate_' || t.id)) ORDER BY t.id FOR UPDATE OF t", [number(relation)])?
+}
+
+/// Schemas whose tables are never the source of others.
+const RESERVED: str = "n.nspname IN ('lamina', 'pg_catalog', 'information_schema') OR n.nspname LIKE 'pg_toast%'"
+
+/// The name of a relation and its file node, unless it is gone or in a reserved schema.
+fn identity(relation: i64) -> Option<(str, i64)> needs { Backend } fails { Failed } {
+    let r = sql("SELECT pg_catalog.format('%I.%I', n.nspname, c.relname), c.relfilenode::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $$1::oid AND NOT ($RESERVED)", [number(relation)])?
+    if r.len() == 0 { .None } else { .Some((r.text(0, 0), r.int(0, 1))) }
+}
+
+/// A statement is about to write a heap anew.
+fn heap_rewritten() needs { Server } fails { Failed } {
+    let .Some(relation) = sql("SELECT pg_catalog.pg_event_trigger_table_rewrite_oid()::bigint", [])?.maybe(0, 0) else { return }
+    let .Some(live) = identity(relation)? else { return }
+    let t = followers(relation)?
+    for i in 0..t.len() { if t.text(i, 1) == live.0 { ask_for_rebuild(t.int(i, 0))?; mark_changed()? } }
+}
+
+/// A statement that defines something is done; it may have changed heaps.
+fn ddl_ended() needs { Server } fails { Failed } {
+    let r = sql("SELECT DISTINCT objid::bigint FROM pg_catalog.pg_event_trigger_ddl_commands() WHERE classid = 'pg_catalog.pg_class'::regclass AND object_type IN ('table', 'table column') AND objid IS NOT NULL ORDER BY 1", [])?
+    for i in 0..r.len() {
+        let relation = r.int(i, 0)
+        let t = followers(relation)?
+        if t.len() == 0 { continue }
+        let .Some(live) = identity(relation)? else { continue }
+        // Columns of types that parts can't have are a change, too.
+        let cols: Option<Vec<TableColumn>> = try live_columns(relation)
+        for k in 0..t.len() {
+            let id = t.int(k, 0)
+            if t.text(k, 1) != live.0 { let _ = sql("UPDATE lamina.tables SET source_name = $$1 WHERE id = $$2::bigint", [text(live.0), number(id)])? }
+            let same = if cols is .Some(now) { now.len() != 0 && is_unchanged(decode_columns(t.text(k, 2))?, now) } else { false }
+            let moved = if t.maybe(k, 3) is .Some(node) { live.1 != 0 && node != live.1 } else { false }
+            if !same || moved { ask_for_rebuild(id)?; mark_changed()? }
+        }
+    }
+}
+
+/// A relation is about to be dropped. Tables made from it stay, but nothing can bring them up to date any more.
+fn heap_dropped(relation: i64) needs { Server } fails { Failed } {
+    let .Some(live) = identity(relation)? else { return }
+    let t = sql("SELECT id, source_name, delta_table FROM lamina.tables WHERE source_relid = $$1::oid ORDER BY id FOR UPDATE SKIP LOCKED", [number(relation)])?
+    for i in 0..t.len() {
+        let id = t.int(i, 0)
+        if t.text(i, 1) != live.0 { warn("pg_lamina: skipping detach on DROP TABLE ${live.0} (OID $relation) because lamina.tables row id=$id expects source_name='${t.text(i, 1)}'")?; continue }
+        let _ = sql("UPDATE lamina.tables SET source_relid = NULL, source_relfilenode = NULL, delta_table = NULL WHERE id = $$1::bigint", [number(id)])?
+        let _ = sql("UPDATE lamina.sync_state SET pending_inserts = 0, needs_rebuild = false, dirty_since = NULL, last_error = COALESCE(last_error, 'linked source heap table was dropped') WHERE table_id = $$1::bigint", [number(id)])?
+        if t.at(i, 2) is .Some(delta) { run("DROP TABLE IF EXISTS lamina.${quoted(delta)}")? }
+    }
+}
+
+/// The catalog goes, with the extension or without, and with it all files of this database.
+fn catalog_dropped() needs { Server } fails { Failed } {
+    let dir = database_dir()?
+    let out: Vec<Entry> = Vec.new()
+    for n in names_in(dir) { if !is_number(n) && n != "_trash" { out.push(Entry { act: .Remove, path: "$dir/$n" }) } }
+    note_down(move out)?
+    for n in names_in(dir) { if is_number(n) { retire(std.num.parse_i64(n) ?? 0, "$dir/$n")? } }
+    prune_later(true)?
+}

@@ -1,0 +1,118 @@
+// Read a whole part and write it again, to compare this writer with the one that wrote the original.
+// usage: rewrite PART_DIR NEW_DIR
+namespace lamina.tools.rewrite
+
+fn bad(what: str) -> lamina.format.Corrupt { lamina.format.Corrupt { what: what.clone() } }
+
+/// All entries of a text dictionary, in blocks of `block_size` codes.
+pub fn entries(p: lamina.part.Part, col: u64) -> Vec<lamina.dict.StrValues> needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let d = p.str_dict(col)?
+    let fd = std.sys.Fs.open("${p.dir}/col_$col.dict", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<lamina.dict.StrValues> = Vec.new()
+    let raw: Vec<u8> = Vec.new()
+    for b in 0..d.blocks.len() {
+        let v = lamina.dict.StrValues.new()
+        d.decode_block(b, std.sys.Fs.read_exact_at(fd, d.blocks[b].data.off, d.blocks[b].data.len)?, mut raw, mut v)?
+        out.push(move v)
+    }
+    out
+}
+
+pub fn read_text(p: lamina.part.Part, col: u64) -> lamina.write.ColumnData needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let coded = p.meta.columns[col].encoding != .Plain
+    let words = if coded { entries(p, col)? } else { [] }
+    let per: u64 = if words.len() == 0 { 1 } else { words[0].len() }
+    let cur = p.cursor(col)?
+    defer lamina.part.Cursor.close(move cur)
+    let chunks: Vec<lamina.dict.StrValues> = Vec.new()
+    let nulls: Vec<u8> = Vec.new()
+    for g in 0..p.meta.granule_count.to_u64() {
+        let rows = p.meta.rows_in(g)
+        let v = lamina.dict.StrValues { offsets: [0], data: [] }
+        let missing: Vec<u8> = Vec.new()
+        if coded {
+            let codes: Vec<i64> = Vec.new()
+            cur.load_ints(g, rows, mut codes, mut missing)?
+            for r in 0..rows {
+                if missing.len() != 0 { if missing[r] != 0 { v.push(b""); continue } }
+                let c = codes[r].to_u64()
+                v.push(words[c / per].entry(c % per))
+            }
+        } else { cur.load_strings(g, rows, mut v, mut missing)? }
+        chunks.push(move v)
+        add_nulls(mut nulls, missing, g, rows)
+    }
+    lamina.write.ColumnData { values: .Text { t: lamina.write.Texts { pieces: move chunks }, rows: p.meta.row_count }, nulls: move nulls }
+}
+
+/// Granules without NULL have no flags, but once one has them, all need them.
+fn add_nulls(mut all: Vec<u8>, more: [u8], g: u64, rows: u64) {
+    if more.len() == 0 && all.len() == 0 { return }
+    all.resize_u8(g * lamina.format.GRANULE_ROWS, 0)
+    if more.len() == 0 { all.resize_u8(all.len() + rows, 0) } else { all.push_bytes(more) }
+}
+
+fn read_numbers(p: lamina.part.Part, col: u64) -> lamina.write.ColumnData needs { lamina.cache.Disk } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let c = p.meta.columns[col]
+    let coded = c.encoding == .IntDictU16 || c.encoding == .IntDictU32
+    let values: Vec<i64> = if coded { p.int_dict_values(col)? } else { [] }
+    let cur = p.cursor(col)?
+    defer lamina.part.Cursor.close(move cur)
+    let ints: Vec<i64> = Vec.new()
+    let floats: Vec<f64> = Vec.new()
+    let nulls: Vec<u8> = Vec.new()
+    for g in 0..p.meta.granule_count.to_u64() {
+        let rows = p.meta.rows_in(g)
+        let missing: Vec<u8> = Vec.new()
+        let part: Vec<i64> = Vec.new()
+        if c.col_type == .F64 { cur.load_floats(g, rows, mut floats, mut missing)? }
+        else if c.col_type == .Bool { cur.load_bools(g, rows, mut part, mut missing)? }
+        else { cur.load_ints(g, rows, mut part, mut missing)? }
+        for r in 0..part.len() {
+            let null = missing.len() != 0 && missing[r] != 0
+            ints.push(if null { 0 } else if coded { values[part[r].to_u64()] } else { part[r] })
+        }
+        add_nulls(mut nulls, missing, g, rows)
+    }
+    if nulls.len() != 0 { nulls.resize_u8(p.meta.row_count, 0) }
+    lamina.write.ColumnData { values: if c.col_type == .F64 { .Floats { v: move floats } } else { .Ints { v: move ints } }, nulls: move nulls }
+}
+
+fn run(from: str, to: str) needs { lamina.cache.Disk, std.tasks.Tasks, lamina.patience.Patience, std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt, lamina.write.WriteError } {
+    let p = lamina.part.open(from)?
+    std.sys.Fs.make_dir_all(to)?
+    let w = lamina.write.PartWriter.new(to, p.meta.row_count, lamina.write.Options { ram: 16 << 30 })
+    let keys: Vec<lamina.write.SortKey> = Vec.new()
+    let types: Vec<lamina.format.ColType> = Vec.new()
+    let writing: u64 = 0
+    for col in 0..p.meta.columns.len() {
+        let c = p.meta.columns[col]
+        let data = if c.col_type == .Utf8 { read_text(p, col)? } else { read_numbers(p, col)? }
+        let start = std.perf.now_ns()
+        w.add(lamina.write.ColumnSpec { name: c.name.clone(), col_type: c.col_type, pg_oid: c.pg_oid, nullable: c.nullable }, data)?
+        let took = std.perf.now_ns() - start
+        writing = writing + took
+        std.sys.Stdio.write_out("${c.name} ${took / 1_000_000} ms\n")?
+    }
+    for k in p.meta.sort_keys {
+        let t = p.meta.columns[k].col_type
+        types.push(t)
+        keys.push(lamina.write.SortKey { data: if t == .Utf8 { read_text(p, k)? } else { read_numbers(p, k)? }, padded: false })
+    }
+    let index: Option<Vec<u8>> = if keys.len() == 0 { .None } else { .Some(lamina.write.primary_index(types, keys, [], 0, p.meta.row_count)) }
+    let bytes = w.finish(p.meta.sort_keys, move index)?
+    std.sys.Stdio.write_out("wrote $bytes bytes in ${writing / 1_000_000} ms\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, lamina.cache.NoBlocks, lamina.patience.Endless } {
+        let args = std.os.args()
+        if args.len() != 2 { std.sys.Stdio.eprintln("usage: rewrite PART_DIR NEW_DIR"); return 2 }
+        try { run(args[0], args[1])?; 0 } catch {
+            lamina.format.Corrupt { what } => { std.sys.Stdio.eprintln("corrupt part: $what"); 1 }
+            lamina.write.WriteError { what } => { std.sys.Stdio.eprintln("cannot write: $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}

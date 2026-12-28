@@ -1,0 +1,200 @@
+// GROUP BY: grouping sets, aggregation, totals.
+namespace lamina.plan
+
+/// What a grouped SELECT computes. `sets` lists the grouping sets as positions in `keys`.
+struct Grouped { items: Vec<lamina.sql.Expr>, keys: Vec<lamina.sql.Expr>, sets: Vec<Vec<u64>>, having: Vec<lamina.sql.Expr>, totals: bool, distinct: bool }
+
+fn is_grouping(e: lamina.sql.Expr) -> bool { match e { .Call { call } => call.view().name == "grouping" && call.view().over.len() == 0, _ => false } }
+
+/// Resolve GROUP BY into `g.keys` and `g.sets`.
+fn grouping_sets(s: lamina.sql.Select, scope: Scope, mut g: Grouped) fails { lamina.exec.QueryError } {
+    let sets: Vec<Vec<lamina.sql.Expr>> = Vec.new()
+    if s.grouping == .All {
+        let one: Vec<lamina.sql.Expr> = Vec.new()
+        for i in g.items { if !needs_groups(i) && !has_window(i) { one.push(i.clone()) } }
+        sets.push(move one)
+    }
+    for set in s.sets {
+        let one: Vec<lamina.sql.Expr> = Vec.new()
+        for x in set { one.push(if position(x, g.items.len(), "GROUP BY")? is .Some(p) { g.items[p].clone() } else { scope.resolve(x, true)? }) }
+        sets.push(move one)
+    }
+    if s.modifier != .None {
+        if sets.len() != 1 { fail fail_with("cannot combine WITH ROLLUP or WITH CUBE with other grouping sets") }
+        let units: Vec<Vec<lamina.sql.Expr>> = Vec.new()
+        for x in sets[0] { units.push([x.clone()]) }
+        if units.len() > 12 { fail fail_with("too many grouping expressions") }
+        sets = if s.modifier == .Rollup { lamina.sql.rollup(units) } else { lamina.sql.cube(units) }
+    }
+    for set in sets {
+        let one: Vec<u64> = Vec.new()
+        for x in set {
+            if needs_groups(x) { fail fail_with("aggregate functions are not allowed in GROUP BY") }
+            if has_window(x) { fail fail_with("window functions are not allowed in GROUP BY") }
+            let at = std.slice.find_index(g.keys, { k => k == x }) ?? g.keys.len()
+            if at == g.keys.len() { g.keys.push(x.clone()) }
+            if !one.contains(at) { one.push(at) }
+        }
+        g.sets.push(move one)
+    }
+}
+
+/// A group key ready to run, and whether it can be NULL.
+struct Key { x: lamina.exec.Ex, spec: lamina.exec.KeySpec, shape: lamina.exec.Column }
+
+fn Binder.keys(mut b: Binder, keys: [lamina.sql.Expr], src: lamina.exec.Source, cat: Catalog, env: Env) -> Vec<Key>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let out: Vec<Key> = Vec.new()
+    for x in b.bind_all(keys, cat, env)? {
+        let bounded = !(x is .Const { .. }) && range_of(x, src) is .Some(_) && !reads_nullable(x, src)
+        let nullable = if bounded { false } else { match x { .Col { i } => src.nullable(i), _ => true } }
+        let ready = prepare(x, b.shape, src.evaluations(), mut b.cx)?
+        let shape = b.type_of(ready)?
+        let range = key_range(x, ready, shape, src, b.cx)
+        out.push(Key { x: move ready, spec: lamina.exec.KeySpec { range, nullable }, shape: move shape })
+    }
+    out
+}
+
+/// The aggregate and GROUPING calls of a query, each once.
+fn grouped_calls(g: Grouped, tail: Tail) -> (Vec<lamina.sql.Expr>, Vec<lamina.sql.Expr>) {
+    let aggregates: Vec<lamina.sql.Expr> = Vec.new()
+    let groupings: Vec<lamina.sql.Expr> = Vec.new()
+    for list in [g.items.view_of(), g.having.view_of(), tail.order.view_of(), tail.by.view_of()] {
+        for x in list {
+            let _ = x.any({ e =>
+                if is_aggregate(e) { if !aggregates.contains(e) { aggregates.push(e.clone()) } }
+                if is_grouping(e) { if !groupings.contains(e) { groupings.push(e.clone()) } }
+                false
+            })
+        }
+    }
+    (move aggregates, move groupings)
+}
+
+/// For every GROUPING call, the keys it asks about, first argument in the highest bit.
+fn grouping_args(calls: [lamina.sql.Expr], keys: [lamina.sql.Expr], most: u64) -> Vec<Vec<u64>> fails { lamina.exec.QueryError } {
+    let out: Vec<Vec<u64>> = Vec.new()
+    for c in calls {
+        let .Call { call } = c else { continue }
+        let args = call.view().args.clone()
+        if args.len() == 0 { fail fail_with("GROUPING requires at least 1 argument") }
+        if args.len() > most { fail fail_with("GROUPING supports at most $most arguments") }
+        let one: Vec<u64> = Vec.new()
+        for a in args {
+            let .Some(k) = std.slice.find_index(keys, { x => x == a }) else {
+                fail fail_with("arguments to GROUPING must be grouping expressions of the associated query level")
+            }
+            one.push(k)
+        }
+        out.push(move one)
+    }
+    out
+}
+
+fn nulls(shape: lamina.exec.Column, n: u64) -> lamina.exec.Column {
+    let none: Vec<u32> = Vec.filled(n, 0xFFFF_FFFF)
+    shape.gather_optional(none)
+}
+
+fn run_grouped(move b: Binder, move src: lamina.exec.Source, table: lamina.exec.Source, move filters: Vec<lamina.exec.Ex>, g: Grouped, windows: [lamina.sql.Expr], tail: Tail, cat: Catalog, env: Env)
+    -> lamina.exec.Batch needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let keys = b.keys(g.keys, src, cat, env)?
+    let calls = grouped_calls(g, tail)
+    let asked = grouping_args(calls.1, g.keys, if env.clickhouse { 63 } else { 31 })?
+    let sets = g.sets.clone()
+    if g.totals { sets.push([]) }
+
+    // One aggregation per grouping set, all over the same input.
+    let builders: Vec<AggregateBuilder> = Vec.new()
+    let from_zones = keys.len() == 0 && filters.len() == 0 && only_zones(calls.0)
+    for set in sets {
+        let mine: Vec<lamina.exec.Ex> = Vec.new()
+        for k in set { mine.push(keys[k].x.clone()) }
+        let builder = AggregateBuilder.new(move mine, Vec.from_fn(set.len(), { i: u64 => keys[set[i]].spec }), from_zones, src)
+        for c in calls.0 {
+            if c is .Call { call } {
+                for a in call.view().args { if has_aggregate(a) { fail fail_with("aggregate function calls cannot be nested") } }
+                builder.add(mut b, call.view(), src, cat, env)?
+            }
+        }
+        builders.push(move builder)
+    }
+
+    // From here on the input is the finished batch: keys, aggregates, GROUPING values, windows.
+    let shape: Vec<lamina.exec.Column> = Vec.new()
+    b.ready.clear()
+    for i in 0..keys.len() { b.ready.push((g.keys[i].clone(), i)); shape.push(nulls(keys[i].shape, 0)) }
+    for i in 0..calls.0.len() {
+        let o = builders[0].outputs[i]
+        b.ready.push((calls.0[i].clone(), shape.len()))
+        shape.push(nulls(lamina.exec.Column { ty: o.ty, len: 0, dict: o.dict, sub: o.sub }, 0))
+    }
+    for c in calls.1 { b.ready.push((c.clone(), shape.len())); shape.push(lamina.exec.Column.empty(.Int)) }
+    b.shape = lamina.exec.Batch { rows: 0, cols: move shape }
+    b.grouped = true
+    let having = b.bind_all(g.having, cat, env)?
+    let plans = b.add_windows(windows, cat, env)?
+    let f = Finish { items: b.bind_all(g.items, cat, env)?, order: b.bind_all(tail.order, cat, env)?, by: b.bind_all(tail.by, cat, env)?, distinct: g.distinct }
+
+    // A single set can drop groups while it is being finished; otherwise HAVING and LIMIT wait for all sets.
+    let single = sets.len() == 1 && calls.1.len() == 0
+    let keep = lamina.exec.Keep { having: [], order: [], dirs: [], limit: .None }
+    if single {
+        keep.having = having.clone()
+        if !g.distinct && plans.len() == 0 {
+            keep.order = f.order.clone()
+            keep.dirs = tail.dirs.clone()
+            keep.limit = tail.reach()
+        }
+    }
+    if keep.limit is .Some(n) {
+        // Any groups will do: find some first, then read only what belongs to them.
+        if keep.order.len() == 0 && having.len() == 0 && keys.len() != 0 {
+            if !lamina.exec.Meter.explains() { if some_groups(cat, src, filters, builders[0].keys, n, mut b.cx)? is .Some(x) {
+                filters.push(x)
+                prune(cat, mut src, filters, b.cx)?
+                prune_codes(cat, mut src, filters, b.cx)?
+            } }
+        }
+    }
+    let rows = b.shape.clone()
+    rows.cols.truncate(keys.len() + calls.0.len() + calls.1.len())
+    let totals: Option<lamina.exec.Batch> = .None
+    for i in 0..sets.len() {
+        let AggregateBuilder { keys: mine, inputs, stored, ranges, layout, outputs, sets: distinct_sets, samples, .. } = builders[i].clone()
+        let reads = filters.clone()
+        for list in [mine.view_of(), inputs.view_of()] { for x in list { reads.push(x.clone()) } }
+        let plan = lamina.exec.Aggregation {
+            filters: filters.clone(), keys: move mine, inputs: move inputs, stored: move stored, ranges: move ranges, layout: move layout, outputs: move outputs,
+            sets: move distinct_sets, samples: move samples, keep: keep.clone(),
+        }
+        let quick = lamina.exec.known(plan, cat.store, src, b.cx)?
+        if i == 0 { note_scan(cat, if src is .Counted { .. } { table } else { src }, quick is .None && !(src is .Counted { .. })) }
+        let got = if quick is .Some(k) { k } else {
+            src = with_all_codes(cat, table, src, filters, reads, b.cx)?
+            aggregate_bounded(cat, move plan, src.clone(), mut b.cx)?
+        }
+        // Put this set's keys in their places; the others are NULL.
+        let whole = lamina.exec.Batch { rows: got.rows, cols: [] }
+        for k in 0..keys.len() { whole.cols.push(if std.slice.find_index(sets[i], { x => x == k }) is .Some(at) { got.cols[at].clone() } else { nulls(keys[k].shape, got.rows) }) }
+        for c in sets[i].len()..got.cols.len() { whole.cols.push(got.cols[c].clone()) }
+        for a in asked {
+            let bits: i64 = 0
+            for k in a { bits = bits * 2 + (if sets[i].contains(k) { 0 } else { 1 }) }
+            whole.cols.push(lamina.exec.Column.int(.Int, bits, got.rows).expand())
+        }
+        if g.totals && i == sets.len() - 1 { if rows.rows != 0 { totals = .Some(move whole) } } else { rows.append(whole)? }
+    }
+    if !single { for h in having { if rows.rows != 0 { rows = rows.gather(lamina.exec.selected(lamina.exec.eval(h, rows, b.cx)?, rows.rows)?) } } }
+    run_windows(plans, mut rows, b.cx)?
+    let out = finish(rows, f, tail, b.cx)?
+    if totals is .Some(t) {
+        // The totals row comes last, whatever ORDER BY and LIMIT say.
+        let last = t.clone()
+        run_windows(plans, mut last, b.cx)?
+        let bare = Tail { order: [], dirs: [], limit: .None, offset: 0, by: [], per: 0, skip: 0 }
+        out.append(finish(last, Finish { items: f.items.clone(), order: [], by: [], distinct: false }, bare, b.cx)?)?
+    }
+    out
+}

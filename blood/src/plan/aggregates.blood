@@ -1,0 +1,343 @@
+// Aggregate calls to states and outputs.
+namespace lamina.plan
+
+/// Every aggregate's name, each between spaces.
+const AGGREGATES: str = " count sum avg mean min max any any_value anylast argmin argmax arg_min arg_max uniq uniqexact uniqcombined uniqcombined64 uniqhll12 approx_count_distinct quantile quantileexact quantiletdigest quantiletiming quantiledeterministic median medianexact percentile_cont percentile_disc stddevpop stddevsamp stddev stddev_pop stddev_samp varpop varsamp variance var_pop var_samp bool_and bool_or every "
+
+/// The base name of an aggregate, and whether it carries ClickHouse's `If` suffix.
+pub fn aggregate_name(name: str) -> Option<(str, bool)> {
+    if AGGREGATES.contains(" $name ") { return .Some((name.clone(), false)) }
+    if name.len() > 2 && name.ends_with("if") {
+        let base = name[0..name.len() - 2].clone()
+        if AGGREGATES.contains(" $base ") { return .Some((base, true)) }
+    }
+    .None
+}
+
+pub fn is_aggregate(e: lamina.sql.Expr) -> bool {
+    match e { .Call { call } => call.view().over.len() == 0 && aggregate_name(call.view().name) is .Some(_), _ => false }
+}
+
+pub fn has_aggregate(e: lamina.sql.Expr) -> bool { e.any({ x => is_aggregate(x) }) }
+
+/// Collects the states that a query's aggregates need, sharing equal ones.
+pub struct AggregateBuilder {
+    keys: Vec<lamina.exec.Ex>,
+    inputs: Vec<lamina.exec.Ex>,
+    priv names: Vec<str>,
+    stored: Vec<Option<u64>>,
+    ranges: Vec<Option<(i64, i64)>>,
+    /// Zone maps are expected to answer, so inputs need no preparation.
+    from_zones: bool,
+    layout: lamina.exec.Layout,
+    outputs: Vec<lamina.exec.Output>,
+    sets: Vec<lamina.exec.DistinctSet>,
+    samples: Vec<lamina.exec.Sample>,
+    /// An upper bound on the rows of one group.
+    rows: u64,
+}
+
+pub fn AggregateBuilder.new(move keys: Vec<lamina.exec.Ex>, specs: [lamina.exec.KeySpec], from_zones: bool, src: lamina.exec.Source) -> AggregateBuilder {
+    let a = AggregateBuilder { keys: move keys, inputs: [], names: [], stored: [], ranges: [], from_zones, layout: lamina.exec.Layout.new(specs), outputs: [], sets: [], samples: [], rows: src.rows() }
+    if src is .Counted { .. } { a.layout.weight = .Some(a.input("rows per code", .Col { i: 1 })) }
+    a
+}
+
+fn AggregateBuilder.input(mut a: AggregateBuilder, name: str, x: lamina.exec.Ex) -> u64 {
+    for i in 0..a.names.len() { if a.names[i] == name { return i } }
+    a.names.push(name.clone())
+    a.inputs.push(x.clone())
+    a.stored.push(.None)
+    a.ranges.push(.None)
+    a.inputs.len() - 1
+}
+
+/// The range an integer expression stays in, when that can be told without looking at values.
+pub fn range_of(x: lamina.exec.Ex, src: lamina.exec.Source) -> Option<(i64, i64)> {
+    let safe: i64 = 1099511627776
+    match x {
+        .Col { i } => {
+            let r = src.bounds(i)
+            if r.0 < -safe || r.1 > safe { return .None }
+            .Some(r)
+        }
+        .Const { c } => {
+            if c.ty != .Int || c.is_null(0) || c.ints[0] < -safe || c.ints[0] > safe { return .None }
+            .Some((c.ints[0], c.ints[0]))
+        }
+        .Binary { op, l, r } => {
+            let .Some(a) = range_of(l.view(), src) else { return .None }
+            let .Some(b) = range_of(r.view(), src) else { return .None }
+            match op { .Add => .Some((a.0 + b.0, a.1 + b.1)), .Sub => .Some((a.0 - b.1, a.1 - b.0)), _ => .None }
+        }
+        .Call { name, args } => {
+            if name != "extract_field" || args.len() != 2 { return .None }
+            let .Const { c } = args[0] else { return .None }
+            if c.ty != .Text { return .None }
+            match std.text.ascii_lower_str(std.text.from_utf8_lossy(c.text_at(0))) {
+                "minute" => .Some((0, 59)), "hour" => .Some((0, 23)), "day" => .Some((1, 31)), "month" => .Some((1, 12)),
+                "quarter" => .Some((1, 4)), "dow" => .Some((0, 6)), "isodow" => .Some((1, 7)), "doy" => .Some((1, 366)), _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// The range of the values or codes that `ready`, made from `x`, yields.
+fn key_range(x: lamina.exec.Ex, ready: lamina.exec.Ex, shape: lamina.exec.Column, src: lamina.exec.Source, cx: lamina.exec.Context) -> Option<(i64, i64)> {
+    if shape.dict is .Some(d) { return .Some((0, std.num.max(cx.dicts[d].count, 1).to_i64() - 1)) }
+    match shape.ty { .Bool => { return .Some((0, 1)) }, .Int | .Date | .Timestamp => {}, _ => { return .None } }
+    if x is .Col { i } { return .Some(src.bounds(i)) }
+    range_of(x, src)
+}
+
+fn level_of(b: Binder, e: lamina.sql.Expr, cat: Catalog, env: Env, name: str) -> Option<f64>
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let own = b.clone()
+    let x = own.bind(e, cat, env)?
+    let .Some(c) = own.constant_of(x)? else { fail fail_with("$name() level must be a constant") }
+    if c.is_null_constant() { return .None }
+    let v = lamina.exec.cast_to(c, .Float, false)?.floats[0]
+    if !(v >= 0.0 && v <= 1.0) { fail fail_with("$name() level must be within [0, 1]") }
+    .Some(v)
+}
+
+/// `x + c`, `c + x` and `x - c` as `x` and `c`.
+fn offset_of(x: lamina.exec.Ex, e: lamina.sql.Expr) -> Option<(lamina.exec.Ex, lamina.sql.Expr, i64)> {
+    let .Binary { op, l, r } = x else { return .None }
+    let .Binary { l: el, r: er, .. } = e else { return .None }
+    if op != .Add && op != .Sub { return .None }
+    if r.view() is .Const { c } { if c.ty == .Int && !c.is_null(0) && c.ints[0] != std.i64.MIN { return .Some((l.get(), el.get(), if op == .Add { c.ints[0] } else { -c.ints[0] })) } }
+    if l.view() is .Const { c } { if op == .Add && c.ty == .Int && !c.is_null(0) { return .Some((r.get(), er.get(), c.ints[0])) } }
+    .None
+}
+
+/// The source column whose stored numbers `x` yields unchanged.
+fn stored_column(x: lamina.exec.Ex, src: lamina.exec.Source) -> Option<u64> {
+    let .Table { cols, .. } = src else { return .None }
+    let from: Option<(u64, bool)> = match x {
+        .Col { i } => .Some((i, cols[i].dict is .None)),
+        .Cast { x: of, to, .. } => match of.view() { .Col { i } => .Some((i, to.ty == cols[i].ty)), _ => .None },
+        _ => .None,
+    }
+    let .Some(f) = from else { return .None }
+    let ty = cols[f.0].ty
+    if f.1 && (ty == .Int || ty == .Float || ty == .Date || ty == .Timestamp) { Option.Some(f.0) } else { .None }
+}
+
+/// Add an aggregate call whose names are resolved; its result is output `outputs.len() - 1` afterwards.
+pub fn AggregateBuilder.add(mut a: AggregateBuilder, mut b: Binder, call: lamina.sql.Call, src: lamina.exec.Source, cat: Catalog, env: Env)
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let name = call.name
+    let .Some(kind) = aggregate_name(name) else { fail fail_with("$name is not an aggregate") }
+    let base: str = kind.0
+    let ch = env.clickhouse
+    let args = call.args.clone()
+    let conds: Vec<lamina.sql.Expr> = Vec.new()
+    if kind.1 {
+        if args.len() == 0 { fail fail_with("$name() requires a condition argument") }
+        conds.push(args[args.len() - 1].clone())
+        args.truncate(args.len() - 1)
+    }
+    for f in call.filter { conds.push(f.clone()) }
+    let cond: Option<u64> = .None
+    if conds.len() != 0 {
+        let all = conds[0].clone()
+        for i in 1..conds.len() { all = .Binary { op: .And, l: Box.new(move all), r: Box.new(conds[i].clone()) } }
+        let x = lamina.exec.Ex.Cast { x: box(b.bind(all, cat, env)?), to: lamina.exec.Target { ty: .Bool }, lenient: false }
+        cond = .Some(a.input("if $all", prepare(x, b.shape, src.evaluations(), mut b.cx)?))
+    }
+    let percentile = base == "percentile_cont" || base == "percentile_disc"
+    if call.within.len() != 0 && !percentile { fail fail_with("WITHIN GROUP is not supported for $name()") }
+    if call.order.len() != 0 { fail fail_with("ORDER BY inside $name() is not supported") }
+    let level: Option<f64> = .Some(0.5)
+    if call.params.len() != 0 { level = level_of(b, call.params[0], cat, env, name)? }
+    let desc = false
+    if percentile {
+        if call.distinct || kind.1 || args.len() != 1 || call.within.len() != 1 { fail fail_with("$name() requires WITHIN GROUP (ORDER BY <expr>) with 1 sort expression") }
+        level = level_of(b, args[0], cat, env, name)?
+        args = [call.within[0].expr.clone()]
+        desc = !call.within[0].asc
+    }
+    if base == "quantiledeterministic" { args.truncate(1) }
+
+    let xs = b.bind_all(args, cat, env)?
+    let counts = base == "count" && !call.distinct
+    let star = counts && (call.star || args.len() == 0 || (args.len() == 1 && xs[0] is .Const { .. } && !is_null(xs[0])))
+    let distinct = (base == "count" && call.distinct) || base == "uniqexact" || base.starts_with("uniq") || base == "approx_count_distinct"
+    let want: u64 = if base.starts_with("arg") { 2 } else { 1 }
+    if distinct { if args.len() == 0 { fail fail_with("$name() requires arguments") } }
+    else if !star && args.len() != want { fail fail_with("$name() expects $want argument(s), got ${args.len()}") }
+    if call.distinct && (base == "sum" || base == "avg" || base == "mean") { fail fail_with("$name(DISTINCT ...) is not supported yet") }
+
+    let out = lamina.exec.Output { finish: .Count, at: 0, seen: .None, ty: .Int, dict: .None }
+    if star { out.at = a.layout.state(.Count, .None, .None, cond); a.outputs.push(out); return }
+    let cols: Vec<u64> = Vec.new()
+    let types: Vec<lamina.exec.Column> = Vec.new()
+    let ranges: Vec<Option<(i64, i64)>> = Vec.new()
+    let nullable: Vec<bool> = Vec.new()
+    // SUM(x + c) is SUM(x) + c * COUNT(x), so sums over the same column share their states.
+    let shift: Option<i64> = .None
+    let exact = false
+    if base == "sum" || base == "avg" || base == "mean" {
+        if offset_of(xs[0], args[0]) is .Some(o) {
+            let half = 4611686018427387904 / std.num.max(a.rows, 1).to_i64()
+            if range_of(xs[0], src) is .Some(_) && o.2 < half && -o.2 < half && b.type_of(o.0)?.ty == .Int {
+                if range_of(o.0, src) is .Some(r) { if r.1 < half && -r.0 < half { shift = .Some(o.2); xs[0] = o.0.clone(); args[0] = o.1.clone() } }
+            }
+            // ClickHouse's `x + c` wraps around, which must not go unnoticed here: a 128-bit sum has room for everything.
+            if ch && shift is .None && b.type_of(o.0)?.ty == .Int { shift = .Some(o.2); exact = true; xs[0] = o.0.clone(); args[0] = o.1.clone() }
+        }
+    }
+    for x in mut xs { if stored_length(x, b.shape, b.cx) is .Some(r) { x = r } }
+    let numeric = base == "sum" || base == "avg" || base == "mean" || base.starts_with("std") || base.starts_with("var")
+    for i in 0..xs.len() {
+        let ty = b.type_of(xs[i])?
+        let tag = ""
+        // Numeric aggregates of booleans and unknowns work on integers or floats.
+        if numeric && ty.ty != .Int && ty.ty != .Float {
+            if ty.ty != .Bool && ty.ty != .Null { fail fail_with("$name() is not defined for ${ty.ty.sql()}") }
+            xs[i] = .Cast { x: box(xs[i].clone()), to: lamina.exec.Target { ty: .Int }, lenient: false }
+            tag = "int "
+        }
+        if (base.starts_with("std") || base.starts_with("var")) && ty.ty != .Float {
+            xs[i] = .Cast { x: box(xs[i].clone()), to: lamina.exec.Target { ty: .Float }, lenient: false }
+            tag = "float "
+        }
+        if base.starts_with("bool") || base == "every" {
+            xs[i] = .Cast { x: box(xs[i].clone()), to: lamina.exec.Target { ty: .Bool }, lenient: false }
+            tag = "bool "
+        }
+        // Sums need values, not dictionary codes.
+        if (numeric || base.starts_with("quantile") || base.starts_with("median") || percentile) && xs[i] is .Col { .. } && ty.dict is .Some(_) {
+            xs[i] = .Cast { x: box(xs[i].clone()), to: lamina.exec.Target { ty: ty.ty }, lenient: false }
+            // Not the input that COUNT or MAX of the same column has.
+            tag = "value "
+        }
+        ranges.push(match xs[i] { .Cast { x, .. } => range_of(x.view(), src), _ => range_of(xs[i], src) })
+        nullable.push(match xs[i] { .Col { i: c } => src.nullable(c), .Cast { x, .. } => ty.ty == .Text || reads_nullable(x.view(), src), .Const { c } => c.is_null_constant(), _ => ranges[i] is .None || reads_nullable(xs[i], src) })
+        let plain = stored_column(xs[i], src)
+        let bound = xs[i].clone()
+        if !(a.from_zones && plain is .Some(_)) { xs[i] = prepare(xs[i], b.shape, src.evaluations(), mut b.cx)? }
+        cols.push(a.input("$tag${args[i]}", xs[i]))
+        a.stored[cols[i]] = plain
+        types.push(b.type_of(xs[i])?)
+        a.ranges[cols[i]] = key_range(bound, xs[i], types[i], src, b.cx)
+    }
+    if distinct {
+        // A counted scan yields every value once, so distinct values are rows.
+        let once = xs.len() == 1 && src is .Counted { .. } && xs[0] is .Col { i: 0 }
+        out.at = if once { a.layout.state(.Rows, .Some(cols[0]), .None, cond) } else { a.set(cols, cond) }
+        a.outputs.push(out)
+        return
+    }
+    let ty = types[0].ty
+    // Rows with a value: shared with COUNT(*) when the input cannot be NULL.
+    let arg: Option<u64> = .Some(cols[0])
+    let may_be_null = nullable[0]
+    let counted: Option<u64> = if may_be_null { arg } else { .None }
+    if counts { out.at = a.layout.state(.Count, counted, .None, cond); a.outputs.push(out); return }
+    let rep: lamina.exec.Rep = if ty == .Float { .Float } else if ty == .Text && types[0].dict is .None { .Interned } else { .Int }
+    if base == "sum" || base == "avg" || base == "mean" {
+        let seen = a.layout.state(.Count, counted, .None, cond)
+        let avg = base != "sum"
+        if avg || !ch { out.seen = .Some(seen) }
+        if shift is .Some(by) { out.shift = .Some(lamina.exec.Shift { by, rows: seen }) }
+        let narrow = false
+        if ranges[0] is .Some(r) && !exact {
+            let most = std.num.max(-r.0, r.1).to_u64()
+            narrow = most == 0 || a.rows < 9223372036854775807 / most
+        }
+        if ty == .Float {
+            out.at = a.layout.state(.SumFloat, arg, .None, cond)
+            out.finish = if avg { .AvgFloat } else { .SumFloat }
+        } else if narrow {
+            out.at = a.layout.state(.SumNarrow, arg, .None, cond)
+            out.finish = if avg { .AvgNarrow } else { .SumNarrow }
+        } else {
+            out.at = a.layout.state(.SumWide, arg, .None, cond)
+            out.finish = if avg { .AvgWide } else { .SumWide }
+        }
+        if avg || ty == .Float { out.ty = .Float }
+        a.outputs.push(out)
+        return
+    }
+    if base.starts_with("std") || base.starts_with("var") {
+        let sample = !(base.ends_with("pop"))
+        out.at = a.layout.state(.Moments, arg, .None, cond)
+        out.finish = .Moments { sample, root: base.starts_with("std") }
+        out.ty = .Float
+        a.outputs.push(out)
+        return
+    }
+    if base.starts_with("quantile") || base.starts_with("median") || percentile {
+        if ty == .Text { fail fail_with("$name() is not defined for text") }
+        let how: lamina.exec.QuantileKind = if base == "percentile_cont" { .Continuous } else if base == "percentile_disc" { .Discrete } else if base.ends_with("exact") { .Floor } else { .Interpolated }
+        if base.starts_with("median") { level = .Some(0.5) }
+        out.ty = if ty.is_temporal() { ty } else { .Float }
+        // A NULL level gives NULL for every group.
+        let q = lamina.exec.Quantile { level: level ?? std.f64.NAN, kind: how, desc, ty: out.ty }
+        let skip_nan = !percentile
+        let of = a.samples.len()
+        for i in 0..a.samples.len() { if a.samples[i].input == cols[0] && a.samples[i].cond == cond && a.samples[i].skip_nan == skip_nan { of = i } }
+        if of == a.samples.len() { a.samples.push(lamina.exec.Sample { input: cols[0], cond, skip_nan, wanted: [] }) }
+        a.samples[of].wanted.push(q)
+        out.finish = .Quantile { of, which: a.samples[of].wanted.len() - 1 }
+        a.outputs.push(out)
+        return
+    }
+    if !ch && ty == .Bool && (base == "min" || base == "max") { fail fail_with("function $base(boolean) does not exist") }
+    out.ty = ty
+    out.dict = types[0].dict
+    if types[0].ty == .Text { out.sub = types[0].sub }
+    out.finish = if rep == .Interned { .Interned } else { .Value }
+    if want == 2 {
+        let by = types[1]
+        let by_rep: lamina.exec.Rep = if by.ty == .Float { .Float } else if by.ty == .Text && by.dict is .None { .Interned } else { .Int }
+        let p = a.layout.state(.Arg { max: base.ends_with("max"), rep: by_rep }, arg, .Some(cols[1]), cond)
+        out.at = p + 1
+        out.seen = .Some(p + 2)
+        a.outputs.push(out)
+        return
+    }
+    match base {
+        "min" | "bool_and" | "every" => { out.at = a.layout.state(.Min { rep }, arg, .None, cond); out.seen = .Some(a.layout.state(.Count, counted, .None, cond)) }
+        "max" | "bool_or" => { out.at = a.layout.state(.Max { rep }, arg, .None, cond); out.seen = .Some(a.layout.state(.Count, counted, .None, cond)) }
+        "any" | "any_value" => { out.at = a.layout.state(.First, arg, .None, cond); out.seen = .Some(out.at + 1) }
+        "anylast" => { out.at = a.layout.state(.Last, arg, .None, cond); out.seen = .Some(out.at + 1) }
+        _ => { fail fail_with("unsupported aggregate $name()") }
+    }
+    a.outputs.push(out)
+}
+
+/// Whether zone maps may hold the answer to every one of these aggregates over whole columns.
+pub fn only_zones(calls: [lamina.sql.Expr]) -> bool { all_named(calls, ["count", "sum", "avg", "min", "max"]) }
+
+/// Whether these are sums and averages of whole columns, which counting a dictionary's codes does not help with.
+pub fn only_sums(calls: [lamina.sql.Expr]) -> bool { all_named(calls, ["sum", "avg"]) }
+
+/// Whether all calls are aggregates from `names` of a plain column, or one plus or minus a number.
+fn all_named(calls: [lamina.sql.Expr], names: [str]) -> bool {
+    std.slice.all(calls, { c =>
+        let .Call { call } = c else { return false }
+        let f = call.view()
+        if !lamina.sql.is_any(f.name, names) || f.distinct || f.filter.len() != 0 || f.over.len() != 0 { return false }
+        if f.name == "count" && (f.star || f.args.len() == 0) { return true }
+        f.args.len() == 1 && match f.args[0] { .Column { .. } => true, .Binary { l, r, .. } => l.view() is .Column { .. } && r.view() is .Number { .. }, _ => false }
+    })
+}
+
+fn reads_nullable(x: lamina.exec.Ex, src: lamina.exec.Source) -> bool {
+    let used: Vec<u64> = Vec.new()
+    x.columns(mut used)
+    std.slice.any(used, { i => src.nullable(i) })
+}
+
+/// The state that counts distinct combinations of `cols`.
+fn AggregateBuilder.set(mut a: AggregateBuilder, cols: [u64], cond: Option<u64>) -> u64 {
+    for s in a.sets { if s.cond == cond && s.inputs.view_of() == cols { return s.into } }
+    // Every set needs its own state, so tell them apart by the set's number.
+    let into = a.layout.state(.Fed, .Some(a.sets.len()), .None, cond)
+    a.sets.push(lamina.exec.DistinctSet { inputs: cols.to_vec(), cond, into })
+    into
+}

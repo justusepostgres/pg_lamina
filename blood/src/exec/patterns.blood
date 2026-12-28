@@ -1,0 +1,110 @@
+// Regular expression functions.
+namespace lamina.exec
+
+/// A regular expression in the general engine and, when it is plain enough, in the fast one.
+pub struct Pattern { priv general: regex.Pike, priv simple: Option<SimplePattern> }
+
+/// `.` matches a line break too with `dot_all`, as in PostgreSQL.
+pub fn compile_pattern(text: str, insensitive: bool, dot_all: bool) -> Pattern fails { QueryError } {
+    let full = if dot_all && !text.starts_with("(?s)") { "(?s)$text" } else { text.clone() }
+    if insensitive { full = "(?i)$full" }
+    let general = try { regex.pike_unicode(full)? } catch {
+        regex.Refused { why, .. } => { fail QueryError { what: "invalid regular expression '$text': $why" } }
+    }
+    Pattern { general: move general, simple: SimplePattern.parse(full) }
+}
+
+/// The first match at or after `from`; its groups are in `s.spans`.
+fn Pattern.search(p: Pattern, d: [u8], from: u64, mut w: regex.PikeWork, mut s: Search) -> bool {
+    if p.simple is .Some(q) {
+        if q.find(d, from, mut s) { return true }
+        if !s.unsure { return false }
+    }
+    let .Some(c) = regex.captures_bytes(p.general, mut w, d, from) else { return false }
+    s.spans.clear()
+    for g in 0..c.len() { s.spans.push(c.group(g) ?? NO_SPAN) }
+    true
+}
+
+/// Append `template` with `\1` to `\9` (and `\0` for the whole match) filled in.
+fn expand_groups(template: [u8], d: [u8], spans: [(u64, u64)], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < template.len() {
+        let c = template[i]
+        i = i + 1
+        if c != '\\' || i == template.len() { out.push(c); continue }
+        let e = template[i]
+        if e >= '0' && e <= '9' {
+            let g = (e - '0').to_u64()
+            if g < spans.len() { if spans[g] != NO_SPAN { out.push_bytes(d[spans[g].0..spans[g].1]) } }
+        } else if e == '\\' { out.push(e) } else { out.push(c); continue }
+        i = i + 1
+    }
+}
+
+fn regex_test(v: Column, p: Pattern, negated: bool, rows: u64) -> Column {
+    let w = p.general.work()
+    let s = Search.new()
+    let n = if v.constant { 1 } else { rows }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let hit = !v.is_null(i) && p.search(v.text_at(i), 0, mut w, mut s)
+        out.push(if hit != negated { 1 } else { 0 })
+    }
+    settle(Column.of_ints(.Bool, move out, v.nulls.clone()), v.constant, rows)
+}
+
+fn regex_replace(v: Column, p: Pattern, template: str, all: bool, rows: u64) -> Column {
+    let w = p.general.work()
+    let s = Search.new()
+    let n = if v.constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: Vec.with_capacity(n + 1), data: [] }
+    out.offsets.push(0)
+    let with = std.bytes.of_str(template)
+    for i in 0..n {
+        let d = v.text_at(i)
+        let at: u64 = 0
+        if !v.is_null(i) {
+            let from: u64 = 0
+            // An empty match right after the last one does not count.
+            let after: Option<u64> = .None
+            while from <= d.len() {
+                if !p.search(d, from, mut w, mut s) { break }
+                let hit = s.spans[0]
+                if hit.0 == hit.1 && after == .Some(hit.0) {
+                    from = from + 1
+                    while from < d.len() && d[from] & 0xC0 == 0x80 { from = from + 1 }
+                    continue
+                }
+                out.data.push_bytes(d[at..hit.0])
+                expand_groups(with, d, s.spans, mut out.data)
+                at = hit.1
+                from = hit.1
+                after = .Some(hit.1)
+                if !all { break }
+            }
+        }
+        out.push(d[at..])
+    }
+    settle(Column.of_text(move out, v.nulls.clone()), v.constant, rows)
+}
+
+/// The text of `group`, by default the first group or else the whole match; `''` without a match.
+fn regex_capture(v: Column, p: Pattern, group: Option<u64>, rows: u64) -> Column {
+    let w = p.general.work()
+    let s = Search.new()
+    let n = if v.constant { 1 } else { rows }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    for i in 0..n {
+        let d = v.text_at(i)
+        let hit: (u64, u64) = (0, 0)
+        if !v.is_null(i) {
+            if p.search(d, 0, mut w, mut s) {
+                let g = group ?? (if s.spans.len() > 1 { 1 } else { 0 })
+                if g < s.spans.len() { if s.spans[g] != NO_SPAN { hit = s.spans[g] } }
+            }
+        }
+        out.push(d[hit.0..hit.1])
+    }
+    settle(Column.of_text(move out, v.nulls.clone()), v.constant, rows)
+}

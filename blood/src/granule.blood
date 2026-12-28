@@ -1,0 +1,402 @@
+// Granule decoding: block decompression and frame-of-reference expansion.
+namespace lamina.granule
+
+const FOR_HEADER: u64 = 22
+/// The string granule stores varint lengths instead of offsets.
+const FLAG_VARINT_LENGTHS: u8 = 2
+pub const FLAG_NULLS: u8 = 1
+const FLAG_DELTA_VARINT: u8 = 2
+
+fn corrupt(what: str) -> lamina.format.Corrupt {
+    lamina.format.Corrupt { what: what.clone() }
+}
+
+pub fn bit_is_set(bitmap: [u8], i: u64) -> bool {
+    (bitmap[i >> 3] >> (i & 7).to_u8()) & 1 != 0
+}
+
+/// Decompress one block into `out`, which ends up exactly `want` bytes long.
+pub fn decompress(codec: lamina.format.Codec, comp: [u8], want: u64, mut out: Vec<u8>) fails { lamina.format.Corrupt } {
+    out.clear()
+    match codec {
+        .Zstd => {
+            try { let _ = std.compress.zstd.decompress_into(comp, want, mut out)? } catch {
+                _ => { fail corrupt("zstd decompress failed") }
+            }
+        }
+        .Lz4 => {
+            try { let _ = lz4.decompress_block_into(comp, want, mut out)? } catch {
+                _ => { fail corrupt("lz4 decompress failed") }
+            }
+        }
+    }
+    if out.len() != want { fail corrupt("decompressed block has the wrong length") }
+}
+
+/// Read one LEB128 varint at `at`. `.None` when truncated or wider than 64 bits.
+/// Returns the value and the position after it.
+pub fn varint(d: [u8], at: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let v: u64 = 0
+    let shift: u64 = 0
+    while pos < d.len() {
+        let b = d[pos].to_u64()
+        pos = pos + 1
+        if shift == 63 && b > 1 { return .None }
+        v = v | ((b & 0x7F) << shift)
+        if b & 0x80 == 0 { return .Some((v, pos)) }
+        shift = shift + 7
+        if shift > 63 { return .None }
+    }
+    .None
+}
+
+/// Expand a frame-of-reference granule to `[flags, null bitmap?, native LE values]`.
+/// `value = base + offset * scale`, wrapping, so all of `i64` round-trips.
+@overflow(wrap)
+pub fn expand_for(width_out: u64, src: [u8], mut out: Vec<u8>) fails { lamina.format.Corrupt } {
+    if width_out == 0 { fail corrupt("frame-of-reference on a non-integer column") }
+    if src.len() < FOR_HEADER { fail corrupt("truncated frame-of-reference header") }
+    let flags = src[0]
+    let rows = lamina.format.read_u32(src, 1)
+    let width = src[5].to_u64()
+    let scale = lamina.format.read_u64(src, 6)
+    let base = lamina.format.read_u64(src, 14)
+    if !(width == 0 || width == 1 || width == 2 || width == 4 || width == 8) {
+        fail corrupt("invalid frame-of-reference width")
+    }
+    if rows > lamina.format.GRANULE_ROWS { fail corrupt("frame-of-reference granule has too many rows") }
+    let has_nulls = flags & FLAG_NULLS != 0
+    let pos = FOR_HEADER
+    let bitmap_len = if has_nulls { (rows + 7) / 8 } else { 0 }
+    if src.len() - pos < bitmap_len { fail corrupt("truncated frame-of-reference bitmap") }
+    let bitmap = src[pos..pos + bitmap_len]
+    pos = pos + bitmap_len
+    let delta = flags & FLAG_DELTA_VARINT != 0 && width > 0
+    let need = if delta { rows } else { rows * width }
+    if src.len() - pos < need { fail corrupt("truncated frame-of-reference values") }
+
+    out.clear()
+    out.push(flags & FLAG_NULLS)
+    out.push_bytes(bitmap)
+    let values_at = out.len()
+    out.resize_u8(values_at + rows * width_out, 0)
+    let dst = out.slice_mut(values_at, values_at + rows * width_out)
+    let prev: u64 = 0
+    for r in 0..rows {
+        let off: u64 = 0
+        if delta {
+            let .Some(step) = varint(src, pos) else { fail corrupt("truncated frame-of-reference varint") }
+            pos = step.1
+            prev = prev + ((step.0 >> 1) ^ (0 - (step.0 & 1)))
+            off = if has_nulls && !bit_is_set(bitmap, r) { 0 } else { prev }
+        } else {
+            off = match width {
+                0 => 0,
+                1 => src[pos + r].to_u64(),
+                2 => lamina.format.read_u16(src, pos + r * 2),
+                4 => lamina.format.read_u32(src, pos + r * 4),
+                _ => lamina.format.read_u64(src, pos + r * 8),
+            }
+        }
+        let v = base + off * scale
+        for k in 0..width_out { dst[r * width_out + k] = (v >> (k * 8)).to_u8() }
+    }
+}
+
+/// Append a plain or coded granule `[flags, null bitmap?, values]` as integers.
+/// `signed` is false for dictionary codes. Null rows become 0 with their byte set in `nulls`.
+pub fn native_ints(src: [u8], rows: u64, width: u64, signed: bool, mut out: Vec<i64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    if src.len() == 0 { fail corrupt("empty granule") }
+    let has_nulls = src[0] & FLAG_NULLS != 0
+    let at = 1 + (if has_nulls { (rows + 7) / 8 } else { 0 })
+    if src.len() < at + rows * width { fail corrupt("truncated granule values") }
+    out.reserve(rows)
+    if width == 2 && signed { for r in 0..rows { out.push(std.bytes.load_u16_le(src, at + r * 2).to_i16().to_i64()) } }
+    else if width == 2 { for r in 0..rows { out.push(std.bytes.load_u16_le(src, at + r * 2).to_i64()) } }
+    else if width == 4 && signed { for r in 0..rows { out.push(std.bytes.load_u32_le(src, at + r * 4).to_i32().to_i64()) } }
+    else if width == 4 { for r in 0..rows { out.push(std.bytes.load_u32_le(src, at + r * 4).to_i64()) } }
+    else { for r in 0..rows { out.push(std.bytes.load_u64_le(src, at + r * 8).to_i64()) } }
+    if has_nulls { mark_nulls(src[1..at], rows, mut out, mut nulls) }
+}
+
+/// Append the values of the given rows of a plain or coded granule, as `native_ints` does for all rows.
+pub fn native_ints_at(src: [u8], rows: u64, width: u64, signed: bool, picks: [u32], mut out: Vec<i64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    if src.len() < at + rows * width { fail corrupt("truncated granule values") }
+    out.reserve(picks.len())
+    if width == 2 && signed { for r in picks { out.push(std.bytes.load_u16_le(src, at + r.to_u64() * 2).to_i16().to_i64()) } }
+    else if width == 2 { for r in picks { out.push(std.bytes.load_u16_le(src, at + r.to_u64() * 2).to_i64()) } }
+    else if width == 4 && signed { for r in picks { out.push(std.bytes.load_u32_le(src, at + r.to_u64() * 4).to_i32().to_i64()) } }
+    else if width == 4 { for r in picks { out.push(std.bytes.load_u32_le(src, at + r.to_u64() * 4).to_i64()) } }
+    else { for r in picks { out.push(std.bytes.load_u64_le(src, at + r.to_u64() * 8).to_i64()) } }
+    if at != 1 { pick_nulls(src[1..at], picks, mut out, mut nulls) }
+}
+
+/// Null flags of the given rows, from a granule's bitmap.
+fn pick_nulls(bitmap: [u8], picks: [u32], mut out: Vec<i64>, mut nulls: Vec<u8>) {
+    for i in 0..picks.len() {
+        let valid = bit_is_set(bitmap, picks[i].to_u64())
+        nulls.push(if valid { 0 } else { 1 })
+        if !valid { out[i] = 0 }
+    }
+}
+
+/// The rows of a coded granule whose code lies in `[lo, hi)`, or in the bitmap `mask` if that is not empty.
+/// `negated` picks the others. NULL is never picked.
+pub fn pick_codes(src: [u8], rows: u64, width: u64, lo: u64, hi: u64, mask: [u64], negated: bool, mut picks: Vec<u32>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    if src.len() < at + rows * width { fail corrupt("truncated granule values") }
+    picks.clear()
+    picks.reserve(rows)
+    if width == 2 && mask.len() == 0 { for r in 0..rows { let c = std.bytes.load_u16_le(src, at + r * 2).to_u64(); if (c >= lo && c < hi) != negated { picks.push(r.to_u32()) } } }
+    else if width == 2 { for r in 0..rows { if in_mask(mask, std.bytes.load_u16_le(src, at + r * 2).to_u64()) != negated { picks.push(r.to_u32()) } } }
+    else if mask.len() == 0 { for r in 0..rows { let c = std.bytes.load_u32_le(src, at + r * 4).to_u64(); if (c >= lo && c < hi) != negated { picks.push(r.to_u32()) } } }
+    else { for r in 0..rows { if in_mask(mask, std.bytes.load_u32_le(src, at + r * 4).to_u64()) != negated { picks.push(r.to_u32()) } } }
+    if at != 1 { picks.retain({ r => bit_is_set(src[1..at], r.to_u64()) }) }
+}
+
+/// The rows of a plain granule whose value lies in `[lo, hi]`, or the others if `negated`. NULL is never picked.
+pub fn pick_ints(src: [u8], rows: u64, width: u64, lo: i64, hi: i64, negated: bool, mut picks: Vec<u32>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    if src.len() < at + rows * width { fail corrupt("truncated granule values") }
+    picks.clear()
+    picks.reserve(rows)
+    if width == 2 { for r in 0..rows { let v = std.bytes.load_u16_le(src, at + r * 2).to_i16().to_i64(); if (v >= lo && v <= hi) != negated { picks.push(r.to_u32()) } } }
+    else if width == 4 { for r in 0..rows { let v = std.bytes.load_u32_le(src, at + r * 4).to_i32().to_i64(); if (v >= lo && v <= hi) != negated { picks.push(r.to_u32()) } } }
+    else { for r in 0..rows { let v = std.bytes.load_u64_le(src, at + r * 8).to_i64(); if (v >= lo && v <= hi) != negated { picks.push(r.to_u32()) } } }
+    if at != 1 { picks.retain({ r => bit_is_set(src[1..at], r.to_u64()) }) }
+}
+
+/// As `pick_ints`, for a frame-of-reference granule.
+@overflow(wrap)
+pub fn pick_for_ints(src: [u8], rows: u64, lo: i64, hi: i64, negated: bool, mut picks: Vec<u32>) fails { lamina.format.Corrupt } {
+    picks.clear()
+    picks.reserve(rows)
+    if src.len() < FOR_HEADER { fail corrupt("truncated frame-of-reference header") }
+    let width = src[5].to_u64()
+    let has_nulls = src[0] & FLAG_NULLS != 0
+    let at = FOR_HEADER + (if has_nulls { (rows + 7) / 8 } else { 0 })
+    let scale = lamina.format.read_u64(src, 6)
+    let base = lamina.format.read_u64(src, 14)
+    if width == 1 && src[0] & FLAG_DELTA_VARINT == 0 {
+        if lamina.format.read_u32(src, 1) != rows || src.len() < at + rows { fail corrupt("truncated frame-of-reference values") }
+        // One byte has few values: decide them all first.
+        let hit: Vec<bool> = Vec.from_fn(256, { b: u64 => let v = (base + b * scale).to_i64(); (v >= lo && v <= hi) != negated })
+        let d = src[at..at + rows]
+        for r in 0..rows { if hit[d[r].to_u64()] { picks.push(r.to_u32()) } }
+    } else {
+        let all: Vec<i64> = Vec.new()
+        let nulls: Vec<u8> = Vec.new()
+        for_ints(src, rows, mut all, mut nulls)?
+        for r in 0..rows { if (all[r] >= lo && all[r] <= hi) != negated { picks.push(r.to_u32()) } }
+    }
+    if has_nulls { picks.retain({ r => bit_is_set(src[FOR_HEADER..at], r.to_u64()) }) }
+}
+
+/// A code that no dictionary entry has is not in the mask either.
+@inline
+fn in_mask(mask: [u64], code: u64) -> bool { code >> 6 < mask.len() && (mask[code >> 6] >> (code & 63)) & 1 != 0 }
+
+/// Where a plain granule's values start, and its null bitmap.
+fn values_at(src: [u8], rows: u64) -> u64 fails { lamina.format.Corrupt } {
+    if src.len() == 0 { fail corrupt("empty granule") }
+    let at = 1 + (if src[0] & FLAG_NULLS != 0 { (rows + 7) / 8 } else { 0 })
+    if src.len() < at { fail corrupt("truncated null bitmap") }
+    at
+}
+
+/// One byte per row, set for NULL. Empty when the granule has none.
+fn null_bytes(src: [u8], at: u64, rows: u64, mut nulls: Vec<u8>) {
+    if at == 1 { return }
+    for r in 0..rows { nulls.push(if bit_is_set(src[1..at], r) { 0 } else { 1 }) }
+}
+
+/// Append a Bool granule as 0 and 1.
+pub fn bools(src: [u8], rows: u64, mut out: Vec<i64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    if src.len() < at + (rows + 7) / 8 { fail corrupt("truncated granule values") }
+    out.reserve(rows)
+    for r in 0..rows { out.push(if bit_is_set(src[at..], r) { 1 } else { 0 }) }
+    null_bytes(src, at, rows, mut nulls)
+}
+
+/// Append an F64 granule.
+pub fn floats(src: [u8], rows: u64, mut out: Vec<f64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    if src.len() < at + rows * 8 { fail corrupt("truncated granule values") }
+    out.reserve(rows)
+    for r in 0..rows { out.push(std.f64.from_bits(std.bytes.load_u64_le(src, at + r * 8))) }
+    null_bytes(src, at, rows, mut nulls)
+}
+
+/// Append a plain string granule: lengths (or old-style offsets), then all bytes.
+pub fn strings(src: [u8], rows: u64, mut out: lamina.dict.StrValues, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    let base = out.data.len()
+    if out.offsets.len() == 0 { out.offsets.push(0) }
+    out.offsets.reserve(rows)
+    let total: u64 = 0
+    let pos = at
+    if src[0] & FLAG_VARINT_LENGTHS != 0 {
+        for _ in 0..rows {
+            let .Some(v) = varint(src, pos) else { fail corrupt("truncated string lengths") }
+            pos = v.1
+            if v.0 > 0xFFFF_FFFF - base - total { fail corrupt("strings are too long") }
+            total = total + v.0
+            out.offsets.push((base + total).to_u32())
+        }
+    } else {
+        if src.len() < at + (rows + 1) * 4 { fail corrupt("truncated string offsets") }
+        if lamina.format.read_u32(src, at) != 0 { fail corrupt("string offsets do not start at 0") }
+        for r in 0..rows {
+            let end = lamina.format.read_u32(src, at + (r + 1) * 4)
+            if end < total || end > 0xFFFF_FFFF - base { fail corrupt("string offsets go backwards") }
+            total = end
+            out.offsets.push((base + total).to_u32())
+        }
+        pos = at + (rows + 1) * 4
+    }
+    if src.len() < pos + total { fail corrupt("truncated strings") }
+    out.data.push_bytes(src[pos..pos + total])
+    null_bytes(src, at, rows, mut nulls)
+}
+
+const FLAG_ASCII: u8 = 2
+const FLAG_WIDE_LENGTHS: u8 = 4
+const FLAG_BYTE_LENGTHS: u8 = 8
+
+/// Append the lengths kept beside a text column, in characters or in bytes.
+pub fn lengths(src: [u8], rows: u64, chars: bool, mut out: Vec<i64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    let at = values_at(src, rows)?
+    let width: u64 = if src[0] & FLAG_WIDE_LENGTHS != 0 { 4 } else { 2 }
+    // Characters come first; bytes follow only where they differ.
+    if !chars && src[0] & FLAG_ASCII == 0 {
+        if src[0] & FLAG_BYTE_LENGTHS == 0 { fail corrupt("granule has no byte lengths") }
+        at = at + rows * width
+    }
+    if src.len() < at + rows * width { fail corrupt("truncated lengths") }
+    out.reserve(rows)
+    if width == 2 { for r in 0..rows { out.push(std.bytes.load_u16_le(src, at + r * 2).to_i64()) } }
+    else { for r in 0..rows { out.push(std.bytes.load_u32_le(src, at + r * 4).to_i64()) } }
+    null_bytes(src, values_at(src, rows)?, rows, mut nulls)
+}
+
+fn mark_nulls(bitmap: [u8], rows: u64, mut out: Vec<i64>, mut nulls: Vec<u8>) {
+    for r in 0..rows {
+        let valid = bit_is_set(bitmap, r)
+        nulls.push(if valid { 0 } else { 1 })
+        if !valid { out[r] = 0 }
+    }
+}
+
+/// Append the values of the given rows of a frame-of-reference granule.
+@overflow(wrap)
+pub fn for_ints_at(src: [u8], rows: u64, picks: [u32], mut out: Vec<i64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    if src.len() < FOR_HEADER { fail corrupt("truncated frame-of-reference header") }
+    let width = src[5].to_u64()
+    if src[0] & FLAG_DELTA_VARINT != 0 && width > 0 {
+        // Values are differences from the one before, so there is no way around the other rows.
+        let all: Vec<i64> = Vec.new()
+        let missing: Vec<u8> = Vec.new()
+        for_ints(src, rows, mut all, mut missing)?
+        out.reserve(picks.len())
+        for r in picks { out.push(all[r.to_u64()]) }
+        if missing.len() != 0 { for r in picks { nulls.push(missing[r.to_u64()]) } }
+        return
+    }
+    let scale = lamina.format.read_u64(src, 6)
+    let base = lamina.format.read_u64(src, 14)
+    if lamina.format.read_u32(src, 1) != rows { fail corrupt("frame-of-reference granule has the wrong row count") }
+    if !(width == 0 || width == 1 || width == 2 || width == 4 || width == 8) { fail corrupt("invalid frame-of-reference width") }
+    let at = FOR_HEADER + (if src[0] & FLAG_NULLS != 0 { (rows + 7) / 8 } else { 0 })
+    if src.len() < at + rows * width { fail corrupt("truncated frame-of-reference values") }
+    out.reserve(picks.len())
+    if width == 0 { for _ in picks { out.push(base.to_i64()) } }
+    else if width == 1 { for r in picks { out.push((base + src[at + r.to_u64()].to_u64() * scale).to_i64()) } }
+    else if width == 2 { for r in picks { out.push((base + std.bytes.load_u16_le(src, at + r.to_u64() * 2).to_u64() * scale).to_i64()) } }
+    else if width == 4 { for r in picks { out.push((base + std.bytes.load_u32_le(src, at + r.to_u64() * 4).to_u64() * scale).to_i64()) } }
+    else { for r in picks { out.push((base + std.bytes.load_u64_le(src, at + r.to_u64() * 8) * scale).to_i64()) } }
+    if at != FOR_HEADER { pick_nulls(src[FOR_HEADER..at], picks, mut out, mut nulls) }
+}
+
+/// Append a frame-of-reference granule as integers, like `native_ints`.
+@overflow(wrap)
+pub fn for_ints(src: [u8], rows: u64, mut out: Vec<i64>, mut nulls: Vec<u8>) fails { lamina.format.Corrupt } {
+    if src.len() < FOR_HEADER { fail corrupt("truncated frame-of-reference header") }
+    let flags = src[0]
+    let width = src[5].to_u64()
+    let scale = lamina.format.read_u64(src, 6)
+    let base = lamina.format.read_u64(src, 14)
+    if lamina.format.read_u32(src, 1) != rows { fail corrupt("frame-of-reference granule has the wrong row count") }
+    if !(width == 0 || width == 1 || width == 2 || width == 4 || width == 8) { fail corrupt("invalid frame-of-reference width") }
+    let has_nulls = flags & FLAG_NULLS != 0
+    let bitmap_len = if has_nulls { (rows + 7) / 8 } else { 0 }
+    let at = FOR_HEADER + bitmap_len
+    let delta = flags & FLAG_DELTA_VARINT != 0 && width > 0
+    if src.len() < at + (if delta { rows } else { rows * width }) { fail corrupt("truncated frame-of-reference values") }
+    let bitmap = src[FOR_HEADER..at]
+    out.reserve(rows)
+    if delta {
+        let pos = at
+        let prev: u64 = 0
+        for _ in 0..rows {
+            let step: u64 = 0
+            if pos < src.len() && src[pos] < 0x80 { step = src[pos].to_u64(); pos = pos + 1 } else {
+                let .Some(v) = varint(src, pos) else { fail corrupt("truncated frame-of-reference varint") }
+                step = v.0
+                pos = v.1
+            }
+            prev = prev + ((step >> 1) ^ (0 - (step & 1)))
+            out.push((base + prev * scale).to_i64())
+        }
+    } else if width == 0 { for _ in 0..rows { out.push(base.to_i64()) } }
+    else if width == 1 { for r in 0..rows { out.push((base + src[at + r].to_u64() * scale).to_i64()) } }
+    else if width == 2 { for r in 0..rows { out.push((base + std.bytes.load_u16_le(src, at + r * 2).to_u64() * scale).to_i64()) } }
+    else if width == 4 { for r in 0..rows { out.push((base + std.bytes.load_u32_le(src, at + r * 4).to_u64() * scale).to_i64()) } }
+    else { for r in 0..rows { out.push((base + std.bytes.load_u64_le(src, at + r * 8) * scale).to_i64()) } }
+    if has_nulls { mark_nulls(bitmap, rows, mut out, mut nulls) }
+}
+
+/// Exact running sum of `i64`s as `hi * 2^32 + lo`: safe for 2^31 values.
+@derive(Copy, Eq, Show)
+pub struct Sum { hi: i64 = 0, lo: u64 = 0, count: u64 = 0 }
+
+fn sign_extend(v: u64, width: u64) -> i64 {
+    match width {
+        2 => v.to_u16().to_i16().to_i64(),
+        4 => v.to_u32().to_i32().to_i64(),
+        _ => v.to_i64(),
+    }
+}
+
+/// Add every non-null value of an expanded integer granule to `acc`.
+pub fn add_ints(plain: [u8], rows: u64, width: u64, mut acc: Sum) fails { lamina.format.Corrupt } {
+    if plain.len() == 0 { fail corrupt("empty granule") }
+    let has_nulls = plain[0] & 1 != 0
+    let bitmap_len = if has_nulls { (rows + 7) / 8 } else { 0 }
+    let at = 1 + bitmap_len
+    if plain.len() < at + rows * width { fail corrupt("truncated granule values") }
+    let bitmap = plain[1..at]
+    for r in 0..rows {
+        if has_nulls && !bit_is_set(bitmap, r) { continue }
+        let raw = match width {
+            2 => lamina.format.read_u16(plain, at + r * 2),
+            4 => lamina.format.read_u32(plain, at + r * 4),
+            _ => lamina.format.read_u64(plain, at + r * 8),
+        }
+        let v = sign_extend(raw, width)
+        acc.hi = acc.hi + (v >> 32)
+        acc.lo = acc.lo + (v.to_u64() & 0xFFFF_FFFF)
+        acc.count = acc.count + 1
+    }
+}
+
+/// The sum as two's-complement 128-bit halves, `(low, high)`, as zone maps store it.
+@overflow(wrap)
+pub fn Sum.to_i128(s: Sum) -> (u64, i64) {
+    let shifted = s.hi.to_u64() << 32
+    let low = shifted + s.lo
+    let carry: i64 = if low < shifted { 1 } else { 0 }
+    (low, (s.hi >> 32) + carry)
+}

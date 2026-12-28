@@ -1,0 +1,133 @@
+// Lamina tables as foreign tables: who may read them, whether the columns fit, and which files a scan needs. The part that
+// deals with PostgreSQL's planner and executor is in `ext/foreign.c`.
+namespace lamina.pg
+
+/// The columns of a table. Catalogs from before 0.4 may not have them, then the first part tells.
+fn Found.known_columns(t: Found) -> Vec<TableColumn> needs { Server } fails { Failed } {
+    if t.columns.len() != 0 { return t.columns.clone() }
+    if t.parts.len() == 0 { fail say_no("missing source_schema and parts on lamina table") }
+    let dir = part_dir(t.parts[0])?
+    let p = try { lamina.part.open(dir)? } catch {
+        lamina.format.Corrupt { what } => { fail say_no("corrupt part $dir: $what") }
+        std.sys.IoError { .. } => { fail missing_part(t, t.parts[0])? }
+    }
+    let out: Vec<TableColumn> = Vec.new()
+    for c in p.meta.columns { out.push(TableColumn { name: c.name.clone(), oid: c.pg_oid, attnum: .None, typmod: .None }) }
+    out
+}
+
+/// Fail unless `owner`, who owns a foreign table with `columns`, may read the table. Superusers may. Others need the
+/// right to read the heap behind it, or a superuser's foreign table that has all of `columns`. The heap's row-level security
+/// can't be applied to the table, so whoever it binds has no such right. Like a view, a foreign table counts as its owner.
+fn check_access(table: str, owner: i64, is_superuser: bool, columns: Option<Vec<str>>) needs { Backend } fails { Failed } {
+    if is_superuser { return }
+    let may_read_heap = "SELECT EXISTS (SELECT FROM lamina.tables t JOIN pg_catalog.pg_class c ON c.oid = t.source_relid WHERE t.name = $$1 AND t.format_version = 2 AND pg_catalog.has_table_privilege($$2::oid, c.oid, 'SELECT'))"
+    // As `row_security_active` decides it, but for `owner`.
+    let is_bound = "SELECT EXISTS (SELECT FROM lamina.tables t JOIN pg_catalog.pg_class c ON c.oid = t.source_relid JOIN pg_catalog.pg_roles r ON r.oid = $$2::oid WHERE t.name = $$1 AND t.format_version = 2 AND c.relrowsecurity AND NOT r.rolbypassrls AND (c.relforcerowsecurity OR NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'USAGE')))"
+    let may_read_foreign = "SELECT EXISTS (SELECT FROM lamina.tables t, pg_catalog.pg_foreign_table f JOIN pg_catalog.pg_foreign_server s ON s.oid = f.ftserver JOIN pg_catalog.pg_foreign_data_wrapper w ON w.oid = s.srvfdw JOIN pg_catalog.pg_class c ON c.oid = f.ftrelid JOIN pg_catalog.pg_roles r ON r.oid = c.relowner WHERE t.name = $$1 AND t.format_version = 2 AND w.fdwname = 'lamina_fdw' AND r.rolsuper AND c.relkind = 'f' AND ('table_name=' || $$1) = ANY (f.ftoptions) AND pg_catalog.has_table_privilege($$2::oid, c.oid, 'SELECT') AND NOT EXISTS (SELECT FROM pg_catalog.unnest($$3::text[]) q(name) WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attnum > 0 AND a.attname = q.name)))"
+    let there = "SELECT pg_catalog.to_regclass('lamina.tables') IS NOT NULL"
+    if holds(there, [])? {
+        let has_right = holds(may_read_heap, [text(table), number(owner)])?
+        let bound = has_right && holds(is_bound, [text(table), number(owner)])?
+        if has_right && !bound { return }
+        if holds(may_read_foreign, [text(table), number(owner), array(columns ?? [])])? { return }
+        if bound { fail say_no("permission denied for lamina table \"$table\": row-level security applies to its source table") }
+    }
+    fail say_no("permission denied for lamina table \"$table\"")
+}
+
+fn cell(c: [Option<str>], i: u64) -> str { if c[i] is .Some(s) { s.clone() } else { "" } }
+
+/// The columns of a foreign table: a cell each for name, type and typmod.
+fn foreign_columns(cells: str) -> Vec<TableColumn> {
+    let c = read_cells(std.bytes.of_str(cells), 0)
+    let out: Vec<TableColumn> = Vec.new()
+    for i in 0..c.len() / 3 {
+        let typmod = std.num.parse_i64(cell(c, i * 3 + 2)) ?? -1
+        out.push(TableColumn { name: cell(c, i * 3), oid: (std.num.parse_i64(cell(c, i * 3 + 1)) ?? 0).to_u32(), attnum: .None, typmod: if typmod < 0 { .None } else { .Some(typmod) } })
+    }
+    out
+}
+
+/// Fail unless the table has the columns of the foreign table. Returns the ones whose values change on the way.
+fn fit(table: str, foreign: [TableColumn], ours: [TableColumn]) -> Vec<str> fails { Failed } {
+    let converted: Vec<str> = Vec.new()
+    for f in foreign {
+        let .Some(i) = std.slice.find_index(ours, { c => c.name == f.name }) else { fail say_no("column \"${f.name}\" does not exist in lamina table \"$table\"") }
+        let o = ours[i]
+        if type_of(f.oid)? != type_of(o.oid)? { fail say_no("column \"${f.name}\" type (oid ${f.oid}) is incompatible with lamina column type (${stored_type_name(type_of(o.oid)?)})") }
+        let is_cut = f.width() != 0 && (o.width() == 0 || o.width() > f.width())
+        if is_cut || (f.oid == PADDED) != (o.oid == PADDED) { converted.push(f.name.clone()) }
+    }
+    converted
+}
+
+/// For the planner: check the foreign table, or without `columns` just the access to it. Returns the rows of the table.
+fn check_foreign(table: str, owner: i64, is_superuser: bool, columns: Option<str>) -> i64 needs { Server } fails { Failed } {
+    let .Some(cells) = columns else { check_access(table, owner, is_superuser, .None)?; return 0 }
+    let foreign = foreign_columns(cells)
+    check_access(table, owner, is_superuser, .Some(column_names(foreign)))?
+    let t = find_tables([table.clone()])?[0].clone()
+    let _ = fit(table, foreign, t.known_columns()?)?
+    let r = sql("SELECT row_count FROM lamina.tables WHERE id = $$1::bigint", [number(t.id)])?
+    if r.len() == 0 { 0 } else { r.int(0, 0) }
+}
+
+fn column_names(cols: [TableColumn]) -> Vec<str> { let out: Vec<str> = Vec.new(); for c in cols { out.push(c.name.clone()) }; out }
+
+/// What a scan needs to know: the table to `end_scan` with, the projection it reads, and the job for the reader.
+struct Scan { table: i64, projection: Option<str>, job: str }
+
+/// Begin a scan. `query` is what it asks for as far as that is known yet.
+fn begin_scan(table: str, owner: i64, is_superuser: bool, columns: str, query: str) -> Scan needs { Server } fails { Failed } {
+    let foreign = foreign_columns(columns)
+    check_access(table, owner, is_superuser, .Some(column_names(foreign)))?
+    let t = pin_tables([table.clone()])?[0].clone()
+    let ours = t.known_columns()?
+    let converted = fit(table, foreign, ours)?
+    let out = Scan { table: t.id, projection: .None, job: "" }
+    let parts = t.parts.clone()
+    let q: Option<lamina.sql.Query> = try lamina.sql.parse_dialect(query, false)
+    if q is .Some(x) {
+        if choose_sorted(lamina.plan.without_conditions_on(x, converted), t)? is .Some(p) {
+            out.projection = .Some(p.name.clone())
+            parts = p.parts.clone()
+            ours = p.columns.clone()
+        }
+    }
+    let job = ScanJob { table: t.name.clone(), columns: [], dirs: [], converted, workers: ask(.QueryWorkers).to_u64() }
+    for c in ours { job.columns.push(ScanColumn { name: c.name.clone(), oid: c.oid }) }
+    for p in parts {
+        let dir = part_dir(p)?
+        if !is_there("$dir/part.meta") { fail missing_part(t, p)? }
+        job.dirs.push(move dir)
+    }
+    out.job = std.json.encode(job)
+    out
+}
+
+fn end_scan(table: i64) needs { Server } fails { Failed } {
+    check(Backend.unpin(table).to_i64())?
+    take_out_trash()?
+}
+
+/// Create a foreign table with all columns of a table. Returns its name.
+fn create_foreign_table(table: str, name: str, schema: str) -> str needs { Server } fails { Failed } {
+    for x in [("lamina_table", table.clone()), ("foreign_table", name.clone()), ("schema_name", schema.clone())] { if x.1.trim().len() == 0 { fail say_no("${x.0} cannot be empty") } }
+    if schema == "pg_catalog" || schema.starts_with("pg_toast") { fail say_no("cannot create foreign table in system schema '$schema'") }
+    if !holds("SELECT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname = $$1)", [text(schema)])? { fail say_no("schema \"$schema\" does not exist") }
+    let cols = find_tables([table.clone()])?[0].known_columns()?
+    if cols.len() == 0 { fail say_no("lamina table '$table' has no columns") }
+    if holds("SELECT EXISTS (SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $$1 AND c.relname = $$2)", [text(schema), text(name)])? { fail say_no("relation \"$schema.$name\" already exists") }
+    run("CREATE FOREIGN TABLE ${quoted(schema)}.${quoted(name)} (${definitions(cols)?}) SERVER lamina_server OPTIONS (table_name ${literal(table)})")?
+    "$schema.$name"
+}
+
+fn test_column(name: str, oid: u32, typmod: i64) -> TableColumn { TableColumn { name: name.clone(), oid, attnum: .None, typmod: if typmod < 0 { .None } else { .Some(typmod) } } }
+
+test "foreign columns must fit, and values that change are noticed" {
+    let ours: Vec<TableColumn> = [test_column("i", 23, -1), test_column("v", VARYING, 14), test_column("p", PADDED, 9), test_column("t", TEXT, -1)]
+    assert fit("x", [test_column("v", VARYING, -1), test_column("p", PADDED, 9), test_column("i", 23, -1), test_column("t", VARYING, -1)], ours)? == Vec<str>.new()
+    assert fit("x", [test_column("v", VARYING, 9), test_column("p", TEXT, -1), test_column("t", VARYING, 54)], ours)? == ["v", "p", "t"]
+    assert (try fit("x", [test_column("i", 20, -1)], ours)) is .Err(_) && (try fit("x", [test_column("I", 23, -1)], ours)) is .Err(_)
+}

@@ -1,0 +1,171 @@
+// to_char for dates and timestamps.
+namespace lamina.exec
+
+const MONTHS: str = "January   February  March     April     May       June      July      August    September October   November  December  "
+const DAYS: str = "Monday    Tuesday   Wednesday Thursday  Friday    Saturday  Sunday    "
+
+/// Supported format tokens, longest first, so that a prefix never hides a longer token.
+const TOKENS: str = "MONTH YYYY IYYY HH24 HH12 A.M. P.M. MON DAY DDD YY MM DD DY HH MI SS MS US AM PM IW WW ID Q D W"
+
+/// Tokens PostgreSQL knows that would silently give a wrong result here. Each group is checked before the
+/// supported tokens of the same length.
+const REJECTED_LONG: str = "Y,YYY SSSSS B.C. A.D. IDDD SSSS"
+const REJECTED_THREE: str = "IYY YYY TZH TZM FF1 FF2 FF3 FF4 FF5 FF6"
+const REJECTED_SHORT: str = "IY RM CC BC AD TZ OF TH SP TM FX Y I J"
+
+@derive(Copy, Eq)
+enum Case { Upper, Title, Lower }
+
+enum CharItem {
+    Literal { text: Vec<u8> },
+    /// `trim` drops padding, as the FM prefix asks for.
+    Field { token: str, trim: bool, casing: Case },
+}
+
+fn same_letters(d: [u8], upper: [u8]) -> bool {
+    for i in 0..d.len() { if (if d[i] >= 'a' && d[i] <= 'z' { d[i] - 32 } else { d[i] }) != upper[i] { return false } }
+    true
+}
+
+fn token_at(d: [u8], at: u64, words: str, min: u64, max: u64) -> Option<str> {
+    for w in std.text.split(words, " ") {
+        if w.len() < min || w.len() > max || at + w.len() > d.len() { continue }
+        if same_letters(d[at..at + w.len()], w) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+fn case_at(d: [u8], at: u64) -> Case {
+    if !is_upper(d[at]) { return .Lower }
+    if at + 1 < d.len() && is_upper(d[at + 1]) { .Upper } else { .Title }
+}
+
+fn parse_format(d: [u8]) -> Vec<CharItem> fails { QueryError } {
+    let out: Vec<CharItem> = Vec.new()
+    let trim = false
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '"' {
+            let text: Vec<u8> = Vec.new()
+            i = i + 1
+            while true {
+                if i >= d.len() { fail err("to_char() unterminated quoted literal in format string") }
+                if d[i] == '"' { i = i + 1; break }
+                if d[i] == '\\' && i + 1 < d.len() { i = i + 1 }
+                text.push(d[i])
+                i = i + 1
+            }
+            out.push(.Literal { text: move text })
+            trim = false
+            continue
+        }
+        if token_at(d, i, "FM", 2, 2) is .Some(_) { trim = true; i = i + 2; continue }
+        let bad = token_at(d, i, REJECTED_LONG, 4, 5)
+        let good: Option<str> = if bad is .None { token_at(d, i, TOKENS, 4, 5) } else { .None }
+        if bad is .None && good is .None { bad = token_at(d, i, REJECTED_THREE, 3, 3) }
+        if bad is .None && good is .None { good = token_at(d, i, TOKENS, 2, 3) }
+        if bad is .None && good is .None { bad = token_at(d, i, REJECTED_SHORT, 1, 2) }
+        if bad is .None && good is .None { good = token_at(d, i, TOKENS, 1, 1) }
+        if bad is .Some(b) { fail err("to_char() unsupported format token '$b'") }
+        if good is .Some(t) {
+            out.push(.Field { token: t.clone(), trim, casing: case_at(d, i) })
+            i = i + t.len()
+        } else {
+            out.push(.Literal { text: [d[i]] })
+            i = i + 1
+        }
+        trim = false
+    }
+    out
+}
+
+fn put_number(mut out: Vec<u8>, v: i64, width: u64, trim: bool) {
+    let digits = "${std.i64.abs(v)}"
+    if v < 0 { out.push('-') }
+    if !trim { for _ in std.num.min(digits.len(), width)..width { out.push('0') } }
+    out.push_str(digits)
+}
+
+/// Entry `i` of a table of names padded to ten characters. Full names keep a width of nine.
+fn put_name(mut out: Vec<u8>, names: str, i: i64, casing: Case, short: bool, trim: bool) {
+    let d = std.bytes.of_str(names)
+    let at = i.to_u64() * 10
+    let n: u64 = if short { 3 } else { 9 }
+    for k in 0..n {
+        let c = d[at + k]
+        if c == ' ' && trim { break }
+        out.push(if casing == .Upper && c >= 'a' && c <= 'z' { c - 32 } else if casing == .Lower && is_upper(c) { c + 32 } else { c })
+    }
+}
+
+fn format_time(mut out: Vec<u8>, us: i64, items: [CharItem]) {
+    let days = lamina.calendar.floor_div(us, lamina.calendar.DAY)
+    let rest = us - days * lamina.calendar.DAY
+    let day = lamina.calendar.civil(days)
+    let weekday = lamina.calendar.iso_weekday(days)
+    let of_year = lamina.calendar.day_of_year(days)
+    let hour = rest / lamina.calendar.HOUR
+    let fraction = rest % lamina.calendar.SECOND
+    for item in items {
+        match item {
+            .Literal { text } => out.push_bytes(text),
+            .Field { token, trim, casing } => {
+                match token {
+                    "YYYY" => put_number(mut out, day.year, 4, trim),
+                    "IYYY" => put_number(mut out, lamina.calendar.iso_week(days).0, 4, trim),
+                    "YY" => put_number(mut out, lamina.calendar.floor_mod(day.year, 100), 2, trim),
+                    "MONTH" => put_name(mut out, MONTHS, day.month - 1, casing, false, trim),
+                    "MON" => put_name(mut out, MONTHS, day.month - 1, casing, true, trim),
+                    "MM" => put_number(mut out, day.month, 2, trim),
+                    "DAY" => put_name(mut out, DAYS, weekday - 1, casing, false, trim),
+                    "DY" => put_name(mut out, DAYS, weekday - 1, casing, true, trim),
+                    "DDD" => put_number(mut out, of_year, 3, trim),
+                    "DD" => put_number(mut out, day.day, 2, trim),
+                    "D" => put_number(mut out, weekday % 7 + 1, 1, trim),
+                    "ID" => put_number(mut out, weekday, 1, trim),
+                    "HH24" => put_number(mut out, hour, 2, trim),
+                    "HH12" | "HH" => put_number(mut out, if hour % 12 == 0 { 12 } else { hour % 12 }, 2, trim),
+                    "MI" => put_number(mut out, rest % lamina.calendar.HOUR / lamina.calendar.MINUTE, 2, trim),
+                    "SS" => put_number(mut out, rest % lamina.calendar.MINUTE / lamina.calendar.SECOND, 2, trim),
+                    "MS" => put_number(mut out, fraction / 1000, 3, trim),
+                    "US" => put_number(mut out, fraction, 6, trim),
+                    "Q" => put_number(mut out, (day.month - 1) / 3 + 1, 1, trim),
+                    "IW" => put_number(mut out, lamina.calendar.iso_week(days).1, 2, trim),
+                    "WW" => put_number(mut out, (of_year - 1) / 7 + 1, 2, trim),
+                    "W" => put_number(mut out, (day.day - 1) / 7 + 1, 1, trim),
+                    _ => {
+                        let dots = token.len() == 4
+                        let half = if hour >= 12 { if dots { "P.M." } else { "PM" } } else if dots { "A.M." } else { "AM" }
+                        for c in std.bytes.of_str(half) { out.push(if casing == .Lower && is_upper(c) { c + 32 } else { c }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `to_char(date or timestamp, format)`.
+fn to_char(v: Column, format: Column, rows: u64) -> Column fails { QueryError } {
+    if v.ty != .Null && !v.ty.is_temporal() { fail err("to_char() unsupported input type ${v.ty.sql()}; only date and timestamp are supported") }
+    if format.ty != .Null && format.ty != .Text { fail err("to_char() unsupported format type ${format.ty.sql()}; expected text") }
+    if v.ty == .Null || format.ty == .Null { return cast_to(Column.null(rows), .Text, true)? }
+    let t = cast_to(v, .Timestamp, false)?
+    let constant = v.constant && format.constant
+    let n = if constant { 1 } else { rows }
+    let fixed: Vec<CharItem> = if format.constant && !format.is_null(0) { parse_format(format.text_at(0))? } else { Vec.new() }
+    let out = lamina.dict.StrValues { offsets: [0], data: [] }
+    let nulls: Vec<u8> = Vec.with_capacity(n)
+    let buf: Vec<u8> = Vec.new()
+    for r in 0..n {
+        buf.clear()
+        let null = t.is_null(r) || format.is_null(r)
+        if !null {
+            if format.constant { format_time(mut buf, t.int_at(r), fixed) } else { format_time(mut buf, t.int_at(r), parse_format(format.text_at(r))?) }
+        }
+        out.push(buf)
+        nulls.push(if null { 1 } else { 0 })
+    }
+    settle(Column.of_text(move out, move nulls), constant, rows)
+}

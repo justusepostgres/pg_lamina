@@ -1,0 +1,380 @@
+// Granules that cannot hold a row the query wants, from zone maps, the primary index and trigram blooms.
+namespace lamina.plan
+
+/// What a granule has to have for a filter to let any of its rows through.
+enum Test {
+    Compare { col: u64, op: lamina.sql.BinOp, v: lamina.exec.Column },
+    /// One of the rows of `vals`; whole numbers ascend.
+    Among { col: u64, vals: lamina.exec.Column },
+    Null { col: u64, negated: bool },
+    Prefix { col: u64, bytes: Vec<u8> },
+    All { of: Vec<Test> },
+    Any { of: Vec<Test> },
+}
+
+/// More values than this, unless they are whole numbers, are not worth testing against every granule.
+const MOST_VALUES: u64 = 256
+
+/// How a granule's least and greatest value compare with a constant. `exact` if they are values of the granule and
+/// not just limits.
+@derive(Copy)
+struct Span { lo: Ordering, hi: Ordering, exact: bool }
+
+fn Span.allows(s: Span, op: lamina.sql.BinOp) -> bool {
+    match op {
+        .Eq => s.lo != .Greater && s.hi != .Less,
+        .Ne => !(s.exact && s.lo == .Equal && s.hi == .Equal),
+        .Lt => s.lo == .Less, .Le => s.lo != .Greater, .Gt => s.hi == .Greater, .Ge => s.hi != .Less,
+        _ => true,
+    }
+}
+
+/// `character(n)` compares without the spaces at the end.
+fn trimmed(s: [u8], padded: bool) -> [u8] {
+    let n = s.len()
+    while padded && n > 0 && s[n - 1] == ' ' { n = n - 1 }
+    s[0..n]
+}
+
+const TEXT_ZONE_BYTES: u64 = lamina.format.TEXT_ZONE_BYTES
+const TEXT_ZONE_PREFIX: u64 = 16
+
+/// The limits of a text granule: its least value or the start of it, and its greatest or something above that.
+struct TextLimits { lo: Vec<u8>, hi: Option<Vec<u8>>, exact: bool }
+
+fn text_limits(zones: [u8], g: u64) -> TextLimits {
+    let z = g * TEXT_ZONE_BYTES
+    let least = zones[z + 4].to_u64() | zones[z + 5].to_u64() << 8
+    let most = zones[z + 6].to_u64() | zones[z + 7].to_u64() << 8
+    let lo_len = if least & 0x8000 != 0 { 0 } else { std.num.min(least, TEXT_ZONE_PREFIX) }
+    let lo = zones[z + 8..z + 8 + lo_len].to_vec()
+    // A greatest value of 16 bytes may be a longer one that was cut and raised.
+    let exact = lo_len < TEXT_ZONE_PREFIX && most < TEXT_ZONE_PREFIX
+    if most > TEXT_ZONE_PREFIX { return TextLimits { lo: move lo, hi: .None, exact } }
+    TextLimits { lo: move lo, hi: .Some(zones[z + 24..z + 24 + most].to_vec()), exact }
+}
+
+fn span_text(zones: [u8], g: u64, v: [u8], padded: bool) -> Span {
+    let l = text_limits(zones, g)
+    let want = trimmed(v, padded)
+    let hi: Ordering = if l.hi is .Some(h) { std.bytes.cmp(trimmed(h, padded && l.exact), want) } else { .Greater }
+    Span { lo: std.bytes.cmp(trimmed(l.lo, padded), want), hi, exact: l.exact }
+}
+
+fn span_float(zones: [u8], g: u64, v: f64) -> Span {
+    let z = g * lamina.format.FIXED_ZONE_BYTES
+    let lo = std.f64.from_bits(lamina.format.read_u64(zones, z + 4))
+    // NaN is greater than all numbers and only noted on its own. Dialects differ on whether it equals itself.
+    let nan = zones[z + 28] != 0
+    let hi: Ordering = if nan && !std.f64.is_nan(v) { .Greater } else if nan { .Equal } else { lamina.exec.float_cmp(std.f64.from_bits(lamina.format.read_u64(zones, z + 12)), v) }
+    Span { lo: lamina.exec.float_cmp(lo, v), hi, exact: !nan }
+}
+
+fn span_of_value(zones: [u8], g: u64, c: lamina.exec.ScanColumn, v: lamina.exec.Column, i: u64) -> Span {
+    match c.ty {
+        .Text => span_text(zones, g, v.text_at(i), c.sub == .Padded),
+        .Float => span_float(zones, g, v.float_at(i)),
+        _ => {
+            let z = zone_of(zones, g, 0)
+            Span { lo: z.lo.cmp(v.int_at(i)), hi: z.hi.cmp(v.int_at(i)), exact: true }
+        }
+    }
+}
+
+/// Whether text that starts with `p` can be in the granule.
+fn may_start_with(zones: [u8], g: u64, p: [u8]) -> bool {
+    let l = text_limits(zones, g)
+    if std.bytes.cmp(l.lo.view_of()[0..std.num.min(l.lo.len(), p.len())], p) == .Greater { return false }
+    let .Some(h) = l.hi else { return true }
+    std.bytes.cmp(h, p) != .Less
+}
+
+/// Whether granule `g` may have rows that pass; `zones[c]` are the zone maps of scan column `c`.
+fn Test.passes(t: Test, cols: [lamina.exec.ScanColumn], zones: [Vec<u8>], g: u64, rows: u64) -> bool {
+    match t {
+        .All { of } => std.slice.all(of, { x => x.passes(cols, zones, g, rows) }),
+        .Any { of } => std.slice.any(of, { x => x.passes(cols, zones, g, rows) }),
+        .Null { col, negated } => {
+            let n = nulls_of(cols[col], zones[col], g)
+            if negated { n < rows } else { n > 0 }
+        }
+        .Compare { col, op, v } => nulls_of(cols[col], zones[col], g) < rows && span_of_value(zones[col], g, cols[col], v, 0).allows(op),
+        .Prefix { col, bytes } => nulls_of(cols[col], zones[col], g) < rows && may_start_with(zones[col], g, bytes),
+        .Among { col, vals } => {
+            if nulls_of(cols[col], zones[col], g) >= rows { return false }
+            if cols[col].ty == .Text || cols[col].ty == .Float {
+                for i in 0..vals.len { if span_of_value(zones[col], g, cols[col], vals, i).allows(.Eq) { return true } }
+                return false
+            }
+            let z = zone_of(zones[col], g, rows)
+            let at = lamina.exec.lower_bound_ints(vals.ints, z.lo)
+            at < vals.len && vals.ints[at] <= z.hi
+        }
+    }
+}
+
+fn zone_width(ty: lamina.exec.Ty) -> u64 { if ty == .Text { TEXT_ZONE_BYTES } else { lamina.format.FIXED_ZONE_BYTES } }
+
+fn nulls_of(c: lamina.exec.ScanColumn, zones: [u8], g: u64) -> u64 { lamina.format.read_u32(zones, g * zone_width(c.ty)) }
+
+fn Test.columns(t: Test, mut out: Vec<u64>) {
+    match t {
+        .All { of } | .Any { of } => { for x in of { x.columns(mut out) } }
+        .Compare { col, .. } | .Among { col, .. } | .Null { col, .. } | .Prefix { col, .. } => { if !out.contains(col) { out.push(col) } }
+    }
+}
+
+/// The tests that all have to pass.
+fn Test.conjuncts(t: Test, mut out: Vec<Test>) { if t is .All { of } { for x in of { x.conjuncts(mut out) } } else { out.push(t.clone()) } }
+
+/// `op` with the answer turned around; NULL passes neither.
+fn opposite(op: lamina.sql.BinOp) -> Option<lamina.sql.BinOp> {
+    match op { .Eq => .Some(.Ne), .Ne => .Some(.Eq), .Lt => .Some(.Ge), .Le => .Some(.Gt), .Gt => .Some(.Le), .Ge => .Some(.Lt), _ => .None }
+}
+
+/// The column that `x` is, if its stored values are what the scan reads.
+fn plain_column(x: lamina.exec.Ex, cols: [lamina.exec.ScanColumn]) -> Option<u64> {
+    let .Col { i } = x else { return .None }
+    if cols[i].reads == .Values { Option.Some(i) } else { .None }
+}
+
+/// The test for `x`, or for `NOT x`; `.None` if granules cannot tell.
+fn test_of(x: lamina.exec.Ex, no: bool, cols: [lamina.exec.ScanColumn], cx: lamina.exec.Context) -> Option<Test> fails { lamina.exec.QueryError } {
+    let yes = lamina.exec.Column.int(.Bool, if no { 0 } else { 1 }, 1)
+    match x {
+        .Col { .. } => {
+            let .Some(col) = plain_column(x, cols) else { return .None }
+            if cols[col].ty == .Bool { .Some(.Compare { col, op: .Eq, v: move yes }) } else { .None }
+        }
+        .IsBool { x: on, value, negated: false } => {
+            let .Some(col) = plain_column(on.view(), cols) else { return .None }
+            if no || cols[col].ty != .Bool { return .None }
+            .Some(.Compare { col, op: .Eq, v: lamina.exec.Column.int(.Bool, if value { 1 } else { 0 }, 1) })
+        }
+        .Not { x: on } => test_of(on.view(), !no, cols, cx)?,
+        .IsNull { x: on, negated } => {
+            let .Some(col) = plain_column(on.view(), cols) else { return .None }
+            .Some(.Null { col, negated: negated != no })
+        }
+        .InSet { x: on, set, negated } => {
+            let .Some(col) = plain_column(on.view(), cols) else { return .None }
+            let s = cx.sets[set]
+            if negated != no || s.ty != cols[col].ty { return .None }
+            match s.ty {
+                .Text => {
+                    if s.text.len() > MOST_VALUES { return .None }
+                    let vals = lamina.exec.Column.empty(.Text)
+                    for k in s.text.keys_view() { vals.append(lamina.exec.Column.str(k, 1))? }
+                    .Some(.Among { col, vals: move vals })
+                }
+                .Float => {
+                    if s.floats.len() > MOST_VALUES { return .None }
+                    .Some(.Among { col, vals: lamina.exec.Column { ty: .Float, len: s.floats.len(), floats: s.floats.clone() } })
+                }
+                _ => .Some(.Among { col, vals: lamina.exec.Column { ty: s.ty, len: s.ints.len(), ints: s.ints.clone() } }),
+            }
+        }
+        .Like { x: on, pattern, negated } => {
+            let .Some(col) = plain_column(on.view(), cols) else { return .None }
+            if negated != no || pattern.insensitive || pattern.open_start || cols[col].sub == .Padded || cols[col].ty != .Text { return .None }
+            if pattern.pieces.len() == 0 || pattern.pieces[0].wild { return .None }
+            .Some(.Prefix { col, bytes: pattern.pieces[0].bytes.clone() })
+        }
+        .Binary { op, l, r } => {
+            if op == .And || op == .Or {
+                let a = test_of(l.view(), no, cols, cx)?
+                let b = test_of(r.view(), no, cols, cx)?
+                // Both sides have to pass, or one of them is enough.
+                if (op == .And) != no {
+                    let of: Vec<Test> = Vec.new()
+                    if a is .Some(t) { of.push(t.clone()) }
+                    if b is .Some(t) { of.push(t.clone()) }
+                    return if of.len() == 0 { .None } else { .Some(.All { of: move of }) }
+                }
+                let .Some(p) = a else { return .None }
+                let .Some(q) = b else { return .None }
+                return .Some(.Any { of: [p.clone(), q.clone()] })
+            }
+            let .Some(c) = comparison(x) else { return period_comparison(op, l.view(), r.view(), no, cols)? }
+            let .Some(turned) = opposite(c.0) else { return .None }
+            if cols[c.1].reads != .Values { return .None }
+            let ty = cols[c.1].ty
+            let value = if ty == .Float && c.2.ty == .Int && !c.2.is_null_constant() { Option.Some(lamina.exec.cast_to(c.2, .Float, false)?) } else { as_type(c.2, ty)? }
+            let .Some(v) = value else { return .None }
+            // Dialects differ on how NaN compares.
+            if ty == .Float { if std.f64.is_nan(v.float_at(0)) { return .None } }
+            .Some(.Compare { col: c.1, op: if no { turned } else { c.0 }, v: move v })
+        }
+        _ => .None,
+    }
+}
+
+/// Whether no value can pass both comparisons, which are about the same column.
+fn contradict(a: (lamina.sql.BinOp, lamina.exec.Column), b: (lamina.sql.BinOp, lamina.exec.Column), padded: bool) -> bool {
+    let o = if a.1.ty == .Text { std.bytes.cmp(trimmed(a.1.text_at(0), padded), trimmed(b.1.text_at(0), padded)) } else { lamina.exec.value_cmp(a.1, 0, b.1, 0) }
+    if o == .Equal { return clash(a.0, b.0) || clash(b.0, a.0) }
+    let low = if o == .Less { a.0 } else { b.0 }
+    let high = if o == .Less { b.0 } else { a.0 }
+    // The smaller constant is an upper limit and the greater one a lower limit.
+    (low == .Eq || low == .Lt || low == .Le) && (high == .Eq || high == .Gt || high == .Ge)
+}
+
+/// Whether `x a v` and `x b v` cannot both be true.
+fn clash(a: lamina.sql.BinOp, b: lamina.sql.BinOp) -> bool {
+    match a {
+        .Lt => b == .Gt || b == .Ge || b == .Eq,
+        .Gt => b == .Le || b == .Eq,
+        .Ne => b == .Eq,
+        _ => false,
+    }
+}
+
+/// Drop granules that hold no row for one of the filters.
+pub fn prune(cat: Catalog, mut src: lamina.exec.Source, filters: [lamina.exec.Ex], cx: lamina.exec.Context) fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, morsels } = src else { return }
+    let tests: Vec<Test> = Vec.new()
+    for f in filters { if test_of(f, false, cols, cx)? is .Some(t) { t.conjuncts(mut tests) } }
+    if tests.len() == 0 { return }
+    let used: Vec<u64> = Vec.new()
+    for t in tests { t.columns(mut used) }
+    let left: Vec<lamina.exec.Morsel> = Vec.with_capacity(morsels.len())
+    if !impossible(tests, cols) {
+        for p in 0..parts.len() {
+            let part = cat.store[parts[p].part]
+            let zones: Vec<Vec<u8>> = Vec.from_fn(cols.len(), { i: u64 => Vec.new() })
+            for c in used {
+                zones[c] = try { part.zone_bytes(cols[c].at)?.to_vec() } catch { lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") } }
+            }
+            let range = sorted_range(part, tests, cols)?
+            for m in morsels {
+                if m.part != p || m.granule < range.0 || m.granule >= range.1 { continue }
+                if std.slice.all(tests, { t => t.passes(cols, zones, m.granule, m.rows) }) { left.push(m) }
+            }
+        }
+    }
+    src = .Table { parts: parts.clone(), cols: cols.clone(), morsels: move left }
+}
+
+/// Whether two of the tests rule each other out.
+fn impossible(tests: [Test], cols: [lamina.exec.ScanColumn]) -> bool {
+    for i in 0..tests.len() {
+        let .Compare { col, op, v } = tests[i] else { continue }
+        for j in 0..i {
+            let .Compare { col: other, op: second, v: w } = tests[j] else { continue }
+            if other == col { if contradict((op, v.clone()), (second, w.clone()), cols[col].sub == .Padded) { return true } }
+        }
+    }
+    false
+}
+
+/// The granules `[from, to)` whose rows can have the values that `tests` ask of the first sort keys.
+fn sorted_range(part: lamina.part.Part, tests: [Test], cols: [lamina.exec.ScanColumn]) -> (u64, u64) fails { lamina.exec.QueryError } {
+    let granules = part.meta.granule_count.to_u64()
+    let want: Vec<lamina.exec.Column> = Vec.new()
+    let padded: Vec<bool> = Vec.new()
+    for k in part.meta.sort_keys {
+        let found: Option<lamina.exec.Column> = .None
+        for t in tests {
+            let .Compare { col, op: .Eq, v } = t else { continue }
+            // -0.0 and 0.0 are equal but sort apart.
+            if cols[col].at == k && cols[col].ty != .Float { found = .Some(v.clone()); padded.push(cols[col].sub == .Padded); break }
+        }
+        let .Some(v) = found else { break }
+        want.push(v.clone())
+    }
+    if want.len() == 0 { return (0, granules) }
+    let .Some(bytes) = part.member(lamina.bundle.PRIMARY_INDEX, lamina.bundle.WHOLE_PART.to_u64()) else { return (0, granules) }
+    try { index_range(bytes, want, padded, granules)? } catch { lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") } }
+}
+
+/// Search the first rows of all granules, which ascend with NULL last, for the values `want` of the first keys.
+pub fn index_range(b: [u8], want: [lamina.exec.Column], padded: [bool], granules: u64) -> (u64, u64) fails { lamina.format.Corrupt } {
+    let bad = lamina.format.Corrupt { what: "primary index" }
+    if b.len() < 12 { fail bad }
+    let keys = lamina.format.read_u32(b, 4)
+    if b[0..4] != b"IDX1" || lamina.format.read_u32(b, 8) != granules || keys < want.len() || b.len() < 12 + keys { fail bad }
+    let at = 12 + keys
+    let below: u64 = 0
+    for g in 0..granules {
+        let o: Ordering = .Equal
+        for k in 0..keys {
+            if at >= b.len() { fail bad }
+            let present = b[at] != 0
+            at = at + 1
+            if !present { if o == .Equal && k < want.len() { o = .Greater }; continue }
+            let tag = b[12 + k]
+            let width: u64 = match tag { 1 => 1, 2 => 2, 3 | 6 => 4, 4 | 5 | 7 => 8, 8 => 4, _ => { fail bad } }
+            if b.len() - at < width { fail bad }
+            let from = at
+            at = at + width
+            if tag == 8 {
+                let n = lamina.format.read_u32(b, from)
+                if b.len() - at < n { fail bad }
+                at = at + n
+                if o == .Equal && k < want.len() {
+                    if want[k].ty != .Text { fail bad }
+                    o = std.bytes.cmp(trimmed(b[from + 4..at], padded[k]), trimmed(want[k].text_at(0), padded[k]))
+                }
+            } else if o == .Equal && k < want.len() {
+                if tag == 5 || want[k].ty == .Text { fail bad }
+                o = signed(b[from..at]).cmp(want[k].int_at(0))
+            }
+        }
+        // The first row is past the values: they can only be in the granules before this one.
+        if o == .Greater { return (if below == 0 { 0 } else { below - 1 }, g) }
+        // Rows with the values may begin inside the last granule whose first row is below them.
+        if o == .Less { below = g + 1 }
+    }
+    (if below == 0 { 0 } else { below - 1 }, granules)
+}
+
+fn signed(b: [u8]) -> i64 {
+    let v: u64 = 0
+    for i in 0..b.len() { v = v | b[i].to_u64() << (i * 8) }
+    let spare = (64 - b.len() * 8).to_i64()
+    if b.len() == 1 { return v.to_i64() }
+    (v << spare.to_u64()).to_i64() >> spare
+}
+
+const BLOOM_BYTES: u64 = 8192
+
+/// The bits that a granule's bloom filter has set if it holds a match of `p`.
+fn bloom_bits(p: lamina.exec.LikePattern) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if p.insensitive { return out }
+    for piece in p.pieces {
+        if piece.wild { continue }
+        let s = piece.bytes.view_of()
+        for k in 2..std.num.max(s.len(), 2) {
+            let bits = lamina.format.trigram_bits(s[k - 2], s[k - 1], s[k])
+            out.push(bits.0)
+            out.push(bits.1)
+        }
+    }
+    out
+}
+
+/// Drop granules whose bloom filters lack a piece of a LIKE pattern. Only long text without a dictionary has them.
+pub fn prune_blooms(cat: Catalog, mut src: lamina.exec.Source, filters: [lamina.exec.Ex]) needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let .Table { parts, cols, morsels } = src else { return }
+    let left = morsels.clone()
+    for f in filters {
+        let .Like { x, pattern, negated: false } = f else { continue }
+        let .Some(col) = plain_column(x.view(), cols) else { continue }
+        let bits = bloom_bits(pattern)
+        if bits.len() == 0 { continue }
+        for p in 0..parts.len() {
+            let granules = cat.store[parts[p].part].meta.granule_count.to_u64()
+            // The filters are one block for the whole part, a waste of time for a few granules.
+            let asked: u64 = 0
+            for m in left { if m.part == p { asked = asked + 1 } }
+            if asked * 32 < granules { continue }
+            let .Some(blooms) = (try { cat.store[parts[p].part].blooms(cols[col].at)? } catch {
+                lamina.format.Corrupt { what } => { fail fail_with("corrupt part: $what") }
+                std.sys.IoError { path, kind } => { fail fail_with("read $path: $kind") }
+            }) else { continue }
+            left.retain({ m => m.part != p || std.slice.all(bits, { b => blooms[m.granule * BLOOM_BYTES + (b >> 3)] >> (b & 7).to_u8() & 1 != 0 }) })
+        }
+    }
+    src = .Table { parts: parts.clone(), cols: cols.clone(), morsels: move left }
+}

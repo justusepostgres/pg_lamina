@@ -1,0 +1,70 @@
+// `part.bundle`: the small metadata files of a part, packed into one file.
+namespace lamina.bundle
+
+const FIXED: u64 = 8
+const ENTRY: u64 = 21
+
+pub const PRIMARY_INDEX: u8 = 0
+pub const ZONE_MAPS: u8 = 1
+pub const MARKS: u8 = 2
+pub const LENGTH_MARKS: u8 = 3
+pub const LENGTH_ZONE_MAPS: u8 = 4
+
+/// The column of members that belong to the part itself.
+pub const WHOLE_PART: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+struct Member { kind: u8, col: u64, off: u64, len: u64 }
+
+pub struct Bundle { priv bytes: Vec<u8>, priv members: Vec<Member> }
+
+pub fn decode(move bytes: Vec<u8>) -> Bundle fails { lamina.format.Corrupt } {
+    let total = bytes.len()
+    if total < FIXED || bytes.view_of()[0..4] != b"LPB1" {
+        fail lamina.format.Corrupt { what: "corrupt part bundle: bad magic" }
+    }
+    let n = lamina.format.read_u32(bytes, 4)
+    let header = FIXED + n * ENTRY
+    if header > total { fail lamina.format.Corrupt { what: "corrupt part bundle: short directory" } }
+    let members: Vec<Member> = Vec.with_capacity(n)
+    let prev_end = header
+    for i in 0..n {
+        let at = FIXED + i * ENTRY
+        let off = lamina.format.read_u64(bytes, at + 5)
+        let len = lamina.format.read_u64(bytes, at + 13)
+        // Members are laid out in directory order without overlap.
+        if off < prev_end || off > total || len > total - off {
+            fail lamina.format.Corrupt { what: "corrupt part bundle: member $i out of bounds" }
+        }
+        prev_end = off + len
+        members.push(Member { kind: bytes[at], col: lamina.format.read_u32(bytes, at + 1), off, len })
+    }
+    Bundle { bytes: move bytes, members: move members }
+}
+
+/// The bytes of one member, or `.None` when the part has no such file.
+pub fn Bundle.member(b: Bundle, kind: u8, col: u64) -> Option<[u8]> {
+    for m in b.members {
+        if m.kind == kind && m.col == col { return .Some(b.bytes[m.off..m.off + m.len]) }
+    }
+    .None
+}
+
+/// A member to be written.
+pub struct NewMember { kind: u8, col: u32, bytes: Vec<u8> }
+
+/// What a bundle starts with; the bytes of its members follow in the same order.
+pub fn directory(members: [NewMember]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(FIXED + members.len() * ENTRY)
+    out.push_bytes(b"LPB1")
+    out.push_u32_le(members.len().to_u32())
+    let at = FIXED + members.len() * ENTRY
+    for m in members {
+        out.push(m.kind)
+        out.push_u32_le(m.col)
+        out.push_u64_le(at)
+        out.push_u64_le(m.bytes.len())
+        at = at + m.bytes.len()
+    }
+    out
+}

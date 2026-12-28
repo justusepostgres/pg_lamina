@@ -1,0 +1,44 @@
+// One column of all files, decoded by many workers, and handed out in the order of the parts.
+namespace lamina.ingest
+
+/// Read the column that is number `which[i]` in file `i`, as `t` asks.
+pub fn load(files: [File], which: [u64], t: Target) -> lamina.write.Loaded needs { lamina.write.Writing } fails { std.sys.IoError, IngestError } {
+    let jobs: Vec<(u64, u64)> = Vec.new()
+    let out = lamina.write.Loaded.new(t.col_type)
+    for f in 0..files.len() {
+        let c = files[f].columns[which[f]]
+        if !can_become(c.kind, t.col_type) { fail wrong("${files[f].path}: column ${c.name} cannot become ${t.col_type}") }
+        for g in 0..files[f].groups.len() {
+            if files[f].groups[g].rows == 0 { continue }
+            jobs.push((f, g))
+        }
+    }
+    let done = std.tasks.par_map_dynamic(jobs, 1, { j => load_group(files[j.0], which[j.0], j.1, t) })
+    for d in move done {
+        match move d {
+            .Ok(x) => {
+                let base = out.pieces()
+                for i in 0..x.pieces.len() { let _ = out.add_piece(std.mem.replace(mut x.pieces[i], lamina.dict.StrValues.new()), x.shared && i == 0) }
+                out.add(move x.rows, base)
+            }
+            .Err(e) => { fail e }
+        }
+    }
+    out
+}
+
+fn load_group(f: File, col: u64, g: u64, t: Target) -> Result<Decoded, IngestError> needs { std.sys.Fs, lamina.patience.Patience } {
+    if lamina.patience.Patience.is_over() { return .Err(wrong(lamina.patience.CANCELLED)) }
+    let c = f.columns[col]
+    let chunk = f.groups[g].chunks[c.leaf]
+    if chunk.elsewhere { return .Err(wrong("${f.path}: columns in other files are not supported")) }
+    try {
+        let fd = std.sys.Fs.open(f.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let d = std.sys.Fs.read_exact_at(fd, chunk.start, chunk.len)?
+        Result.Ok(decode_rows(c, chunk, d, f.groups[g].rows, t)?)
+    } catch {
+        IngestError { what } => Result.Err(wrong("${f.path}: column ${c.name}: $what"))
+        std.sys.IoError { path, kind } => Result.Err(wrong("${f.path}: $kind"))
+    }
+}

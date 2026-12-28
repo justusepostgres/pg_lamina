@@ -1,0 +1,829 @@
+// Recursive-descent parser. Precedence follows PostgreSQL.
+namespace lamina.sql
+
+const MAX_DEPTH: u64 = 200
+
+/// `schema.table` in front of a column.
+struct QualifiedName { schema: str, table: str, at: u64 }
+
+/// `sources` are the tables without an alias, by schema and name.
+pub struct Parser { priv toks: Vec<Token>, priv pos: u64, priv depth: u64, priv sql: str, priv clickhouse: bool, priv sources: Vec<(str, str)> = Vec.new(), priv qualified: Vec<QualifiedName> = Vec.new() }
+
+pub fn parse(sql: str) -> Query fails { SyntaxError } { parse_dialect(sql, false)? }
+
+pub fn parse_dialect(sql: str, clickhouse: bool) -> Query fails { SyntaxError } {
+    let p = Parser { toks: tokenize(sql, clickhouse)?, pos: 0, depth: 0, sql: sql.clone(), clickhouse }
+    if p.toks[p.pos].tok == .End { fail SyntaxError { at: 0, what: "expected a single analytical statement" } }
+    if !(p.is_kw("select") || p.is_kw("with") || p.is_punct_at(0, "(")) { fail SyntaxError { at: p.toks[p.pos].at, what: "only SELECT queries are supported" } }
+    let q = p.query()?
+    let more = p.is_punct_at(0, ";")
+    while p.eat(";") { }
+    if p.toks[p.pos].tok != .End {
+        if more { fail SyntaxError { at: p.toks[p.pos].at, what: "expected a single statement" } }
+        p.unexpected()?
+    }
+    for n in p.qualified {
+        if !p.sources.contains((n.schema.clone(), n.table.clone())) { fail SyntaxError { at: n.at, what: "missing FROM-clause entry for table \"${n.schema}.${n.table}\"" } }
+    }
+    q
+}
+
+fn Parser.unexpected(p: Parser) fails { SyntaxError } {
+    let t = p.toks[p.pos]
+    let near: str = match t.tok {
+        .Word { text } | .Quoted { text } | .Number { text } | .Text { text } | .Punct { text } => text.clone(),
+        .End => "end of query",
+    }
+    fail SyntaxError { at: t.at, what: "syntax error at or near \"$near\"" }
+}
+
+fn Parser.is_kw_at(p: Parser, ahead: u64, kw: str) -> bool {
+    let i = p.pos + ahead
+    if i >= p.toks.len() { return false }
+    match p.toks[i].tok { .Word { text } => text == kw, _ => false }
+}
+
+fn Parser.is_kw(p: Parser, kw: str) -> bool { p.is_kw_at(0, kw) }
+
+fn Parser.is_punct_at(p: Parser, ahead: u64, s: str) -> bool {
+    let i = p.pos + ahead
+    if i >= p.toks.len() { return false }
+    match p.toks[i].tok { .Punct { text } => text == s, _ => false }
+}
+
+fn Parser.kw(mut p: Parser, kw: str) -> bool {
+    let hit = p.is_kw(kw)
+    if hit { p.pos = p.pos + 1 }
+    hit
+}
+
+fn Parser.kws(mut p: Parser, a: str, b: str) -> bool {
+    let hit = p.is_kw(a) && p.is_kw_at(1, b)
+    if hit { p.pos = p.pos + 2 }
+    hit
+}
+
+fn Parser.eat(mut p: Parser, s: str) -> bool {
+    let hit = p.is_punct_at(0, s)
+    if hit { p.pos = p.pos + 1 }
+    hit
+}
+
+fn Parser.need(mut p: Parser, s: str) fails { SyntaxError } { if !p.eat(s) { p.unexpected()? } }
+fn Parser.need_kw(mut p: Parser, s: str) fails { SyntaxError } { if !p.kw(s) { p.unexpected()? } }
+
+/// Words that end an expression or table, so they can't be bare aliases.
+fn reserved(w: str) -> bool {
+    for k in [
+        "select", "from", "where", "prewhere", "group", "having", "order", "limit", "offset", "union", "intersect", "except",
+        "on", "using", "join", "inner", "left", "right", "full", "cross", "semi", "anti", "natural", "and", "or", "not", "as",
+        "in", "is", "like", "ilike", "between", "case", "when", "then", "else", "end", "with", "window", "qualify", "fetch",
+        "asc", "desc", "nulls", "settings", "format", "by", "distinct", "any", "all", "global", "final", "sample", "tablesample", "similar",
+    ] { if k == w { return true } }
+    false
+}
+
+fn Parser.name(mut p: Parser) -> str fails { SyntaxError } {
+    let got: Option<str> = match p.toks[p.pos].tok {
+        .Word { text } if !reserved(text) => .Some(text.clone()),
+        .Quoted { text } => .Some(text.clone()),
+        _ => .None,
+    }
+    let .Some(n) = move got else { p.unexpected()?; return "" }
+    p.pos = p.pos + 1
+    n
+}
+
+/// Any name, reserved or not: after `AS`, or after a dot.
+fn Parser.label(mut p: Parser) -> str fails { SyntaxError } {
+    let got: Option<str> = match p.toks[p.pos].tok { .Word { text } | .Quoted { text } => .Some(text.clone()), _ => .None }
+    let .Some(n) = move got else { p.unexpected()?; return "" }
+    p.pos = p.pos + 1
+    n
+}
+
+fn Parser.alias(mut p: Parser) -> Option<str> fails { SyntaxError } {
+    if p.kw("as") { return .Some(p.label()?) }
+    let bare = match p.toks[p.pos].tok { .Word { text } => !reserved(text), .Quoted { .. } => true, _ => false }
+    if bare { .Some(p.label()?) } else { .None }
+}
+
+fn Parser.enter(mut p: Parser) fails { SyntaxError } {
+    p.depth = p.depth + 1
+    if p.depth > MAX_DEPTH { fail SyntaxError { at: p.toks[p.pos].at, what: "query is nested too deeply" } }
+}
+
+fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { SyntaxError } {
+    let out: Vec<Expr> = Vec.new()
+    out.push(p.expr()?)
+    while p.eat(",") { out.push(p.expr()?) }
+    out
+}
+
+pub fn Parser.query(mut p: Parser) -> Query fails { SyntaxError } {
+    p.enter()?
+    let ctes: Vec<Cte> = Vec.new()
+    if p.kw("with") {
+        if p.is_kw("recursive") { fail SyntaxError { at: p.toks[p.pos].at, what: "recursive queries are not supported" } }
+        while true {
+            let name = p.name()?
+            let columns = p.column_list()?
+            p.need_kw("as")?
+            let _ = p.kws("not", "materialized") || p.kw("materialized")
+            p.need("(")?
+            let query = p.query()?
+            p.need(")")?
+            ctes.push(Cte { name, columns, query })
+            if !p.eat(",") { break }
+        }
+    }
+    let body = p.set_expr()?
+    let order_by: Vec<OrderItem> = Vec.new()
+    let order_all = false
+    if p.kws("order", "by") {
+        if p.kw("all") { order_all = true } else { order_by = p.order_items()? }
+    }
+    let limit_by: Vec<LimitBy> = Vec.new()
+    let limit: Vec<Expr> = Vec.new()
+    let offset: Vec<Expr> = Vec.new()
+    while true {
+        if p.kw("limit") {
+            if p.kw("all") { continue }
+            let first = p.expr()?
+            let skip: Vec<Expr> = Vec.new()
+            let count = first
+            if p.clickhouse && p.eat(",") { skip.push(move count); count = p.expr()? } else if p.is_kw("offset") {
+                p.pos = p.pos + 1
+                skip.push(p.expr()?)
+            }
+            if p.clickhouse && p.kw("by") {
+                limit_by.push(LimitBy { count: move count, offset: move skip, by: p.exprs()? })
+            } else {
+                limit = [move count]
+                if skip.len() > 0 { offset = move skip }
+            }
+        } else if p.kw("offset") {
+            offset = [p.expr()?]
+            let _ = p.kw("rows") || p.kw("row")
+        } else if p.kw("fetch") {
+            if !p.kw("first") { p.need_kw("next")? }
+            limit = [if p.is_kw("row") || p.is_kw("rows") { Expr.Number { text: "1" } } else { p.expr()? }]
+            if !p.kw("rows") { p.need_kw("row")? }
+            p.need_kw("only")?
+        } else if p.clickhouse && p.kw("settings") {
+            while true {
+                let _ = p.label()?
+                p.need("=")?
+                let _ = p.expr()?
+                if !p.eat(",") { break }
+            }
+        } else if p.clickhouse && p.kw("format") { let _ = p.label()? } else { break }
+    }
+    p.depth = p.depth - 1
+    Query { ctes, body, order_by, order_all, limit_by, limit, offset }
+}
+
+fn Parser.column_list(mut p: Parser) -> Vec<str> fails { SyntaxError } {
+    let out: Vec<str> = Vec.new()
+    if p.eat("(") {
+        out.push(p.name()?)
+        while p.eat(",") { out.push(p.name()?) }
+        p.need(")")?
+    }
+    out
+}
+
+fn Parser.order_items(mut p: Parser) -> Vec<OrderItem> fails { SyntaxError } {
+    let out: Vec<OrderItem> = Vec.new()
+    while true {
+        let expr = p.expr()?
+        let asc = !p.kw("desc")
+        if asc { let _ = p.kw("asc") }
+        let nulls_first: Option<bool> = .None
+        if p.kw("nulls") {
+            if p.kw("first") { nulls_first = .Some(true) } else { p.need_kw("last")?; nulls_first = .Some(false) }
+        }
+        out.push(OrderItem { expr, asc, nulls_first })
+        if !p.eat(",") { break }
+    }
+    out
+}
+
+fn Parser.set_expr(mut p: Parser) -> Body fails { SyntaxError } {
+    let left = p.intersect_expr()?
+    while p.is_kw("union") || p.is_kw("except") {
+        let op: SetOp = if p.is_kw("union") { .Union } else { .Except }
+        p.pos = p.pos + 1
+        let all = p.kw("all")
+        if !all { let _ = p.kw("distinct") }
+        let right = p.intersect_expr()?
+        left = .Set { op, all, l: Box.new(move left), r: Box.new(move right) }
+    }
+    left
+}
+
+fn Parser.intersect_expr(mut p: Parser) -> Body fails { SyntaxError } {
+    let left = p.body_term()?
+    while p.kw("intersect") {
+        let all = p.kw("all")
+        if !all { let _ = p.kw("distinct") }
+        let right = p.body_term()?
+        left = .Set { op: .Intersect, all, l: Box.new(move left), r: Box.new(move right) }
+    }
+    left
+}
+
+fn Parser.body_term(mut p: Parser) -> Body fails { SyntaxError } {
+    if p.eat("(") {
+        let q = p.query()?
+        p.need(")")?
+        return .Nested { query: Box.new(move q) }
+    }
+    p.need_kw("select")?
+    .Select { select: Box.new(p.select()?) }
+}
+
+fn Parser.select(mut p: Parser) -> Select fails { SyntaxError } {
+    let distinct = p.kw("distinct")
+    let distinct_on: Vec<Expr> = Vec.new()
+    if distinct && p.kw("on") {
+        p.need("(")?
+        distinct_on = p.exprs()?
+        p.need(")")?
+    }
+    if !distinct { let _ = p.kw("all") }
+    let items: Vec<SelectItem> = Vec.new()
+    while true {
+        let from = p.pos
+        let expr = p.expr()?
+        let shown = spell(p.toks[from..p.pos], p.sql, p.clickhouse)
+        items.push(SelectItem { expr, alias: p.alias()?, shown })
+        if !p.eat(",") { break }
+    }
+    let from: Vec<Source> = Vec.new()
+    let joins: Vec<Join> = Vec.new()
+    if p.kw("from") {
+        from.push(p.source()?)
+        while true {
+            if p.eat(",") {
+                joins.push(Join { kind: .Cross, source: p.source()?, on: Vec.new(), using_cols: Vec.new() })
+                continue
+            }
+            let .Some(kind) = p.join_kind()? else { break }
+            let source = p.source()?
+            let on: Vec<Expr> = Vec.new()
+            let using_cols: Vec<str> = Vec.new()
+            if kind != .Cross {
+                if p.kw("on") { on = [p.expr()?] } else {
+                    p.need_kw("using")?
+                    if p.is_punct_at(0, "(") { using_cols = p.column_list()? } else { using_cols = [p.name()?] }
+                }
+            }
+            joins.push(Join { kind, source, on, using_cols })
+        }
+    }
+    let prewhere: Vec<Expr> = if p.clickhouse && p.kw("prewhere") { [p.expr()?] } else { Vec.new() }
+    let filter: Vec<Expr> = if p.kw("where") { [p.expr()?] } else { Vec.new() }
+    let grouping: Grouping = .Plain
+    let sets: Vec<Vec<Expr>> = Vec.new()
+    if p.kws("group", "by") {
+        grouping = .Sets
+        if p.kw("all") { grouping = .All } else {
+            sets.push([])
+            while true {
+                sets = crossed(sets, p.group_item()?)
+                if !p.eat(",") { break }
+            }
+        }
+    }
+    let modifier: Modifier = .None
+    let totals = false
+    while p.is_kw("with") && (p.is_kw_at(1, "totals") || p.is_kw_at(1, "rollup") || p.is_kw_at(1, "cube")) {
+        if p.is_kw_at(1, "totals") { totals = true } else { modifier = if p.is_kw_at(1, "rollup") { .Rollup } else { .Cube } }
+        p.pos = p.pos + 2
+    }
+    let having: Vec<Expr> = if p.kw("having") { [p.expr()?] } else { Vec.new() }
+    let windows: Vec<NamedWindow> = Vec.new()
+    if p.kw("window") {
+        while true {
+            let name = p.name()?
+            p.need_kw("as")?
+            p.need("(")?
+            windows.push(NamedWindow { name, window: p.window_body()? })
+            if !p.eat(",") { break }
+        }
+    }
+    let qualify: Vec<Expr> = if p.kw("qualify") { [p.expr()?] } else { Vec.new() }
+    Select { distinct, distinct_on, items, from, joins, prewhere, filter, grouping, sets, modifier, totals, having, qualify, windows }
+}
+
+/// Every set of `a` extended by every set of `b`.
+fn crossed(a: [Vec<Expr>], b: [Vec<Expr>]) -> Vec<Vec<Expr>> {
+    let out: Vec<Vec<Expr>> = Vec.new()
+    for x in a { for y in b { let all = x.clone(); for e in y { all.push(e.clone()) }; out.push(move all) } }
+    out
+}
+
+/// The grouping sets of ROLLUP: all units, then one fewer each time.
+pub fn rollup(units: [Vec<Expr>]) -> Vec<Vec<Expr>> {
+    let out: Vec<Vec<Expr>> = Vec.new()
+    for i in 0..units.len() + 1 {
+        let one: Vec<Expr> = Vec.new()
+        for u in units[0..units.len() - i] { for e in u { one.push(e.clone()) } }
+        out.push(move one)
+    }
+    out
+}
+
+/// The grouping sets of CUBE: every subset of the units.
+pub fn cube(units: [Vec<Expr>]) -> Vec<Vec<Expr>> {
+    let out: Vec<Vec<Expr>> = Vec.new()
+    let n = units.len()
+    for skip in 0..1u64 << n {
+        let one: Vec<Expr> = Vec.new()
+        for i in 0..n { if skip >> (n - 1 - i) & 1 == 0 { for e in units[i] { one.push(e.clone()) } } }
+        out.push(move one)
+    }
+    out
+}
+
+/// One element of GROUP BY as the grouping sets it stands for.
+fn Parser.group_item(mut p: Parser) -> Vec<Vec<Expr>> fails { SyntaxError } {
+    let is_rollup = p.is_kw("rollup")
+    if (is_rollup || p.is_kw("cube")) && p.is_punct_at(1, "(") {
+        p.pos = p.pos + 2
+        let units: Vec<Vec<Expr>> = Vec.new()
+        for e in p.exprs()? { units.push(match e { .Tuple { items } => items.clone(), _ => [e.clone()] }) }
+        p.need(")")?
+        if units.len() > 12 { p.unexpected()? }
+        return if is_rollup { rollup(units) } else { cube(units) }
+    }
+    if p.is_punct_at(0, "(") && p.is_punct_at(1, ")") { p.pos = p.pos + 2; return [[]] }
+    if !p.kws("grouping", "sets") { return [[p.expr()?]] }
+    let out: Vec<Vec<Expr>> = Vec.new()
+    p.need("(")?
+    while true {
+        if p.is_punct_at(0, "(") && p.is_punct_at(1, ")") { p.pos = p.pos + 2; out.push([]) } else {
+            for s in p.group_item()? {
+                let one: Vec<Expr> = Vec.new()
+                for e in s { match e { .Tuple { items } => { for i in items { one.push(i.clone()) } }, _ => one.push(e.clone()) } }
+                out.push(move one)
+            }
+        }
+        if !p.eat(",") { break }
+    }
+    p.need(")")?
+    out
+}
+
+fn Parser.join_kind(mut p: Parser) -> Option<JoinKind> fails { SyntaxError } {
+    let _ = p.kw("any") || p.kw("all")
+    if p.kw("join") { return .Some(.Inner) }
+    if p.kws("inner", "join") { return .Some(.Inner) }
+    if p.kws("cross", "join") { return .Some(.Cross) }
+    if p.kws("semi", "join") { return .Some(.Semi) }
+    if p.kws("anti", "join") { return .Some(.Anti) }
+    let side: Option<JoinKind> = if p.is_kw("left") { .Some(.Left) } else if p.is_kw("right") { .Some(.Right) } else if p.is_kw("full") { .Some(.Full) } else { .None }
+    let .Some(kind) = side else { return .None }
+    p.pos = p.pos + 1
+    if kind == .Left && p.kw("semi") { kind = .Semi } else if kind == .Left && p.kw("anti") { kind = .Anti } else { let _ = p.kw("outer") }
+    p.need_kw("join")?
+    .Some(kind)
+}
+
+fn Parser.source(mut p: Parser) -> Source fails { SyntaxError } {
+    let rel: Relation = .Table { name: "" }
+    let base = ""
+    let schema = "public"
+    if p.eat("(") {
+        let q = p.query()?
+        p.need(")")?
+        rel = .Sub { query: Box.new(move q) }
+    } else {
+        base = p.name()?
+        while p.eat(".") { schema = move base; base = p.label()? }
+        rel = .Table { name: base.clone() }
+        let _ = p.kw("final")
+    }
+    let named = p.alias()?
+    if named is .None && base.len() != 0 { p.sources.push((move schema, base.clone())) }
+    let alias = named ?? base
+    let columns = p.column_list()?
+    if p.is_kw("tablesample") { fail SyntaxError { at: p.toks[p.pos].at, what: "TABLESAMPLE is not supported" } }
+    Source { rel, alias, columns }
+}
+
+fn bin(op: BinOp, move l: Expr, move r: Expr) -> Expr { .Binary { op, l: Box.new(move l), r: Box.new(move r) } }
+
+pub fn Parser.expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    p.enter()?
+    let l = p.and_expr()?
+    while p.kw("or") { l = bin(.Or, move l, p.and_expr()?) }
+    p.depth = p.depth - 1
+    l
+}
+
+fn Parser.and_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.not_expr()?
+    while p.kw("and") { l = bin(.And, move l, p.not_expr()?) }
+    l
+}
+
+fn Parser.not_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    if p.is_kw("not") && !p.is_kw_at(1, "exists") {
+        p.pos = p.pos + 1
+        p.enter()?
+        let x = p.not_expr()?
+        p.depth = p.depth - 1
+        return .Unary { op: .Not, x: Box.new(move x) }
+    }
+    p.is_expr()?
+}
+
+fn Parser.is_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.comparison()?
+    while p.kw("is") {
+        let negated = p.kw("not")
+        if p.kw("null") { l = .IsNull { x: Box.new(move l), negated } }
+        else if p.kw("true") { l = .IsBool { x: Box.new(move l), value: true, negated } }
+        else if p.kw("false") { l = .IsBool { x: Box.new(move l), value: false, negated } }
+        else {
+            p.need_kw("distinct")?
+            p.need_kw("from")?
+            l = .IsDistinct { l: Box.new(move l), r: Box.new(p.comparison()?), negated }
+        }
+    }
+    l
+}
+
+fn Parser.comparison(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.range_expr()?
+    while true {
+        let op: BinOp = .Eq
+        if p.eat("=") || p.eat("==") { op = .Eq } else if p.eat("<>") || p.eat("!=") { op = .Ne }
+        else if p.eat("<=") { op = .Le } else if p.eat(">=") { op = .Ge }
+        else if p.eat("<") { op = .Lt } else if p.eat(">") { op = .Gt } else { break }
+        l = bin(op, move l, p.range_expr()?)
+    }
+    l
+}
+
+/// `BETWEEN`, `IN` and `LIKE` bind tighter than comparisons.
+fn Parser.range_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.other_op()?
+    while true {
+        let start = p.pos
+        let _ = p.kw("global")
+        let negated = p.kw("not")
+        if p.kw("between") {
+            let lo = p.other_op()?
+            p.need_kw("and")?
+            l = .Between { x: Box.new(move l), lo: Box.new(move lo), hi: Box.new(p.other_op()?), negated }
+        } else if p.kw("in") {
+            p.need("(")?
+            if p.is_kw("select") || p.is_kw("with") {
+                l = .InQuery { x: Box.new(move l), query: Box.new(p.query()?), negated }
+            } else {
+                l = .InList { x: Box.new(move l), items: if p.is_punct_at(0, ")") { Vec.new() } else { p.exprs()? }, negated }
+            }
+            p.need(")")?
+        } else if p.is_kw("like") || p.is_kw("ilike") {
+            let insensitive = p.is_kw("ilike")
+            p.pos = p.pos + 1
+            let pattern = p.other_op()?
+            let escape: Option<str> = if p.kw("escape") { .Some(p.text()?) } else { .None }
+            l = .Like { x: Box.new(move l), pattern: Box.new(move pattern), escape, insensitive, negated }
+        } else { p.pos = start; break }
+    }
+    l
+}
+
+fn Parser.text(mut p: Parser) -> str fails { SyntaxError } {
+    let got: Option<str> = match p.toks[p.pos].tok { .Text { text } => .Some(text.clone()), _ => .None }
+    let .Some(t) = move got else { p.unexpected()?; return "" }
+    p.pos = p.pos + 1
+    t
+}
+
+fn Parser.other_op(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.additive()?
+    while true {
+        if p.eat("||") { l = bin(.Concat, move l, p.additive()?) }
+        else if p.eat("->>") { l = bin(.JsonGetText, move l, p.additive()?) }
+        else if p.eat("->") { l = bin(.JsonGet, move l, p.additive()?) }
+        else if p.eat("~*") { l = bin(.RegexIMatch, move l, p.additive()?) }
+        else if p.eat("~") { l = bin(.RegexMatch, move l, p.additive()?) }
+        else if p.eat("!~*") { l = .Unary { op: .Not, x: Box.new(bin(.RegexIMatch, move l, p.additive()?)) } }
+        else if p.eat("!~") { l = .Unary { op: .Not, x: Box.new(bin(.RegexMatch, move l, p.additive()?)) } }
+        else if p.eat("&") { l = bin(.BitAnd, move l, p.additive()?) }
+        else if p.eat("|") { l = bin(.BitOr, move l, p.additive()?) }
+        else { break }
+    }
+    l
+}
+
+fn Parser.additive(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.multiplicative()?
+    while true {
+        if p.eat("+") { l = bin(.Add, move l, p.multiplicative()?) }
+        else if p.eat("-") { l = bin(.Sub, move l, p.multiplicative()?) }
+        else { break }
+    }
+    l
+}
+
+fn Parser.multiplicative(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.power()?
+    while true {
+        if p.eat("*") { l = bin(.Mul, move l, p.power()?) }
+        else if p.eat("/") { l = bin(.Div, move l, p.power()?) }
+        else if p.eat("%") { l = bin(.Mod, move l, p.power()?) }
+        else { break }
+    }
+    l
+}
+
+fn Parser.power(mut p: Parser) -> Expr fails { SyntaxError } {
+    let l = p.unary()?
+    while p.eat("^") { l = bin(.Pow, move l, p.unary()?) }
+    l
+}
+
+fn Parser.unary(mut p: Parser) -> Expr fails { SyntaxError } {
+    if p.is_punct_at(0, "-") || p.is_punct_at(0, "+") {
+        let op: UnOp = if p.is_punct_at(0, "-") { .Neg } else { .Plus }
+        p.pos = p.pos + 1
+        p.enter()?
+        let x = p.unary()?
+        p.depth = p.depth - 1
+        return .Unary { op, x: Box.new(move x) }
+    }
+    p.postfix()?
+}
+
+fn Parser.postfix(mut p: Parser) -> Expr fails { SyntaxError } {
+    let x = p.primary()?
+    while true {
+        if p.eat("::") { x = .Cast { x: Box.new(move x), ty: p.type_name()?, lenient: false } }
+        else if p.eat("[") {
+            let at = p.expr()?
+            p.need("]")?
+            x = .Index { x: Box.new(move x), at: Box.new(move at) }
+        } else { break }
+    }
+    x
+}
+
+fn Parser.type_name(mut p: Parser) -> TypeName fails { SyntaxError } {
+    let at = p.toks[p.pos].at
+    let quoted = p.toks[p.pos].tok is .Quoted { .. }
+    let name = p.label()?
+    if quoted && !is_quoted_type(name) { fail SyntaxError { at, what: "unsupported type \"$name\"" } }
+    if name == "double" && p.kw("precision") { name = "float8" }
+    if (name == "character" || name == "char") && p.kw("varying") { name = "varchar" }
+    // ClickHouse wrappers change nothing about the values.
+    if (name == "nullable" || name == "lowcardinality") && p.eat("(") {
+        let inner = p.type_name()?
+        p.need(")")?
+        return inner
+    }
+    let args: Vec<str> = Vec.new()
+    if p.eat("(") {
+        while !p.eat(")") {
+            let part: Option<str> = match p.toks[p.pos].tok { .Number { text } | .Text { text } => .Some(text.clone()), _ => .None }
+            let .Some(t) = part else { p.unexpected()?; break }
+            p.pos = p.pos + 1
+            args.push(t)
+            if !p.eat(",") { p.need(")")?; break }
+        }
+    }
+    if name == "timestamp" || name == "time" {
+        if p.kws("with", "time") { p.need_kw("zone")?; name = "${name}tz" } else if p.kws("without", "time") { p.need_kw("zone")? }
+    }
+    let ty = canonical_type(name, args, p.clickhouse)
+    if (ty.name == "char" || ty.name == "varchar") && ty.args.len() > 0 && ty.args[0] == "0" { fail SyntaxError { at, what: "length for type ${ty.name} must be at least 1" } }
+    ty
+}
+
+/// A type name given as text, as in CAST(x, 'Type').
+fn Parser.type_text(mut p: Parser) -> TypeName fails { SyntaxError } {
+    let at = p.toks[p.pos].at
+    let text = p.text()?
+    let q = Parser { toks: tokenize(text, p.clickhouse)?, pos: 0, depth: 0, sql: text.clone(), clickhouse: p.clickhouse }
+    let ty = q.type_name()?
+    if q.toks[q.pos].tok != .End { fail SyntaxError { at, what: "unsupported type '$text'" } }
+    ty
+}
+
+fn Parser.primary(mut p: Parser) -> Expr fails { SyntaxError } {
+    let start = p.pos
+    let simple: Option<Expr> = match p.toks[start].tok {
+        .Number { text } => .Some(.Number { text: text.clone() }),
+        .Text { text } => .Some(.Text { text: text.clone() }),
+        _ => .None,
+    }
+    if simple is .Some(_) { p.pos = start + 1; return simple ?? Expr.Null }
+    if p.eat("*") { return .Star { qualifier: "" } }
+    if p.eat("(") {
+        if p.is_kw("select") || p.is_kw("with") {
+            let q = p.query()?
+            p.need(")")?
+            return .Scalar { query: Box.new(move q) }
+        }
+        let items = p.exprs()?
+        p.need(")")?
+        if items.len() == 1 { return items.pop() ?? Expr.Null }
+        return .Tuple { items }
+    }
+    if p.eat("[") { return p.array_items()? }
+    if p.kw("null") { return .Null }
+    if p.kw("true") { return .Bool { value: true } }
+    if p.kw("false") { return .Bool { value: false } }
+    if p.is_kw("array") && p.is_punct_at(1, "[") { p.pos = p.pos + 2; return p.array_items()? }
+    if p.kw("case") { return p.case_expr()? }
+    let negated = p.is_kw("not") && p.is_kw_at(1, "exists")
+    if negated || (p.is_kw("exists") && p.is_punct_at(1, "(")) {
+        p.pos = p.pos + (if negated { 2 } else { 1 })
+        p.need("(")?
+        let q = p.query()?
+        p.need(")")?
+        return .Exists { query: Box.new(move q), negated }
+    }
+    let next_text = match p.toks[std.num.min(start + 1, p.toks.len() - 1)].tok { .Text { .. } => true, _ => false }
+    if p.is_kw("interval") {
+        if next_text {
+            p.pos = p.pos + 1
+            let text = p.text()?
+            let unit = if p.is_interval_unit() { p.label()? } else { "" }
+            return .Interval { text, unit }
+        }
+        if !p.is_punct_at(1, "(") && !p.is_punct_at(1, ",") && !p.is_punct_at(1, ".") {
+            let n: Option<str> = if start + 1 < p.toks.len() { match p.toks[start + 1].tok { .Number { text } => .Some(text.clone()), _ => .None } } else { .None }
+            if n is .Some(_) { p.pos = p.pos + 2; return .Interval { text: n ?? "", unit: p.label()? } }
+        }
+    }
+    if next_text && (p.is_kw("date") || p.is_kw("timestamp") || p.is_kw("timestamptz")) {
+        let name = p.label()?
+        return .Typed { ty: TypeName { name, args: Vec.new() }, text: p.text()? }
+    }
+    if p.is_punct_at(1, "(") {
+        if p.is_kw("cast") || p.is_kw("try_cast") {
+            let lenient = p.is_kw("try_cast")
+            p.pos = p.pos + 2
+            let x = p.expr()?
+            // ClickHouse also writes CAST(x, 'Type').
+            let ty = if p.eat(",") { p.type_text()? } else { p.need_kw("as")?; p.type_name()? }
+            p.need(")")?
+            return .Cast { x: Box.new(move x), ty, lenient }
+        }
+        if p.is_kw("extract") {
+            let field_from = p.is_kw_at(3, "from")
+            if field_from {
+                p.pos = p.pos + 2
+                let field = p.label()?
+                p.need_kw("from")?
+                let x = p.expr()?
+                p.need(")")?
+                return .Extract { field, x: Box.new(move x) }
+            }
+        }
+        // LEFT and RIGHT are join words but also functions.
+        if p.is_kw("left") || p.is_kw("right") || p.is_kw("any") || p.is_kw("format") { return p.call(p.label()?)? }
+    }
+    if p.is_kw("current_date") || p.is_kw("current_timestamp") || p.is_kw("localtimestamp") {
+        let name = p.label()?
+        if !p.is_punct_at(0, "(") {
+            return .Call { call: Box.new(empty_call(name)) }
+        }
+        return p.call(move name)?
+    }
+    let first = p.name()?
+    if p.is_punct_at(0, "(") { return p.call(move first)? }
+    let path: Vec<str> = Vec.new()
+    let star = false
+    while p.eat(".") {
+        path.push(first.clone())
+        star = p.eat("*")
+        if star { break }
+        first = p.label()?
+    }
+    if path.len() > 2 { fail SyntaxError { at: p.toks[start].at, what: "improper qualified name (too many dotted names)" } }
+    if path.len() == 2 { p.qualified.push(QualifiedName { schema: path[0].clone(), table: path[1].clone(), at: p.toks[start].at }) }
+    let qualifier = path.pop() ?? ""
+    if star { return .Star { qualifier } }
+    .Column { qualifier, name: first }
+}
+
+fn Parser.is_interval_unit(p: Parser) -> bool {
+    for u in ["year", "years", "quarter", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute", "minutes", "second", "seconds"] {
+        if p.is_kw(u) { return true }
+    }
+    false
+}
+
+fn Parser.array_items(mut p: Parser) -> Expr fails { SyntaxError } {
+    let items: Vec<Expr> = if p.is_punct_at(0, "]") { Vec.new() } else { p.exprs()? }
+    p.need("]")?
+    .Array { items }
+}
+
+fn Parser.case_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let subject: Vec<Expr> = if p.is_kw("when") { Vec.new() } else { [p.expr()?] }
+    let arms: Vec<WhenArm> = Vec.new()
+    while p.kw("when") {
+        let cond = p.expr()?
+        p.need_kw("then")?
+        arms.push(WhenArm { cond, then: p.expr()? })
+    }
+    if arms.len() == 0 { p.unexpected()? }
+    let otherwise: Vec<Expr> = if p.kw("else") { [p.expr()?] } else { Vec.new() }
+    p.need_kw("end")?
+    .Case { subject, arms, otherwise }
+}
+
+fn empty_call(move name: str) -> Call {
+    Call { name, params: Vec.new(), args: Vec.new(), order: Vec.new(), within: Vec.new(), filter: Vec.new(), over: Vec.new() }
+}
+
+fn Parser.call(mut p: Parser, move name: str) -> Expr fails { SyntaxError } {
+    let c = empty_call(name.clone())
+    p.need("(")?
+    if p.eat("*") { c.star = true } else if !p.is_punct_at(0, ")") {
+        c.distinct = p.kw("distinct")
+        if !c.distinct { let _ = p.kw("all") }
+        if name == "position" && !c.distinct {
+            let needle = p.other_op()?
+            if p.kw("in") { c.args.push(p.other_op()?); c.args.push(move needle) } else {
+                c.args.push(move needle)
+                if p.eat(",") { c.args.append_move(p.exprs()?) }
+            }
+        } else { c.args = p.exprs()? }
+        // substring(x FROM a FOR b) and trim(BOTH ..) share this shape.
+        if p.kw("from") { c.args.push(p.expr()?) }
+        if p.kw("for") { c.args.push(p.expr()?) }
+        if p.kws("order", "by") { c.order = p.order_items()? }
+    }
+    p.need(")")?
+    if p.is_punct_at(0, "(") {
+        p.pos = p.pos + 1
+        c.params = std.mem.take(mut c.args)
+        if p.eat("*") { c.star = true } else if !p.is_punct_at(0, ")") {
+            c.distinct = p.kw("distinct")
+            c.args = p.exprs()?
+        }
+        p.need(")")?
+    }
+    if p.kws("within", "group") {
+        p.need("(")?
+        p.need_kw("order")?
+        p.need_kw("by")?
+        c.within = p.order_items()?
+        p.need(")")?
+    }
+    if p.is_kw("filter") && p.is_punct_at(1, "(") {
+        p.pos = p.pos + 2
+        p.need_kw("where")?
+        c.filter = [p.expr()?]
+        p.need(")")?
+    }
+    if p.kw("over") {
+        if p.eat("(") { c.over = [p.window_body()?] } else { c.over = [Window { base: .Some(p.name()?), partition: Vec.new(), order: Vec.new() }] }
+    }
+    .Call { call: Box.new(move c) }
+}
+
+/// The inside of `OVER ( .. )`, up to and including the closing parenthesis.
+fn Parser.window_body(mut p: Parser) -> Window fails { SyntaxError } {
+    let w = Window { partition: Vec.new(), order: Vec.new() }
+    if !p.is_kw("partition") && !p.is_kw("order") && !p.is_kw("rows") && !p.is_kw("range") && !p.is_kw("groups") && !p.is_punct_at(0, ")") {
+        w.base = .Some(p.name()?)
+    }
+    if p.kws("partition", "by") { w.partition = p.exprs()? }
+    if p.kws("order", "by") { w.order = p.order_items()? }
+    if p.is_kw("rows") || p.is_kw("range") || p.is_kw("groups") {
+        w.unit = .Some(if p.is_kw("rows") { FrameUnit.Rows } else if p.is_kw("range") { FrameUnit.Range } else { FrameUnit.Groups })
+        p.pos = p.pos + 1
+        if p.kw("between") {
+            w.start = .Some(p.bound()?)
+            p.need_kw("and")?
+            w.end = .Some(p.bound()?)
+        } else { w.start = .Some(p.bound()?) }
+    }
+    p.need(")")?
+    w
+}
+
+fn Parser.bound(mut p: Parser) -> Bound fails { SyntaxError } {
+    if p.kws("unbounded", "preceding") { return .UnboundedPreceding }
+    if p.kws("unbounded", "following") { return .UnboundedFollowing }
+    if p.kws("current", "row") { return .CurrentRow }
+    let n = p.additive()?
+    if p.kw("preceding") { return .Preceding { n: Box.new(move n) } }
+    p.need_kw("following")?
+    .Following { n: Box.new(move n) }
+}
+
+test "a schema in front of a column must be that of its table" {
+    for ok in ["SELECT public.t.a FROM t", "SELECT public.t.a FROM public.t", "SELECT s.t.a, s.t.* FROM s.t"] { assert (try parse(ok)) is .Ok(_) }
+    for bad in ["SELECT x.t.a FROM t", "SELECT public.t.a FROM t AS u", "SELECT a.b.t.c FROM t"] { assert (try parse(bad)) is .Err(_) }
+}

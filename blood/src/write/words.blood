@@ -1,0 +1,173 @@
+// Building the token index (`LTX3`) that `lamina.tokens` reads.
+namespace lamina.write
+
+const TABLE_WORDS: u64 = 8192
+const CHUNK: u64 = 64 << 10
+const MAX_CHUNK: u64 = 16 << 20
+const MAX_TABLE: u64 = 64 << 20
+
+/// The words of some dictionary entries: word `w` is in entries `codes[starts[w]..starts[w + 1]]`, unless it is in
+/// too many.
+struct WordList { words: lamina.names.Interner, counts: Vec<u32>, starts: Vec<u32>, codes: Vec<u32> }
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn words_in(t: Texts, rows: [u64], from: u64, to: u64, cap: u64) -> WordList {
+    let out = WordList { words: lamina.names.Interner.new(), counts: [], starts: [], codes: [] }
+    let last: Vec<u32> = Vec.new()
+    let who: Vec<u32> = Vec.new()
+    let codes: Vec<u32> = Vec.new()
+    for code in from..to {
+        let s = text_at(t, rows[code])
+        let i: u64 = 0
+        while i < s.len() {
+            if !is_letter(s[i]) { i = i + 1; continue }
+            let start = i
+            while i < s.len() && is_letter(s[i]) { i = i + 1 }
+            if i - start < 3 { continue }
+            let w = out.words.id(s[start..i]) - 1
+            if w == out.counts.len() { out.counts.push(0); last.push(NO_CODE) }
+            if last[w] == code.to_u32() { continue }
+            last[w] = code.to_u32()
+            out.counts[w] = out.counts[w] + 1
+            if out.counts[w].to_u64() <= cap { who.push(w.to_u32()); codes.push(code.to_u32()) }
+        }
+    }
+    let at: Vec<u32> = Vec.with_capacity(out.counts.len() + 1)
+    let sum: u32 = 0
+    for n in out.counts { at.push(sum); sum = sum + std.num.min(n, cap.to_u32()) }
+    out.starts = at.clone()
+    out.starts.push(sum)
+    out.codes = Vec.filled(codes.len(), 0)
+    for i in 0..codes.len() {
+        let w = who[i].to_u64()
+        out.codes[at[w].to_u64()] = codes[i]
+        at[w] = at[w] + 1
+    }
+    out
+}
+
+struct WordKeys { lists: [WordList] }
+
+fn WordKeys.at(k: WordKeys, m: Member) -> [u8] { k.lists[m.list.to_u64()].words.text.entry(m.at.to_u64()) }
+
+impl KeyLists for WordKeys {
+    fn size(k: WordKeys, list: u64) -> u64 { k.lists[list].counts.len() }
+    fn rank(k: WordKeys, m: Member) -> u64 { text_rank(k.at(m)) }
+    fn compare(k: WordKeys, a: Member, b: Member) -> Ordering { std.bytes.cmp(k.at(a), k.at(b)) }
+}
+
+/// Words with the varint steps between their codes: word `i` has `bytes[ends[i - 1]..ends[i]]`, nothing if it is
+/// in too many entries.
+struct Listed { counts: Vec<u32>, ends: Vec<u64>, bytes: Vec<u8> }
+
+fn list_codes(lists: [WordList], s: Stretch, cap: u64) -> Listed {
+    let out = Listed { counts: Vec.with_capacity(s.len()), ends: Vec.with_capacity(s.len()), bytes: [] }
+    for i in 0..s.len() {
+        let who = s.members[s.starts[i].to_u64()..s.starts[i + 1].to_u64()]
+        let n: u64 = 0
+        for m in who { n = n + lists[m.list.to_u64()].counts[m.at.to_u64()].to_u64() }
+        if n <= cap {
+            let prev: u32 = 0
+            for m in who {
+                let l = lists[m.list.to_u64()]
+                for c in l.codes[l.starts[m.at.to_u64()].to_u64()..l.starts[m.at.to_u64() + 1].to_u64()] {
+                    push_varint(mut out.bytes, (c - prev).to_u64())
+                    prev = c
+                }
+            }
+        }
+        out.counts.push(if n <= cap { n.to_u32() } else { 0 })
+        out.ends.push(out.bytes.len())
+    }
+    out
+}
+
+/// Where a word's codes start, or `count` 0 for a word in too many entries.
+@derive(Copy)
+struct Entry { word: Member, count: u32, chunk: u32, at: u32 }
+
+struct WordTable { packed: Vec<u8>, raw_len: u64, bytes: u64, bloom: Vec<u8> }
+
+fn word_table(k: WordKeys, words: [Entry]) -> WordTable {
+    let raw: Vec<u8> = Vec.new()
+    let bytes: u64 = 0
+    let bloom: Vec<u8> = Vec.filled(lamina.tokens.BLOOM, 0)
+    for i in 0..words.len() {
+        let w = k.at(words[i].word)
+        let shared: u64 = if i == 0 { 0 } else { std.bytes.common_prefix_len(k.at(words[i - 1].word), w) }
+        push_varint(mut raw, shared)
+        push_varint(mut raw, w.len() - shared)
+        raw.push_bytes(w[shared..])
+        push_varint(mut raw, words[i].count.to_u64())
+        if words[i].count != 0 { push_varint(mut raw, words[i].chunk.to_u64()); push_varint(mut raw, words[i].at.to_u64()) }
+        bytes = bytes + w.len()
+        lamina.tokens.add_to_bloom(mut bloom, w)
+    }
+    WordTable { packed: compress(.Zstd, raw), raw_len: raw.len(), bytes, bloom: move bloom }
+}
+
+/// The pieces of a `.tidx` file for a dictionary, or `.None` when a word or its codes are too long to index.
+fn word_index(t: Texts, c: Coded) -> Option<Vec<Vec<u8>>> needs { std.tasks.Tasks, lamina.patience.Patience } fails { WriteError } {
+    let cap = std.num.max(c.len() / 200, 2048)
+    let workers = if c.len() < 65_536 { 1 } else { std.tasks.Tasks.width() }
+    let per = (c.len() + workers - 1) / workers
+    let ranges: Vec<(u64, u64)> = Vec.from_fn(workers, { i: u64 => (std.num.min(i * per, c.len()), std.num.min((i + 1) * per, c.len())) })
+    let lists = std.tasks.par_map_dynamic(ranges, 1, { r => words_in(t, c.rows, r.0, r.1, cap) })
+    go_on()?
+    let keys = WordKeys { lists }
+    let stretches = merge(keys, lists.len())
+    go_on()?
+    let listed = std.tasks.par_map_dynamic(stretches, 1, { s => list_codes(lists, s, cap) })
+
+    let words: Vec<Entry> = Vec.new()
+    let chunks: Vec<Vec<u8>> = Vec.new()
+    let chunk: Vec<u8> = Vec.new()
+    for b in 0..stretches.len() {
+        let s = stretches[b]
+        let from: u64 = 0
+        for i in 0..s.len() {
+            let to = listed[b].ends[i]
+            words.push(Entry { word: s.members[s.starts[i].to_u64()], count: listed[b].counts[i], chunk: chunks.len().to_u32(), at: chunk.len().to_u32() })
+            if to - from > MAX_CHUNK { return .None }
+            chunk.push_bytes(listed[b].bytes[from..to])
+            if chunk.len() >= CHUNK { chunks.push(std.mem.replace(mut chunk, [])) }
+            from = to
+        }
+    }
+    if chunk.len() != 0 { chunks.push(move chunk) }
+    if std.slice.any(chunks, { x => x.len() > MAX_CHUNK }) { return .None }
+    let cuts: Vec<(u64, u64)> = Vec.from_fn((words.len() + TABLE_WORDS - 1) / TABLE_WORDS, { i: u64 => (i * TABLE_WORDS, std.num.min((i + 1) * TABLE_WORDS, words.len())) })
+    let tables = std.tasks.par_map_dynamic(cuts, 1, { r => word_table(keys, words[r.0..r.1]) })
+    if std.slice.any(tables, { x => x.raw_len > MAX_TABLE }) { return .None }
+    go_on()?
+    let packed = std.tasks.par_map_dynamic(chunks, 4, { x => compress(.Zstd, x) })
+
+    let firsts: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..tables.len() { firsts = firsts + keys.at(words[cuts[i].0].word).len(); bytes = bytes + tables[i].bytes }
+    let h: Vec<u8> = Vec.new()
+    h.push_bytes(b"LTX3")
+    for x in [c.len(), words.len(), bytes, chunks.len(), tables.len(), firsts] { h.push_u32_le(x.to_u32()) }
+    let table_at = h.len() + chunks.len() * 16 + tables.len() * (28 + lamina.tokens.BLOOM) + firsts
+    let chunk_at = table_at
+    for x in tables { chunk_at = chunk_at + x.packed.len() }
+    for i in 0..chunks.len() {
+        h.push_u64_le(chunk_at)
+        h.push_u32_le(packed[i].len().to_u32())
+        h.push_u32_le(chunks[i].len().to_u32())
+        chunk_at = chunk_at + packed[i].len()
+    }
+    for i in 0..tables.len() {
+        let x = tables[i]
+        h.push_u64_le(table_at)
+        for n in [x.packed.len(), x.raw_len, cuts[i].1 - cuts[i].0, x.bytes, keys.at(words[cuts[i].0].word).len()] { h.push_u32_le(n.to_u32()) }
+        table_at = table_at + x.packed.len()
+    }
+    for r in cuts { h.push_bytes(keys.at(words[r.0].word)) }
+    for x in tables { h.push_bytes(x.bloom) }
+    let out: Vec<Vec<u8>> = [move h]
+    for x in move tables { out.push(move x.packed) }
+    out.append_move(move packed)
+    .Some(move out)
+}

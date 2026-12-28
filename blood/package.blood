@@ -1,0 +1,7 @@
+Package {
+    name: "lamina"
+    entry: "lamina.tools.inspect"
+    toolchain: "0.0.23"
+    deps: [Dep { name: "lz4", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "snappy", source: .Blood }, Dep { name: "brotli", source: .Blood }]
+    ffi: .Some { value: Ffi { symbols: ["lamina_*"] } }
+}

@@ -1,0 +1,426 @@
+// Statements to results.
+namespace lamina.plan
+
+/// ORDER BY, LIMIT and friends with their expressions resolved.
+struct Tail { order: Vec<lamina.sql.Expr>, dirs: Vec<lamina.exec.SortKey>, limit: Option<u64>, offset: u64, by: Vec<lamina.sql.Expr>, per: u64, skip: u64 }
+
+/// A bound SELECT list plus tail, evaluated over the rows of one batch.
+struct Finish { items: Vec<lamina.exec.Ex>, order: Vec<lamina.exec.Ex>, by: Vec<lamina.exec.Ex>, distinct: bool }
+
+fn count_of(e: lamina.sql.Expr, cat: Catalog, env: Env, what: str) -> u64 needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let b = Binder.new(env, lamina.exec.Batch { rows: 0, cols: [] })
+    let x = b.bind(e, cat, env)?
+    let .Some(c) = b.constant_of(x)? else { fail fail_with("$what must be a constant integer") }
+    if lamina.exec.Meter.explains() && c.is_null_constant() { return if what == "OFFSET" { 0 } else { 0xFFFF_FFFF } }
+    if c.is_null_constant() { fail fail_with("$what cannot be NULL") }
+    let v = lamina.exec.cast_to(c, .Int, false)?.ints[0]
+    if v < 0 { fail fail_with("$what must not be negative") }
+    v.to_u64()
+}
+
+fn direction(o: lamina.sql.OrderItem, env: Env) -> lamina.exec.SortKey {
+    lamina.exec.SortKey { desc: !o.asc, nulls_first: o.nulls_first ?? (!env.clickhouse && !o.asc) }
+}
+
+/// The 1-based position `e` names in a list of `n` items.
+fn position(e: lamina.sql.Expr, n: u64, clause: str) -> Option<u64> fails { lamina.exec.QueryError } {
+    if e is .Unary { op: .Neg, x } { if x.view() is .Number { text } { fail fail_with("$clause position -$text is not in select list") } }
+    let .Number { text } = e else { return .None }
+    let at: Option<u64> = try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow => .None }
+    let .Some(i) = at else { return .None }
+    if i == 0 || i > n { fail fail_with("$clause position $i is not in select list") }
+    .Some(i - 1)
+}
+
+fn name_of(i: lamina.sql.SelectItem) -> str {
+    if i.alias is .Some(a) { return a.clone() }
+    if i.expr is .Column { name, .. } { name.clone() } else { i.shown.clone() }
+}
+
+/// The name PostgreSQL gives an expression, by which ORDER BY and GROUP BY may refer to it too.
+fn short_name(e: lamina.sql.Expr) -> str {
+    match e {
+        .Column { name, .. } => name.clone(),
+        .Call { call } => call.view().name.clone(),
+        .Cast { x, .. } => short_name(x.get()),
+        .Case { .. } => "case",
+        .Extract { .. } => "extract",
+        _ => "?column?",
+    }
+}
+
+/// Run a statement, or a query inside one.
+pub fn run_query(q: lamina.sql.Query, cat: Catalog, outer: Env) -> Relation needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let before = lamina.exec.Meter.used()
+    let r = run_parts(q, cat, outer)?
+    // What was a literal is a column of plain text from here on.
+    for c in mut r.batch.cols { if c.sub == .Literal { c.sub = .Plain } }
+    lamina.exec.keep_only(before, r.batch.bytes())?
+    r
+}
+
+fn run_parts(q: lamina.sql.Query, cat: Catalog, outer: Env) -> Relation needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let env = outer.clone()
+    for c in q.ctes {
+        let r = run_query(c.query, cat, env)?
+        r.names = renamed(r.names, c.columns)?
+        env.ctes.push((c.name.clone(), move r))
+    }
+    match q.body {
+        .Select { select } => run_select(select.view(), q, cat, env)?,
+        .Nested { query } => {
+            let r = run_query(query.view(), cat, env)?
+            finish_named(move r, q, cat, env)?
+        }
+        .Set { op, all, l, r } => {
+            if op != .Union { fail fail_with("only UNION is supported") }
+            let a = run_body(l.view(), cat, env)?
+            let b = run_body(r.view(), cat, env)?
+            let u = union(move a, b, !all)?
+            finish_named(move u, q, cat, env)?
+        }
+    }
+}
+
+fn run_body(b: lamina.sql.Body, cat: Catalog, env: Env) -> Relation needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let q = lamina.sql.Query { ctes: [], body: b.clone(), order_by: [], order_all: false, limit_by: [], limit: [], offset: [] }
+    run_query(q, cat, env)?
+}
+
+fn renamed(names: [str], to: [str]) -> Vec<str> fails { lamina.exec.QueryError } {
+    if to.len() > names.len() { fail fail_with("more column names than columns") }
+    let out: Vec<str> = Vec.new()
+    for i in 0..names.len() { out.push(if i < to.len() { to[i].clone() } else { names[i].clone() }) }
+    out
+}
+
+fn union(move a: Relation, b: Relation, distinct: bool) -> Relation fails { lamina.exec.QueryError } {
+    if a.batch.cols.len() != b.batch.cols.len() { fail fail_with("UNION queries must have the same number of columns") }
+    let out: Vec<lamina.exec.Column> = Vec.new()
+    for i in 0..a.batch.cols.len() {
+        let x = a.batch.cols[i]
+        let y = b.batch.cols[i]
+        let .Some(t) = lamina.exec.common(x.ty, y.ty) else { fail fail_with("incompatible column types in UNION") }
+        let c = lamina.exec.cast_to(x, t, false)?.expand()
+        let more = lamina.exec.cast_to(y, t, false)?
+        if x.ty == .Null { c.sub = more.sub }
+        if y.ty == .Null { more.sub = c.sub }
+        c.append(more)?
+        out.push(move c)
+    }
+    let all = lamina.exec.Batch { rows: a.batch.rows + b.batch.rows, cols: move out }
+    if distinct { all = all.gather(lamina.exec.distinct_rows(all.cols, all.rows)) }
+    Relation { names: a.names.clone(), batch: move all }
+}
+
+/// ORDER BY and LIMIT over a result whose columns are known by name.
+fn finish_named(move r: Relation, q: lamina.sql.Query, cat: Catalog, env: Env) -> Relation needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let scope = Scope { fields: [], aliases: [] }
+    let items: Vec<lamina.sql.Expr> = Vec.new()
+    for i in 0..r.names.len() {
+        scope.fields.push(Field { qualifier: "", name: r.names[i].clone(), col: i, hidden: false })
+        items.push(column_at(i))
+    }
+    let tail = tail_of(q, scope, items, r.names, cat, env)?
+    let b = Binder.new(env, lamina.exec.Batch { rows: 0, cols: shape_of(r.batch) })
+    let f = Finish { items: b.bind_all(items, cat, env)?, order: b.bind_all(tail.order, cat, env)?, by: b.bind_all(tail.by, cat, env)?, distinct: false }
+    Relation { names: r.names.clone(), batch: finish(r.batch, f, tail, b.cx)? }
+}
+
+/// The same columns without rows.
+fn shape_of(b: lamina.exec.Batch) -> Vec<lamina.exec.Column> { lamina.exec.Source.Memory { batch: b.clone() }.shape().cols.clone() }
+
+/// Resolve ORDER BY, LIMIT BY and LIMIT. `items` are the resolved select list, `names` its column names.
+fn tail_of(q: lamina.sql.Query, scope: Scope, items: [lamina.sql.Expr], names: [str], cat: Catalog, env: Env) -> Tail
+    needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    let t = Tail { order: [], dirs: [], limit: .None, offset: 0, by: [], per: 0, skip: 0 }
+    if q.order_all { for i in items { t.order.push(i.clone()); t.dirs.push(lamina.exec.SortKey { desc: false, nulls_first: false }) } }
+    for o in q.order_by {
+        t.order.push(output_expr(o.expr, scope, items, names, "ORDER BY", env)?)
+        t.dirs.push(direction(o, env))
+    }
+    if q.limit.len() != 0 { t.limit = .Some(count_of(q.limit[0], cat, env, "LIMIT")?) }
+    if q.offset.len() != 0 { t.offset = count_of(q.offset[0], cat, env, "OFFSET")? }
+    for l in q.limit_by {
+        t.per = count_of(l.count, cat, env, "LIMIT")?
+        if l.offset.len() != 0 { t.skip = count_of(l.offset[0], cat, env, "OFFSET")? }
+        for e in l.by { t.by.push(output_expr(e, scope, items, names, "LIMIT BY", env)?) }
+    }
+    t
+}
+
+/// An expression after the select list: a position, an output name, or an expression over the input.
+fn output_expr(e: lamina.sql.Expr, scope: Scope, items: [lamina.sql.Expr], names: [str], clause: str, env: Env) -> lamina.sql.Expr fails { lamina.exec.QueryError } {
+    if position(e, items.len(), clause)? is .Some(i) { return items[i].clone() }
+    if e is .Column { qualifier, name } {
+        if qualifier.len() == 0 {
+            let hit: Option<u64> = .None
+            for i in 0..names.len() {
+                if names[i] != name { continue }
+                if hit is .Some(h) { if items[h] != items[i] { fail fail_with("$clause \"$name\" is ambiguous") } } else { hit = .Some(i) }
+            }
+            if hit is .Some(h) { return items[h].clone() }
+        }
+    }
+    scope.resolve_late(e, env.clickhouse)?
+}
+
+/// How many leading rows the tail can still use.
+fn Tail.reach(t: Tail) -> Option<u64> {
+    if t.by.len() != 0 { return .None }
+    if t.limit is .Some(n) { Option.Some(n + t.offset) } else { .None }
+}
+
+/// Evaluate the select list, then remove duplicates, sort and cut.
+fn finish(b: lamina.exec.Batch, f: Finish, t: Tail, cx: lamina.exec.Context) -> lamina.exec.Batch needs { lamina.exec.Access } fails { lamina.exec.QueryError } {
+    let rows = b.rows
+    let order: Vec<lamina.exec.Column> = Vec.new()
+    for o in f.order { order.push(lamina.exec.eval(o, b, cx)?); lamina.exec.take(order[order.len() - 1].bytes())? }
+    lamina.exec.take(rows * 4)?
+    let by: Vec<lamina.exec.Column> = Vec.new()
+    for x in f.by { by.push(lamina.exec.eval(x, b, cx)?) }
+    // Positions of the rows that survive, in output order.
+    let keep: Vec<u32> = Vec.from_fn(rows, { i: u64 => i.to_u32() })
+    if f.distinct {
+        let all: Vec<lamina.exec.Column> = Vec.new()
+        for x in f.items { all.push(lamina.exec.eval(x, b, cx)?) }
+        keep = lamina.exec.distinct_rows(all, rows)
+    }
+    if order.len() != 0 {
+        let cols: Vec<lamina.exec.Column> = Vec.new()
+        for o in order { cols.push(o.gather(keep)) }
+        let sorted = lamina.exec.sort_rows(cols, t.dirs, keep.len(), t.reach())
+        keep = Vec.from_fn(sorted.len(), { i: u64 => keep[sorted[i].to_u64()] })
+    }
+    if by.len() != 0 {
+        let cols: Vec<lamina.exec.Column> = Vec.new()
+        for x in by { cols.push(x.gather(keep)) }
+        let ids = lamina.exec.number_rows(cols, keep.len())
+        let seen: Vec<u64> = Vec.filled(ids.1, 0)
+        let next: Vec<u32> = Vec.new()
+        for i in 0..keep.len() {
+            let g = ids.0[i].to_u64()
+            seen[g] = seen[g] + 1
+            if seen[g] > t.skip && seen[g] <= t.skip + t.per { next.push(keep[i]) }
+        }
+        keep = move next
+    }
+    let from = std.num.min(t.offset, keep.len())
+    let to = if t.limit is .Some(n) { std.num.min(from + n, keep.len()) } else { keep.len() }
+    let cut: Vec<u32> = Vec.from_fn(to - from, { i: u64 => keep[from + i] })
+    let small = b.gather(cut)
+    let out = lamina.exec.Batch { rows: small.rows, cols: [] }
+    for x in f.items { out.cols.push(lamina.exec.values(x, small, cx)?.expand()) }
+    out
+}
+
+/// Every input column mentioned in `xs`, in first-use order.
+fn columns_used(xs: [lamina.sql.Expr]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for x in xs {
+        let _ = x.any({ e =>
+            if e is .Column { qualifier, name } {
+                if qualifier == RESOLVED {
+                    let i = std.num.parse_u64(name) ?? 0
+                    if !out.contains(i) { out.push(i) }
+                }
+            }
+            false
+        })
+    }
+    out
+}
+
+/// Which of the columns `used` the expression is.
+fn place_of(e: lamina.sql.Expr, used: [u64]) -> Option<u64> {
+    let .Column { qualifier, name } = e else { return .None }
+    if qualifier != RESOLVED { return .None }
+    let i = std.num.parse_u64(name) ?? 0
+    std.slice.find_index(used, { u => u == i })
+}
+
+/// For each of the columns `used`: whether `xs` ask only for its length and whether it is empty.
+fn only_lengths(xs: [lamina.sql.Expr], used: [u64]) -> Vec<bool> {
+    let all: Vec<u64> = Vec.filled(used.len(), 0)
+    let lengths: Vec<u64> = Vec.filled(used.len(), 0)
+    for x in xs {
+        let _ = x.any({ e =>
+            if place_of(e, used) is .Some(k) { all[k] = all[k] + 1 }
+            if e is .Call { call } {
+                let c = call.view()
+                if c.args.len() == 1 && (c.name == "length" || c.name == "char_length" || c.name == "octet_length") { if place_of(c.args[0], used) is .Some(k) { lengths[k] = lengths[k] + 1 } }
+            }
+            if e is .Binary { op, l, r } {
+                let empty = if r.view() is .Text { text } { text.len() == 0 } else { false }
+                if (op == .Ne || op == .Eq) && empty { if place_of(l.view(), used) is .Some(k) { lengths[k] = lengths[k] + 1 } }
+            }
+            false
+        })
+    }
+    Vec.from_fn(used.len(), { i: u64 => all[i] == lengths[i] })
+}
+
+/// Renumber columns to their place in `used`.
+fn renumber(x: lamina.sql.Expr, used: [u64]) -> lamina.sql.Expr {
+    x.rewrite({ e =>
+        let .Column { qualifier, name } = e else { return .None }
+        if qualifier != RESOLVED { return .None }
+        let i = std.num.parse_u64(name) ?? 0
+        for k in 0..used.len() { if used[k] == i { return .Some(column_at(k)) } }
+        .None
+    })
+}
+
+fn renumber_all(mut xs: Vec<lamina.sql.Expr>, used: [u64]) { for x in mut xs { x = renumber(x, used) } }
+
+/// How expensive a filter is per row; cheap ones run first.
+fn cost_of(x: lamina.exec.Ex) -> u64 {
+    match x {
+        .CodeRange { .. } => 0, .Lookup { .. } | .InMask { .. } => 1, .InSet { x: on, .. } => if on.view() is .Code { .. } { 1 } else { 3 },
+        .Binary { op: .And | .Or, l, r } => cost_of(l.view()) + cost_of(r.view()) + 1,
+        .Binary { l, r, .. } => if (l.view() is .Col { .. } || l.view() is .Const { .. }) && (r.view() is .Col { .. } || r.view() is .Const { .. }) { 1 } else { 4 },
+        _ => 5,
+    }
+}
+
+/// `x` cannot run before grouping: it is, or contains, an aggregate or GROUPING().
+fn needs_groups(x: lamina.sql.Expr) -> bool { x.any({ e => is_aggregate(e) || is_grouping(e) }) }
+
+/// Whether `x` can be told from the values of `items`, so that rows with equal items have the same `x`.
+fn follows_from(x: lamina.sql.Expr, items: [lamina.sql.Expr]) -> bool {
+    let rest = x.rewrite({ e => if std.slice.any(items, { i => i == e }) { Option.Some(lamina.sql.Expr.Null) } else { .None } })
+    !rest.any({ e => match e { .Column { .. } | .Scalar { .. } => true, .Call { call } => is_aggregate(e) || is_grouping(e) || call.view().over.len() != 0, _ => false } })
+}
+
+fn run_select(s: lamina.sql.Select, q: lamina.sql.Query, cat: Catalog, env: Env) -> Relation needs { lamina.exec.Access, std.tasks.Tasks } fails { lamina.exec.QueryError } {
+    if s.qualify.len() != 0 { fail fail_with("QUALIFY is not supported") }
+    if s.distinct_on.len() != 0 { fail fail_with("DISTINCT ON is not supported yet") }
+    if (s.modifier != .None || s.totals) && !env.clickhouse { fail fail_with("WITH ROLLUP / WITH TOTALS is only supported in clickhouse dialect") }
+    if (s.modifier != .None || s.totals) && s.grouping == .Plain { fail fail_with("WITH ROLLUP / WITH TOTALS needs GROUP BY") }
+    let from = from_of(s, cat, env)?
+    let scope = from.scope.clone()
+
+    // The select list, with stars expanded.
+    let items: Vec<lamina.sql.Expr> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let shorts: Vec<(str, u64)> = Vec.new()
+    for i in s.items {
+        if i.expr is .Star { qualifier } {
+            let before = items.len()
+            for f in scope.fields {
+                if if qualifier.len() == 0 { f.hidden } else { f.qualifier != qualifier } { continue }
+                items.push(column_at(f.col))
+                names.push(f.name.clone())
+            }
+            if items.len() == before { fail fail_with(if qualifier.len() == 0 { "SELECT * needs a table" } else { "missing FROM-clause entry for table \"$qualifier\"" }) }
+            continue
+        }
+        names.push(name_of(i))
+        if i.alias is .None { shorts.push((short_name(i.expr), items.len())) }
+        items.push(expand_windows(i.expr, s.windows)?)
+    }
+    for i in 0..items.len() { scope.aliases.push((names[i].clone(), items[i].clone())) }
+    for x in shorts { if !lamina.sql.is_any(x.0, names) { scope.aliases.push((x.0.clone(), items[x.1].clone())) } }
+    let ch = env.clickhouse
+    for x in mut items { x = scope.resolve(x, ch)? }
+    for w in s.windows { let _ = merged(w.window, s.windows, 0)? }
+
+    let wheres: Vec<lamina.sql.Expr> = Vec.new()
+    for w in s.prewhere { scope.resolve(w, ch)?.conjuncts(mut wheres) }
+    for w in s.filter { scope.resolve(w, ch)?.conjuncts(mut wheres) }
+    let ending = q.clone()
+    for o in mut ending.order_by { o.expr = expand_windows(o.expr, s.windows)? }
+    let tail = tail_of(ending, scope, items, names, cat, env)?
+    let g = Grouped { items: move items, keys: [], sets: [], having: [], totals: s.totals, distinct: s.distinct }
+    for h in s.having { g.having.push(scope.resolve_late(h, ch)?) }
+    grouping_sets(s, scope, mut g)?
+
+    let output = g.items.clone()
+    for o in tail.order { output.push(o.clone()) }
+    let grouped = g.sets.len() != 0 || g.having.len() != 0 || std.slice.any(output, { i => needs_groups(i) })
+    if grouped && g.sets.len() == 0 { g.sets.push([]) }
+    if s.distinct {
+        for o in tail.order { if !follows_from(o, g.items) { fail fail_with("for SELECT DISTINCT, ORDER BY expressions must appear in select list") } }
+    }
+
+    // Read only the columns that are mentioned.
+    let later: Vec<lamina.sql.Expr> = Vec.new()
+    for list in [output.clone(), g.having.clone(), g.keys.clone(), tail.by.clone()] { for x in list { later.push(x.clone()) } }
+    let every = later.clone()
+    for w in wheres { every.push(w.clone()) }
+    let conds = wheres.clone()
+    for l in from.leaves { for x in l.on { every.push(x.clone()); conds.push(x.clone()) } }
+    let used = columns_used(every)
+    let order = join_order(from.leaves, conds, cat)
+    if order.len() > 1 {
+        let mixed = used.clone()
+        used.clear()
+        for o in order { for u in mixed { if owner_of(from.leaves, u) == o { used.push(u) } } }
+        for l in mut from.leaves { renumber_all(mut l.on, used) }
+    }
+    renumber_all(mut g.items, used)
+    renumber_all(mut g.having, used)
+    renumber_all(mut g.keys, used)
+    renumber_all(mut wheres, used)
+    renumber_all(mut tail.order, used)
+    renumber_all(mut tail.by, used)
+
+    let b = Binder.new(env, lamina.exec.Batch { rows: 0, cols: [] })
+    let filters: Vec<lamina.exec.Ex> = Vec.new()
+    // What the source is made from, when it is a counted scan.
+    let table = lamina.exec.Source.Memory { batch: b.shape.clone() }
+    let src: lamina.exec.Source = if order.len() == 1 {
+        let one = from.leaves[0].open(used, cat, mut b.cx)?
+        if grouped && used.len() == 1 && !(wheres.len() == 0 && g.keys.len() == 0 && only_sums(grouped_calls(g, tail).0)) {
+            if counted(cat, one, b.cx)? is .Some(c) { table = one.clone(); one = c }
+        }
+        add_lengths(cat, mut one, only_lengths(every, used), mut b.cx)
+        b.shape = one.shape()
+        filters = b.filters(wheres, mut one, cat, env)?
+        one
+    } else {
+        renumber_all(mut later, used)
+        b.join(from.leaves, order, used, wheres, columns_used(later), cat, env)?
+    }
+    let windows = window_calls(g.items, tail.order)
+    if grouped { return Relation { names: move names, batch: run_grouped(move b, src, table, move filters, g, windows, tail, cat, env)? } }
+
+    let plans = b.add_windows(windows, cat, env)?
+    let f = Finish { items: b.bind_all(g.items, cat, env)?, order: b.bind_all(tail.order, cat, env)?, by: b.bind_all(tail.by, cat, env)?, distinct: s.distinct }
+    let need: Vec<u64> = Vec.new()
+    for x in f.items { x.columns(mut need) }
+    for x in f.order { x.columns(mut need) }
+    for x in f.by { x.columns(mut need) }
+    for p in plans { p.columns(mut need) }
+    let width = src.width()
+    need.retain({ c => c < width })
+    let limit: Option<u64> = if s.distinct || plans.len() != 0 { .None } else { tail.reach() }
+    // Without a limit the final sort does all the work, so do not sort twice.
+    let ordered = limit is .Some(_)
+    let bounds: Vec<i64> = Vec.new()
+    if limit is .Some(n) {
+        if ordered && f.order.len() != 0 {
+            // Rows that hold nothing but the sort key need no scan.
+            let sorted: u64 = if f.order[0] is .Col { i } { i } else { std.u64.MAX }
+            if f.order.len() == 1 && need.len() == 1 && need[0] == sorted {
+                if first_codes(src, filters, f.order[0], tail.dirs[0], n, b.cx)? is .Some(codes) {
+                    note_scan(cat, src, false)
+                    let rows = src.shape()
+                    rows.rows = codes.len()
+                    rows.cols[need[0]].len = codes.len()
+                    rows.cols[need[0]].ints = codes
+                    return Relation { names: move names, batch: finish(rows, f, tail, b.cx)? }
+                }
+            }
+            bounds = order_bounds(cat, src, f.order[0], tail.dirs[0])?
+        }
+    }
+    let p = lamina.exec.RowScan {
+        filters: move filters, need: move need, limit, bounds: move bounds,
+        order: if ordered { f.order.clone() } else { Vec.new() }, dirs: if ordered { tail.dirs.clone() } else { Vec.new() },
+    }
+    note_scan(cat, src, true)
+    let rows = lamina.exec.scan_rows(p, cat.store, src, b.cx)?
+    run_windows(plans, mut rows, b.cx)?
+    Relation { names: move names, batch: finish(rows, f, tail, b.cx)? }
+}

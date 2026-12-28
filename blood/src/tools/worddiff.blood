@@ -1,0 +1,48 @@
+// Print the dictionary entries of a text column that only one of two parts has.
+// usage: worddiff PART_DIR PART_DIR COLUMN
+namespace lamina.tools.worddiff
+
+fn hex(s: [u8]) -> str {
+    let out: Vec<u8> = Vec.new()
+    let digits = b"0123456789abcdef"
+    for b in s { out.push(digits[(b >> 4).to_u64()]); out.push(digits[(b & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+fn run(from: str, to: str, col: u64) needs { lamina.cache.Disk, std.sys.Stdio } fails { std.sys.IoError, lamina.format.Corrupt } {
+    let a = lamina.tools.rewrite.entries(lamina.part.open(from)?, col)?
+    let b = lamina.tools.rewrite.entries(lamina.part.open(to)?, col)?
+    let i: (u64, u64) = (0, 0)
+    let j: (u64, u64) = (0, 0)
+    let n: (u64, u64) = (0, 0)
+    let shown: u64 = 0
+    while i.0 < a.len() || j.0 < b.len() {
+        if i.0 < a.len() { if i.1 == a[i.0].len() { i.0 = i.0 + 1; i.1 = 0; continue } }
+        if j.0 < b.len() { if j.1 == b[j.0].len() { j.0 = j.0 + 1; j.1 = 0; continue } }
+        let left = j.0 == b.len()
+        let right = i.0 == a.len()
+        if !left && !right {
+            let x = a[i.0].entry(i.1)
+            let y = b[j.0].entry(j.1)
+            if x == y { i.1 = i.1 + 1; j.1 = j.1 + 1; n.0 = n.0 + 1; n.1 = n.1 + 1; continue }
+            left = std.bytes.cmp(x, y) == .Less
+        }
+        if shown < 40 {
+            shown = shown + 1
+            if left { std.sys.Stdio.write_out("first ${i.0}/${i.1}: ${hex(a[i.0].entry(i.1))}\n")? } else { std.sys.Stdio.write_out("second ${j.0}/${j.1}: ${hex(b[j.0].entry(j.1))}\n")? }
+        }
+        if left { i.1 = i.1 + 1; n.0 = n.0 + 1 } else { j.1 = j.1 + 1; n.1 = n.1 + 1 }
+    }
+    std.sys.Stdio.write_out("${n.0} and ${n.1} entries\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host, lamina.cache.NoBlocks } {
+        let args = std.os.args()
+        if args.len() != 3 { std.sys.Stdio.eprintln("usage: worddiff PART_DIR PART_DIR COLUMN"); return 2 }
+        try { run(args[0], args[1], std.num.parse_u64(args[2]) ?? 0)?; 0 } catch {
+            lamina.format.Corrupt { what } => { std.sys.Stdio.eprintln("corrupt part: $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        }
+    }
+}

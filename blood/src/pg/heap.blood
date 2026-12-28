@@ -1,0 +1,137 @@
+// Rows from PostgreSQL into memory.
+namespace lamina.pg
+
+/// Rows read at a time.
+const BATCH: i32 = 65536
+
+/// The rows of a column so far. Numbers keep the width that they have in a part, so that wide tables fit in memory.
+struct Gathered { spec: lamina.write.ColumnSpec, bytes: Vec<u8>, nulls: Vec<u8>, pieces: Vec<lamina.dict.StrValues>, at: Vec<u64> }
+
+/// Rows on their way into a part.
+struct Rowset { rows: u64, cols: Vec<Gathered> }
+
+fn Rowset.new(cols: [TableColumn]) -> Rowset fails { Failed } {
+    let out = Rowset { rows: 0, cols: [] }
+    for c in cols { out.cols.push(Gathered { spec: c.spec()?, bytes: [], nulls: [], pieces: [], at: [] }) }
+    out
+}
+
+/// Add rows as `lamina_read` lays them out. Returns how many.
+fn Rowset.add(mut s: Rowset, d: [u8]) -> u64 {
+    let rows = lamina.format.read_u64(d, 0)
+    let i: u64 = 8
+    for c in 0..s.cols.len() {
+        let missing = d[i..i + rows]
+        s.cols[c].nulls.push_bytes(missing)
+        i = i + rows
+        if s.cols[c].spec.col_type != .Utf8 {
+            let len = rows * s.cols[c].spec.col_type.native_width()
+            s.cols[c].bytes.push_bytes(d[i..i + len])
+            i = i + len
+            continue
+        }
+        let piece = lamina.dict.StrValues { offsets: Vec.with_capacity(rows + 1), data: [] }
+        piece.offsets.push(0)
+        let no = s.cols[c].pieces.len()
+        for r in 0..rows {
+            piece.offsets.push(lamina.format.read_u32(d, i + r * 4).to_u32())
+            s.cols[c].at.push(if missing[r] != 0 { lamina.write.NO_TEXT } else { lamina.write.place(no, r) })
+        }
+        i = i + rows * 4
+        let len = piece.offsets[rows].to_u64()
+        piece.data.push_bytes(d[i..i + len])
+        i = i + len
+        s.cols[c].pieces.push(move piece)
+    }
+    s.rows = s.rows + rows
+    rows
+}
+
+/// The column as the writer wants it, still without rows.
+fn Gathered.frame(mut g: Gathered) -> lamina.write.ColumnData {
+    let values: lamina.write.Values = match g.spec.col_type {
+        .Utf8 => .Text { t: lamina.write.Texts { pieces: std.mem.replace(mut g.pieces, []), at: [] }, rows: 0 },
+        .F64 => .Floats { v: [] },
+        _ => .Ints { v: [] },
+    }
+    lamina.write.ColumnData { values: move values, nulls: [] }
+}
+
+/// Replace the rows of `data` by rows `[from, to)`, counted in `order` if that is not empty.
+fn Gathered.fill(g: Gathered, order: [u32], from: u64, to: u64, mut data: lamina.write.ColumnData) {
+    let rows = to - from
+    data.values = match move std.mem.replace(mut data.values, .Ints { v: [] }) {
+        .Text { t, .. } => .Text { t: lamina.write.Texts { pieces: move t.pieces, at: pick(g.at, order, from, to) }, rows },
+        .Floats { .. } => .Floats { v: Vec.from_fn(rows, { r: u64 => std.f64.from_bits(lamina.format.read_u64(g.bytes, source(order, from + r) * 8)) }) },
+        .Ints { .. } => .Ints { v: Vec.from_fn(rows, { r: u64 => g.spec.col_type.read_native(g.bytes, source(order, from + r)) }) },
+    }
+    let nulls = pick(g.nulls, order, from, to)
+    data.nulls = if std.slice.any(nulls, { x => x != 0 }) { nulls } else { [] }
+}
+
+/// All rows as they came. This copies text.
+fn Gathered.whole(g: Gathered) -> lamina.write.ColumnData {
+    let copy = g.clone()
+    let out = copy.frame()
+    copy.fill([], 0, g.nulls.len(), mut out)
+    out
+}
+
+@inline
+fn source(order: [u32], r: u64) -> u64 { if order.len() == 0 { r } else { order[r].to_u64() } }
+
+fn pick<T: std.Copy>(v: [T], order: [u32], from: u64, to: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(to - from)
+    if order.len() == 0 { for i in from..to { out.push(v[i].clone()) } } else { for r in order[from..to] { out.push(v[r.to_u64()].clone()) } }
+    out
+}
+
+/// Read the rows of a table in the order of its sort columns, as the parts store text.
+fn select_all(table: str, cols: [TableColumn], keys: [u64]) -> str {
+    let names: Vec<str> = Vec.new()
+    for c in cols { names.push(if c.oid == VARYING { "${quoted(c.name)}::text" } else { quoted(c.name) }) }
+    let order: Vec<str> = Vec.new()
+    for k in keys {
+        let c = cols[k]
+        let n = quoted(c.name)
+        order.push(match c.oid { 1042 => "$n COLLATE \"C\" ASC NULLS LAST", 25 | 1043 => "$n::text COLLATE \"C\" ASC NULLS LAST", _ => "$n ASC NULLS LAST" })
+    }
+    "SELECT ${std.text.join(names, ", ")} FROM $table${if order.len() == 0 { "" } else { " ORDER BY ${std.text.join(order, ", ")}" }}"
+}
+
+/// Read rows of the open query until there are `most` or no more.
+fn read_rows(cols: [TableColumn], most: u64) -> Rowset needs { Backend } fails { Failed } {
+    let s = Rowset.new(cols)?
+    while s.rows < most {
+        let len = Backend.read(BATCH)
+        if len == 0 { break }
+        let _ = s.add(answer_of(len)?)
+    }
+    s
+}
+
+/// The rows of a query with one column, which must be few.
+fn read_column(query: str, col: TableColumn) -> Gathered needs { Backend } fails { Failed } {
+    check(Backend.open(std.bytes.of_str(query)).to_i64())?
+    let s = read_rows([col.clone()], std.u64.MAX)?
+    check(Backend.close().to_i64())?
+    s.cols[0].clone()
+}
+
+test "rows arrive by column" {
+    let cols: Vec<TableColumn> = [TableColumn { name: "n", oid: 21, attnum: .None, typmod: .None }, TableColumn { name: "t", oid: TEXT, attnum: .None, typmod: .None }]
+    let d: Vec<u8> = Vec.new()
+    d.push_u64_le(3)
+    d.push_bytes([0, 1, 0, 7, 0, 0, 0, 0xFE, 0xFF])
+    d.push_bytes([0, 0, 1, 2, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 'a', 'b', 'c'])
+    let s = Rowset.new(cols)?
+    assert s.add(d) == 3 && s.add(d) == 3 && s.rows == 6
+    let order: Vec<u32> = [5, 4, 3, 2, 1, 0]
+    let n = s.cols[0].frame()
+    s.cols[0].fill(order, 0, 6, mut n)
+    assert n.nulls == [0, 1, 0, 0, 1, 0]
+    if n.values is .Ints { v } { assert v == [-2, 0, 7, -2, 0, 7] } else { assert false }
+    let t = s.cols[1].frame()
+    s.cols[1].fill(order, 0, 6, mut t)
+    if t.values is .Text { t: x, .. } { assert lamina.write.text_at(x, 1) == b"c" && lamina.write.text_at(x, 2) == b"ab" } else { assert false }
+}
