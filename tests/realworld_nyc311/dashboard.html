@@ -1,0 +1,1551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NYC 311 Live · Real-Time Service Requests & Analytics</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --bg-2: #0c1222;
+    --card: rgba(16, 24, 42, 0.78);
+    --card-solid: #10182a;
+    --card-hover: rgba(23, 35, 60, 0.9);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-hi: rgba(148, 163, 184, 0.28);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --sky: #38bdf8;
+    --blue: #3b82f6;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --violet: #a855f7;
+    --rose: #f43f5e;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--sans);
+    background:
+      radial-gradient(ellipse 80% 50% at 50% -10%, rgba(56, 189, 248, 0.14), transparent 60%),
+      radial-gradient(ellipse 50% 40% at 90% 10%, rgba(168, 85, 247, 0.10), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ── Top Navigation ─────────────────────────────────────────────── */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(7, 11, 20, 0.82);
+    backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .brand-icon {
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #0284c7, #2563eb 55%, #7c3aed);
+    display: grid;
+    place-items: center;
+    font-weight: 900;
+    font-size: 14px;
+    letter-spacing: -0.03em;
+    color: #fff;
+    box-shadow: 0 8px 24px rgba(37, 99, 235, 0.35), inset 0 1px 0 rgba(255,255,255,0.28);
+  }
+
+  .brand-text h1 {
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .live-tag {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.4);
+    color: #6ee7b7;
+  }
+
+  .brand-text p {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+
+  .top-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border-hi);
+    background: var(--card);
+    transition: all 0.25s ease;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 12px var(--emerald);
+  }
+
+  .status-pill.in_sync { border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; background: rgba(16, 185, 129, 0.1); }
+  .status-pill.flushing { border-color: rgba(245, 158, 11, 0.6); color: #fde68a; background: rgba(245, 158, 11, 0.14); }
+  .status-pill.flushing .status-dot { background: var(--amber); box-shadow: 0 0 12px var(--amber); animation: pulse 0.9s infinite; }
+  .status-pill.rebuilding { border-color: rgba(168, 85, 247, 0.6); color: #e9d5ff; background: rgba(168, 85, 247, 0.16); }
+  .status-pill.rebuilding .status-dot { background: var(--violet); box-shadow: 0 0 12px var(--violet); animation: pulse 0.9s infinite; }
+  .status-pill.paused { border-color: rgba(245, 158, 11, 0.5); color: #fcd34d; background: rgba(245, 158, 11, 0.1); }
+  .status-pill.paused .status-dot { background: var(--amber); box-shadow: none; }
+
+  @keyframes pulse {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.45); opacity: 0.6; }
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border: 1px solid var(--border-hi);
+    background: rgba(22, 33, 56, 0.85);
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.16s ease;
+    font-family: var(--sans);
+  }
+  .btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    border-color: var(--sky);
+    background: rgba(30, 45, 76, 0.95);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+  }
+  .btn:active:not(:disabled) { transform: translateY(0); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .btn-primary {
+    background: linear-gradient(135deg, #0284c7, #2563eb);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #fff;
+    box-shadow: 0 4px 16px rgba(37, 99, 235, 0.35);
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.12); }
+
+  .btn-sm { padding: 5px 10px; font-size: 11.5px; border-radius: 7px; }
+  .btn-sky { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.38); color: #7dd3fc; }
+  .btn-emerald { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.4); color: #6ee7b7; }
+  .btn-amber { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+  .btn-violet { background: rgba(168, 85, 247, 0.14); border-color: rgba(168, 85, 247, 0.45); color: #d8b4fe; }
+  .btn-rose { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.38); color: #fda4af; }
+  .btn-active {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: var(--emerald);
+    color: #a7f3d0;
+    box-shadow: 0 0 18px rgba(16, 185, 129, 0.28);
+  }
+
+  select.pill-select {
+    background: var(--card-solid);
+    color: var(--text);
+    border: 1px solid var(--border-hi);
+    border-radius: 9px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    outline: none;
+  }
+
+  /* ── Main Container ─────────────────────────────────────────────── */
+  .container {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 22px 28px 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  /* ── HERO BLUEPRINT SECTION ─────────────────────────────────────── */
+  .blueprint-shell {
+    position: relative;
+    border-radius: 20px;
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    background-color: #09101f;
+    background-image:
+      radial-gradient(rgba(56, 189, 248, 0.16) 1px, transparent 1px),
+      linear-gradient(180deg, rgba(14, 24, 46, 0.65) 0%, rgba(7, 11, 20, 0.9) 100%);
+    background-size: 24px 24px, 100% 100%;
+    padding: 22px 24px 20px;
+    overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  .blueprint-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+
+  .blueprint-label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .bp-chip {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--sky);
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    padding: 4px 9px;
+    border-radius: 6px;
+  }
+
+  .blueprint-label h2 {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .live-narration {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #cbd5e1;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--border-hi);
+    padding: 6px 12px;
+    border-radius: 999px;
+    max-width: 100%;
+  }
+
+  .narration-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--sky);
+    flex-shrink: 0;
+  }
+
+  /* 4-Stage Blueprint Stage Grid + Animated SVG Connectors */
+  .blueprint-stage {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 48px 1.12fr 48px 1.18fr 48px 1.12fr;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  @media (max-width: 1120px) {
+    .blueprint-stage {
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    .connector-col { display: none; }
+  }
+
+  .bp-node {
+    position: relative;
+    background: rgba(13, 21, 38, 0.86);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border-hi);
+    border-radius: 16px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+    transition: border-color 0.3s ease, box-shadow 0.3s ease, transform 0.25s ease;
+    z-index: 2;
+  }
+
+  .bp-node.glow-sky {
+    border-color: rgba(56, 189, 248, 0.75);
+    box-shadow: 0 0 28px rgba(56, 189, 248, 0.24);
+  }
+  .bp-node.glow-amber {
+    border-color: rgba(245, 158, 11, 0.8);
+    box-shadow: 0 0 30px rgba(245, 158, 11, 0.25);
+  }
+  .bp-node.glow-violet {
+    border-color: rgba(168, 85, 247, 0.8);
+    box-shadow: 0 0 30px rgba(168, 85, 247, 0.28);
+  }
+  .bp-node.glow-emerald {
+    border-color: rgba(16, 185, 129, 0.65);
+    box-shadow: 0 0 28px rgba(16, 185, 129, 0.22);
+  }
+
+  .node-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .step-num {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+
+  .node-title {
+    font-size: 14.5px;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+  }
+
+  .node-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  .node-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    font-size: 16px;
+    flex-shrink: 0;
+  }
+  .nb-source { background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35); color: var(--sky); }
+  .nb-oltp { background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.4); color: #93c5fd; }
+  .nb-sync { background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.4); color: #d8b4fe; }
+  .nb-sync.spinning { animation: spinBadge 1.2s linear infinite; border-color: var(--amber); color: #fcd34d; }
+  @keyframes spinBadge { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .nb-olap { background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.4); color: #6ee7b7; }
+
+  .big-metric {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .big-num {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+  }
+  .big-unit {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  .meta-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .mpill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+  }
+  .mpill.green { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.1); }
+  .mpill.amber { color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.1); }
+  .mpill.violet { color: #d8b4fe; border-color: rgba(168, 85, 247, 0.4); background: rgba(168, 85, 247, 0.12); }
+  .mpill.sky { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
+
+  /* Reconciler Dual Paths inside Node 3 */
+  .sync-paths {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .sync-path-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(7, 11, 20, 0.72);
+    border: 1px solid var(--border);
+    transition: all 0.25s ease;
+  }
+  .sync-path-box.active-amber {
+    border-color: var(--amber);
+    background: rgba(245, 158, 11, 0.12);
+    box-shadow: 0 0 18px rgba(245, 158, 11, 0.2);
+  }
+  .sync-path-box.active-violet {
+    border-color: var(--violet);
+    background: rgba(168, 85, 247, 0.14);
+    box-shadow: 0 0 18px rgba(168, 85, 247, 0.24);
+  }
+  .sp-name { font-size: 11.5px; font-weight: 700; }
+  .sp-desc { font-size: 10.5px; color: var(--muted); }
+
+  /* Mini Columnar Part Blocks inside Node 4 */
+  .mini-parts {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .mini-part {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.16), rgba(56, 189, 248, 0.14));
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #a5f3fc;
+    animation: popIn 0.35s ease;
+  }
+  @keyframes popIn {
+    0% { transform: scale(0.8); opacity: 0.2; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+
+  .node-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid rgba(148, 163, 184, 0.1);
+  }
+
+  /* Animated SVG Connectors between nodes */
+  .connector-col {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    z-index: 1;
+  }
+  .conn-svg {
+    width: 48px;
+    height: 120px;
+    overflow: visible;
+  }
+  .conn-track {
+    stroke: rgba(148, 163, 184, 0.22);
+    stroke-width: 2.5;
+    fill: none;
+  }
+  .conn-flow {
+    stroke: var(--sky);
+    stroke-width: 2.5;
+    stroke-dasharray: 6 10;
+    fill: none;
+    opacity: 0.45;
+    animation: flowDash 1.4s linear infinite;
+  }
+  .conn-flow.fast-sky { stroke: var(--sky); stroke-width: 3.5; opacity: 1; animation-duration: 0.45s; }
+  .conn-flow.fast-amber { stroke: var(--amber); stroke-width: 3.5; opacity: 1; animation-duration: 0.45s; }
+  .conn-flow.fast-violet { stroke: var(--violet); stroke-width: 3.5; opacity: 1; animation-duration: 0.45s; }
+  .conn-flow.steady-green { stroke: var(--emerald); stroke-width: 2.5; opacity: 0.7; animation-duration: 1.6s; }
+  .conn-flow.paused { stroke: var(--amber); stroke-dasharray: 3 6; opacity: 0.35; animation: none; }
+
+  @keyframes flowDash {
+    from { stroke-dashoffset: 32; }
+    to { stroke-dashoffset: 0; }
+  }
+
+  /* ── TWO-COLUMN CONTENT: OLTP LIVE FEED + OLAP CITY ANALYTICS ──── */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.05fr 0.95fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1080px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--card);
+    backdrop-filter: blur(14px);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+
+  .card-header {
+    padding: 15px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .card-header h3 {
+    font-size: 14.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card-body {
+    padding: 16px 20px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* File a Ticket Bar */
+  .file-form {
+    display: grid;
+    grid-template-columns: 125px 110px 1fr auto;
+    gap: 8px;
+    background: rgba(7, 11, 20, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 8px;
+  }
+  @media (max-width: 680px) {
+    .file-form { grid-template-columns: 1fr 1fr; }
+  }
+  .file-form select, .file-form input {
+    background: var(--card-solid);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font-size: 12px;
+    outline: none;
+  }
+  .file-form input:focus, .file-form select:focus { border-color: var(--sky); }
+
+  /* Clean Table */
+  .tbl-wrap {
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    overflow: auto;
+    max-height: 360px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    background: #0b1222;
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+  }
+  td {
+    padding: 9px 11px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+    white-space: nowrap;
+    max-width: 210px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .sb-closed { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; }
+  .sb-open { background: rgba(245, 158, 11, 0.15); color: #fcd34d; }
+  .sb-other { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+
+  /* Analytics Charts */
+  .sub-section-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+    margin-bottom: 9px;
+  }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 128px 1fr 68px;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+  .bar-lbl {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #e2e8f0;
+    font-weight: 500;
+  }
+  .bar-track {
+    height: 11px;
+    background: rgba(7, 11, 20, 0.85);
+    border-radius: 999px;
+    overflow: hidden;
+    display: flex;
+  }
+  .bf-closed { background: linear-gradient(90deg, #059669, #34d399); height: 100%; transition: width 0.5s cubic-bezier(.22,1,.36,1); }
+  .bf-open { background: linear-gradient(90deg, #d97706, #fbbf24); height: 100%; transition: width 0.5s cubic-bezier(.22,1,.36,1); }
+  .bf-sky { background: linear-gradient(90deg, #0284c7, #38bdf8); height: 100%; transition: width 0.5s cubic-bezier(.22,1,.36,1); }
+  .bar-val { font-family: var(--mono); font-size: 11.5px; color: var(--muted); text-align: right; }
+
+  /* ── SPEED RACE SECTION ─────────────────────────────────────────── */
+  .race-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  @media (max-width: 900px) { .race-grid { grid-template-columns: repeat(2, 1fr); } }
+
+  .race-card {
+    text-align: left;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(7, 11, 20, 0.65);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: all 0.18s ease;
+    color: var(--text);
+  }
+  .race-card:hover { border-color: var(--sky); background: rgba(15, 25, 48, 0.9); transform: translateY(-2px); }
+  .race-card.selected { border-color: var(--emerald); background: rgba(16, 185, 129, 0.08); }
+  .race-card .rc-title { font-size: 13px; font-weight: 700; margin-bottom: 3px; }
+  .race-card .rc-desc { font-size: 11.5px; color: var(--muted); }
+
+  .race-result {
+    display: none;
+    grid-template-columns: 340px 1fr;
+    gap: 18px;
+    padding: 16px;
+    border-radius: 13px;
+    background: rgba(7, 11, 20, 0.72);
+    border: 1px solid var(--border-hi);
+  }
+  @media (max-width: 900px) { .race-result { grid-template-columns: 1fr; } }
+  .race-result.visible { display: grid; }
+
+  .race-bars {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 12px;
+  }
+  .rb-track {
+    height: 16px;
+    border-radius: 8px;
+    background: #0f172a;
+    overflow: hidden;
+  }
+  .rb-pg { height: 100%; background: linear-gradient(90deg, #2563eb, #60a5fa); transition: width 0.5s ease; }
+  .rb-lam { height: 100%; background: linear-gradient(90deg, #059669, #22d3ee); transition: width 0.5s ease; }
+
+  /* Collapsible Under-the-Hood Drawer */
+  details.hood {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+  details.hood summary {
+    padding: 13px 20px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--muted);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.hood summary:hover { color: var(--text); }
+  details.hood[open] summary { border-bottom: 1px solid var(--border); color: var(--text); }
+  .hood-content {
+    padding: 16px 20px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 900px) { .hood-content { grid-template-columns: 1fr; } }
+
+  .event-feed {
+    max-height: 210px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .ev-row {
+    display: grid;
+    grid-template-columns: 68px 66px 1fr;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    background: rgba(7, 11, 20, 0.65);
+  }
+  .ev-pill {
+    text-align: center;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    border-radius: 4px;
+    padding: 1px 4px;
+  }
+  .ev-insert { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+  .ev-update { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+  .ev-delete { background: rgba(244, 63, 94, 0.2); color: #fda4af; }
+  .ev-flush { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+  .ev-rebuild { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+  .ev-compact { background: rgba(56, 189, 248, 0.2); color: #a5f3fc; }
+  .ev-rollback, .ev-system { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 24px;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid var(--sky);
+    color: var(--text);
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: all 0.22s ease;
+    z-index: 100;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<!-- TOP NAVIGATION -->
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-icon">311</div>
+    <div class="brand-text">
+      <h1>NYC 311 Live <span class="live-tag">Live</span></h1>
+      <p>City Service Requests · Automatic OLTP → OLAP Sync powered by PostgreSQL + pg_lamina</p>
+    </div>
+  </div>
+  <div class="top-controls">
+    <div class="status-pill in_sync" id="top-status">
+      <span class="status-dot"></span>
+      <span id="top-status-text">Connecting...</span>
+    </div>
+    <select class="pill-select" id="sync-mode-select" onchange="setSyncInterval(this.value)" title="Control automatic background sync">
+      <option value="1500" selected>Auto-Sync: ON (1.5s)</option>
+      <option value="250">Auto-Sync: Instant (250ms)</option>
+      <option value="3000">Auto-Sync: Slow-Mo (3s)</option>
+      <option value="0">Auto-Sync: PAUSED</option>
+    </select>
+    <button class="btn" id="btn-autoplay" onclick="toggleAutoPlay()">⟳ Auto-Stream Days</button>
+    <button class="btn btn-primary" id="btn-replay-top" onclick="runAction('/api/action/replay_day')">▶ Stream Next Day</button>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- HERO: LIVE ANIMATED ARCHITECTURE BLUEPRINT -->
+  <section class="blueprint-shell">
+    <div class="blueprint-header">
+      <div class="blueprint-label">
+        <span class="bp-chip">Live Blueprint</span>
+        <h2>How NYC 311 Data Flows from Live Tickets to Fast Analytics</h2>
+      </div>
+      <div class="live-narration" id="live-narration">
+        <span class="narration-dot"></span>
+        <span id="narration-text">Connected — watching live changes across PostgreSQL and pg_lamina</span>
+      </div>
+    </div>
+
+    <div class="blueprint-stage">
+
+      <!-- STAGE 1: DATA SOURCE -->
+      <div class="bp-node" id="node-source">
+        <div class="node-top">
+          <div>
+            <div class="step-num">Step 1 · Source</div>
+            <div class="node-title">NYC Open Data</div>
+            <div class="node-sub">Daily 311 Service Requests</div>
+          </div>
+          <div class="node-badge nb-source">🗽</div>
+        </div>
+        <div>
+          <div class="big-metric">
+            <span class="big-num" style="color:var(--sky);" id="bp-queue-days">—</span>
+            <span class="big-unit">days queued</span>
+          </div>
+          <div class="meta-pills" style="margin-top:8px;">
+            <span class="mpill sky" id="bp-next-day">Next: —</span>
+            <span class="mpill" id="bp-next-vol">—</span>
+          </div>
+        </div>
+        <div class="node-actions">
+          <button class="btn btn-sm btn-sky" onclick="runAction('/api/action/insert_batch',{count:1000})">+1,000 New</button>
+          <button class="btn btn-sm" onclick="runAction('/api/action/live_sync')">☁ Live Pull</button>
+        </div>
+      </div>
+
+      <!-- CONNECTOR 1 -> 2 -->
+      <div class="connector-col">
+        <svg class="conn-svg" viewBox="0 0 48 120">
+          <defs>
+            <filter id="glow"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+          </defs>
+          <path id="p-1-2" class="conn-track" d="M 0 60 L 44 60" />
+          <path id="conn-1-2" class="conn-flow" d="M 0 60 L 44 60" />
+          <polygon points="40,54 48,60 40,66" fill="#38bdf8" opacity="0.85" />
+          <g id="orbs-1-2"></g>
+        </svg>
+      </div>
+
+      <!-- STAGE 2: OLTP TABLE -->
+      <div class="bp-node" id="node-oltp">
+        <div class="node-top">
+          <div>
+            <div class="step-num">Step 2 · OLTP Table</div>
+            <div class="node-title">PostgreSQL Heap</div>
+            <div class="node-sub" style="font-family:var(--mono);font-size:11px;">public.nyc311_requests</div>
+          </div>
+          <div class="node-badge nb-oltp">⚡</div>
+        </div>
+        <div>
+          <div class="big-metric">
+            <span class="big-num" style="color:#93c5fd;" id="bp-oltp-rows">—</span>
+            <span class="big-unit">tickets</span>
+          </div>
+          <div class="meta-pills" style="margin-top:8px;">
+            <span class="mpill green" id="bp-oltp-closed">— closed</span>
+            <span class="mpill amber" id="bp-oltp-open">— open</span>
+            <span class="mpill" id="bp-oltp-mb">— MiB</span>
+          </div>
+        </div>
+        <div class="node-actions">
+          <button class="btn btn-sm btn-violet" onclick="runAction('/api/action/update_batch',{count:500})">✎ Close 500</button>
+          <button class="btn btn-sm btn-rose" onclick="runAction('/api/action/delete_batch',{count:50})">✕ Delete 50</button>
+        </div>
+      </div>
+
+      <!-- CONNECTOR 2 -> 3 -->
+      <div class="connector-col">
+        <svg class="conn-svg" viewBox="0 0 48 120">
+          <path class="conn-track" d="M 0 60 C 20 60, 22 36, 44 36" />
+          <path class="conn-track" d="M 0 60 C 20 60, 22 84, 44 84" />
+          <path id="conn-2-3-ins" class="conn-flow" d="M 0 60 C 20 60, 22 36, 44 36" />
+          <path id="conn-2-3-upd" class="conn-flow" d="M 0 60 C 20 60, 22 84, 44 84" />
+          <polygon points="40,31 48,36 40,41" fill="#f59e0b" opacity="0.8" />
+          <polygon points="40,79 48,84 40,89" fill="#a855f7" opacity="0.8" />
+          <g id="orbs-2-3"></g>
+        </svg>
+      </div>
+
+      <!-- STAGE 3: RECONCILIATION ENGINE -->
+      <div class="bp-node" id="node-sync">
+        <div class="node-top">
+          <div>
+            <div class="step-num">Step 3 · Auto-Reconciliation</div>
+            <div class="node-title">pg_lamina Engine</div>
+            <div class="node-sub" id="bp-worker-sub">Background worker active</div>
+          </div>
+          <div class="node-badge nb-sync" id="sync-spinner">⇄</div>
+        </div>
+
+        <div class="sync-paths">
+          <div class="sync-path-box" id="path-delta">
+            <div>
+              <div class="sp-name" style="color:#fcd34d;">New Tickets (INSERT)</div>
+              <div class="sp-desc">Fast incremental delta flush</div>
+            </div>
+            <span class="mpill amber" id="bp-pending">0 queued</span>
+          </div>
+          <div class="sync-path-box" id="path-rebuild">
+            <div>
+              <div class="sp-name" style="color:#d8b4fe;">Edits &amp; Deletes (UPDATE)</div>
+              <div class="sp-desc">Clean atomic columnar swap</div>
+            </div>
+            <span class="mpill violet" id="bp-rebuild">idle</span>
+          </div>
+        </div>
+
+        <div class="node-actions" style="justify-content:space-between;align-items:center;">
+          <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted);" id="bp-last-sync">Last sync: —</span>
+          <button class="btn btn-sm btn-amber" onclick="runAction('/api/action/reconcile_now')">⚡ Sync Now</button>
+        </div>
+      </div>
+
+      <!-- CONNECTOR 3 -> 4 -->
+      <div class="connector-col">
+        <svg class="conn-svg" viewBox="0 0 48 120">
+          <path class="conn-track" d="M 0 36 C 22 36, 24 60, 44 60" />
+          <path class="conn-track" d="M 0 84 C 22 84, 24 60, 44 60" />
+          <path id="conn-3-4-ins" class="conn-flow steady-green" d="M 0 36 C 22 36, 24 60, 44 60" />
+          <path id="conn-3-4-upd" class="conn-flow steady-green" d="M 0 84 C 22 84, 24 60, 44 60" />
+          <polygon points="40,54 48,60 40,66" fill="#10b981" opacity="0.9" />
+          <g id="orbs-3-4"></g>
+        </svg>
+      </div>
+
+      <!-- STAGE 4: OLAP ANALYTICS TABLE -->
+      <div class="bp-node" id="node-olap">
+        <div class="node-top">
+          <div>
+            <div class="step-num">Step 4 · OLAP Table</div>
+            <div class="node-title">Columnar Store</div>
+            <div class="node-sub" style="font-family:var(--mono);font-size:11px;">lamina.nyc311 (Columnar)</div>
+          </div>
+          <div class="node-badge nb-olap">📊</div>
+        </div>
+        <div>
+          <div class="big-metric">
+            <span class="big-num" style="color:#6ee7b7;" id="bp-olap-rows">—</span>
+            <span class="big-unit">rows</span>
+          </div>
+          <div class="meta-pills" style="margin-top:8px;">
+            <span class="mpill green" id="bp-parity-pill">100% Match</span>
+            <span class="mpill sky" id="bp-olap-mb">— MiB</span>
+            <span class="mpill amber" id="bp-comp">—x smaller</span>
+          </div>
+        </div>
+        <div class="mini-parts" id="bp-mini-parts"></div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- TWO CLEAN PRODUCT CARDS: LIVE TICKETS (OLTP) & CITY ANALYTICS (OLAP) -->
+  <div class="grid-2">
+
+    <!-- LEFT: LIVE OLTP SERVICE REQUESTS -->
+    <section class="card">
+      <div class="card-header">
+        <h3>📋 Live Service Requests <span class="mpill">OLTP Table</span></h3>
+        <span style="font-size:12px;color:var(--muted);">File or close a ticket to watch it sync live</span>
+      </div>
+      <div class="card-body">
+        <form class="file-form" onsubmit="submitTicket(event)">
+          <select id="f-borough">
+            <option>MANHATTAN</option><option>BROOKLYN</option><option>QUEENS</option>
+            <option>BRONX</option><option>STATEN ISLAND</option>
+          </select>
+          <select id="f-agency">
+            <option>NYPD</option><option>DOT</option><option>HPD</option>
+            <option>DSNY</option><option>DEP</option><option>DOB</option>
+          </select>
+          <input id="f-ctype" value="Noise - Residential" placeholder="Complaint type..." />
+          <button type="submit" class="btn btn-sm btn-emerald">+ File Ticket</button>
+        </form>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticket #</th>
+                <th>Borough</th>
+                <th>Agency</th>
+                <th>Complaint</th>
+                <th>Status</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="tickets-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: LIVE OLAP CITY ANALYTICS -->
+    <section class="card">
+      <div class="card-header">
+        <h3>📈 Citywide Analytics <span class="mpill green">OLAP Table</span></h3>
+        <span style="font-size:12px;color:var(--muted);" id="olap-updated-lbl">Auto-refreshed on sync</span>
+      </div>
+      <div class="card-body">
+        <div>
+          <div class="sub-section-title">
+            <span>Requests by Borough</span>
+            <span style="font-weight:500;">
+              <span style="color:#34d399;">● Closed</span>
+              <span style="color:#fbbf24;margin-left:10px;">● Open</span>
+            </span>
+          </div>
+          <div id="chart-borough"></div>
+        </div>
+
+        <div>
+          <div class="sub-section-title">
+            <span>Top Complaint Types</span>
+            <span style="font-family:var(--mono);font-size:11px;color:var(--dim);">Live columnar query</span>
+          </div>
+          <div id="chart-complaints"></div>
+        </div>
+
+        <div>
+          <div class="sub-section-title">
+            <span>Daily Volume (Last 21 Days)</span>
+            <span style="font-family:var(--mono);font-size:11px;color:var(--dim);">Hover bars for totals</span>
+          </div>
+          <svg id="chart-daily" viewBox="0 0 460 88" style="width:100%;height:88px;display:block;"></svg>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- SIMPLE INTERACTIVE SPEED RACE: OLTP VS OLAP -->
+  <section class="card">
+    <div class="card-header">
+      <h3>🏎️ OLTP vs. OLAP Speed Comparison</h3>
+      <span style="font-size:12px;color:var(--muted);">Click any question to run it live on both tables and compare speed + accuracy</span>
+    </div>
+    <div class="card-body">
+      <div class="race-grid">
+        <button class="race-card" id="rc-projection_rollup" onclick="runRace('projection_rollup')">
+          <div class="rc-title">Borough × Agency Rollup</div>
+          <div class="rc-desc">Uses pre-aggregated OLAP projection</div>
+        </button>
+        <button class="race-card" id="rc-daily_clickhouse" onclick="runRace('daily_clickhouse')">
+          <div class="rc-title">Daily Closure Trend</div>
+          <div class="rc-desc">Time-bucketed count + closure rate</div>
+        </button>
+        <button class="race-card" id="rc-trigram_like" onclick="runRace('trigram_like')">
+          <div class="rc-title">Search Police Resolutions</div>
+          <div class="rc-desc">Full-text substring scan with Bloom filter</div>
+        </button>
+        <button class="race-card" id="rc-high_card_zip" onclick="runRace('high_card_zip')">
+          <div class="rc-title">Top Zip Codes × Complaints</div>
+          <div class="rc-desc">High-cardinality vectorized GROUP BY</div>
+        </button>
+      </div>
+
+      <div class="race-result" id="race-result">
+        <div class="race-bars">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong id="race-title" style="font-size:13.5px;">Benchmark Result</strong>
+            <span class="mpill green" id="race-parity">Exact Match ✓</span>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+              <span style="color:#93c5fd;">PostgreSQL OLTP Heap</span>
+              <span class="mono" id="race-pg-ms">— ms</span>
+            </div>
+            <div class="rb-track"><div class="rb-pg" id="race-pg-bar" style="width:100%;"></div></div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+              <span style="color:#6ee7b7;">pg_lamina OLAP Columnar</span>
+              <span class="mono" id="race-lam-ms">— ms</span>
+            </div>
+            <div class="rb-track"><div class="rb-lam" id="race-lam-bar" style="width:15%;"></div></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;padding-top:4px;border-top:1px solid var(--border);">
+            <span style="color:var(--muted);font-size:12px;" id="race-plan-note">Native engine</span>
+            <span style="font-family:var(--mono);font-size:24px;font-weight:800;color:#34d399;" id="race-speedup">—x faster</span>
+          </div>
+        </div>
+
+        <div class="tbl-wrap" style="max-height:210px;">
+          <table>
+            <thead id="race-thead"></thead>
+            <tbody id="race-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- OPTIONAL COLLAPSIBLE DRAWER: UNDER THE HOOD -->
+  <details class="hood">
+    <summary>
+      <span>🔧 Under the Hood · Columnar Parts, Transaction Safety &amp; Live Activity Log</span>
+      <span style="font-family:var(--mono);font-size:11px;color:var(--dim);" id="hood-summary-meta">Expand details</span>
+    </summary>
+    <div class="hood-content">
+      <div>
+        <div class="sub-section-title">
+          <span>Active Monthly Partitions &amp; Parts</span>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-sm" onclick="runAction('/api/action/rollback_test')">↺ Test Rollback Safety</button>
+            <button class="btn btn-sm btn-sky" onclick="runAction('/api/action/compact')">⇶ Compact Parts</button>
+          </div>
+        </div>
+        <div id="hood-parts" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+      <div>
+        <div class="sub-section-title">
+          <span>Live Reconciliation Activity Log</span>
+          <span style="font-family:var(--mono);font-size:11px;" id="hood-ev-count">0 events</span>
+        </div>
+        <div class="event-feed" id="hood-events"></div>
+      </div>
+    </div>
+  </details>
+
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const fmt = (n) => Number(n ?? 0).toLocaleString();
+let currentAutoPlay = false;
+let prevOltpRows = null;
+let prevOlapRows = null;
+let prevPartId = null;
+let flashTimers = {};
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove("show"), 3200);
+}
+
+function flashNode(id, cls, ms = 1100) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.add(cls);
+  clearTimeout(flashTimers[id]);
+  flashTimers[id] = setTimeout(() => el.classList.remove(cls), ms);
+}
+
+function animateNumber(elId, target) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const to = Number(target || 0);
+  const from = Number(el.dataset.val || to);
+  el.dataset.val = String(to);
+  if (from === to) { el.textContent = fmt(to); return; }
+  const start = performance.now();
+  const dur = 420;
+  function tick(now) {
+    const p = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - p, 3);
+    el.textContent = fmt(Math.round(from + (to - from) * eased));
+    if (p < 1) requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+
+function spawnOrbs(groupId, pathD, color, count = 3) {
+  const g = document.getElementById(groupId);
+  if (!g) return;
+  const ns = "http://www.w3.org/2000/svg";
+  for (let i = 0; i < count; i++) {
+    setTimeout(() => {
+      const c = document.createElementNS(ns, "circle");
+      c.setAttribute("r", "4.2");
+      c.setAttribute("fill", color);
+      c.setAttribute("filter", "url(#glow)");
+      const am = document.createElementNS(ns, "animateMotion");
+      am.setAttribute("dur", "0.65s");
+      am.setAttribute("path", pathD);
+      am.setAttribute("fill", "freeze");
+      c.appendChild(am);
+      g.appendChild(c);
+      if (am.beginElement) am.beginElement();
+      setTimeout(() => c.remove(), 700);
+    }, i * 160);
+  }
+}
+
+async function runAction(url, body = {}) {
+  try {
+    if (url.includes("insert") || url.includes("replay") || url.includes("live_sync")) {
+      flashNode("node-source", "glow-sky", 1200);
+      flashNode("node-oltp", "glow-sky", 1200);
+      spawnOrbs("orbs-1-2", "M 0 60 L 44 60", "#38bdf8", 4);
+      setTimeout(() => spawnOrbs("orbs-2-3", "M 0 60 C 20 60, 22 36, 44 36", "#f59e0b", 3), 260);
+    } else if (url.includes("update") || url.includes("close") || url.includes("delete")) {
+      flashNode("node-oltp", "glow-violet", 1200);
+      spawnOrbs("orbs-2-3", "M 0 60 C 20 60, 22 84, 44 84", "#a855f7", 4);
+    }
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const d = await res.json();
+    if (!d.ok) {
+      showToast("Error: " + (d.error || "failed"));
+      return;
+    }
+    if (url.includes("replay_day")) showToast(`Streamed ${d.day}: +${fmt(d.inserts)} new, ${fmt(d.updates)} closed`);
+    else if (url.includes("insert_batch")) showToast(`Inserted +${fmt(d.inserted)} new 311 tickets`);
+    else if (url.includes("insert_one")) showToast(`Filed ticket #${d.unique_key} in OLTP`);
+    else if (url.includes("update_batch")) showToast(`Closed ${fmt(d.updated)} open tickets`);
+    else if (url.includes("delete_batch")) showToast(`Deleted ${fmt(d.deleted)} tickets`);
+    else if (url.includes("live_sync")) showToast(`Pulled live NYC 311: +${fmt(d.inserted)} new, ${fmt(d.updated)} updated`);
+    else if (url.includes("rollback")) showToast(`Rollback verified — 0 phantom rows leaked`);
+    else if (url.includes("reconcile_now")) showToast(`Synced ${fmt(d.rows)} rows in ${d.elapsed_s}s`);
+    else if (url.includes("compact")) showToast(`Compacted columnar parts in ${d.elapsed_s}s`);
+  } catch (err) {
+    showToast("Request error: " + err.message);
+  }
+}
+
+function submitTicket(ev) {
+  ev.preventDefault();
+  runAction("/api/action/insert_one", {
+    borough: document.getElementById("f-borough").value,
+    agency: document.getElementById("f-agency").value,
+    complaint_type: document.getElementById("f-ctype").value,
+  });
+}
+
+function setSyncInterval(val) {
+  runAction("/api/action/set_interval", { interval_ms: Number(val) });
+}
+
+function toggleAutoPlay() {
+  runAction("/api/action/toggle_autoplay", { enabled: !currentAutoPlay });
+}
+
+async function runRace(preset) {
+  document.querySelectorAll(".race-card").forEach((c) => c.classList.remove("selected"));
+  const card = document.getElementById("rc-" + preset);
+  if (card) card.classList.add("selected");
+  const box = document.getElementById("race-result");
+  box.classList.add("visible");
+  document.getElementById("race-title").textContent = "Running on both tables...";
+
+  const res = await fetch("/api/query_compare", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ preset }),
+  });
+  const d = await res.json();
+  if (!d.ok) { showToast("Query error: " + d.error); return; }
+
+  const titles = {
+    projection_rollup: "Borough × Agency Rollup",
+    daily_clickhouse: "Daily Closure Trend",
+    trigram_like: "Search Police Resolutions",
+    high_card_zip: "Top Zip Codes × Complaints",
+  };
+  document.getElementById("race-title").textContent = titles[preset] || preset;
+  document.getElementById("race-pg-ms").textContent = `${d.pg_ms.toFixed(2)} ms`;
+  document.getElementById("race-lam-ms").textContent = `${d.lamina_ms.toFixed(2)} ms`;
+
+  const maxMs = Math.max(d.pg_ms, d.lamina_ms, 0.1);
+  document.getElementById("race-pg-bar").style.width = `${Math.max(5, (d.pg_ms / maxMs) * 100)}%`;
+  document.getElementById("race-lam-bar").style.width = `${Math.max(4, (d.lamina_ms / maxMs) * 100)}%`;
+  document.getElementById("race-speedup").textContent = `${d.speedup.toFixed(1)}x faster`;
+
+  const pEl = document.getElementById("race-parity");
+  pEl.className = "mpill " + (d.parity === "match" ? "green" : "amber");
+  pEl.textContent = d.parity === "match" ? "Exact Match ✓" : "Sync in progress";
+
+  const proj = d.profile?.projection_used ? `Projection: ${d.profile.projection_used}` : `Native ${d.profile?.execution_mode || "bgworker"}`;
+  document.getElementById("race-plan-note").textContent = proj;
+
+  const rows = (d.lamina_rows || []).slice(0, 10);
+  const cols = rows.length ? Object.keys(rows[0]) : [];
+  document.getElementById("race-thead").innerHTML = "<tr>" + cols.map((c) => `<th>${c}</th>`).join("") + "</tr>";
+  document.getElementById("race-tbody").innerHTML = rows
+    .map((r) => "<tr>" + cols.map((c) => `<td style="font-family:var(--mono);font-size:11.5px;">${r[c] ?? "—"}</td>`).join("") + "</tr>")
+    .join("");
+}
+
+function render(s) {
+  if (!s || !s.oltp) return;
+  const rec = s.reconciler;
+  const paused = s.reconcile_interval_ms === 0;
+
+  // Detect live visual transitions for glow animations
+  if (prevOltpRows !== null && s.oltp.rows !== prevOltpRows) {
+    flashNode("node-oltp", s.oltp.rows > prevOltpRows ? "glow-sky" : "glow-violet", 1200);
+  }
+  if (prevPartId !== null && rec.next_part_id !== prevPartId) {
+    flashNode("node-olap", "glow-emerald", 1400);
+    const p34 = rec.needs_rebuild
+      ? "M 0 84 C 22 84, 24 60, 44 60"
+      : "M 0 36 C 22 36, 24 60, 44 60";
+    spawnOrbs("orbs-3-4", p34, "#10b981", 4);
+  }
+  const spinner = document.getElementById("sync-spinner");
+  if (spinner) spinner.classList.toggle("spinning", !paused && (rec.pending_inserts > 0 || rec.needs_rebuild));
+  prevOltpRows = s.oltp.rows;
+  prevOlapRows = s.olap.rows;
+  prevPartId = rec.next_part_id;
+
+  // Top status pill
+  const topPill = document.getElementById("top-status");
+  const topTxt = document.getElementById("top-status-text");
+  if (rec.needs_rebuild) {
+    topPill.className = "status-pill rebuilding";
+    topTxt.textContent = paused ? "Paused · Rebuild Queued" : "Rebuilding Updates...";
+  } else if (rec.pending_inserts > 0) {
+    topPill.className = "status-pill flushing";
+    topTxt.textContent = paused ? `Paused · +${fmt(rec.pending_inserts)} Waiting` : `Syncing +${fmt(rec.pending_inserts)} New...`;
+  } else if (paused) {
+    topPill.className = "status-pill paused";
+    topTxt.textContent = "Auto-Sync Paused (In Sync)";
+  } else {
+    topPill.className = "status-pill in_sync";
+    topTxt.textContent = "All Synced · 100% Parity";
+  }
+
+  // Controls
+  const sel = document.getElementById("sync-mode-select");
+  if (document.activeElement !== sel) sel.value = String(s.reconcile_interval_ms);
+
+  currentAutoPlay = !!s.auto_play;
+  const bAuto = document.getElementById("btn-autoplay");
+  bAuto.className = "btn" + (currentAutoPlay ? " btn-active" : "");
+  bAuto.textContent = currentAutoPlay ? "⏸ Stop Stream" : "⟳ Auto-Stream Days";
+
+  const bRep = document.getElementById("btn-replay-top");
+  bRep.disabled = !s.replay.next_day;
+  bRep.textContent = s.replay.next_day ? `▶ Stream ${s.replay.next_day}` : "✓ All Days Streamed";
+
+  // Narration banner (latest event in plain English)
+  const latestEv = (s.events || [])[0];
+  if (latestEv) {
+    document.getElementById("narration-text").textContent = `${latestEv.ts} — ${latestEv.title}`;
+  }
+
+  // ── STAGE 1: SOURCE ──
+  const remDays = Math.max(0, s.replay.total_days - s.replay.completed_days);
+  document.getElementById("bp-queue-days").textContent = fmt(remDays);
+  document.getElementById("bp-next-day").textContent = s.replay.next_day ? `Next: ${s.replay.next_day}` : "Queue Complete";
+  document.getElementById("bp-next-vol").textContent = s.replay.next_day
+    ? `+${fmt(s.replay.next_day_inserts)} new · ${fmt(s.replay.next_day_updates)} edits`
+    : "Live API ready";
+
+  // ── STAGE 2: OLTP ──
+  animateNumber("bp-oltp-rows", s.oltp.rows);
+  document.getElementById("bp-oltp-closed").textContent = `${fmt(s.oltp.closed)} closed`;
+  document.getElementById("bp-oltp-open").textContent = `${fmt(s.oltp.open)} open`;
+  document.getElementById("bp-oltp-mb").textContent = `${s.oltp.total_mb} MiB`;
+
+  // ── STAGE 3: RECONCILER ──
+  const deltaActive = rec.pending_inserts > 0;
+  const rebuildActive = !!rec.needs_rebuild;
+  document.getElementById("bp-worker-sub").textContent = paused
+    ? "Background sync paused (changes queuing)"
+    : `Auto-checking every ${s.reconcile_interval_ms}ms`;
+  document.getElementById("bp-pending").textContent = `${fmt(rec.pending_inserts)} queued`;
+  document.getElementById("bp-rebuild").textContent = rebuildActive ? "pending swap" : "idle";
+  document.getElementById("bp-last-sync").textContent = `Last sync: ${rec.last_reconciled_at || "—"}`;
+
+  document.getElementById("path-delta").className = "sync-path-box" + (deltaActive ? " active-amber" : "");
+  document.getElementById("path-rebuild").className = "sync-path-box" + (rebuildActive ? " active-violet" : "");
+
+  const syncNode = document.getElementById("node-sync");
+  syncNode.classList.toggle("glow-amber", deltaActive && !rebuildActive);
+  syncNode.classList.toggle("glow-violet", rebuildActive);
+
+  // Connector animations
+  document.getElementById("conn-1-2").setAttribute("class", "conn-flow" + (currentAutoPlay ? " fast-sky" : ""));
+  document.getElementById("conn-2-3-ins").setAttribute("class", "conn-flow" + (deltaActive ? " fast-amber" : ""));
+  document.getElementById("conn-2-3-upd").setAttribute("class", "conn-flow" + (rebuildActive ? " fast-violet" : ""));
+  document.getElementById("conn-3-4-ins").setAttribute("class", "conn-flow " + (paused ? "paused" : deltaActive ? "fast-amber" : "steady-green"));
+  document.getElementById("conn-3-4-upd").setAttribute("class", "conn-flow " + (paused ? "paused" : rebuildActive ? "fast-violet" : "steady-green"));
+
+  // ── STAGE 4: OLAP ──
+  animateNumber("bp-olap-rows", s.olap.rows);
+  document.getElementById("bp-olap-mb").textContent = `${s.olap.bytes_mb} MiB`;
+  document.getElementById("bp-comp").textContent = `${s.olap.compression_vs_heap}x smaller`;
+
+  const parityEl = document.getElementById("bp-parity-pill");
+  if (rec.row_delta === 0 && !rebuildActive) {
+    parityEl.className = "mpill green";
+    parityEl.textContent = "100% Match ✓";
+  } else if (rec.row_delta > 0) {
+    parityEl.className = "mpill amber";
+    parityEl.textContent = `${fmt(rec.row_delta)} behind`;
+  } else {
+    parityEl.className = "mpill violet";
+    parityEl.textContent = "Updating...";
+  }
+
+  // Mini columnar part blocks inside Stage 4
+  const parts = s.olap.parts || [];
+  document.getElementById("bp-mini-parts").innerHTML = parts.slice(0, 6).map((p) => {
+    const k = p.partition_key ? `${p.partition_key.slice(0,4)}-${p.partition_key.slice(4)}` : "all";
+    return `<span class="mini-part" title="Part #${p.part_id}: ${fmt(p.row_count)} rows (${(p.byte_size/1048576).toFixed(1)} MiB)">${k} #${p.part_id}</span>`;
+  }).join("") + (parts.length > 6 ? `<span class="mini-part">+${parts.length - 6} more</span>` : "");
+
+  // ── LIVE TICKETS TABLE (OLTP) ──
+  document.getElementById("tickets-tbody").innerHTML = (s.oltp.recent_rows || []).slice(0, 10).map((r) => {
+    const cls = r.status === "Closed" ? "sb-closed" : r.status === "Open" ? "sb-open" : "sb-other";
+    const act = r.status !== "Closed"
+      ? `<button class="btn btn-sm btn-violet" onclick="runAction('/api/action/close_ticket',{unique_key:${r.unique_key}})">Close</button>`
+      : "";
+    return `<tr>
+      <td style="font-family:var(--mono);color:var(--muted);">#${r.unique_key}</td>
+      <td>${r.borough}</td>
+      <td style="font-family:var(--mono);">${r.agency}</td>
+      <td title="${r.complaint_type}">${r.complaint_type}</td>
+      <td><span class="status-badge ${cls}">${r.status}</span></td>
+      <td>${act}</td>
+    </tr>`;
+  }).join("");
+
+  // ── LIVE CITY ANALYTICS (OLAP) ──
+  document.getElementById("olap-updated-lbl").textContent = `${fmt(s.olap.rows)} rows · ${s.olap.part_count} parts`;
+
+  const bRows = s.olap.charts?.borough_status || [];
+  const maxB = Math.max(1, ...bRows.map((r) => Number(r.total)));
+  document.getElementById("chart-borough").innerHTML = bRows.map((r) => {
+    const tot = Number(r.total), cl = Number(r.closed), op = Math.max(0, tot - cl);
+    return `<div class="bar-row">
+      <div class="bar-lbl">${r.borough}</div>
+      <div class="bar-track">
+        <div class="bf-closed" style="width:${(cl/maxB)*100}%"></div>
+        <div class="bf-open" style="width:${(op/maxB)*100}%"></div>
+      </div>
+      <div class="bar-val">${fmt(tot)}</div>
+    </div>`;
+  }).join("");
+
+  const cRows = (s.olap.charts?.top_complaints || []).slice(0, 6);
+  const maxC = Math.max(1, ...cRows.map((r) => Number(r.cnt)));
+  document.getElementById("chart-complaints").innerHTML = cRows.map((r) => {
+    const cnt = Number(r.cnt);
+    return `<div class="bar-row">
+      <div class="bar-lbl" title="${r.complaint_type}">${r.complaint_type}</div>
+      <div class="bar-track"><div class="bf-sky" style="width:${(cnt/maxC)*100}%"></div></div>
+      <div class="bar-val">${fmt(cnt)}</div>
+    </div>`;
+  }).join("");
+
+  const dRows = s.olap.charts?.daily_trend || [];
+  const dSvg = document.getElementById("chart-daily");
+  if (dRows.length) {
+    const maxD = Math.max(1, ...dRows.map((r) => Number(r.total)));
+    const bw = 440 / dRows.length;
+    dSvg.innerHTML = dRows.map((r, i) => {
+      const tot = Number(r.total), cl = Number(r.closed);
+      const hT = (tot / maxD) * 66, hC = (cl / maxD) * 66;
+      const x = 10 + i * bw;
+      const lbl = String(r.day).slice(5, 10);
+      return `<g>
+        <title>${lbl}: ${fmt(tot)} total (${fmt(cl)} closed)</title>
+        <rect x="${x}" y="${72 - hT}" width="${Math.max(5, bw - 4)}" height="${hT}" rx="3" fill="#f59e0b" opacity="0.65"/>
+        <rect x="${x}" y="${72 - hC}" width="${Math.max(5, bw - 4)}" height="${hC}" rx="3" fill="#10b981"/>
+        ${i % 4 === 0 ? `<text x="${x + bw/2}" y="85" text-anchor="middle" fill="#64748b" font-size="8.5" font-family="monospace">${lbl}</text>` : ""}
+      </g>`;
+    }).join("");
+  }
+
+  // ── UNDER THE HOOD DRAWER ──
+  const byPart = {};
+  for (const p of parts) {
+    const k = p.partition_key || "default";
+    (byPart[k] = byPart[k] || []).push(p);
+  }
+  document.getElementById("hood-summary-meta").textContent =
+    `${s.olap.part_count} parts · ${(s.events || []).length} events`;
+  document.getElementById("hood-parts").innerHTML = Object.keys(byPart).sort().map((pk) => {
+    const items = byPart[pk];
+    const rSum = items.reduce((a, b) => a + Number(b.row_count), 0);
+    const mbSum = items.reduce((a, b) => a + Number(b.byte_size), 0) / 1048576;
+    return `<div style="padding:8px 10px;border-radius:8px;background:rgba(7,11,20,0.65);border:1px solid var(--border);">
+      <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:6px;">
+        <span>Partition <strong style="color:var(--text)">${pk}</strong></span>
+        <span>${fmt(rSum)} rows · ${mbSum.toFixed(1)} MiB</span>
+      </div>
+      <div class="mini-parts">${items.map((p) => `<span class="mini-part">#${p.part_id} · ${fmt(p.row_count)}r · ${p.granule_count}g</span>`).join("")}</div>
+    </div>`;
+  }).join("");
+
+  const evs = s.events || [];
+  document.getElementById("hood-ev-count").textContent = `${evs.length} events`;
+  document.getElementById("hood-events").innerHTML = evs.map((e) =>
+    `<div class="ev-row">
+      <span style="color:var(--dim)">${e.ts}</span>
+      <span class="ev-pill ev-${e.kind}">${e.kind}</span>
+      <span><strong style="color:var(--text)">${e.title}</strong> <span style="color:var(--muted)">${e.detail}</span></span>
+    </div>`
+  ).join("");
+}
+
+function connectSSE() {
+  const es = new EventSource("/api/stream");
+  es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch (_) {} };
+  es.onerror = () => { es.close(); setTimeout(connectSSE, 1500); };
+}
+connectSSE();
+</script>
+</body>
+</html>
