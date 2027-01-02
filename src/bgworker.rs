@@ -1,4 +1,4 @@
-//! Persistent PostgreSQL background worker holding warm Format v2 metadata
+//! Persistent PostgreSQL background worker holding warm columnar metadata
 //! (`part.meta`, `primary.idx`, `.mrk`, `.mm`, `.dict`) across fresh `psql` connections.
 //!
 //! Strictly untuned-compliant: caches ONLY immutable file metadata/indexes (never query
@@ -30,10 +30,10 @@ use serde_json::Value;
 
 use crate::{
     dialect::SqlDialect,
-    exec_v2,
-    format_v2::{block_cache, raw::FileStamp, reader::PartReader},
+    exec,
+    format::{block_cache, raw::FileStamp, reader::PartReader},
     native_store,
-    provider_v2::V2TableDesc,
+    provider::TableDesc,
 };
 
 const MAX_CACHED_PARTS: usize = 256;
@@ -289,7 +289,7 @@ enum WorkerRequest {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WireExecStats {
-    pub(crate) execution_path: exec_v2::ExecPath,
+    pub(crate) execution_path: exec::ExecPath,
     pub(crate) mode: String,
     pub(crate) parts_total: usize,
     pub(crate) parts_pruned: usize,
@@ -318,8 +318,8 @@ fn mode_to_static(mode: &str) -> &'static str {
     }
 }
 
-impl From<exec_v2::ExecStats> for WireExecStats {
-    fn from(s: exec_v2::ExecStats) -> Self {
+impl From<exec::ExecStats> for WireExecStats {
+    fn from(s: exec::ExecStats) -> Self {
         Self {
             execution_path: s.execution_path,
             mode: s.mode.to_string(),
@@ -334,7 +334,7 @@ impl From<exec_v2::ExecStats> for WireExecStats {
     }
 }
 
-impl From<WireExecStats> for exec_v2::ExecStats {
+impl From<WireExecStats> for exec::ExecStats {
     fn from(w: WireExecStats) -> Self {
         let granules_scanned = w.granules_scanned.min(w.granules_total);
         Self {
@@ -552,7 +552,7 @@ pub(crate) fn try_dispatch_native_multi_paths_with_stats(
     workers: usize,
     dialect: SqlDialect,
     generic_max_memory_mb: usize,
-) -> Result<Option<(Vec<Value>, exec_v2::ExecStats)>, String> {
+) -> Result<Option<(Vec<Value>, exec::ExecStats)>, String> {
     if tables.is_empty() || tables.iter().any(|t| t.part_dirs.is_empty()) {
         return Ok(None);
     }
@@ -587,7 +587,7 @@ pub(crate) fn try_dispatch_native_multi_paths_with_stats(
         return Ok(None);
     };
     match resp {
-        WorkerResponse::Ok(rows) => Ok(Some((rows, exec_v2::ExecStats::default()))),
+        WorkerResponse::Ok(rows) => Ok(Some((rows, exec::ExecStats::default()))),
         WorkerResponse::OkWithStats { rows, stats } => Ok(Some((rows, stats.into()))),
         WorkerResponse::Explain(_) => Ok(None),
         WorkerResponse::Fallback => Ok(None),
@@ -599,7 +599,7 @@ pub(crate) fn try_dispatch_explain_multi_paths(
     sql: &str,
     tables: Vec<WorkerTableInput>,
     dialect: SqlDialect,
-) -> Result<Option<exec_v2::ExecStats>, String> {
+) -> Result<Option<exec::ExecStats>, String> {
     if tables.is_empty() || tables.iter().any(|t| t.part_dirs.is_empty()) {
         return Ok(None);
     }
@@ -680,16 +680,16 @@ pub(crate) fn try_evict_prefixes(prefixes: &[PathBuf]) {
 }
 
 /// Try executing `sql` against a single v2 table via the persistent background worker.
-/// Falls back cleanly to in-process `exec_v2::try_execute_native` if the worker socket
+/// Falls back cleanly to in-process `exec::try_execute_native` if the worker socket
 /// is unavailable (e.g., `shared_preload_libraries` not configured).
 pub(crate) fn try_dispatch_native(
     sql: &str,
-    desc: &V2TableDesc,
+    desc: &TableDesc,
     workers: usize,
     dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
     if desc.parts.is_empty() {
-        return exec_v2::try_execute_native(sql, desc, workers, dialect);
+        return exec::try_execute_native(sql, desc, workers, dialect);
     }
 
     let part_dirs: Vec<String> = desc
@@ -702,8 +702,8 @@ pub(crate) fn try_dispatch_native(
     }
 
     // Fallback: execute natively in-process (only if worker was unreachable; if worker
-    // returned Fallback, in-process exec_v2 will also return None quickly).
-    exec_v2::try_execute_native(sql, desc, workers, dialect)
+    // returned Fallback, in-process exec will also return None quickly).
+    exec::try_execute_native(sql, desc, workers, dialect)
 }
 
 struct CachedPart {
@@ -722,7 +722,7 @@ fn get_or_open_part(
             Err(e) => {
                 let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
                 g.remove(&path);
-                return Err(crate::format_v2::reader::format_part_meta_open_error(
+                return Err(crate::format::reader::format_part_meta_open_error(
                     &path, &e,
                 ));
             }
@@ -909,7 +909,7 @@ fn execute_request(
             let prefix_paths: Vec<PathBuf> =
                 evict_prefixes.into_iter().map(PathBuf::from).collect();
             evict_part_cache_for_prefixes(&part_cache, &prefix_paths);
-            crate::format_v2::raw::evict_cached_bin_files_for_prefixes(&prefix_paths);
+            crate::format::raw::evict_cached_bin_files_for_prefixes(&prefix_paths);
             WorkerResponse::Ok(Vec::new())
         }
         Ok(WorkerRequest::Query {
@@ -939,7 +939,7 @@ fn execute_request(
                 return WorkerResponse::Fallback;
             }
 
-            let mut catalog = exec_v2::CatalogMap::with_capacity(table_inputs.len());
+            let mut catalog = exec::CatalogMap::with_capacity(table_inputs.len());
             for input in table_inputs {
                 let parts_res: Result<Vec<Arc<PartReader>>, String> = input
                     .part_dirs
@@ -953,7 +953,7 @@ fn execute_request(
                 let Some(first) = parts.first() else {
                     return WorkerResponse::Fallback;
                 };
-                let desc = V2TableDesc {
+                let desc = TableDesc {
                     table_id: input.table_id,
                     name: input.table_name.clone(),
                     schema: first.arrow_schema(),
@@ -968,12 +968,12 @@ fn execute_request(
             }
 
             if explain_only {
-                match exec_v2::plan_explain_multi(&sql, &catalog, dialect) {
+                match exec::plan_explain_multi(&sql, &catalog, dialect) {
                     Ok(stats) => WorkerResponse::Explain(stats.into()),
                     Err(e) => WorkerResponse::Err(e),
                 }
             } else {
-                match exec_v2::try_execute_native_multi_with_stats(
+                match exec::try_execute_native_multi_with_stats(
                     &sql,
                     &catalog,
                     workers,
@@ -1098,7 +1098,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
     IS_NATIVE_ENGINE_BGWORKER.store(true, Ordering::Relaxed);
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     BackgroundWorker::connect_worker_to_spi(None, None);
-    exec_v2::pool::warm_up();
+    exec::pool::warm_up();
     raise_open_file_limit();
     let cache_budget = crate::block_cache_budget_bytes();
     crate::sync_dict_code_counts_from_guc();
@@ -1201,7 +1201,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
         }
 
         let has_cached =
-            !part_cache.lock().unwrap().is_empty() || crate::format_v2::raw::bin_cache_len() > 0;
+            !part_cache.lock().unwrap().is_empty() || crate::format::raw::bin_cache_len() > 0;
         let timeout_ms: std::ffi::c_long = if accept_err_backoff {
             10
         } else if has_cached {
@@ -1227,7 +1227,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
         }
         if n == 0 {
             prune_missing_parts(&part_cache);
-            crate::format_v2::raw::prune_unlinked_bin_files();
+            crate::format::raw::prune_unlinked_bin_files();
         }
     }
 
@@ -1881,7 +1881,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
-    use crate::format_v2::{
+    use crate::format::{
         writer::{finalize_part_dir, write_i32_column},
         ColType, ColumnMeta, CompressionCodec,
     };
@@ -1928,7 +1928,7 @@ mod tests {
 
     fn read_part_ids(part: Arc<PartReader>) -> Vec<i32> {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let desc = V2TableDesc {
+        let desc = TableDesc {
             table_id: 1,
             name: "t".to_string(),
             schema,
@@ -1939,7 +1939,7 @@ mod tests {
             pruned_parts: 0,
             pruned_granules: 0,
         };
-        let rows = exec_v2::try_execute_native("SELECT id FROM t", &desc, 2, SqlDialect::Postgres)
+        let rows = exec::try_execute_native("SELECT id FROM t", &desc, 2, SqlDialect::Postgres)
             .unwrap()
             .unwrap();
         rows.iter()
@@ -2493,7 +2493,7 @@ mod tests {
             WorkerResponse::OkWithStats { rows, stats } => {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0]["id"], 1);
-                assert_eq!(stats.execution_path, exec_v2::ExecPath::Generic);
+                assert_eq!(stats.execution_path, exec::ExecPath::Generic);
                 assert_eq!(stats.parts_total, 2);
                 assert_eq!(
                     stats.granules_scanned + stats.granules_pruned,
@@ -2533,7 +2533,7 @@ mod tests {
         let payload_explain = serde_json::to_vec(&req_explain).unwrap();
         match execute_request(&payload_explain, &cache) {
             WorkerResponse::Explain(stats) => {
-                assert_eq!(stats.execution_path, exec_v2::ExecPath::Generic);
+                assert_eq!(stats.execution_path, exec::ExecPath::Generic);
                 assert_eq!(stats.parts_total, 2);
                 assert_eq!(stats.granules_scanned, 2);
                 assert_eq!(stats.granules_pruned, 0);
@@ -2618,10 +2618,10 @@ mod tests {
         let part = get_or_open_part(&cache, part_dir.clone()).unwrap();
         assert_eq!(read_part_ids(part), vec![10, 20, 30]);
         let bin_path = part_dir.join("col_0.bin");
-        let _ = crate::format_v2::raw::open_cached_bin_file(bin_path.clone()).unwrap();
+        let _ = crate::format::raw::open_cached_bin_file(bin_path.clone()).unwrap();
 
         assert!(cache.lock().unwrap().contains_key(&part_dir));
-        assert!(crate::format_v2::raw::is_bin_file_cached(&bin_path));
+        assert!(crate::format::raw::is_bin_file_cached(&bin_path));
 
         let req = serde_json::to_vec(&WorkerRequest::Evict {
             evict_prefixes: vec![part_dir.to_string_lossy().into_owned()],
@@ -2632,7 +2632,7 @@ mod tests {
             WorkerResponse::Ok(_)
         ));
         assert!(!cache.lock().unwrap().contains_key(&part_dir));
-        assert!(!crate::format_v2::raw::is_bin_file_cached(&bin_path));
+        assert!(!crate::format::raw::is_bin_file_cached(&bin_path));
     }
 
     #[test]

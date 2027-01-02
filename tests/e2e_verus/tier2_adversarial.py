@@ -1791,7 +1791,7 @@ def t2_f1_pg_feature_metadata_matrix(ctx: VerusTestContext) -> None:
     id="t2_f1_root_pkg_version_preserved",
     tier=2,
     feature="F1",
-    description="Verify pg_lamina 0.4.1 version consistency and CI release-version scripts",
+    description="Verify pg_lamina 0.6.0 version consistency and CI release-version scripts",
 )
 def t2_f1_root_pkg_version_preserved(ctx: VerusTestContext) -> None:
     root = helpers.repo_root()
@@ -1802,10 +1802,10 @@ def t2_f1_root_pkg_version_preserved(ctx: VerusTestContext) -> None:
     control_text = (root / "pg_lamina.control").read_text(encoding="utf-8")
 
     assert root_cargo["package"]["name"] == "pg_lamina"
-    assert root_cargo["package"]["version"] == "0.4.1"
+    assert root_cargo["package"]["version"] == "0.6.0"
     assert core_cargo["package"]["name"] == "lamina_core"
-    assert core_cargo["package"]["version"] == "0.4.1"
-    assert "default_version = '0.4.1'" in control_text
+    assert core_cargo["package"]["version"] == "0.6.0"
+    assert "default_version = '0.6.0'" in control_text
 
     p1 = subprocess.run(
         ["python3", "ci/test-release-version.py"],
@@ -1817,13 +1817,13 @@ def t2_f1_root_pkg_version_preserved(ctx: VerusTestContext) -> None:
     assert p1.returncode == 0, f"ci/test-release-version.py failed:\n{p1.stderr}"
 
     p2 = subprocess.run(
-        ["python3", "ci/release-version.py", "v0.4.1"],
+        ["python3", "ci/release-version.py", "v0.6.0"],
         cwd=root,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert p2.returncode == 0 and p2.stdout.strip() == "0.4.1", (
+    assert p2.returncode == 0 and p2.stdout.strip() == "0.6.0", (
         f"ci/release-version.py failed: rc={p2.returncode} out={p2.stdout!r} err={p2.stderr!r}"
     )
 
@@ -2114,31 +2114,16 @@ def t2_f2_invalid_sql_no_crash(ctx: VerusTestContext) -> None:
     id="t2_f2_tables_v2_meta_rejection",
     tier=2,
     feature="F2",
-    description="Reject invalid format_version metadata and format_version=1 rows in v2 lookup",
+    description="Verify legacy v1 catalog objects are removed and missing lamina tables fail cleanly",
 )
 def t2_f2_tables_v2_meta_rejection(ctx: VerusTestContext) -> None:
-    bad_v3 = ctx.lamina_name("v3_bad")
     _assert_sql_error(
         ctx,
-        f"INSERT INTO lamina.tables (name, source_name, format_version) VALUES ({sql_literal(bad_v3)}, 'src', 3);",
+        "SELECT * FROM lamina.segments;",
     )
     _assert_sql_error(
         ctx,
-        f"INSERT INTO lamina.tables (name, source_name, format_version) VALUES ({sql_literal(bad_v3)}, 'src', 0);",
-    )
-
-    v1_name = ctx.lamina_name("v1_bad")
-    ctx.exec_sql(
-        f"INSERT INTO lamina.tables (name, source_name, format_version) VALUES ({sql_literal(v1_name)}, 'src_v1', 1);"
-    )
-    _assert_sql_error(
-        ctx,
-        f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {v1_name}')}) AS q;",
-        expected_substr="Format v1",
-    )
-    _assert_sql_error(
-        ctx,
-        "SELECT q::text FROM lamina.query('SELECT * FROM nonexistent_v2_tbl_999') AS q;",
+        "SELECT q::text FROM lamina.query('SELECT * FROM nonexistent_lamina_tbl_999') AS q;",
         expected_substr="not found",
     )
 

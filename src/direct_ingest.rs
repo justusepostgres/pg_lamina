@@ -1,4 +1,4 @@
-//! Schema normalization, column coercion, and sort-key resolution for Format v2 ingestion.
+//! Schema normalization, column coercion, and sort-key resolution for columnar ingestion.
 
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 

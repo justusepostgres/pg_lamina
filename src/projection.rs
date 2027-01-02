@@ -30,20 +30,20 @@ use crate::{
     },
     dialect::{expr_queries, func_name_lower, make_func, parse_query, visit_expr, SqlDialect},
     engine::{LatestSnapshotGuard, ResolvedV2Table},
-    exec_v2::{
+    exec::{
         generic::{execute_query_to_batch, norm_expr_for_dialect, CanonicalExpr},
         plan::{extract_prunable_filter, CmpOp, NativePred},
         CatalogMap,
     },
-    format_v2::{
+    format::{
         index::{canonical_f64_bits, pg_f64_cmp, trim_bpchar_bytes},
         reader::PartReader,
         ColType, ColTypeExt,
     },
-    ingest_v2::{write_flat_columns_as_part_at, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
+    ingest::{write_flat_columns_as_part_at, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     native_store,
     partition::PartMetaEntry,
-    provider_v2::V2TableDesc,
+    provider::TableDesc,
     reconcile::{
         lock_table_for_partition_op, merge_streams_into_parts, BatchStream, PartGranuleStream,
         COMPACT_PART_THRESHOLD,
@@ -366,7 +366,7 @@ fn contains_agg_expr(e: &Expr) -> bool {
             return false;
         }
         if let Expr::Function(f) = node {
-            if f.over.is_none() && crate::exec_v2::generic::agg::parse_agg(f).is_ok() {
+            if f.over.is_none() && crate::exec::generic::agg::parse_agg(f).is_ok() {
                 found = true;
                 return false;
             }
@@ -573,7 +573,7 @@ fn parse_rollup_agg(
             "FILTER, OVER, and WITHIN GROUP are not supported on projection aggregates".into(),
         );
     }
-    if crate::exec_v2::generic::agg::parse_agg(func).is_err() {
+    if crate::exec::generic::agg::parse_agg(func).is_err() {
         return Ok(None);
     }
     let fname = func_name_lower(func);
@@ -693,7 +693,7 @@ fn parse_rollup_agg(
 fn empty_catalog_for_base(table_name: &str, base_cols: &[SourceColumn]) -> Result<CatalogMap> {
     let schema = schema::source_arrow_schema(base_cols)?;
     let pg_oids: Vec<u32> = base_cols.iter().map(|c| c.type_oid).collect();
-    let desc = V2TableDesc {
+    let desc = TableDesc {
         table_id: 0,
         name: table_name.to_string(),
         schema,
@@ -2021,13 +2021,13 @@ impl RollupMergeMap {
 fn load_base_table_name_and_cols(table_id: i64) -> Result<(String, Vec<SourceColumn>)> {
     Spi::connect_mut(|client| -> Result<(String, Vec<SourceColumn>)> {
         let mut rows = client.update(
-            "SELECT name, source_schema::text FROM lamina.tables WHERE id = $1 AND format_version = 2",
+            "SELECT name, source_schema::text FROM lamina.tables WHERE id = $1",
             None,
             &[table_id.into()],
         )?;
         let row = rows
             .next()
-            .ok_or_else(|| format!("lamina v2 table id {table_id} not found"))?;
+            .ok_or_else(|| format!("lamina table id {table_id} not found"))?;
         let name = row.get::<String>(1)?.ok_or("missing table name")?;
         let schema_str = row.get::<String>(2)?.ok_or("missing source_schema")?;
         let val: serde_json::Value = serde_json::from_str(&schema_str)?;
@@ -2071,7 +2071,7 @@ fn build_catalog_for_rel_paths(
         .first()
         .map(|p| p.meta().sort_keys.clone())
         .unwrap_or_default();
-    let desc = V2TableDesc {
+    let desc = TableDesc {
         table_id,
         name: table_name.to_string(),
         schema: arrow_schema,
@@ -2887,7 +2887,7 @@ pub(crate) fn on_table_repartitioned(table_id: i64) {
 fn lookup_table_id_by_name(table_name: &str) -> Result<i64> {
     let id_opt = Spi::connect(|client| -> Result<Option<i64>> {
         let mut rows = client.select(
-            "SELECT id FROM lamina.tables WHERE name = $1 AND format_version = 2",
+            "SELECT id FROM lamina.tables WHERE name = $1",
             None,
             &[table_name.into()],
         )?;
@@ -2896,7 +2896,7 @@ fn lookup_table_id_by_name(table_name: &str) -> Result<i64> {
             None => Ok(None),
         }
     })?;
-    id_opt.ok_or_else(|| format!("lamina v2 table '{table_name}' not found").into())
+    id_opt.ok_or_else(|| format!("lamina table '{table_name}' not found").into())
 }
 
 pub(crate) fn create_projection(
@@ -3639,7 +3639,7 @@ fn is_rollup_compatible_and_rewrite(
             }
             match e {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => None,
-                Expr::Function(f) if crate::exec_v2::generic::agg::parse_agg(f).is_ok() => None,
+                Expr::Function(f) if crate::exec::generic::agg::parse_agg(f).is_ok() => None,
                 _ => {
                     let mut cloned = e.clone();
                     let children = crate::dialect::expr_children_mut(&mut cloned);
@@ -3904,7 +3904,7 @@ fn is_rollup_compatible_and_rewrite(
             rewrite_non_agg: &dyn Fn(&Expr) -> Option<Expr>,
         ) -> Option<Expr> {
             if let Expr::Function(f) = e {
-                if crate::exec_v2::generic::agg::parse_agg(f).is_ok() {
+                if crate::exec::generic::agg::parse_agg(f).is_ok() {
                     return rewrite_agg(f);
                 }
             }
@@ -4108,7 +4108,7 @@ pub(crate) fn sort_key_match_score(
                 }
                 NativePred::Like {
                     col,
-                    pattern: crate::exec_v2::plan::LikePattern::Prefix(_),
+                    pattern: crate::exec::plan::LikePattern::Prefix(_),
                     negated: false,
                     ..
                 } => {

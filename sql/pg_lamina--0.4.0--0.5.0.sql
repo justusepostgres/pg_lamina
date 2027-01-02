@@ -143,7 +143,7 @@ ALTER TABLE lamina.tables ADD COLUMN IF NOT EXISTS source_relfilenode oid;
 UPDATE lamina.tables t
 SET source_relfilenode = c.relfilenode
 FROM pg_catalog.pg_class c
-WHERE t.format_version = 2
+WHERE (t.format_version = 2 OR t.source_schema IS NOT NULL)
   AND t.source_relid = c.oid
   AND t.source_relfilenode IS NULL;
 

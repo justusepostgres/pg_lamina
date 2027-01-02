@@ -1,8 +1,8 @@
-//! Pure native Format v2 SQL query router (zero DataFusion!).
+//! Pure native columnar SQL query router (zero DataFusion!).
 //!
 //! Dispatches analytical SQL directly to the persistent PostgreSQL background worker
 //! (`engine.sock`, zero `PartReader::open` in the backend process), with transparent
-//! in-process `exec_v2` fallback when `shared_preload_libraries = 'pg_lamina'` is not set.
+//! in-process `exec` fallback when `shared_preload_libraries = 'pg_lamina'` is not set.
 
 use std::{
     collections::BTreeSet,
@@ -22,9 +22,9 @@ use sqlparser::ast::{
 use crate::{
     convert::Result,
     dialect::{parse_query, SqlDialect},
-    exec_v2,
-    format_v2::reader::PartReader,
-    provider_v2::V2TableDesc,
+    exec,
+    format::reader::PartReader,
+    provider::TableDesc,
 };
 
 pub(crate) struct Output {
@@ -33,7 +33,7 @@ pub(crate) struct Output {
     pub(crate) catalog_ms: f64,
     pub(crate) exec_ms: f64,
     pub(crate) execution_mode: &'static str,
-    pub(crate) stats: exec_v2::ExecStats,
+    pub(crate) stats: exec::ExecStats,
 }
 
 impl Output {
@@ -589,7 +589,7 @@ fn sorted_unique_table_ids(tables: &[ResolvedV2Table]) -> Vec<i64> {
     ids
 }
 
-/// Batch catalog lookup for Format v2 tables. Verifies every name in `target_names` exists.
+/// Batch catalog lookup for columnar tables. Verifies every name in `target_names` exists.
 fn lookup_v2_tables(
     target_names: &[String],
     latest_snapshot: bool,
@@ -604,7 +604,7 @@ fn lookup_v2_tables(
     };
     let mut rows_vec = Spi::connect(|client| {
         let mut rows = client.select(
-            "SELECT t.id, t.name, t.partition_by, t.source_schema::text, t.format_version
+            "SELECT t.id, t.name, t.partition_by, t.source_schema::text
              FROM lamina.tables t
              WHERE t.name = ANY($1)",
             None,
@@ -613,17 +613,10 @@ fn lookup_v2_tables(
         let mut found = Vec::new();
         let mut table_ids = Vec::new();
         while let Some(row) = rows.next() {
-            let id = row.get::<i64>(1)?.ok_or("missing v2 table id")?;
-            let name = row.get::<String>(2)?.ok_or("missing v2 table name")?;
+            let id = row.get::<i64>(1)?.ok_or("missing lamina table id")?;
+            let name = row.get::<String>(2)?.ok_or("missing lamina table name")?;
             let partition_by = row.get::<String>(3)?;
             let source_schema_str = row.get::<String>(4)?;
-            let format_version = row.get::<i32>(5)?.unwrap_or(0);
-            if format_version == 1 {
-                return Err(crate::reconcile::format_v1_table_error(&name).into());
-            }
-            if format_version != 2 {
-                continue;
-            }
             let columns = match source_schema_str {
                 Some(raw) => {
                     let val: Value = serde_json::from_str(&raw)?;
@@ -697,7 +690,7 @@ fn lookup_v2_tables(
         let key = req.to_ascii_lowercase();
         let entry = by_name
             .get(&key)
-            .ok_or_else(|| format!("lamina v2 table '{}' not found", req))?
+            .ok_or_else(|| format!("lamina table '{}' not found", req))?
             .clone();
         resolved.push(entry);
     }
@@ -708,7 +701,7 @@ fn find_missing_part_dir(rel_paths: &[String]) -> Option<PathBuf> {
     for rel in rel_paths {
         match crate::native_store::resolve_part_dir(rel) {
             Ok(dir) => {
-                if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                if crate::format::reader::check_part_dir_exists(&dir).is_err() {
                     return Some(dir);
                 }
             }
@@ -764,19 +757,19 @@ pub(crate) fn format_missing_part_query_error_with_flags(
     let dir_str = missing_dir.display();
     if in_recovery {
         format!(
-            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. This PostgreSQL instance is currently in recovery (streaming standby or WAL PITR), where part files are not replicated via WAL and writes are disallowed; restore the full $PGDATA directory (including $PGDATA/pg_lamina/) or promote/rebuild on the primary"
+            "missing columnar part data for table '{table_name}' at '{dir_str}/part.meta'; columnar part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. This PostgreSQL instance is currently in recovery (streaming standby or WAL PITR), where part files are not replicated via WAL and writes are disallowed; restore the full $PGDATA directory (including $PGDATA/pg_lamina/) or promote/rebuild on the primary"
         )
     } else if !is_parquet && has_live_source {
         format!(
-            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). For heap-backed tables, run lamina.reconcile_table('{table_name}') or lamina.compact_table('{table_name}') to rebuild non-appended parts from the linked source heap (or delete the row from lamina.tables and re-convert)"
+            "missing columnar part data for table '{table_name}' at '{dir_str}/part.meta'; columnar part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). For heap-backed tables, run lamina.reconcile_table('{table_name}') or lamina.compact_table('{table_name}') to rebuild non-appended parts from the linked source heap (or delete the row from lamina.tables and re-convert)"
         )
     } else if !is_parquet {
         format!(
-            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). The linked source heap table is missing or has a stale source_relid (common after pg_dump/pg_restore or DROP TABLE); restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert from the source heap with lamina.convert_table(...)"
+            "missing columnar part data for table '{table_name}' at '{dir_str}/part.meta'; columnar part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). The linked source heap table is missing or has a stale source_relid (common after pg_dump/pg_restore or DROP TABLE); restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert from the source heap with lamina.convert_table(...)"
         )
     } else {
         format!(
-            "missing Format v2 part data for table '{table_name}' at '{dir_str}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). This table has no linked source heap table to rebuild from; restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)"
+            "missing columnar part data for table '{table_name}' at '{dir_str}/part.meta'; columnar part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump (common after pg_dump/pg_restore, streaming replication, or WAL PITR). This table has no linked source heap table to rebuild from; restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)"
         )
     }
 }
@@ -823,7 +816,7 @@ struct BackendBinCacheGuard;
 impl Drop for BackendBinCacheGuard {
     fn drop(&mut self) {
         if !crate::bgworker::is_native_engine_process() {
-            crate::format_v2::raw::clear_bin_file_cache();
+            crate::format::raw::clear_bin_file_cache();
         }
     }
 }
@@ -898,10 +891,8 @@ fn build_worker_table_inputs(
     Ok(worker_tables)
 }
 
-pub(crate) fn build_in_process_catalog(
-    resolved: &[ResolvedV2Table],
-) -> Result<exec_v2::CatalogMap> {
-    let mut catalog = exec_v2::CatalogMap::with_capacity(resolved.len());
+pub(crate) fn build_in_process_catalog(resolved: &[ResolvedV2Table]) -> Result<exec::CatalogMap> {
+    let mut catalog = exec::CatalogMap::with_capacity(resolved.len());
     for t in resolved {
         let mut parts = Vec::with_capacity(t.rel_paths.len());
         for rel in &t.rel_paths {
@@ -919,7 +910,7 @@ pub(crate) fn build_in_process_catalog(
             let reader = match PartReader::open(&dir) {
                 Ok(r) => r,
                 Err(e) => {
-                    if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                    if crate::format::reader::check_part_dir_exists(&dir).is_err() {
                         return Err(format_missing_part_query_error(t.id, &t.name, &dir).into());
                     }
                     return Err(e.into());
@@ -967,7 +958,7 @@ pub(crate) fn build_in_process_catalog(
             let rc = if t.pruned_parts > 0 { 0 } else { raw_row_count };
             (schema, sk, rc, oids)
         };
-        let desc = V2TableDesc {
+        let desc = TableDesc {
             table_id: t.id,
             name: t.name.clone(),
             schema,
@@ -1355,8 +1346,8 @@ pub(crate) fn explain(sql: &str) -> Result<Vec<String>> {
         None => referenced_names(sql, dialect)?,
     };
     if names.is_empty() {
-        let catalog = exec_v2::CatalogMap::new();
-        let stats = exec_v2::plan_explain_multi(sql, &catalog, dialect)
+        let catalog = exec::CatalogMap::new();
+        let stats = exec::plan_explain_multi(sql, &catalog, dialect)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         return Ok(stats.format_explain_lines());
     }
@@ -1389,7 +1380,7 @@ pub(crate) fn explain(sql: &str) -> Result<Vec<String>> {
             }
         }
         let catalog = build_in_process_catalog(&resolved)?;
-        let mut stats = exec_v2::plan_explain_multi(effective_sql, &catalog, dialect)
+        let mut stats = exec::plan_explain_multi(effective_sql, &catalog, dialect)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         if stats.projection_used.is_none() {
             stats.projection_used = proj_used;
@@ -1439,7 +1430,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
                 catalog_ms: elapsed_ms,
                 exec_ms: 0.0,
                 execution_mode: "explain",
-                stats: exec_v2::ExecStats::default(),
+                stats: exec::ExecStats::default(),
             });
         }
     }
@@ -1452,10 +1443,10 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
     };
     if names.is_empty() {
         let catalog_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let catalog = exec_v2::CatalogMap::new();
+        let catalog = exec::CatalogMap::new();
         let exec_started = Instant::now();
         let (rows, stats) =
-            exec_v2::try_execute_native_multi_with_stats(sql, &catalog, 1, dialect, max_memory_mb)
+            exec::try_execute_native_multi_with_stats(sql, &catalog, 1, dialect, max_memory_mb)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
                 .ok_or("query shape is not supported")?;
         return Ok(Output {
@@ -1527,7 +1518,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         // In-process fallback (when shared_preload_libraries = 'pg_lamina' is not configured or any table is empty).
         let catalog = build_in_process_catalog(&resolved)?;
         let exec_started = Instant::now();
-        let Some((rows, mut stats)) = exec_v2::try_execute_native_multi_with_stats(
+        let Some((rows, mut stats)) = exec::try_execute_native_multi_with_stats(
             effective_sql,
             &catalog,
             workers,
@@ -1797,7 +1788,7 @@ mod tests {
         let rec_msg =
             super::format_missing_part_query_error_with_flags("events", dir, true, false, true);
         assert!(
-            rec_msg.contains("missing Format v2 part data for table 'events'"),
+            rec_msg.contains("missing columnar part data for table 'events'"),
             "{rec_msg}"
         );
         assert!(rec_msg.contains("part.meta"), "{rec_msg}");
@@ -1811,7 +1802,7 @@ mod tests {
         let heap_msg =
             super::format_missing_part_query_error_with_flags("events", dir, false, false, true);
         assert!(
-            heap_msg.contains("missing Format v2 part data for table 'events'"),
+            heap_msg.contains("missing columnar part data for table 'events'"),
             "{heap_msg}"
         );
         assert!(heap_msg.contains("not WAL-logged"), "{heap_msg}");
@@ -1828,7 +1819,7 @@ mod tests {
         let pq_msg =
             super::format_missing_part_query_error_with_flags("events_pq", dir, false, true, false);
         assert!(
-            pq_msg.contains("missing Format v2 part data for table 'events_pq'"),
+            pq_msg.contains("missing columnar part data for table 'events_pq'"),
             "{pq_msg}"
         );
         assert!(pq_msg.contains("no linked source heap table"), "{pq_msg}");
@@ -1842,7 +1833,7 @@ mod tests {
             false,
         );
         assert!(
-            dropped_heap_msg.contains("missing Format v2 part data for table 'events_dropped'"),
+            dropped_heap_msg.contains("missing columnar part data for table 'events_dropped'"),
             "{dropped_heap_msg}"
         );
         assert!(

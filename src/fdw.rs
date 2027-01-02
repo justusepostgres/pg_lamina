@@ -1,6 +1,6 @@
 //! `lamina_fdw` PostgreSQL Foreign Data Wrapper (`R3` typed SQL & BI compatibility + `R4` `EXPLAIN`).
 //!
-//! Executes directly in-process over Format v2 `PartReader`s with `QueryTablePin`,
+//! Executes directly in-process over columnar `PartReader`s with `QueryTablePin`,
 //! column projection pruning, `NativePred` granule/PK/zone-map/bloom pruning,
 //! streaming per-granule `TupleTableSlot` conversion, `MemoryContextCallback` abort
 //! safety, and `SecCtxGuard::enter_superuser()` scoped strictly to `lamina.*` catalog
@@ -30,14 +30,14 @@ use crate::{
         schema::{identifier, source_schema_from_json, SourceColumn},
         Result,
     },
-    exec_v2::{
+    exec::{
         filter::{attach_dict_like_masks, attach_token_like_masks, prune_granules_native},
         plan::{parse_like_pattern, CmpOp, NativePred},
         ExecPath, ExecStats,
     },
-    format_v2::{index::KeyValue, reader::PartReader, ColType, ColTypeExt},
+    format::{index::KeyValue, reader::PartReader, ColType, ColTypeExt},
     native_store::QueryTablePin,
-    provider_v2::V2TableDesc,
+    provider::TableDesc,
     reconcile::SecCtxGuard,
 };
 
@@ -66,7 +66,7 @@ impl Drop for ActiveFdwScanGuard {
             next
         });
         if remaining == 0 && !crate::bgworker::is_native_engine_process() {
-            crate::format_v2::raw::clear_bin_file_cache();
+            crate::format::raw::clear_bin_file_cache();
         }
     }
 }
@@ -272,12 +272,12 @@ pub(crate) fn create_foreign_table(
 
     let (table_id, source_schema_json): (i64, Option<String>) = Spi::connect(|client| {
         let mut rows = client.select(
-            "SELECT id, source_schema::text FROM lamina.tables WHERE name = $1 AND format_version = 2",
+            "SELECT id, source_schema::text FROM lamina.tables WHERE name = $1",
             None,
             &[lamina_table.into()],
         )?;
         let Some(row) = rows.next() else {
-            return Err(format!("lamina v2 table '{lamina_table}' not found").into());
+            return Err(format!("lamina table '{lamina_table}' not found").into());
         };
         let id = row.get::<i64>(1)?.ok_or("missing table id")?;
         let schema = row.get::<String>(2)?;
@@ -548,7 +548,7 @@ fn verify_lamina_table_access(
                      ELSE false
                 END AS has_src_priv
              FROM lamina.tables t
-             WHERE t.name = $1 AND t.format_version = 2",
+             WHERE t.name = $1",
             None,
             &[table_name.into(), owner_uid.into()],
         )?;
@@ -677,12 +677,12 @@ fn resolve_lamina_meta_for_planner(
             let mut rows = client.select(
                 "SELECT id, row_count, source_schema::text
                  FROM lamina.tables
-                 WHERE name = $1 AND format_version = 2",
+                 WHERE name = $1",
                 None,
                 &[table_name.into()],
             )?;
             let Some(row) = rows.next() else {
-                return Err(format!("lamina v2 table '{table_name}' not found").into());
+                return Err(format!("lamina table '{table_name}' not found").into());
             };
             let id = row.get::<i64>(1)?.ok_or("missing table id")?;
             let rc = row.get::<i64>(2)?.unwrap_or(0).max(0) as u64;
@@ -1708,7 +1708,7 @@ unsafe fn extract_part_expr_pred_from_op(
             }
             25 | 1042 | 1043 => {
                 let s = datum_to_string(datum)?;
-                let us = crate::exec_v2::generic::time::parse_timestamp(&s)?;
+                let us = crate::exec::generic::time::parse_timestamp(&s)?;
                 KeyValue::TsMicro(us)
             }
             _ => return None,
@@ -1836,7 +1836,7 @@ struct LaminaFdwScanState {
     natts: usize,
     projected_cols: Vec<ProjectedCol>,
     lamina_proj_indices: Vec<usize>,
-    desc: Arc<V2TableDesc>,
+    desc: Arc<TableDesc>,
     attnum_map: HashMap<i16, ValidatedCol>,
     scan_relid: pg_sys::Index,
     plan_qual: *mut pg_sys::List,
@@ -1890,7 +1890,7 @@ unsafe fn extract_plan_private(node: *mut pg_sys::ForeignScanState) -> FdwPlanPr
 }
 
 unsafe fn compute_pruning_for_parts(
-    desc: &V2TableDesc,
+    desc: &TableDesc,
     pred: Option<&mut NativePred>,
     all_quals_lowered: bool,
     projected_empty: bool,
@@ -2232,10 +2232,7 @@ unsafe fn build_scan_state(
         let key = priv_data.table_name.to_ascii_lowercase();
         let Some(desc) = catalog.get(&key).cloned() else {
             drop(pins);
-            return Err(format!(
-                "lamina v2 table '{}' not found",
-                priv_data.table_name
-            ));
+            return Err(format!("lamina table '{}' not found", priv_data.table_name));
         };
         desc
     };

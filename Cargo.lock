@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "lamina_core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "vstd",
 ]
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "pg_lamina"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "arrow",

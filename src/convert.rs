@@ -1,4 +1,4 @@
-//! Heap table conversion and Format v2 streaming ingestion (`convert_table`,
+//! Heap table conversion and columnar streaming ingestion (`convert_table`,
 //! `convert_table_sorted`, `append_table`).
 
 pub(crate) mod fetch;
@@ -18,8 +18,8 @@ use pgrx::{pg_sys, prelude::*};
 
 use crate::{
     direct_ingest,
-    format_v2::{ColType, ColTypeExt},
-    ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
+    format::{ColType, ColTypeExt},
+    ingest::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     reconcile,
 };
 use schema::{builder, field_type, identifier, SourceColumn};
@@ -31,7 +31,7 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Build a `SELECT` statement over `qualified_table` projecting all `columns` (casting
 /// `varchar` to `text` for `fetch::next` while keeping `bpchar` untrimmed) and optionally
 /// ordering by `sort_keys` in `ASC NULLS LAST` (with `COLLATE "C"` for text columns to
-/// match Format v2 bytewise order).
+/// match columnar bytewise order).
 pub(crate) fn build_select_sql(
     qualified_table: &str,
     columns: &[SourceColumn],
@@ -117,7 +117,7 @@ impl Drop for TransactionSnapshotGuard {
     }
 }
 
-/// Stream rows from `query` via an SPI cursor into one or more Format v2 parts.
+/// Stream rows from `query` via an SPI cursor into one or more columnar parts.
 /// Returns `(total_rows, written_parts, next_part_id)`.
 pub(crate) fn stream_query_to_parts(
     query: &str,
@@ -161,7 +161,7 @@ pub(crate) fn stream_query_to_parts(
                     total_rows += n as i64;
 
                     if part_rows >= TARGET_PART_ROWS {
-                        let rec = ingest_v2::write_flat_columns_as_part(
+                        let rec = ingest::write_flat_columns_as_part(
                             table_id,
                             next_part_id,
                             columns,
@@ -186,7 +186,7 @@ pub(crate) fn stream_query_to_parts(
         }
 
         if part_rows > 0 {
-            let rec = ingest_v2::write_flat_columns_as_part(
+            let rec = ingest::write_flat_columns_as_part(
                 table_id,
                 next_part_id,
                 columns,
@@ -271,7 +271,7 @@ pub(crate) fn insert_part_records_typed(
     })
 }
 
-/// Transactionally convert an ordinary PostgreSQL heap table into a Format v2 native columnar
+/// Transactionally convert an ordinary PostgreSQL heap table into a native columnar
 /// table, create its internal delta table, register sync state, and attach auto-reconcile
 /// change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) on the preserved heap table.
 pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[String]) -> Result<i64> {
@@ -305,8 +305,8 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
             client
                 .update(
                     "INSERT INTO lamina.tables
-                        (name, source_name, row_count, format_version, sort_keys, source_schema, source_relid, source_relfilenode)
-                     VALUES ($1, $2, 0, 2, $3, $4::jsonb, $5, $6)
+                        (name, source_name, row_count, sort_keys, source_schema, source_relid, source_relfilenode)
+                     VALUES ($1, $2, 0, $3, $4::jsonb, $5, $6)
                      RETURNING id",
                     None,
                     &[
@@ -323,8 +323,8 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
             client
                 .update(
                     "INSERT INTO lamina.tables
-                        (name, source_name, row_count, format_version, sort_keys, source_schema, source_relid)
-                     VALUES ($1, $2, 0, 2, $3, $4::jsonb, $5)
+                        (name, source_name, row_count, sort_keys, source_schema, source_relid)
+                     VALUES ($1, $2, 0, $3, $4::jsonb, $5)
                      RETURNING id",
                     None,
                     &[
@@ -396,7 +396,7 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
     Ok(total_rows)
 }
 
-/// Append all rows from a schema-compatible heap table `source` as new Format v2 part(s)
+/// Append all rows from a schema-compatible heap table `source` as new columnar part(s)
 /// on `destination`, then apply `cleanup` (`'drop'`, `'truncate'`, or `'keep'`).
 pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> Result<i64> {
     require_read_committed()?;
@@ -414,7 +414,7 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
     let (table_id, expected_cols, sort_keys, source_relid, dest_source_name, partition_by) =
         Spi::connect_mut(|client| -> Result<_> {
             let mut rows = client.update(
-                "SELECT id, source_schema::text, sort_keys, source_relid, format_version, source_name, partition_by
+                "SELECT id, source_schema::text, sort_keys, source_relid, source_name, partition_by
                  FROM lamina.tables
                  WHERE name = $1
                  FOR UPDATE",
@@ -423,22 +423,15 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
             )?;
             let row = rows
                 .next()
-                .ok_or_else(|| format!("lamina v2 table '{destination}' not found"))?;
-            let format_version = row.get::<i32>(5)?.unwrap_or(0);
-            if format_version != 2 {
-                if format_version == 1 {
-                    return Err(reconcile::format_v1_table_error(destination).into());
-                }
-                return Err(format!("lamina v2 table '{destination}' not found").into());
-            }
+                .ok_or_else(|| format!("lamina table '{destination}' not found"))?;
             let id = row.get::<i64>(1)?.ok_or("missing table id")?;
             let schema_str = row
                 .get::<String>(2)?
                 .ok_or("missing source_schema on destination table")?;
             let sort_keys = row.get::<Vec<String>>(3)?.unwrap_or_default();
             let source_relid = row.get::<pg_sys::Oid>(4)?;
-            let dest_source_name = row.get::<String>(6)?.unwrap_or_default();
-            let partition_by = row.get::<String>(7)?;
+            let dest_source_name = row.get::<String>(5)?.unwrap_or_default();
+            let partition_by = row.get::<String>(6)?;
             let val: serde_json::Value = serde_json::from_str(&schema_str)?;
             let cols = schema::source_schema_from_json(&val)?;
             Ok((

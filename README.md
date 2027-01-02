@@ -240,7 +240,7 @@ Deploy `pg_lamina` in minutes on any cloud or PaaS using the ready-made template
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/justusepostgres/pg_lamina) | [`deploy/render/render.yaml`](deploy/render/render.yaml) |
 | **Docker Compose / Railway / Fly.io** | `cd deploy/docker && docker compose up -d` | [`deploy/README.md`](deploy/README.md) |
 
-See the [CloudNativePG deployment guide](infra/cnpg/README.md), [1-Click Deployment Guide](deploy/README.md), and [Releasing guide](RELEASING.md) for cluster manifests, deployment templates, and release verification. Note that Format v2 (`0.4.x`) part files under `$PGDATA/pg_lamina/` are not WAL-logged, so WAL-based streaming replication, WAL PITR, and online physical backups during concurrent columnar writes are unsupported (see [Backup & replication](#backup--replication)).
+See the [CloudNativePG deployment guide](infra/cnpg/README.md), [1-Click Deployment Guide](deploy/README.md), and [Releasing guide](RELEASING.md) for cluster manifests, deployment templates, and release verification. Note that columnar part files under `$PGDATA/pg_lamina/` are not WAL-logged, so WAL-based streaming replication, WAL PITR, and online physical backups during concurrent columnar writes are unsupported (see [Backup & replication](#backup--replication)).
 
 > [!NOTE]
 > Legacy pre-release `cache-*` and `topcount-*` images used the older SQL extension name `pg_analytics` and schema `analytics`; they are not interchangeable with versioned `pg_lamina` images.
@@ -287,15 +287,14 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 
 ## Configuration & Tuning
 
-`pg_lamina` v0.4.1 exposes five standard PostgreSQL GUC parameters under the `lamina.*` prefix:
+`pg_lamina` exposes standard PostgreSQL GUC parameters under the `lamina.*` prefix:
 
 | Setting | Default | Context | Description |
 | --- | --- | --- | --- |
 | `lamina.reconcile_interval_ms` | `1000` | `SIGHUP` | Background auto-reconcile polling interval in milliseconds (`0`–`3600000`). Requires `shared_preload_libraries = 'pg_lamina'`. Set `0` to pause background reconciliation (reload via `pg_reload_conf()`). |
-| `lamina.storage_compression` | `zstd` | `USERSET` | Compression codec for newly written Format v2 parts: `zstd` (compact storage) or `lz4` (fast decode). |
-| `lamina.storage_format` | `auto` | `USERSET` | Storage format for new tables (`auto` or `v2`; Format `v1` was removed in 0.4.0 and is rejected). |
+| `lamina.storage_compression` | `zstd` | `USERSET` | Compression codec for newly written columnar parts: `zstd` (compact storage) or `lz4` (fast decode). |
 | `lamina.query_workers` | `0` | `USERSET` | Worker threads per analytical query (`0`–`256`; `0` auto-detects available CPU cores up to `256`). |
-| `lamina.block_cache_mb` | `0` (auto) | `POSTMASTER` | In-RAM cache of decompressed Format v2 column blocks held by the native engine worker (`-1` disables, `0` auto-sizes to 35% of effective RAM clamped to 256 MiB–128 GiB; 20% between 3–6 GiB, off under 3 GiB). Requires `shared_preload_libraries = 'pg_lamina'`. |
+| `lamina.block_cache_mb` | `0` (auto) | `POSTMASTER` | In-RAM cache of decompressed columnar blocks held by the native engine worker (`-1` disables, `0` auto-sizes to 35% of effective RAM clamped to 256 MiB–128 GiB; 20% between 3–6 GiB, off under 3 GiB). Requires `shared_preload_libraries = 'pg_lamina'`. |
 
 **Example: Session and reloadable configuration**
 
@@ -331,30 +330,17 @@ SET lamina.query_workers = 4;
 
 ### Extension upgrades
 
-To upgrade an existing `0.3.1` or `0.4.0` installation after installing the `0.4.1` shared library and SQL files:
+To upgrade an existing `0.4.x` or `0.5.x` installation after installing the `0.6.0` shared library and SQL files:
 
 ```sql
--- From 0.3.1:
-ALTER EXTENSION pg_lamina UPDATE TO '0.4.0';
-ALTER EXTENSION pg_lamina UPDATE TO '0.4.1';
-
--- Or from 0.4.0 (or to the installed default version 0.4.1):
-ALTER EXTENSION pg_lamina UPDATE TO '0.4.1';
+ALTER EXTENSION pg_lamina UPDATE TO '0.6.0';
 ```
 
-Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Legacy `0.3.x` CSV/TSV and staging table APIs (`attach_staging_table`, `ingest_csv`, `ingest_tsv`) and Format v1 storage were removed in `0.4.0`.
-
-Upgrading from `0.3.1` preserves pre-existing `format_version = 1` rows in `lamina.tables` and `lamina.segments`. Any `lamina.query`, `lamina.profile_query`, `lamina.append_table`, `lamina.reconcile_table`, `lamina.flush_table`, or `lamina.compact_table` call targeting a `format_version = 1` table fails with `"table '<name>' uses legacy Format v1 (0.3.x, format_version = 1), which was removed in 0.4.0 and cannot be queried or updated in 0.4.x; delete it from lamina.tables and re-convert from the source heap table (lamina.convert_table) or re-ingest from Parquet (lamina.ingest_parquet) as Format v2"`. OLTP writes on upgraded v1 source heap tables emit a non-blocking `WARNING` without failing production DML, and `lamina.reconcile_all()` skips v1 tables cleanly. To migrate or clean up upgraded v1 entries:
-
-```sql
-DELETE FROM lamina.tables WHERE format_version = 1;
--- Then re-convert heap tables with lamina.convert_table(...) / lamina.convert_table_sorted(...)
--- or re-ingest Parquet files with lamina.ingest_parquet(...).
-```
+Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Upgrading to `0.6.0` removes the legacy `lamina.segments` table and `format_version` catalog column; if any leftover legacy `0.3.x` (`format_version = 1`) entries remain in `lamina.tables`, delete them first (`DELETE FROM lamina.tables WHERE format_version = 1;`) before running `ALTER EXTENSION pg_lamina UPDATE TO '0.6.0';`.
 
 ### Backup & replication
 
-`lamina.tables`, `lamina.parts`, and `lamina.sync_state` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, while preserved heap tables and `lamina._delta_<id>` buffers are standard logged PostgreSQL tables. Format v2 columnar part directories live under `$PGDATA/pg_lamina/<db_oid>/<table_id>/<part_id>_g<gen>` and are written via POSIX file I/O **without PostgreSQL WAL logging**.
+`lamina.tables`, `lamina.parts`, and `lamina.sync_state` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, while preserved heap tables and `lamina._delta_<id>` buffers are standard logged PostgreSQL tables. Columnar part directories live under `$PGDATA/pg_lamina/<db_oid>/<table_id>/<part_id>_g<gen>` and are written via POSIX file I/O **without PostgreSQL WAL logging**.
 
 - **Supported:** Offline/cold physical backups of the complete `$PGDATA` directory (including `$PGDATA/pg_lamina/`) with PostgreSQL shut down, and single-node immediate-stop (`pg_ctl -m immediate`) crash recovery on the same `$PGDATA` directory.
 - **Unsupported:**

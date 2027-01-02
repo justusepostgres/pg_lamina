@@ -1,4 +1,4 @@
-//! Heap change tracking (statement triggers + delta buffer) and Format v2
+//! Heap change tracking (statement triggers + delta buffer) and native columnar
 //! incremental flush / atomic rebuild reconciliation.
 
 use std::{
@@ -27,22 +27,16 @@ use crate::{
         },
         Result,
     },
-    format_v2::{
+    format::{
         index::{pg_f64_cmp, trim_bpchar_bytes},
         reader::PartReader,
         ColType, ColTypeExt,
     },
-    ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
+    ingest::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     native_store,
 };
 
 pub(crate) const COMPACT_PART_THRESHOLD: i64 = 16;
-
-pub(crate) fn format_v1_table_error(name: &str) -> String {
-    format!(
-        "table '{name}' uses legacy Format v1 (0.3.x, format_version = 1), which was removed in 0.4.0 and cannot be queried or updated in 0.4.x; delete it from lamina.tables and re-convert from the source heap table (lamina.convert_table) or re-ingest from Parquet (lamina.ingest_parquet) as Format v2"
-    )
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReconcileMode {
@@ -180,22 +174,12 @@ pub(crate) fn detach_source_triggers(source_relid: pg_sys::Oid, table_id: i64) -
 pub(crate) fn lock_and_get_next_part_id(table_id: i64) -> Result<i64> {
     let (next_id, committed_parts) = Spi::connect_mut(|client| -> Result<(i64, HashSet<i64>)> {
         let mut trows = client.update(
-            "SELECT id, name, format_version FROM lamina.tables WHERE id = $1 FOR UPDATE",
+            "SELECT id FROM lamina.tables WHERE id = $1 FOR UPDATE",
             None,
             &[table_id.into()],
         )?;
-        let Some(trow) = trows.next() else {
-            return Err(format!("lamina v2 table id {table_id} not found").into());
-        };
-        let fv = trow.get::<i32>(3)?.unwrap_or(0);
-        if fv != 2 {
-            let name = trow
-                .get::<String>(2)?
-                .unwrap_or_else(|| table_id.to_string());
-            if fv == 1 {
-                return Err(format_v1_table_error(&name).into());
-            }
-            return Err(format!("lamina v2 table id {table_id} not found").into());
+        if trows.next().is_none() {
+            return Err(format!("lamina table id {table_id} not found").into());
         }
 
         client.update(
@@ -271,7 +255,7 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
             let has_relfilenode = schema::has_source_relfilenode_column();
             let mut tbl_rows = if has_relfilenode {
                 client.update(
-                    "SELECT t.delta_table, t.source_schema::text, t.source_relid, t.source_relfilenode, t.format_version, t.name
+                    "SELECT t.delta_table, t.source_schema::text, t.source_relid, t.source_relfilenode, t.name
                      FROM lamina.tables t
                      WHERE t.id = $1
                      FOR UPDATE",
@@ -280,7 +264,7 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
                 )?
             } else {
                 client.update(
-                    "SELECT t.delta_table, t.source_schema::text, t.source_relid, NULL::oid, t.format_version, t.name
+                    "SELECT t.delta_table, t.source_schema::text, t.source_relid, NULL::oid, t.name
                      FROM lamina.tables t
                      WHERE t.id = $1
                      FOR UPDATE",
@@ -291,14 +275,7 @@ pub(crate) fn handle_ingest_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()>
             let Some(tbl_row) = tbl_rows.next() else {
                 return Ok(None);
             };
-            let format_version = tbl_row.get::<i32>(5)?.unwrap_or(0);
-            let tbl_name = tbl_row.get::<String>(6)?.unwrap_or_default();
-            if format_version != 2 {
-                if format_version == 1 {
-                    pgrx::warning!("pg_lamina: {}", format_v1_table_error(&tbl_name));
-                }
-                return Ok(None);
-            }
+            let tbl_name = tbl_row.get::<String>(5)?.unwrap_or_default();
             let delta_table = tbl_row.get::<String>(1)?;
             let source_schema = tbl_row.get::<String>(2)?;
             let source_relid = tbl_row.get::<pg_sys::Oid>(3)?;
@@ -571,7 +548,7 @@ fn resolve_detach_target_relid(
 }
 
 /// Cleanup trigger on `DELETE FROM lamina.tables`: drops source triggers, drops delta table,
-/// and schedules the table's Format v2 directory for removal on commit.
+/// and schedules the table's columnar directory for removal on commit.
 pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()> {
     let Some(old_tuple) = trigger.old() else {
         return Ok(());
@@ -625,7 +602,7 @@ pub(crate) fn handle_cleanup_trigger(trigger: &pgrx::PgTrigger<'_>) -> Result<()
 
 /// Statement-level `BEFORE TRUNCATE ON lamina.tables` cleanup trigger:
 /// detaches source triggers (or defers if source relation is concurrently DML-locked),
-/// drops delta tables, and schedules Format v2 table directories (and empty DB cleanup)
+/// drops delta tables, and schedules columnar table directories (and empty DB cleanup)
 /// for removal on commit.
 pub(crate) fn handle_cleanup_tables_truncate() -> Result<()> {
     let rows_to_clean = Spi::connect(
@@ -699,7 +676,7 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
                         (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id),
                         t.source_relfilenode, t.name, t.partition_by
                  FROM lamina.tables t
-                 WHERE t.id = $1 AND t.format_version = 2",
+                 WHERE t.id = $1",
                 None,
                 &[table_id.into()],
             )?
@@ -709,7 +686,7 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
                         (SELECT count(*)::bigint FROM lamina.parts p WHERE p.table_id = t.id),
                         NULL::oid, t.name, t.partition_by
                  FROM lamina.tables t
-                 WHERE t.id = $1 AND t.format_version = 2",
+                 WHERE t.id = $1",
                 None,
                 &[table_id.into()],
             )?
@@ -723,7 +700,7 @@ fn load_table_sync_meta(table_id: i64) -> Result<Option<TableSyncMeta>> {
         let sort_keys = row.get::<Vec<String>>(4)?.unwrap_or_default();
         let schema_str = row
             .get::<String>(5)?
-            .ok_or("missing source_schema on lamina v2 table")?;
+            .ok_or("missing source_schema on lamina table")?;
         let row_count = row.get::<i64>(6)?.unwrap_or(0);
         let part_count = row.get::<i64>(7)?.unwrap_or(0);
         let source_relfilenode = row.get::<pg_sys::Oid>(8)?;
@@ -775,7 +752,7 @@ impl Drop for SecCtxGuard {
     }
 }
 
-/// Detach any Format v2 tables linked to `relid` when `DROP TABLE` fires (`OAT_DROP`).
+/// Detach any columnar tables linked to `relid` when `DROP TABLE` fires (`OAT_DROP`).
 /// Uses `SecCtxGuard` so non-superuser `DROP TABLE` DDL can inspect/update `lamina`
 /// metadata without schema-permission failures, and `FOR UPDATE SKIP LOCKED` to remain
 /// deadlock-free (since `DROP TABLE` already holds `AccessExclusiveLock(relid)`).
@@ -955,7 +932,6 @@ pub(crate) fn handle_table_rewrite_event() -> Result<()> {
             "SELECT t.id, t.source_name
              FROM lamina.tables t
              WHERE t.source_relid = $1
-               AND t.format_version = 2
                AND EXISTS (
                    SELECT 1
                    FROM pg_catalog.pg_trigger tg
@@ -1050,7 +1026,6 @@ pub(crate) fn handle_ddl_command_end_event() -> Result<()> {
                         "SELECT t.id, t.source_name, t.source_schema::text, t.source_relfilenode
                          FROM lamina.tables t
                          WHERE t.source_relid = $1
-                           AND t.format_version = 2
                            AND EXISTS (
                                SELECT 1
                                FROM pg_catalog.pg_trigger tg
@@ -1071,7 +1046,6 @@ pub(crate) fn handle_ddl_command_end_event() -> Result<()> {
                         "SELECT t.id, t.source_name, t.source_schema::text, NULL::oid
                          FROM lamina.tables t
                          WHERE t.source_relid = $1
-                           AND t.format_version = 2
                            AND EXISTS (
                                SELECT 1
                                FROM pg_catalog.pg_trigger tg
@@ -1544,7 +1518,7 @@ where
 }
 
 /// Merge all committed `lamina.parts` (preserving `append_table` and Parquet rows) plus
-/// any buffered `_delta_<id>` inserts into clean Format v2 part(s), then swap catalog & retire
+/// any buffered `_delta_<id>` inserts into clean columnar part(s), then swap catalog & retire
 /// old parts on commit.
 fn compact_parts_and_delta(
     table_id: i64,
@@ -1696,7 +1670,7 @@ fn compact_parts_and_delta(
                 next_part_id,
                 TARGET_PART_ROWS,
                 |pid, flat_cols, rows, already_sorted| {
-                    ingest_v2::write_flat_columns_as_part(
+                    ingest::write_flat_columns_as_part(
                         table_id,
                         pid,
                         &meta.columns,
@@ -1730,7 +1704,7 @@ fn compact_parts_and_delta(
             next_part_id,
             TARGET_PART_ROWS,
             |pid, flat_cols, rows, already_sorted| {
-                ingest_v2::write_flat_columns_as_part(
+                ingest::write_flat_columns_as_part(
                     table_id,
                     pid,
                     &meta.columns,
@@ -1767,7 +1741,7 @@ fn compact_parts_and_delta(
             mid_next_part_id,
             TARGET_PART_ROWS,
             |pid, flat_cols, rows, already_sorted| {
-                ingest_v2::write_flat_columns_as_part(
+                ingest::write_flat_columns_as_part(
                     table_id,
                     pid,
                     &meta.columns,
@@ -1960,7 +1934,7 @@ fn compact_single_partition_locked(
             next_part_id,
             TARGET_PART_ROWS,
             |pid, flat_cols, rows, already_sorted| {
-                ingest_v2::write_flat_columns_as_part(
+                ingest::write_flat_columns_as_part(
                     table_id,
                     pid,
                     effective_columns,
@@ -1997,7 +1971,7 @@ fn compact_single_partition_locked(
             mid_next_part_id,
             TARGET_PART_ROWS,
             |pid, flat_cols, rows, already_sorted| {
-                ingest_v2::write_flat_columns_as_part(
+                ingest::write_flat_columns_as_part(
                     table_id,
                     pid,
                     effective_columns,
@@ -2194,7 +2168,7 @@ pub(crate) fn lock_table_for_partition_op(
             let mut rows = client.update(
                 "SELECT source_relid, source_name
                  FROM lamina.tables
-                 WHERE id = $1 AND format_version = 2",
+                 WHERE id = $1",
                 None,
                 &[table_id.into()],
             )?;
@@ -2208,7 +2182,7 @@ pub(crate) fn lock_table_for_partition_op(
         })?;
 
         let Some((peek_relid, peek_source_name)) = peek else {
-            return Err(format!("lamina v2 table id {table_id} not found").into());
+            return Err(format!("lamina table id {table_id} not found").into());
         };
         let peek_is_parquet = peek_source_name.starts_with("parquet:");
 
@@ -2243,7 +2217,7 @@ pub(crate) fn lock_table_for_partition_op(
                 let mut rows = client.update(
                     "SELECT id, source_relid, source_name
                      FROM lamina.tables
-                     WHERE id = $1 AND format_version = 2
+                     WHERE id = $1
                      FOR UPDATE SKIP LOCKED",
                     None,
                     &[table_id.into()],
@@ -2270,7 +2244,7 @@ pub(crate) fn lock_table_for_partition_op(
             }
             let still_exists = Spi::connect_mut(|client| -> Result<bool> {
                 let mut rows = client.update(
-                    "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1 AND format_version = 2)",
+                    "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1)",
                     None,
                     &[table_id.into()],
                 )?;
@@ -2280,7 +2254,7 @@ pub(crate) fn lock_table_for_partition_op(
                     .unwrap_or(false))
             })?;
             if !still_exists {
-                return Err(format!("lamina v2 table id {table_id} not found").into());
+                return Err(format!("lamina table id {table_id} not found").into());
             }
             if pg_sys::IsolationUsesXactSnapshot!() || lock_wait_iters >= 200 {
                 let fallback_row = Spi::connect_mut(
@@ -2288,7 +2262,7 @@ pub(crate) fn lock_table_for_partition_op(
                         let mut rows = client.update(
                             "SELECT id, source_relid, source_name
                              FROM lamina.tables
-                             WHERE id = $1 AND format_version = 2
+                             WHERE id = $1
                              FOR UPDATE",
                             None,
                             &[table_id.into()],
@@ -2307,7 +2281,7 @@ pub(crate) fn lock_table_for_partition_op(
                     },
                 )?;
                 let Some(row_tuple) = fallback_row else {
-                    return Err(format!("lamina v2 table id {table_id} not found").into());
+                    return Err(format!("lamina table id {table_id} not found").into());
                 };
                 if let Some(new_relid) = row_tuple.1 {
                     if new_relid != pg_sys::InvalidOid && !row_tuple.2.starts_with("parquet:") {
@@ -2413,7 +2387,7 @@ pub(crate) fn lock_table_for_partition_op(
     native_store::cleanup_uncommitted_parts_in_table_dir(table_id, next_part_id, &committed_parts)?;
 
     let meta = load_table_sync_meta(table_id)?
-        .ok_or_else(|| format!("lamina v2 table id {table_id} not found"))?;
+        .ok_or_else(|| format!("lamina table id {table_id} not found"))?;
     let is_parquet =
         locked_tbl.2.starts_with("parquet:") || meta.source_name.starts_with("parquet:");
 
@@ -2855,7 +2829,7 @@ fn migrate_appended_parts(
                 total_appended_rows += n as i64;
 
                 if part_rows >= TARGET_PART_ROWS {
-                    let rec = ingest_v2::write_flat_columns_as_part(
+                    let rec = ingest::write_flat_columns_as_part(
                         table_id,
                         cur_part_id,
                         effective_columns,
@@ -2877,7 +2851,7 @@ fn migrate_appended_parts(
             }
 
             if part_rows > 0 {
-                let rec = ingest_v2::write_flat_columns_as_part(
+                let rec = ingest::write_flat_columns_as_part(
                     table_id,
                     cur_part_id,
                     effective_columns,
@@ -2911,7 +2885,7 @@ fn migrate_appended_parts(
     ))
 }
 
-/// Reconcile or compact a single Format v2 table by `table_id`.
+/// Reconcile or compact a single columnar table by `table_id`.
 /// - Acquires `ConditionalLockRelationOid(source_relid, AccessShareLock)` BEFORE locking
 ///   `lamina.tables FOR UPDATE SKIP LOCKED` so `reconcile_table_by_id` never holds the
 ///   `lamina.tables` row lock while waiting on `AccessExclusiveLock(source_relid)` (allowing
@@ -2948,9 +2922,9 @@ pub(crate) fn reconcile_table_by_id(
         // Use `update()` (`read_only = false`) so PostgreSQL refreshes the active snapshot
         // in READ COMMITTED mode and observes concurrent `OAT_DROP` / `DELETE` commits.
         let peek = Spi::connect_mut(
-            |client| -> Result<Option<(Option<pg_sys::Oid>, String, String, i32)>> {
+            |client| -> Result<Option<(Option<pg_sys::Oid>, String, String)>> {
                 let mut rows = client.update(
-                    "SELECT source_relid, source_name, name, format_version
+                    "SELECT source_relid, source_name, name
                      FROM lamina.tables
                      WHERE id = $1",
                     None,
@@ -2963,20 +2937,13 @@ pub(crate) fn reconcile_table_by_id(
                     row.get::<pg_sys::Oid>(1)?,
                     row.get::<String>(2)?.unwrap_or_default(),
                     row.get::<String>(3)?.unwrap_or_default(),
-                    row.get::<i32>(4)?.unwrap_or(0),
                 )))
             },
         )?;
 
-        let Some((peek_relid, peek_source_name, peek_name, peek_fv)) = peek else {
+        let Some((peek_relid, peek_source_name, peek_name)) = peek else {
             break;
         };
-        if peek_fv != 2 {
-            if peek_fv == 1 {
-                return Err(format_v1_table_error(&peek_name).into());
-            }
-            break;
-        }
 
         let peek_is_parquet = peek_source_name.starts_with("parquet:");
         if mode == ReconcileMode::Reconcile && peek_is_parquet {
@@ -3027,7 +2994,7 @@ pub(crate) fn reconcile_table_by_id(
                 let mut rows = client.update(
                     "SELECT id, source_relid, source_name
                      FROM lamina.tables
-                     WHERE id = $1 AND format_version = 2
+                     WHERE id = $1
                      FOR UPDATE SKIP LOCKED",
                     None,
                     &[table_id.into()],
@@ -3054,7 +3021,7 @@ pub(crate) fn reconcile_table_by_id(
             }
             let still_exists = Spi::connect_mut(|client| -> Result<bool> {
                 let mut rows = client.update(
-                    "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1 AND format_version = 2)",
+                    "SELECT EXISTS (SELECT 1 FROM lamina.tables WHERE id = $1)",
                     None,
                     &[table_id.into()],
                 )?;
@@ -3078,7 +3045,7 @@ pub(crate) fn reconcile_table_by_id(
                         let mut rows = client.update(
                             "SELECT id, source_relid, source_name
                              FROM lamina.tables
-                             WHERE id = $1 AND format_version = 2
+                             WHERE id = $1
                              FOR UPDATE",
                             None,
                             &[table_id.into()],
@@ -3321,7 +3288,7 @@ pub(crate) fn reconcile_table_by_id(
     for (rel, is_app) in &committed_part_entries {
         let missing_dir = match native_store::resolve_part_dir(rel) {
             Ok(dir) => {
-                if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                if crate::format::reader::check_part_dir_exists(&dir).is_err() {
                     Some(dir)
                 } else {
                     None
@@ -3346,7 +3313,7 @@ pub(crate) fn reconcile_table_by_id(
 
     if let Some(missing_dir) = missing_appended {
         return Err(format!(
-            "missing appended Format v2 part data for table '{}' at '{}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump, and appended (is_appended) parts cannot be reconstructed from the linked heap table. Restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert/re-ingest",
+            "missing appended columnar part data for table '{}' at '{}/part.meta'; columnar part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump, and appended (is_appended) parts cannot be reconstructed from the linked heap table. Restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-convert/re-ingest",
             meta.table_name,
             missing_dir.display()
         )
@@ -3366,7 +3333,7 @@ pub(crate) fn reconcile_table_by_id(
             None => {
                 if let Some(missing_dir) = missing_non_appended {
                     return Err(format!(
-                        "linked source heap table was dropped or is missing (missing Format v2 part data at '{}/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert or re-ingest)",
+                        "linked source heap table was dropped or is missing (missing columnar part data at '{}/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert or re-ingest)",
                         missing_dir.display()
                     )
                     .into());
@@ -3377,7 +3344,7 @@ pub(crate) fn reconcile_table_by_id(
                 None => {
                     if let Some(missing_dir) = missing_non_appended {
                         return Err(format!(
-                            "linked source heap table was dropped or is missing (source table '{}' with source_relid={} not found; missing Format v2 part data at '{}/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert from '{}')",
+                            "linked source heap table was dropped or is missing (source table '{}' with source_relid={} not found; missing columnar part data at '{}/part.meta' cannot be rebuilt from heap; if restored via pg_dump/pg_restore, delete the row from lamina.tables and re-convert from '{}')",
                             meta.source_name,
                             relid.to_u32(),
                             missing_dir.display(),
@@ -3399,7 +3366,7 @@ pub(crate) fn reconcile_table_by_id(
                     {
                         if let Some(missing_dir) = missing_non_appended {
                             return Err(format!(
-                                "linked source heap table '{}' (source_relid={}) is missing or resolves to '{}' instead of '{}' (missing Format v2 part data at '{}/part.meta'; common after pg_dump/pg_restore where OIDs are not preserved); delete the row from lamina.tables and re-convert from '{}'",
+                                "linked source heap table '{}' (source_relid={}) is missing or resolves to '{}' instead of '{}' (missing columnar part data at '{}/part.meta'; common after pg_dump/pg_restore where OIDs are not preserved); delete the row from lamina.tables and re-convert from '{}'",
                                 meta.source_name,
                                 relid.to_u32(),
                                 qualified,
@@ -3915,7 +3882,7 @@ pub(crate) fn source_identity_matches(live_qualified: &str, stored_source_name: 
 
 fn format_missing_parquet_part_error(table_name: &str, missing_dir: &Path) -> String {
     format!(
-        "missing Format v2 part data for Parquet-ingested table '{table_name}' at '{}/part.meta'; Format v2 part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. Parquet-ingested tables have no linked source heap table; restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)",
+        "missing columnar part data for Parquet-ingested table '{table_name}' at '{}/part.meta'; columnar part files under $PGDATA/pg_lamina/ are not WAL-logged and are excluded from pg_dump. Parquet-ingested tables have no linked source heap table; restore $PGDATA/pg_lamina/ from a physical backup, or delete the row from lamina.tables and re-ingest from Parquet with lamina.ingest_parquet(...)",
         missing_dir.display()
     )
 }
@@ -3938,7 +3905,7 @@ fn find_missing_part_for_table(table_id: i64) -> Result<Option<PathBuf>> {
     for rel in rel_paths {
         match native_store::resolve_part_dir(&rel) {
             Ok(dir) => {
-                if crate::format_v2::reader::check_part_dir_exists(&dir).is_err() {
+                if crate::format::reader::check_part_dir_exists(&dir).is_err() {
                     return Ok(Some(dir));
                 }
             }
@@ -3953,26 +3920,18 @@ fn find_missing_part_for_table(table_id: i64) -> Result<Option<PathBuf>> {
 }
 
 fn lookup_table_id(destination: &str) -> Result<i64> {
-    let row_opt = Spi::connect(|client| -> Result<Option<(i64, i32)>> {
+    let id_opt = Spi::connect(|client| -> Result<Option<i64>> {
         let mut rows = client.select(
-            "SELECT id, format_version FROM lamina.tables WHERE name = $1",
+            "SELECT id FROM lamina.tables WHERE name = $1",
             None,
             &[destination.into()],
         )?;
         match rows.next() {
-            Some(r) => {
-                let id = r.get::<i64>(1)?.ok_or("missing table id")?;
-                let fv = r.get::<i32>(2)?.unwrap_or(0);
-                Ok(Some((id, fv)))
-            }
+            Some(r) => Ok(r.get::<i64>(1)?),
             None => Ok(None),
         }
     })?;
-    match row_opt {
-        Some((id, 2)) => Ok(id),
-        Some((_, 1)) => Err(format_v1_table_error(destination).into()),
-        _ => Err(format!("lamina v2 table '{destination}' not found").into()),
-    }
+    id_opt.ok_or_else(|| format!("lamina table '{destination}' not found").into())
 }
 
 /// Reconcile pending heap changes (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) for `destination`.
@@ -3989,8 +3948,8 @@ pub(crate) fn reconcile_table(destination: &str) -> Result<i64> {
     Ok(outcome.row_count().unwrap_or(0))
 }
 
-/// Compact `destination` by merging its committed Format v2 parts (preserving `append_table`
-/// and Parquet rows) and any buffered `_delta_<id>` rows into clean Format v2 part(s).
+/// Compact `destination` by merging its committed columnar parts (preserving `append_table`
+/// and Parquet rows) and any buffered `_delta_<id>` rows into clean columnar part(s).
 pub(crate) fn compact_table(destination: &str) -> Result<i64> {
     crate::convert::require_read_committed()?;
     let table_id = lookup_table_id(destination)?;
@@ -4019,8 +3978,7 @@ pub(crate) fn reconcile_all_dirty() -> Result<i64> {
             "SELECT t.id
              FROM lamina.tables t
              JOIN lamina.sync_state s ON s.table_id = t.id
-             WHERE t.format_version = 2
-               AND (s.needs_rebuild OR s.pending_inserts > 0)
+             WHERE s.needs_rebuild OR s.pending_inserts > 0
              ORDER BY t.source_relid NULLS LAST, t.id",
             None,
             &[],
@@ -4395,8 +4353,7 @@ pub(crate) fn recover_db_crash_artifacts(pg_start: Option<SystemTime>) -> Result
                 SELECT 1
                 FROM lamina.tables t
                 JOIN lamina.sync_state s ON s.table_id = t.id
-                WHERE t.format_version = 2
-                  AND (s.needs_rebuild OR s.pending_inserts > 0)
+                WHERE s.needs_rebuild OR s.pending_inserts > 0
             )",
         )?
         .unwrap_or(false);
@@ -4414,8 +4371,7 @@ pub(crate) fn list_dirty_table_ids() -> Result<Vec<i64>> {
             "SELECT t.id
              FROM lamina.tables t
              JOIN lamina.sync_state s ON s.table_id = t.id
-             WHERE t.format_version = 2
-               AND (s.needs_rebuild OR s.pending_inserts > 0)
+             WHERE s.needs_rebuild OR s.pending_inserts > 0
              ORDER BY s.dirty_since NULLS LAST, t.id",
             None,
             &[],
@@ -4444,7 +4400,7 @@ pub(crate) fn record_reconcile_error(table_id: i64, err_msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format_v2::{
+    use crate::format::{
         index::{KeyValue, PrimaryKeyIndex},
         writer::{finalize_part_dir, write_f64_column, write_i64_column, write_utf8_column},
         ColumnMeta, CompressionCodec, GRANULE_ROWS,
@@ -4671,18 +4627,6 @@ mod tests {
         assert_eq!(merged_ids, vec![1, 2, 3, 4, 7, 9]);
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn format_v1_table_error_contains_actionable_diagnostics() {
-        let msg = format_v1_table_error("legacy_sales");
-        assert!(msg.contains("legacy_sales"), "{msg}");
-        assert!(msg.contains("Format v1"), "{msg}");
-        assert!(msg.contains("format_version = 1"), "{msg}");
-        assert!(msg.contains("0.4.0"), "{msg}");
-        assert!(msg.contains("lamina.tables"), "{msg}");
-        assert!(msg.contains("lamina.convert_table"), "{msg}");
-        assert!(msg.contains("lamina.ingest_parquet"), "{msg}");
     }
 
     #[test]

@@ -159,7 +159,7 @@ def _make_source_table_from_series(
     id="t1_f01_01_workspace_manifest_layout",
     tier=1,
     feature="F1",
-    description="Root Cargo.toml and crates/lamina_core/Cargo.toml declare workspace, v0.4.1, and zero forbidden deps",
+    description="Root Cargo.toml and crates/lamina_core/Cargo.toml declare workspace, v0.6.0, and zero forbidden deps",
 )
 def t1_f01_01_workspace_manifest_layout(_ctx: VerusTestContext) -> None:
     root = repo_root()
@@ -172,7 +172,7 @@ def t1_f01_01_workspace_manifest_layout(_ctx: VerusTestContext) -> None:
     assert ws.get("members") == [".", "crates/lamina_core"], f"Unexpected workspace members: {ws}"
     pkg = root_manifest.get("package", {})
     assert pkg.get("name") == "pg_lamina", f"Unexpected root package name: {pkg}"
-    assert pkg.get("version") == "0.4.1", f"Expected root version 0.4.1, got {pkg.get('version')}"
+    assert pkg.get("version") == "0.6.0", f"Expected root version 0.6.0, got {pkg.get('version')}"
     root_deps = root_manifest.get("dependencies", {})
     assert root_deps.get("lamina_core") == {"path": "crates/lamina_core"}, (
         f"Root Cargo.toml must link crates/lamina_core: {root_deps.get('lamina_core')}"
@@ -180,7 +180,7 @@ def t1_f01_01_workspace_manifest_layout(_ctx: VerusTestContext) -> None:
 
     core_pkg = core_manifest.get("package", {})
     assert core_pkg.get("name") == "lamina_core", f"Unexpected core name: {core_pkg}"
-    assert core_pkg.get("version") == "0.4.1", f"Unexpected core version: {core_pkg}"
+    assert core_pkg.get("version") == "0.6.0", f"Unexpected core version: {core_pkg}"
 
     core_deps = core_manifest.get("dependencies", {})
     assert core_deps.get("vstd") == "=0.0.0-2026-12-13-1030", (
@@ -284,19 +284,19 @@ fn consumer_links_all_modules() {
     id="t1_f01_04_release_version_parity",
     tier=1,
     feature="F1",
-    description="Release version scripts and pg_lamina.control match Cargo.toml version 0.4.1",
+    description="Release version scripts and pg_lamina.control match Cargo.toml version 0.6.0",
 )
 def t1_f01_04_release_version_parity(_ctx: VerusTestContext) -> None:
     root = repo_root()
     p1 = subprocess.run(
-        [sys.executable, str(root / "ci" / "release-version.py"), "v0.4.1"],
+        [sys.executable, str(root / "ci" / "release-version.py"), "v0.6.0"],
         cwd=root,
         capture_output=True,
         text=True,
         timeout=30.0,
     )
     assert p1.returncode == 0, f"release-version.py failed: {p1.stderr}"
-    assert p1.stdout.strip() == "0.4.1", f"Unexpected version output: {p1.stdout!r}"
+    assert p1.stdout.strip() == "0.6.0", f"Unexpected version output: {p1.stdout!r}"
 
     p2 = subprocess.run(
         [sys.executable, str(root / "ci" / "test-release-version.py")],
@@ -308,7 +308,7 @@ def t1_f01_04_release_version_parity(_ctx: VerusTestContext) -> None:
     assert p2.returncode == 0, f"test-release-version.py failed:\n{p2.stderr}"
 
     control = (root / "pg_lamina.control").read_text(encoding="utf-8")
-    assert "default_version = '0.4.1'" in control, "pg_lamina.control missing 0.4.1"
+    assert "default_version = '0.6.0'" in control, "pg_lamina.control missing 0.6.0"
 
 
 @test_case(
@@ -376,14 +376,14 @@ def t1_f02_02_cargo_fmt_check(_ctx: VerusTestContext) -> None:
     id="t1_f02_03_pg_extension_installed_and_gucs",
     tier=1,
     feature="F2",
-    description="pg_lamina 0.4.1 extension and Format v2 GUCs are active in PostgreSQL",
+    description="pg_lamina 0.6.0 extension and columnar GUCs are active in PostgreSQL",
 )
 def t1_f02_03_pg_extension_installed_and_gucs(ctx: VerusTestContext) -> None:
     with ctx.open_session() as sess:
         res = sess.execute(
             "SELECT extversion FROM pg_extension WHERE extname = 'pg_lamina';"
         )
-        assert res.stdout.strip() == "0.4.1", f"Unexpected extversion: {res.stdout!r}"
+        assert res.stdout.strip() == "0.6.0", f"Unexpected extversion: {res.stdout!r}"
 
         # Trigger _PG_init in this backend session so custom lamina.* GUCs are registered.
         sess.execute("SELECT lamina.reconcile_all();")
@@ -391,7 +391,6 @@ def t1_f02_03_pg_extension_installed_and_gucs(ctx: VerusTestContext) -> None:
         for guc in (
             "lamina.query_workers",
             "lamina.storage_compression",
-            "lamina.storage_format",
             "lamina.reconcile_interval_ms",
         ):
             g_res = sess.execute(f"SHOW {guc};")
@@ -402,7 +401,7 @@ def t1_f02_03_pg_extension_installed_and_gucs(ctx: VerusTestContext) -> None:
     id="t1_f02_04_pg_convert_all_types_oracle",
     tier=1,
     feature="F2",
-    description="convert_table converts all 8 supported PG types to Format v2 and matches PG oracle",
+    description="convert_table converts all 8 supported PG types to native columnar format and matches PG oracle",
 )
 def t1_f02_04_pg_convert_all_types_oracle(ctx: VerusTestContext) -> None:
     q = ctx.qname("all_types_src")
@@ -429,7 +428,7 @@ def t1_f02_04_pg_convert_all_types_oracle(ctx: VerusTestContext) -> None:
     )
 
     meta = get_table_meta(ctx.cfg, lname)
-    assert meta is not None and meta["format_version"] == 2
+    assert meta is not None
     assert meta["row_count"] == 4
     parts = get_parts(ctx.cfg, lname)
     assert len(parts) == 1

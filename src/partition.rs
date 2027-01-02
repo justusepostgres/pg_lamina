@@ -1,4 +1,4 @@
-//! Format v2 partitioning: expression parsing, canonical key encoding,
+//! Columnar partitioning: expression parsing, canonical key encoding,
 //! batch row routing, sound pre-open partition pruning, and transactional
 //! lifecycle operations (`set_partition_by`, `list_partitions`, `drop_partition`,
 //! `detach_partition`, `truncate_partition`, `compact_partition`).
@@ -28,16 +28,16 @@ use crate::{
         Result,
     },
     dialect::{func_name_lower, plain_args, SqlDialect},
-    exec_v2::{
+    exec::{
         generic::time::{self, US_PER_DAY},
         plan::{is_null_literal_expr, parse_literal_for_col, unwrap_nested, CmpOp, NativePred},
     },
-    format_v2::{
+    format::{
         index::{pg_f64_cmp, KeyValue},
         reader::PartReader,
         ColType, ColTypeExt, CompressionCodec,
     },
-    ingest_v2::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
+    ingest::{self, FlatColumn, WrittenPartRecord, TARGET_PART_ROWS},
     native_store, reconcile,
 };
 
@@ -152,7 +152,7 @@ pub(crate) struct PartitionExpr {
     pub(crate) is_bpchar: bool,
 }
 
-/// Catalog metadata for one Format v2 part, read before opening `PartReader`s.
+/// Catalog metadata for one columnar part, read before opening `PartReader`s.
 #[derive(Debug, Clone)]
 pub(crate) struct PartMetaEntry {
     pub(crate) part_id: i64,
@@ -760,7 +760,7 @@ impl<'a> PartitionedPartSink<'a> {
         if buf.rows == 0 {
             return Ok(());
         }
-        let rec = ingest_v2::write_flat_columns_as_part(
+        let rec = ingest::write_flat_columns_as_part(
             self.table_id,
             self.next_part_id,
             self.columns,
@@ -862,7 +862,7 @@ impl<'a> PartitionedPartSink<'a> {
     }
 }
 
-/// Stream rows from an SPI `query` into single-partition Format v2 parts when
+/// Stream rows from an SPI `query` into single-partition columnar parts when
 /// `partition_expr` is `Some(...)`, or unpartitioned parts when `None`.
 pub(crate) fn stream_query_to_parts_partitioned(
     query: &str,
@@ -1816,7 +1816,7 @@ pub(crate) fn on_base_rebuilt(table_id: i64) {
 fn lookup_table_id_by_name(table_name: &str) -> Result<i64> {
     let id_opt = Spi::connect(|client| -> Result<Option<i64>> {
         let mut rows = client.select(
-            "SELECT id FROM lamina.tables WHERE name = $1 AND format_version = 2",
+            "SELECT id FROM lamina.tables WHERE name = $1",
             None,
             &[table_name.into()],
         )?;
@@ -1825,7 +1825,7 @@ fn lookup_table_id_by_name(table_name: &str) -> Result<i64> {
             None => Ok(None),
         }
     })?;
-    id_opt.ok_or_else(|| format!("lamina v2 table '{table_name}' not found").into())
+    id_opt.ok_or_else(|| format!("lamina table '{table_name}' not found").into())
 }
 
 fn hardlink_or_copy_dir(src: &Path, dst: &Path) -> Result<()> {
@@ -1906,7 +1906,7 @@ fn read_part_granules_into_sink(
     Ok(())
 }
 
-/// Set or change the partitioning expression on an existing Format v2 table and
+/// Set or change the partitioning expression on an existing columnar table and
 /// rewrite committed parts into single-partition parts.
 pub(crate) fn set_partition_by(table_name: &str, partition_expr: &str) -> Result<i64> {
     let trimmed_expr = partition_expr.trim();
@@ -2174,13 +2174,13 @@ pub(crate) fn set_partition_by(table_name: &str, partition_expr: &str) -> Result
 pub(crate) fn list_partitions(table_name: &str) -> Result<Vec<(Option<String>, i64, i64, i64)>> {
     let (table_id, partition_by): (i64, Option<String>) = Spi::connect(|client| -> Result<_> {
         let mut rows = client.select(
-            "SELECT id, partition_by FROM lamina.tables WHERE name = $1 AND format_version = 2",
+            "SELECT id, partition_by FROM lamina.tables WHERE name = $1",
             None,
             &[table_name.into()],
         )?;
         let row = rows
             .next()
-            .ok_or_else(|| format!("lamina v2 table '{table_name}' not found"))?;
+            .ok_or_else(|| format!("lamina table '{table_name}' not found"))?;
         Ok((
             row.get::<i64>(1)?.ok_or("missing table id")?,
             row.get::<String>(2)?,

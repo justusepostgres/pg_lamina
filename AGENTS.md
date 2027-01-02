@@ -14,13 +14,13 @@ Guidelines for contributors and coding agents working on `pg_lamina`.
   - `agg.rs` — Overflow-checked aggregation kernels (`i64`/`i128` sums, zone-map fast-path proofs).
   - `writer_core.rs` — Granule encoding (`encode_f64_granule`, integer/string granule invariants).
   - `tx_protocol.rs` — 2PC commit/rollback/reconcile state transitions and `next_part_id` monotonicity.
-- **`src/`** — PostgreSQL extension (`pgrx`), storage I/O (`format_v2/`), native vectorized execution (`exec_v2/`), catalog/reconcile (`reconcile.rs`, `native_store.rs`), and background worker (`bgworker.rs`).
+- **`src/`** — PostgreSQL extension (`pgrx`), storage I/O (`format/`), native vectorized execution (`exec/`), catalog/reconcile (`reconcile.rs`, `native_store.rs`), and background worker (`bgworker.rs`).
 
 ## Formal Verification Rules (Mandatory)
 
 1. **Keep verified logic in `crates/lamina_core` — never duplicate it in `src/`.**
    - When adding or modifying wire formats, codecs, granule offsets, zone-map/PK pruning, overflow-sensitive math, or transaction/reconcile state machines, put the pure logic in `crates/lamina_core` and call it from `src/`.
-   - Do **not** bypass `lamina_core` with ad-hoc copies in `src/format_v2/` or `src/exec_v2/`.
+   - Do **not** bypass `lamina_core` with ad-hoc copies in `src/format/` or `src/exec/`.
 
 2. **No proof cheating.**
    - `admit()`, `assume()`, and unverified `#[verifier::external_body]` shortcuts are **forbidden** in `crates/lamina_core`.
@@ -30,7 +30,7 @@ Guidelines for contributors and coding agents working on `pg_lamina`.
    - **New encodings or `ColType` / `ColEncoding` variants:** Update `crates/lamina_core/src/format.rs` (and wire round-trip specs/tests) rather than shadowing enums in `src/`.
    - **New pruning / index structures** (zone maps, length zone maps, PK prefix lookups, bloom filters): Prove soundness (no false negatives: if a matching row exists in a granule, pruning must not skip it), including `NULL`, `NaN`, and `-0.0` edge cases.
    - **New `unsafe` decoding paths** (e.g. `StringArray::new_unchecked`, raw pointer/slice casts): Validate bounds, monotonicity, and UTF-8 invariants through a verified `lamina_core` helper before the `unsafe` call.
-   - **New execution / aggregation paths:** Ensure overflow-checked arithmetic (`checked_add` / `i128` widening) and verify end-of-loop flushes on all buffered accumulators (e.g., `dict_agg.flush(...)` in `src/exec_v2/group_by_fast.rs`).
+   - **New execution / aggregation paths:** Ensure overflow-checked arithmetic (`checked_add` / `i128` widening) and verify end-of-loop flushes on all buffered accumulators (e.g., `dict_agg.flush(...)` in `src/exec/group_by_fast.rs`).
    - **Catalog / commit / crash-recovery / reconcile changes:** Update `crates/lamina_core/src/tx_protocol.rs` specs and keep `src/reconcile.rs` and `src/native_store.rs` aligned with the verified state machine.
 
 4. **Keep `lamina_core` pure.**
@@ -57,7 +57,7 @@ bash scripts/cargo-local.sh test --lib --locked --no-default-features --features
 bash ci/test.sh
 ```
 
-When changing storage layout (`format_v2`), query execution (`exec_v2`), pruning, or transaction/reconcile logic, also run the tiered Verus E2E suite against a freshly installed local build:
+When changing storage layout (`format`), query execution (`exec`), pruning, or transaction/reconcile logic, also run the tiered Verus E2E suite against a freshly installed local build:
 
 ```bash
 bash scripts/cargo-local.sh build --release --locked --no-default-features --features pg17
@@ -69,4 +69,4 @@ bash scripts/run-e2e-verus.sh
 
 - **Multi-version PG support:** CI builds and tests PostgreSQL 17, 18, and 19. Guard version-specific `pg_sys` API differences with `#[cfg(feature = "pg17")]` / `#[cfg(not(feature = "pg17"))]` (e.g. `LockAcquireExtended` arity).
 - **Extension upgrades:** Any change to `lamina.*` catalog tables or SQL functions requires updating `sql/pg_lamina--<version>.sql`, adding an upgrade script `sql/pg_lamina--<prev>--<version>.sql`, and verifying the upgrade path in `ci/test.sh`.
-- **Format v2 bundles (`part.bundle`):** Metadata files (`primary.idx`, `.mrk`, `.mm`, `.lmrk`, `.lmm`) may be packed inside `part.bundle` (`LPB1`) rather than stored as standalone files. Tests inspecting on-disk parts should read members via `helpers.read_part_member(...)` in `tests/e2e_verus/helpers.py`.
+- **Metadata bundles (`part.bundle`):** Metadata files (`primary.idx`, `.mrk`, `.mm`, `.lmrk`, `.lmm`) may be packed inside `part.bundle` (`LPB1`) rather than stored as standalone files. Tests inspecting on-disk parts should read members via `helpers.read_part_member(...)` in `tests/e2e_verus/helpers.py`.

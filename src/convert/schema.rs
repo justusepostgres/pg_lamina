@@ -1264,28 +1264,6 @@ pub(crate) fn has_is_appended_column() -> bool {
     }
 }
 
-pub(crate) fn has_v030_catalog_columns() -> Result<bool> {
-    Ok(Spi::get_one::<bool>(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('lamina.tables') AND attname = 'source_schema' AND NOT attisdropped)",
-    )?
-    .unwrap_or(false))
-}
-
-pub(crate) fn has_v030_ingest_support() -> Result<bool> {
-    Ok(has_v030_catalog_columns()?
-        && Spi::get_one::<bool>(
-            "SELECT pg_catalog.to_regprocedure('lamina._ingest_trigger()') IS NOT NULL",
-        )?
-        .unwrap_or(false))
-}
-
-pub(crate) fn has_v030_segment_meta_columns() -> Result<bool> {
-    Ok(Spi::get_one::<bool>(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('lamina.segments') AND attname = 'zone_map' AND NOT attisdropped)",
-    )?
-    .unwrap_or(false))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -983,10 +983,10 @@ fn execute_commit_actions(actions: CommitActions) {
         release_table_exclusive(db_oid, table_id);
     }
     if !evict_paths.is_empty() {
-        crate::format_v2::raw::evict_cached_bin_files_for_prefixes(&evict_paths);
+        crate::format::raw::evict_cached_bin_files_for_prefixes(&evict_paths);
         crate::bgworker::try_evict_prefixes(&evict_paths);
     }
-    crate::format_v2::raw::prune_unlinked_bin_files();
+    crate::format::raw::prune_unlinked_bin_files();
     for db_oid in actions.dirty_dbs {
         let _ = mark_db_dirty_now(db_oid);
     }
@@ -1007,9 +1007,9 @@ fn execute_abort_actions_local(
         restore_stashed_dir(&stash_path, &original_path);
     }
     if !evict_paths.is_empty() {
-        crate::format_v2::raw::evict_cached_bin_files_for_prefixes(&evict_paths);
+        crate::format::raw::evict_cached_bin_files_for_prefixes(&evict_paths);
     }
-    crate::format_v2::raw::prune_unlinked_bin_files();
+    crate::format::raw::prune_unlinked_bin_files();
     evict_paths
 }
 
@@ -1077,7 +1077,7 @@ unsafe extern "C-unwind" fn lamina_xact_callback(
             for (db_oid, tid) in precommit_locks {
                 release_table_exclusive(db_oid, tid);
             }
-            crate::format_v2::raw::prune_unlinked_bin_files();
+            crate::format::raw::prune_unlinked_bin_files();
         }
         _ => {}
     }
@@ -1335,7 +1335,7 @@ fn schedule_db_cleanup_on_commit_at(
     state.schedule_clear_dirty_db_on_commit(subid, db_oid);
 }
 
-/// Schedule cleanup of all Format v2 files and dirty markers for `db_oid` on transaction commit
+/// Schedule cleanup of all columnar files and dirty markers for `db_oid` on transaction commit
 /// (savepoint-safe; used when dropping `lamina.tables` or `DROP EXTENSION pg_lamina`).
 pub(crate) fn schedule_db_cleanup_on_commit(db_oid: u32) {
     let Ok(pgdata) = pg_data_dir() else {
@@ -1628,7 +1628,7 @@ pub(crate) fn prepare_table_dir(table_id: i64) -> Result<(), String> {
             acquire_table_exclusive_blocking,
             release_table_exclusive,
             |evicted| {
-                crate::format_v2::raw::evict_cached_bin_files_for_prefixes(evicted);
+                crate::format::raw::evict_cached_bin_files_for_prefixes(evicted);
                 crate::bgworker::try_evict_prefixes(evicted);
             },
         )
@@ -1846,10 +1846,10 @@ pub(crate) fn try_reap_trash_for_db(db_oid: u32) {
         release_table_exclusive,
     );
     if !evicted.is_empty() {
-        crate::format_v2::raw::evict_cached_bin_files_for_prefixes(&evicted);
+        crate::format::raw::evict_cached_bin_files_for_prefixes(&evicted);
         crate::bgworker::try_evict_prefixes(&evicted);
     }
-    crate::format_v2::raw::prune_unlinked_bin_files();
+    crate::format::raw::prune_unlinked_bin_files();
 }
 
 /// Reap deferred `_trash/*.list` retirements across all `<db_oid>` directories under `$PGDATA/pg_lamina`.
@@ -1946,7 +1946,7 @@ pub(crate) fn projection_dir(table_id: i64, proj_id: i64) -> Result<PathBuf, Str
     Ok(projections_root_dir(table_id)?.join(proj_id.to_string()))
 }
 
-/// Parse `<db_oid>` from a Format v2 relative part path (`pg_lamina/<db_oid>/<table_id>/<part_id>...`).
+/// Parse `<db_oid>` from a columnar relative part path (`pg_lamina/<db_oid>/<table_id>/<part_id>...`).
 pub(crate) fn parse_part_rel_db_oid(rel_path: &str) -> Option<u32> {
     let mut comps = Path::new(rel_path)
         .components()
@@ -1988,7 +1988,7 @@ fn resolve_part_dir_in(
         if let Some(rel_db) = parse_part_rel_db_oid(rel_path) {
             if rel_db != cur_db {
                 return Err(format!(
-                    "Format v2 part path '{rel_path}' belongs to database OID {rel_db}, not current database OID {cur_db} (common after pg_dump/pg_restore; Format v2 part files under $PGDATA/pg_lamina/ are not included in pg_dump)"
+                    "columnar part path '{rel_path}' belongs to database OID {rel_db}, not current database OID {cur_db} (common after pg_dump/pg_restore; columnar part files under $PGDATA/pg_lamina/ are not included in pg_dump)"
                 ));
             }
         }
@@ -2879,12 +2879,12 @@ mod tests {
         fs::create_dir_all(&sp_part).unwrap();
         fs::write(&sp_bin, b"sp_overwrite_data").unwrap();
 
-        let _ = crate::format_v2::raw::open_cached_bin_file(abort_bin.clone()).unwrap();
-        let _ = crate::format_v2::raw::open_cached_bin_file(sp_bin.clone()).unwrap();
-        let _ = crate::format_v2::raw::open_cached_bin_file(stash_bin.clone()).unwrap();
-        assert!(crate::format_v2::raw::is_bin_file_cached(&abort_bin));
-        assert!(crate::format_v2::raw::is_bin_file_cached(&sp_bin));
-        assert!(crate::format_v2::raw::is_bin_file_cached(&stash_bin));
+        let _ = crate::format::raw::open_cached_bin_file(abort_bin.clone()).unwrap();
+        let _ = crate::format::raw::open_cached_bin_file(sp_bin.clone()).unwrap();
+        let _ = crate::format::raw::open_cached_bin_file(stash_bin.clone()).unwrap();
+        assert!(crate::format::raw::is_bin_file_cached(&abort_bin));
+        assert!(crate::format::raw::is_bin_file_cached(&sp_bin));
+        assert!(crate::format::raw::is_bin_file_cached(&stash_bin));
 
         let evict_paths = execute_abort_actions_local(
             vec![abort_part.clone(), sp_part.clone()],
@@ -2903,9 +2903,9 @@ mod tests {
         assert!(!abort_part.exists());
         assert!(!sp_part.exists());
         assert_eq!(fs::read(&restored_bin).unwrap(), b"original_data");
-        assert!(!crate::format_v2::raw::is_bin_file_cached(&abort_bin));
-        assert!(!crate::format_v2::raw::is_bin_file_cached(&sp_bin));
-        assert!(!crate::format_v2::raw::is_bin_file_cached(&stash_bin));
+        assert!(!crate::format::raw::is_bin_file_cached(&abort_bin));
+        assert!(!crate::format::raw::is_bin_file_cached(&sp_bin));
+        assert!(!crate::format::raw::is_bin_file_cached(&stash_bin));
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //!
 //! `lamina.sql_dialect = 'clickhouse'` (the default) parses queries with the ClickHouse
 //! grammar and then *normalizes* idiomatic ClickHouse constructs into the canonical AST
-//! shapes understood by the native SIMD planner (`exec_v2::plan`). Anything the native
+//! shapes understood by the native SIMD planner (`exec::plan`). Anything the native
 //! planner cannot lower is executed by the general vectorized evaluator
-//! (`exec_v2::generic`), which implements ClickHouse semantics directly.
+//! (`exec::generic`), which implements ClickHouse semantics directly.
 //!
 //! Normalizations performed (ClickHouse mode only):
 //! - `PREWHERE p [WHERE w]`            -> `WHERE p AND w`

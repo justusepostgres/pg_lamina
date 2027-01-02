@@ -2854,7 +2854,7 @@ def t4_s12_append_integrity_and_heap_rewrite(ctx: VerusTestContext) -> None:
     tier=4,
     feature="F2",
     related_features=("F3", "F13"),
-    description="Findings #6, #13, #14: missing-part diagnostics & rebuild recovery (bgworker + pg_dump/pg_restore fallback), TABLESAMPLE/alias rejection, and format_version=1 diagnostics",
+    description="Findings #6, #13: missing-part diagnostics & rebuild recovery (bgworker + pg_dump/pg_restore fallback) and TABLESAMPLE/alias rejection",
 )
 def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
     # 1. Finding #6: Heap-backed missing non-appended part -> query error -> reconcile_table & compact_table rebuild
@@ -2879,7 +2879,7 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
         f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {dst}')}) AS q;",
         f"SELECT lamina.profile_query({sql_literal(f'SELECT count(*) FROM {dst}')})::text;",
     ):
-        err = _assert_sql_error(ctx, sql_call, expected_substr="missing Format v2 part data")
+        err = _assert_sql_error(ctx, sql_call, expected_substr="missing columnar part data")
         assert "$PGDATA/pg_lamina/" in err, err
         assert "not WAL-logged" in err, err
         assert "lamina.reconcile_table" in err, err
@@ -2925,7 +2925,7 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
         err = _assert_sql_error(
             ctx,
             f"SELECT lamina.{fn}({sql_literal(dst)});",
-            expected_substr="missing appended Format v2 part data",
+            expected_substr="missing appended columnar part data",
         )
         assert "is_appended" in err, err
         assert "cannot be reconstructed" in err, err
@@ -2953,7 +2953,7 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
             f"SELECT lamina.reconcile_table({sql_literal(pq_dst)});",
             f"SELECT lamina.compact_table({sql_literal(pq_dst)});",
         ):
-            err = _assert_sql_error(ctx, sql_call, expected_substr="missing Format v2 part data")
+            err = _assert_sql_error(ctx, sql_call, expected_substr="missing columnar part data")
             assert "no linked source heap table" in err, err
             assert "ingest_parquet" in err, err
     finally:
@@ -2981,28 +2981,7 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
             expected_substr=expected,
         )
 
-    # 5. Finding #14: format_version = 1 diagnostics across entrypoints + reconcile_all() safety
-    v1_name = ctx.lamina_name("s13_v1_tbl")
-    ctx.exec_sql(
-        f"INSERT INTO lamina.tables (name, source_name, row_count, format_version, source_relid) "
-        f"VALUES ({sql_literal(v1_name)}, {sql_literal(src)}, 3, 1, {sql_literal(src)}::regclass);"
-    )
-    try:
-        for sql_call in (
-            f"SELECT q::text FROM lamina.query({sql_literal(f'SELECT count(*) FROM {v1_name}')}) AS q;",
-            f"SELECT lamina.profile_query({sql_literal(f'SELECT count(*) FROM {v1_name}')})::text;",
-            f"SELECT lamina.append_table({sql_literal(src)}::regclass, {sql_literal(v1_name)}, 'keep');",
-            f"SELECT lamina.reconcile_table({sql_literal(v1_name)});",
-            f"SELECT lamina.flush_table({sql_literal(v1_name)});",
-            f"SELECT lamina.compact_table({sql_literal(v1_name)});",
-        ):
-            err = _assert_sql_error(ctx, sql_call, expected_substr="Format v1")
-            assert "0.4.0" in err, err
-        ctx.exec_sql("SELECT lamina.reconcile_all();")
-    finally:
-        ctx.exec_sql(f"DELETE FROM lamina.tables WHERE name = {sql_literal(v1_name)};")
-
-    # 6. Finding #6 + #13: Real pg_dump/pg_restore + in-process fallback (shared_preload_libraries = '')
+    # 5. Finding #6 + #13: Real pg_dump/pg_restore + in-process fallback (shared_preload_libraries = '')
     pg_bin = ctx.cfg.pg_bin or ""
     port = _free_tcp_port(avoid=int(ctx.cfg.port))
     base_tmp = Path(tempfile.mkdtemp(prefix="lmn13_"))
@@ -3129,7 +3108,7 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
             "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_dump') AS q;",
             check=False,
         )
-        assert res_q.returncode != 0 and "missing Format v2 part data" in res_q.stderr, res_q.stderr
+        assert res_q.returncode != 0 and "missing columnar part data" in res_q.stderr, res_q.stderr
         assert "$PGDATA/pg_lamina/" in res_q.stderr, res_q.stderr
         assert "lamina.convert_table" in res_q.stderr, res_q.stderr
         assert "ingest_parquet" not in res_q.stderr, res_q.stderr
@@ -3140,14 +3119,14 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
             "SELECT q::text FROM lamina.query('SELECT count(*) FROM tbl_pq_dump') AS q;",
             check=False,
         )
-        assert res_pq.returncode != 0 and "missing Format v2 part data" in res_pq.stderr, res_pq.stderr
+        assert res_pq.returncode != 0 and "missing columnar part data" in res_pq.stderr, res_pq.stderr
         assert "lamina.ingest_parquet" in res_pq.stderr, res_pq.stderr
 
         for fn in ("reconcile_table", "compact_table"):
             res_op = run_psql(cfg_db2, f"SELECT lamina.{fn}('tbl_dump');", check=False)
             assert res_op.returncode != 0, f"{fn} unexpectedly succeeded: {res_op.stdout}"
             assert "pg_dump/pg_restore" in res_op.stderr, res_op.stderr
-            assert "missing Format v2 part data" in res_op.stderr, res_op.stderr
+            assert "missing columnar part data" in res_op.stderr, res_op.stderr
 
         # Deleting restored catalog rows in lmn_dump_dst must NOT delete lmn_dump_src's files on disk,
         # and must cleanly detach restored triggers from lmn_dump_dst's src_dump so re-convert works.
@@ -3254,7 +3233,7 @@ def t4_s13_missing_parts_tablesample_and_v1(ctx: VerusTestContext) -> None:
             )
             assert (
                 res_other_q.returncode != 0
-                and "missing Format v2 part data" in res_other_q.stderr
+                and "missing columnar part data" in res_other_q.stderr
             ), res_other_q.stderr
             assert "lamina.convert_table" in res_other_q.stderr, res_other_q.stderr
             assert "reconcile_table" not in res_other_q.stderr, res_other_q.stderr

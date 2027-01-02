@@ -4,14 +4,14 @@ mod convert;
 mod dialect;
 mod direct_ingest;
 mod engine;
-mod exec_v2;
+mod exec;
 mod fdw;
-mod format_v2;
-mod ingest_v2;
+mod format;
+mod ingest;
 mod native_store;
 mod partition;
 mod projection;
-mod provider_v2;
+mod provider;
 mod reconcile;
 mod simd;
 
@@ -105,18 +105,6 @@ pub(crate) enum StorageCompression {
 static STORAGE_COMPRESSION: GucSetting<StorageCompression> =
     GucSetting::<StorageCompression>::new(StorageCompression::Zstd);
 
-#[derive(pgrx::PostgresGucEnum, Copy, Clone, PartialEq, Eq)]
-pub(crate) enum StorageFormat {
-    #[name = c"auto"]
-    Auto,
-    #[name = c"v1"]
-    V1,
-    #[name = c"v2"]
-    V2,
-}
-static STORAGE_FORMAT: GucSetting<StorageFormat> =
-    GucSetting::<StorageFormat>::new(StorageFormat::Auto);
-
 static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static BLOCK_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -135,14 +123,14 @@ pub(crate) fn sync_dict_code_counts_from_guc() {
     DICT_CODE_COUNTS_ATOMIC.store(DICT_CODE_COUNTS.get(), Ordering::Relaxed);
 }
 
-/// Whether Format v2 dictionaries store and use per-code row counts (`lamina.dict_code_counts`).
+/// Whether columnar dictionaries store and use per-code row counts (`lamina.dict_code_counts`).
 pub(crate) fn dict_code_counts_enabled() -> bool {
     DICT_CODE_COUNTS_ATOMIC.load(Ordering::Relaxed)
 }
 
 /// Decompressed block cache budget for the native engine (`lamina.block_cache_mb`).
 pub(crate) fn block_cache_budget_bytes() -> u64 {
-    format_v2::block_cache::resolve_budget_bytes(BLOCK_CACHE_MB.get())
+    format::block_cache::resolve_budget_bytes(BLOCK_CACHE_MB.get())
 }
 
 #[derive(pgrx::PostgresGucEnum, Copy, Clone, PartialEq, Eq)]
@@ -166,40 +154,11 @@ pub(crate) fn reconcile_interval_ms() -> i32 {
     RECONCILE_INTERVAL_MS.get()
 }
 
-pub(crate) fn configured_storage_compression() -> format_v2::CompressionCodec {
+pub(crate) fn configured_storage_compression() -> format::CompressionCodec {
     match STORAGE_COMPRESSION.get() {
-        StorageCompression::Zstd => format_v2::CompressionCodec::Zstd,
-        StorageCompression::Lz4 => format_v2::CompressionCodec::Lz4,
+        StorageCompression::Zstd => format::CompressionCodec::Zstd,
+        StorageCompression::Lz4 => format::CompressionCodec::Lz4,
     }
-}
-
-pub(crate) fn require_v2_storage_format() -> std::result::Result<(), String> {
-    sync_dict_code_counts_from_guc();
-    if STORAGE_FORMAT.get() == StorageFormat::V1 {
-        return Err(
-            "lamina.storage_format = 'v1' is unsupported; Format v1 was removed in 0.4.0 (use 'auto' or 'v2')"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-#[pg_guard]
-unsafe extern "C-unwind" fn check_storage_format(
-    newval: *mut std::ffi::c_int,
-    _extra: *mut *mut std::ffi::c_void,
-    _source: pg_sys::GucSource::Type,
-) -> bool {
-    if !newval.is_null()
-        && <StorageFormat as pgrx::guc::GucEnum>::from_ordinal(*newval) == StorageFormat::V1
-    {
-        pgrx::guc::GucCheckError::new(
-            "lamina.storage_format = 'v1' is unsupported; Format v1 was removed in 0.4.0 (use 'auto' or 'v2')",
-        )
-        .apply();
-        return false;
-    }
-    true
 }
 
 /// Upper bound on per-query worker threads (also the native engine pool size cap).
@@ -222,24 +181,11 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_enum_guc(
         c"lamina.storage_compression",
         c"Compression codec for columnar storage",
-        c"Selects zstd or lz4 for Format v2 storage.",
+        c"Selects zstd or lz4 for columnar storage.",
         &STORAGE_COMPRESSION,
         GucContext::Userset,
         GucFlags::default(),
     );
-    unsafe {
-        GucRegistry::define_enum_guc_with_hooks(
-            c"lamina.storage_format",
-            c"Storage format version for new tables",
-            c"Selects Format v2 native columnar storage ('auto' or 'v2'; 'v1' removed).",
-            &STORAGE_FORMAT,
-            GucContext::Userset,
-            GucFlags::default(),
-            Some(check_storage_format),
-            None,
-            None,
-        );
-    }
     GucRegistry::define_int_guc(
         c"lamina.query_workers",
         c"Worker threads per analytical query (0 = auto-detect CPU cores)",
@@ -260,7 +206,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_int_guc(
         c"lamina.block_cache_mb",
         c"Decompressed columnar block cache size in MiB (0 = auto, -1 = disabled)",
-        c"In-memory cache of decompressed Format v2 blocks held by the native engine worker. \
+        c"In-memory cache of decompressed columnar blocks held by the native engine worker. \
           Auto sizes to 35% of effective RAM (256 MiB to 128 GiB), 20% between 3 and 6 GiB, disabled below 3 GiB.",
         &BLOCK_CACHE_MB,
         -1,
@@ -289,7 +235,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_int_guc(
         c"lamina.generic_max_memory_mb",
         c"Maximum memory budget in MiB for generic analytical queries (0 = unlimited)",
-        c"Caps in-memory operator buffers in exec_v2::generic without OOM or backend crashes.",
+        c"Caps in-memory operator buffers in exec::generic without OOM or backend crashes.",
         &GENERIC_MAX_MEMORY_MB,
         0,
         262_144,
@@ -299,7 +245,7 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"lamina.dict_code_counts",
         c"Store and use per-dictionary-value row counts (default on)",
-        c"When off, Format v2 dictionaries omit per-code row counts and top-code summaries at load time, and queries scan rows instead of answering from stored value counts.",
+        c"When off, columnar dictionaries omit per-code row counts and top-code summaries at load time, and queries scan rows instead of answering from stored value counts.",
         &DICT_CODE_COUNTS,
         GucContext::Userset,
         GucFlags::default(),
@@ -322,7 +268,7 @@ fn require_superuser() {
 #[pg_extern]
 fn convert_table(source: pg_sys::Oid, destination: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     convert::convert(source, destination, &[]).unwrap_or_else(|e| error!("conversion failed: {e}"))
 }
 
@@ -333,7 +279,7 @@ fn convert_table_sorted(
     sort_keys: Vec<Option<String>>,
 ) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let sort_keys: Vec<String> = sort_keys
         .into_iter()
         .map(|key| key.unwrap_or_else(|| error!("sort keys cannot contain NULL")))
@@ -348,7 +294,7 @@ fn convert_table_sorted(
 #[pg_extern]
 fn append_table(source: pg_sys::Oid, destination: &str, cleanup: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     convert::append(source, destination, cleanup)
         .unwrap_or_else(|e| error!("append_table failed: {e}"))
 }
@@ -356,7 +302,7 @@ fn append_table(source: pg_sys::Oid, destination: &str, cleanup: &str) -> i64 {
 #[pg_extern]
 fn compact_table(destination: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     reconcile::compact_table(destination).unwrap_or_else(|e| error!("compact_table failed: {e}"))
 }
 
@@ -378,14 +324,14 @@ fn detach_staging_table(_source: pg_sys::Oid, _destination: &str) {
 #[pg_extern]
 fn flush_table(destination: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     reconcile::reconcile_table(destination).unwrap_or_else(|e| error!("flush_table failed: {e}"))
 }
 
 #[pg_extern]
 fn reconcile_table(destination: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     reconcile::reconcile_table(destination)
         .unwrap_or_else(|e| error!("reconcile_table failed: {e}"))
 }
@@ -414,11 +360,11 @@ fn ingest_parquet(
     schema_table: Option<pg_sys::Oid>,
 ) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let path = path.unwrap_or_else(|| error!("path cannot be NULL"));
     let destination = destination.unwrap_or_else(|| error!("destination cannot be NULL"));
     let keys = parse_optional_sort_keys(sort_keys);
-    ingest_v2::ingest_parquet_v2(path, destination, &keys, schema_table)
+    ingest::ingest_parquet(path, destination, &keys, schema_table)
         .unwrap_or_else(|e| error!("direct parquet ingest failed: {e}"))
 }
 
@@ -550,7 +496,7 @@ fn create_foreign_table(
 #[pg_extern]
 fn set_partition_by(table_name: Option<&str>, partition_expr: Option<&str>) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
     let partition_expr = partition_expr.unwrap_or_else(|| error!("partition_expr cannot be NULL"));
     partition::set_partition_by(table_name, partition_expr)
@@ -578,7 +524,7 @@ fn list_partitions(
 #[pg_extern]
 fn drop_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
     partition::drop_partition(table_name, partition_key)
         .unwrap_or_else(|e| error!("drop_partition failed: {e}"))
@@ -587,7 +533,7 @@ fn drop_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 
 #[pg_extern]
 fn detach_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
     partition::detach_partition(table_name, partition_key)
         .unwrap_or_else(|e| error!("detach_partition failed: {e}"))
@@ -596,7 +542,7 @@ fn detach_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i6
 #[pg_extern]
 fn truncate_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
     partition::truncate_partition(table_name, partition_key)
         .unwrap_or_else(|e| error!("truncate_partition failed: {e}"))
@@ -605,7 +551,7 @@ fn truncate_partition(table_name: Option<&str>, partition_key: Option<&str>) -> 
 #[pg_extern]
 fn compact_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
     partition::compact_partition(table_name, partition_key)
         .unwrap_or_else(|e| error!("compact_partition failed: {e}"))
@@ -619,7 +565,7 @@ fn create_projection(
     sort_keys: Option<Vec<Option<String>>>,
 ) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
     let projection_name =
         projection_name.unwrap_or_else(|| error!("projection_name cannot be NULL"));
@@ -636,7 +582,7 @@ fn create_projection(
 #[pg_extern]
 fn drop_projection(table_name: &str, projection_name: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     projection::drop_projection(table_name, projection_name)
         .unwrap_or_else(|e| error!("drop_projection failed: {e}"))
 }
@@ -664,7 +610,7 @@ fn list_projections(
 #[pg_extern]
 fn refresh_projection(table_name: &str, projection_name: &str) -> i64 {
     require_superuser();
-    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    sync_dict_code_counts_from_guc();
     projection::refresh_projection(table_name, projection_name)
         .unwrap_or_else(|e| error!("refresh_projection failed: {e}"))
 }
