@@ -1,9 +1,7 @@
 ---
 import PageTitle from '@astrojs/starlight/components/PageTitle.astro';
 import ProjectPipeline from './ProjectPipeline.astro';
-import { withBase } from '../utils/paths';
 const route = Astro.locals.starlightRoute;
 ---
-<div class="doc-path"><a href={withBase('/')}>pg_lamina</a> <span>/</span> Documentation</div>
 <PageTitle />
-{route.entry.id === 'docs/overview' && <div class="doc-diagram"><ProjectPipeline /></div>}
+{route.entry.id === 'docs/overview' && <ProjectPipeline />}

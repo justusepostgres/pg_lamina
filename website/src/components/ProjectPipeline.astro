@@ -1,51 +1,47 @@
 ---
 const stages = [
-  { label: 'SQL query', detail: 'lamina.query', explanation: 'Resolve one analytical table in the PostgreSQL catalog.' },
-  { label: 'Native executor', detail: 'SIMD scan', explanation: 'Run the query in the persistent worker or the backend fallback.' },
-  { label: 'Columnar parts', detail: 'Column storage', explanation: 'Each part stores data by column, so a query can skip columns it doesn’t use.' },
+  { label: 'SQL query', explanation: 'Resolve one analytical table in the PostgreSQL catalog.' },
+  { label: 'Native executor', explanation: 'Run the query in the persistent worker or the backend fallback.' },
+  { label: 'Columnar parts', explanation: 'Each part stores data by column, so a query can skip columns it doesn’t use.' },
 ];
 ---
-<figure class="pipeline" aria-label="Query execution">
-  <figcaption><span>Architecture</span><strong>Query execution</strong></figcaption>
-  <svg viewBox="0 0 470 212" fill="none" aria-hidden="true">
-    <defs><pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="currentColor" opacity=".18"/></pattern></defs>
-    <rect width="470" height="212" fill="url(#dots)"/>
-    {stages.map((_,i)=><g transform={`translate(${84+i*150} ${139-i*28})`}>
-      {i<2 && <><path d="M48 0l19 10 34-18 -15-8 20-11" stroke="currentColor" opacity=".45"/><path class="pulse" d="M48 0l19 10 34-18 -15-8 20-11" stroke="var(--signal)" stroke-width="2"/></>}
-      <path d="m-52 0 50-26 53 26-51 26Z" fill="#252720" stroke="#6c6b5f"/>
-      {[0,-7,-14].map(y=><g transform={`translate(0 ${y})`}>
-        <path d="m-45 -2 44 22 46-23v6L0 26-45 4Z" fill="#292922" stroke="var(--signal)" stroke-width=".8"/>
-        <path d="m-45 -2 45-23 45 22-45 23Z" fill="#30312b" stroke="var(--signal)" stroke-width=".9"/>
-      </g>)}
-      <g transform="matrix(.94 .46 -.94 .46 0 -17)" stroke="var(--signal)" stroke-width="2" stroke-linejoin="round">
-        {i===0?<><rect x="-16" y="-12" width="32" height="24" rx="3"/><path d="m-10 -5 6 5-6 5m10 0h9"/></>:i===1?<><rect x="-12" y="-12" width="24" height="24" rx="3"/><rect x="-6" y="-6" width="12" height="12"/>{[-7,0,7].map(x=><path d={`M${x} -17v5m0 24v5M-17 ${x}h5m24 0h5`}/>)}</>:<>{[-9,-2,5].map(y=><rect x="-14" y={y} width="28" height="4" rx="1"/>)}</>}
+<figure class="pipeline not-content" data-stage="0" aria-label="How a query runs">
+  <svg viewBox="0 28 470 134" fill="none" aria-hidden="true">
+    {stages.map((_, i) => <g transform={`translate(${78 + i * 157} ${134 - i * 26})`}>
+      {i < 2 && <path class="link" d="m56 4 48-25" />}
+      <g class="stack">
+        {[0, -13, -26].map((y) => <path transform={`translate(0 ${y})`} d="m-54 0 54-27 54 27-54 27Z" />)}
       </g>
-      <text x="0" y="49" text-anchor="middle" fill="currentColor" font-size="12" font-family="monospace">{stages[i].label}</text>
     </g>)}
   </svg>
-  <div class="stage-controls" aria-label="Architecture stages">{stages.map((s,i)=><button type="button" aria-pressed={i===0} data-description={s.explanation}>{s.detail}</button>)}</div>
+  <div class="stages" role="group" aria-label="Stages">
+    {stages.map((s, i) => <button type="button" aria-pressed={String(i === 0)} data-description={s.explanation}>{s.label}</button>)}
+  </div>
   <p aria-live="polite">{stages[0].explanation}</p>
 </figure>
 <script>
-  document.querySelectorAll('.pipeline').forEach(figure => {
+  document.querySelectorAll<HTMLElement>('.pipeline').forEach((figure) => {
     const buttons = figure.querySelectorAll<HTMLButtonElement>('button');
-    buttons.forEach(button => button.addEventListener('click', () => {
-      buttons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+    buttons.forEach((button, i) => button.addEventListener('click', () => {
+      buttons.forEach((item) => item.setAttribute('aria-pressed', String(item === button)));
+      figure.dataset.stage = String(i);
       figure.querySelector('p')!.textContent = button.dataset.description || '';
     }));
   });
 </script>
 <style>
-  .pipeline { --signal: #ff975d; margin: 0; overflow: hidden; color: #dadbd0; background: #181a16; border: 1px solid #404239; border-radius: 12px; text-align: left; }
-  figcaption { display: flex; justify-content: space-between; align-items: center; gap: .5rem; padding: 1rem 1.2rem; border-bottom: 1px solid #34362e; font: .8rem ui-monospace, monospace; }
-  figcaption span { color: var(--signal); text-transform: uppercase; letter-spacing: .09em; }
-  figcaption strong { font-weight: 500; }
-  svg { width: 100%; display: block; }
-  .pulse { stroke-dasharray: 8 130; animation: packet 2.8s linear infinite; }
-  @keyframes packet { to { stroke-dashoffset: -138; } }
-  .stage-controls { display: flex; flex-wrap: wrap; gap: .4rem; padding: 0 1rem; }
-  button { cursor: pointer; font: .75rem ui-monospace, monospace; color: inherit; border: 1px solid #515349; border-radius: 4px; background: transparent; padding: .48rem .58rem; }
-  button[aria-pressed=true] { color: var(--signal); border-color: var(--signal); }
-  p { margin: .7rem 1rem 1rem; font-size: .9rem; line-height: 1.5; min-height: 3em; color: #c4c5bb; }
-  @media(prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+  .pipeline { max-width: 36rem; margin: 2rem 0 0; }
+  svg { display: block; width: 100%; height: auto; }
+  .link { stroke: var(--sl-color-gray-4); stroke-width: 1.5; }
+  .stack path { fill: var(--sl-color-accent-low); stroke: var(--sl-color-gray-4); transition: fill 0.2s, stroke 0.2s; }
+  [data-stage='0'] svg > g:nth-of-type(1) > .stack path,
+  [data-stage='1'] svg > g:nth-of-type(2) > .stack path,
+  [data-stage='2'] svg > g:nth-of-type(3) > .stack path { fill: var(--sl-color-accent); stroke: var(--sl-color-bg); }
+  .stages { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 1.25rem; }
+  button { cursor: pointer; min-height: 2.75rem; padding: 0.5rem; border: 1.5px solid var(--sl-color-accent); background: none; color: var(--sl-color-text-accent); font: 1rem/1.2 var(--sl-font); }
+  button + button { margin-inline-start: -1.5px; }
+  button:hover { background: var(--sl-color-accent-low); }
+  button[aria-pressed='true'] { background: var(--sl-color-accent); color: var(--sl-color-black); font-weight: 600; }
+  button:focus-visible { position: relative; z-index: 1; }
+  p { min-height: 3.2em; margin-top: 0.9rem; color: var(--sl-color-gray-3); }
 </style>

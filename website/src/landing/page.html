@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pg_lamina: columnar analytics inside PostgreSQL</title>
+<meta name="description" content="A PostgreSQL extension that keeps tables as compressed columns, so analytical queries read only what they need. 43 ClickBench queries over 100 million rows in 2.87 s. Written in Blood. Experimental.">
+<meta name="theme-color" content="#f7f2ec">
+<meta property="og:title" content="pg_lamina: columnar analytics inside PostgreSQL">
+<meta property="og:description" content="A PostgreSQL extension. 43 ClickBench queries over 100 million rows in 2.87 s.">
+<meta property="og:image" content="https://justusepostgres.github.io/pg_lamina/brand/pg-lamina-social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<script>{{head.js}}</script>
+<link rel="expect" href="#pin1" blocking="render">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>{{first.css}}</style>
+<script>{{fonts.js}}</script>
+</head>
+<body>
+<a class="skip" href="#speed">Skip to the benchmark</a>
+<nav aria-label="Page"><a href="#stage">How it reads</a><a href="#speed">Speed</a><a href="#build">Build</a><a href="docs/overview/">Docs</a><button id="lamp" type="button" aria-label="Switch theme"><script>{{lamp.js}}</script></button></nav>
+
+<main>
+<section id="stage" aria-label="What it is and how it reads a table">
+<h1 data-ink>pg_lamina</h1>
+<div id="pin">
+  <canvas id="blood" aria-hidden="true"></canvas>
+  <header class="beat hero on">
+    <img class="pic" data-n="0" src="img/0.webp" alt="Thin sheets of red liquid, stacked with gaps between them" width="1191" height="835" loading="lazy">
+    <div class="say">
+      <p class="sub">Columnar analytics inside PostgreSQL</p>
+      <p class="lede">An extension that keeps tables as compressed columns, so a query reads only what it needs. 43 ClickBench queries over 100 million rows take <b>2.87 s</b>.</p>
+      <p class="do"><a class="main" href="#build">Build it</a><a href="https://github.com/justusepostgres/pg_lamina">Source on GitHub</a></p>
+      <p class="note">PostgreSQL 17–19. Experimental. <span>Written in <a href="https://github.com/anomalyco/blood">Blood</a>.</span></p>
+      <p class="hint">Drag the stack to turn it. Scroll to take it apart. <span aria-hidden="true">↓</span></p>
+    </div>
+  </header>
+  <script>{{first.js}}</script><i id="pin1" hidden></i>
+  <style>{{rest.css}}</style>
+  <div class="labels" aria-hidden="true">
+    <span class="col used"><b>day</b>1 KB<i></i></span><span class="col"><b>user_id</b>596 KB<i></i></span><span class="col"><b>country</b>248 KB<i></i></span><span class="col"><b>url</b>3.1 MB<i></i></span><span class="col used"><b>amount</b>744 KB<i></i></span>
+    <span class="end">1 Jan</span><span class="end">31 Mar</span>
+  </div>
+
+  <div class="beat">
+    <img class="pic" data-n="1" src="img/1.webp" alt="All sheets pressed into one solid block" width="1200" height="1018" loading="lazy">
+    <div class="say"><h2>A plain table is read whole.</h2>
+    <p>PostgreSQL keeps each row together, so adding up one field means reading past all the others. In this picture depth is data: thin is bright, deep is dark. This block is a whole table, 262,144 rows.</p></div>
+  </div>
+
+  <div class="beat">
+    <img class="pic" data-n="2" src="img/2.webp" alt="The block parted into five columns of different widths; url is by far the widest" width="1200" height="840" loading="lazy">
+    <p class="pic key">Left to right: <b>day</b> 1&nbsp;KB, user_id 596&nbsp;KB, country 248&nbsp;KB, url 3.1&nbsp;MB, <b>amount</b> 744&nbsp;KB</p>
+    <div class="say"><h2>pg_lamina opens only the columns a query names.</h2>
+    <p>It stores each column by itself. Width is size on disk. A sum of <code>amount</code> for some days needs <code>day</code> and <code>amount</code>, and leaves <code>url</code>, two thirds of the bytes, alone.</p></div>
+  </div>
+
+  <div class="beat" id="query">
+    <div class="pic flat"><span>1 Jan</span><div id="map" role="img" aria-label="The 32 granules of the table; opened ones are red"></div><span>31 Mar</span></div>
+    <div class="say"><h2>Then only the granules that can match.</h2>
+    <p class="long">A granule is 8,192 rows. Its smallest and largest value are written beside it. If they rule the filter out, it stays shut.</p>
+    <fieldset><legend class="sr">Choose a query</legend>
+      <label><input type="radio" name="q" value="week" checked><span>One week</span></label><label><input type="radio" name="q" value="user"><span>One user</span></label><label><input type="radio" name="q" value="total"><span>Everything</span></label>
+    </fieldset>
+    <pre id="sql" tabindex="0" aria-label="The query">SELECT sum(amount) FROM events
+WHERE day BETWEEN <b>'2026-02-10'</b>
+          AND <b>'2026-02-16'</b></pre>
+    <div id="drag"><label for="week">Drag the week</label><output id="span" for="week">10 Feb – 16 Feb</output><input id="week" type="range" min="0" max="83" value="40"></div>
+    <p class="read" aria-live="polite"><span><b><span id="opened">4</span> of 32</b> granules opened</span><span><b id="sum">727,457.40</b> the sum</span></p>
+    <p class="why" id="why">The table is sorted by day, so a week sits in a few neighbours.</p></div>
+  </div>
+</div>
+</section>
+
+<section class="rule wrap" aria-labelledby="ruleh">
+  <h2 id="ruleh">The test every granule takes</h2>
+  <div>
+  <pre tabindex="0" aria-label="Source code"><code>fn Span.allows(s: Span,
+    op: lamina.sql.BinOp) -> bool {
+    match op {
+        .Eq => s.lo != .Greater
+            &amp;&amp; s.hi != .Less,
+        .Ne => !(s.exact &amp;&amp; s.lo == .Equal
+            &amp;&amp; s.hi == .Equal),
+        .Lt => s.lo == .Less,
+        .Le => s.lo != .Greater,
+        .Gt => s.hi == .Greater,
+        .Ge => s.hi != .Less,
+        _ => true,
+    }
+}</code></pre>
+  <p class="cap">From <code>src/plan/prune.blood</code>, with line breaks added. <code>lo</code> and <code>hi</code> say how the granule’s smallest and largest value compare with the one in the query. The counts and sums above come from this engine, run on a generated table of 262,144 rows.</p>
+  </div>
+</section>
+
+<section id="use" class="wrap">
+  <h2>It is an extension, so it is all SQL</h2>
+  <ol class="calls">
+    <li><div><h3>Convert a table</h3><p>Yours stays as it is. Later inserts, updates and deletes follow in the background.</p></div><pre tabindex="0"><code>SELECT lamina.convert_table_sorted(
+  'orders_heap', 'orders',
+  ARRAY['region', 'id']);</code></pre></li>
+    <li><div><h3>Query it like any other</h3><p><code>orders</code> is now a table you can filter, group and join with the rest of your database.</p></div><pre tabindex="0"><code>SELECT region, sum(amount)
+FROM orders GROUP BY region;</code></pre></li>
+    <li><div><h3>Or give the engine the whole query</h3><p>It then runs on several threads. It reads PostgreSQL and ClickHouse syntax.</p></div><pre tabindex="0"><code>SELECT * FROM lamina.query($$
+  SELECT country, uniq(user_id)
+  FROM events GROUP BY country
+$$);</code></pre></li>
+    <li><div><h3>Load Parquet</h3><p>From a path on the server, sorted on the way in.</p></div><pre tabindex="0"><code>SELECT lamina.ingest_parquet(
+  '/data/events.parquet', 'events',
+  ARRAY['day']);</code></pre></li>
+    <li><div><h3>Keep an answer ready</h3><p>Queries that match a projection use it by themselves.</p></div><pre tabindex="0"><code>SELECT lamina.create_projection(
+  'events', 'by_country',
+  'SELECT country, sum(amount)
+   FROM events GROUP BY country');</code></pre></li>
+    <li><div><h3>See what was read</h3><p>For the week above it answers <code>Granules Scanned: 4</code> and <code>Granules Pruned: 28</code>.</p></div><pre tabindex="0"><code>SELECT * FROM lamina.explain($$
+  SELECT sum(amount) FROM events
+  WHERE day BETWEEN '2026-02-10'
+                AND '2026-02-16'
+$$);</code></pre></li>
+  </ol>
+</section>
+
+<section id="speed" class="wrap">
+  <h2>100 million rows, 43 queries, 2.87 seconds</h2>
+  <p class="intro">ClickBench against the earlier Rust version, v0.5.1. 12 threads, best of 3, warm files, engines run outside PostgreSQL on one machine. Each band is one query, as long as it took.</p>
+  <div class="bars">
+    <div class="lane"><p><b class="clock t0">2.87</b> <span class="unit">s</span><span class="who">pg_lamina, this version</span></p><div class="bar" style="--t:2.87"></div></div>
+    <div class="lane"><p><b class="clock t1">6.69</b> <span class="unit">s</span><span class="who">v0.5.1 in Rust, with its block cache</span></p><div class="bar" style="--t:6.69"></div></div>
+    <div class="lane"><p><b class="clock t2">12.97</b> <span class="unit">s</span><span class="who">v0.5.1 in Rust, without it</span></p><div class="bar" style="--t:12.97"></div></div>
+  </div>
+  <div class="tools">
+    <button id="go" class="main" type="button">Run at real speed</button>
+    <div class="probe"><label for="pick">Tap a band, or pick a query</label><select id="pick"></select>
+    <dl><div><dt>This version</dt><dd id="p0"></dd></div><div><dt>Rust, cache</dt><dd id="p1"></dd></div><div><dt>Rust</dt><dd id="p2"></dd></div></dl></div>
+  </div>
+  <div class="honest">
+    <h3>Not faster everywhere</h3>
+    <p>The gain is in the heavy queries. With its cache, the Rust version still answers most of the small ones sooner: 34 of the 43 in this run, mostly under 100 ms. The largest loss is Q28, a regular expression over every distinct referrer: 1.08 s against 0.50 s when last measured. Runs differ by about 10%.</p>
+  </div>
+</section>
+
+<div class="wedge" aria-hidden="true"></div>
+<div class="deep">
+<section id="checked" class="wrap">
+  <h2>Checked answer by answer</h2>
+  <p class="intro">This version reads and writes the same files as v0.5.1, and is tested against it on the same data.</p>
+  <dl class="facts">
+    <div><dt>390,000</dt><dd>casts between text, numbers and times agree with Rust, broken input included.</dd></div>
+    <div><dt>6,000</dt><dd>random expressions of every type agree, in both the PostgreSQL and the ClickHouse dialect.</dd></div>
+    <div><dt>145 <small>of 148</small></dt><dd>of Rust’s own end-to-end tests pass. The other three expect a join to run out of a 1 MB budget. Here it fits.</dd></div>
+    <div><dt>35 <small>of 43</small></dt><dd>ClickBench answers are identical to the published ones. The other 8 differ only in which ties come first.</dd></div>
+  </dl>
+  <h3>What changed on purpose</h3>
+  <ul class="differs">
+    <li><code>median</code>, <code>quantile</code> and <code>uniq</code> are exact. Rust estimates them.</li>
+    <li>A cancelled query stops within 0.1 s.</li>
+    <li>A timestamp cast to text has a space in the middle, as in PostgreSQL. Rust writes a <code>T</code>.</li>
+  </ul>
+</section>
+
+<section id="build" class="wrap">
+  <h2>Build it</h2>
+  <p class="intro">There are no packages yet. You need <a href="https://github.com/anomalyco/blood#get-started">Blood</a> 0.0.23, a C compiler, and PostgreSQL 17, 18 or 19 with its server headers.</p>
+  <ol>
+    <li><div class="head"><h3>Install the extension</h3><button class="copy" type="button" data-of="c1" aria-label="Copy the shell commands">Copy</button></div>
+    <div class="code"><pre tabindex="0"><code id="c1">git clone https://github.com/justusepostgres/<wbr>pg_lamina
+cd pg_lamina/blood
+make
+sudo make install</code></pre></div></li>
+    <li><div class="head"><h3>Load it at start</h3><button class="copy" type="button" data-of="c2" aria-label="Copy the setting">Copy</button></div>
+    <div class="code"><pre tabindex="0"><code id="c2">shared_preload_libraries = 'pg_lamina'</code></pre></div>
+    <p>In <code>postgresql.conf</code>, then restart. This starts the workers that carry later writes over to the columns.</p></li>
+    <li><div class="head"><h3>Convert a table and ask</h3><button class="copy" type="button" data-of="c3" aria-label="Copy the SQL">Copy</button></div>
+    <div class="code"><pre tabindex="0"><code id="c3">CREATE EXTENSION pg_lamina;
+
+CREATE TABLE orders_heap (
+  id bigint, region text,
+  amount float8);
+
+INSERT INTO orders_heap VALUES
+  (1, 'west', 25.5),
+  (2, 'east', 40),
+  (3, 'west', 15);
+
+SELECT lamina.convert_table_sorted(
+  'orders_heap', 'orders',
+  ARRAY['region', 'id']);
+
+SELECT * FROM lamina.query($$
+  SELECT region, sum(amount) AS total
+  FROM orders GROUP BY region
+$$);</code></pre></div>
+    <p>As a superuser. Your original table stays where it is.</p></li>
+  </ol>
+</section>
+
+<footer class="wrap">
+  <p class="warn">pg_lamina is an experiment. Try it on data you can lose.</p>
+  <ul><li><a href="https://github.com/justusepostgres/pg_lamina">pg_lamina</a> source repository on GitHub</li><li><a href="docs/overview/">Documentation</a> guides, SQL reference and configuration</li><li><a href="https://github.com/anomalyco/blood">Blood</a> the language this version is written in</li></ul>
+  <p class="legal">MIT licence.</p>
+</footer>
+</div>
+</main>
+<script>{{more.js}}</script>
+</body>
+</html>
